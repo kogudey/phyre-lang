@@ -1,0 +1,389 @@
+// The methods of `string`, `bytes` and the number types (sections 19.1 and
+// 19.3). String methods call the runtime's `ppl_s_…` functions, which
+// borrow their arguments; number methods are written out for their type.
+import sema.types;
+import sema.types.{ty};
+import sema.hir.{hx, X_STR, X_BYTES, X_BUILTIN};
+import cgen.gen.{gen, code, opnds, ct, int_c, lit, lit_s, c_bytes, with_pre, conv};
+import cgen.mem.{managed};
+import cgen.expr.{operands, binop, not_null, int_min};
+import cgen.coll.{idx64, null_of, still_operands};
+
+// The base of a chain of `replace` calls that can run as one pass, the
+// bytes to replace and their replacements (as C literals); `base` is -1
+// when they cannot.
+record rep {
+    int base;
+    bytes what = b"";
+    array<string> into = [];
+}
+
+static readonly set<string> plain_calls = set("split", "replace", "repeat");
+
+// The code for `x.op(…)`, and whether it gives a value the code holds (a
+// new string or array).
+fn prim(gen g, string op, hx e, int line): code {
+    bool fresh = managed(g, e.ty);
+    if (op == "replace") {
+        string chain = replace_chain(g, e.xs);
+        if (chain != "") {
+            return code(c: chain, own: fresh);
+        }
+    }
+    int ot = g.h(e.xs.first() ?? -1).ty;
+    ?opnds still = still_operands(g, e.xs);
+    opnds o = still is opnds ? still : operands(g, e.xs);
+    string c = prim_code(g, op, e, o.v, ot, line);
+    return code(c: with_pre(o.pre, c), own: fresh);
+}
+
+fn prim_code(gen g, string op, hx e, array<string> v, int ot, int line): string {
+    string v0 = v.get(0) ?? "";
+    string v1 = v.get(1) ?? "";
+    string v2 = v.get(2) ?? "";
+    int a1 = e.xs.length > 1 ? g.h(e.xs.get(1) ?? -1).ty : 0;
+    int a2 = e.xs.length > 2 ? g.h(e.xs.get(2) ?? -1).ty : 0;
+    int t = e.ty;
+    bool txt = g.kind(ot) == types.K_STRING;
+    if (op == "byte_len") {
+        return "({v0}).len";
+    } elseif (op == "from_utf8" || op == "from_code_point") {
+        string s = g.tmp();
+        string r = g.tmp();
+        string x = g.tmp();
+        string uc = ct(g, t);
+        string func = lit_s(g.fn_name);
+        bool utf = op == "from_utf8";
+        string msg = lit_s(utf ? "the bytes are not valid UTF-8" : "the number is not a Unicode code point");
+        string decl = utf ? "ppl_str" : "int64_t";
+        string ok = utf ? "ppl_utf8_valid({s}.p, {s}.len)" : "ppl_cp_valid({s})";
+        string got = utf ? "ppl_str_rt({s})" : "ppl_str_from_cp({s})";
+        string str = string(types.STRING);
+        return "(\{ {decl} {s} = {v0}; {uc} {r}; if ({ok}) \{ {r}.tag = {str}; {r}.u.m{str} = {got}; } else \{ ppl_err_head *{x} = ppl_error_new({msg}, {line}, {func}); {r}.tag = {x}->type; {r}.u.err = {x}; } {r}; })";
+    } elseif (op == "bytes_of") {
+        return "ppl_bytes_of({v0})";
+    } elseif (op == "byte_at") {
+        return "ppl_b_at({v0}, " + idx64(g, v1, a1) + ", {line})";
+    } elseif (op == "get" && !txt) {
+        string s = g.tmp();
+        string i = g.tmp();
+        string got = conv(g, "(uint8_t){s}.p[{i}]", not_null(g, t), t);
+        string none = null_of(g, t);
+        string at = idx64(g, v1, a1);
+        return "(\{ ppl_str {s} = {v0}; int64_t {i} = {at}; {i} >= 0 && {i} < {s}.len ? {got} : {none}; })";
+    } elseif (op == "get") {
+        string c = g.tmp();
+        string got = conv(g, c, types.STRING, t);
+        string none = null_of(g, t);
+        string at = idx64(g, v1, a1);
+        return "(\{ ppl_str {c}; ppl_str_get({v0}, {at}, &{c}) ? {got} : {none}; })";
+    } elseif (op == "is_empty") {
+        return "(({v0}).len == 0)";
+    } elseif (op == "contains") {
+        return "ppl_s_contains({v0}, {v1})";
+    } elseif (op == "starts_with") {
+        return "ppl_s_starts({v0}, {v1})";
+    } elseif (op == "ends_with") {
+        return "ppl_s_ends({v0}, {v1})";
+    } elseif (op == "find" || op == "find_last") {
+        string call = op == "find" ? "ppl_s_find({v0}, {v1}, " + idx64(g, v2, a2) + ", {txt})" : "ppl_s_find_last({v0}, {v1}, {txt})";
+        string j = g.tmp();
+        string got = conv(g, j, types.INT, t);
+        string none = null_of(g, t);
+        return "(\{ int64_t {j} = {call}; {j} >= 0 ? {got} : {none}; })";
+    } elseif (op == "slice") {
+        string start = idx64(g, v1, a1);
+        bool fe1 = from_end(g, e.xs.get(1) ?? -1);
+        bool fe2 = from_end(g, e.xs.get(2) ?? -1);
+        string s = g.tmp();
+        string n = g.tmp();
+        if (fe1) {
+            start = "(({n}) - ({start}))";
+        }
+        string end = "INT64_MAX";
+        if (g.t.is_union(a2)) {
+            string u = g.tmp();
+            string c = ct(g, a2);
+            end = "(\{ {c} {u} = {v2}; {u}.tag != " + types.NULL + " ? {u}.u.m" + types.INT + " : INT64_MAX; })";
+        } elseif (fe2) {
+            end = "(({n}) - ({v2}))";
+        } elseif (a2 != types.NULL) {
+            end = idx64(g, v2, a2);
+        }
+        if (fe1 || fe2) {
+            // The length, read once, for the bounds counted from the end.
+            string len = txt ? "ppl_str_len({s})" : "{s}.len";
+            return "(\{ ppl_str {s} = {v0}; int64_t {n} = {len}; ppl_s_slice({s}, {start}, {end}, {txt}); })";
+        }
+        return "ppl_s_slice({v0}, {start}, {end}, {txt})";
+    } elseif (plain_calls.has(op)) {
+        return "ppl_s_{op}(" + v.join(", ") + ", {line})";
+    } elseif (op == "lower" || op == "upper" || op == "is_letter" || op == "lines" || op == "chars") {
+        return "ppl_s_{op}({v0})";
+    } elseif (op == "trim") {
+        return "ppl_s_trim({v0}, 3)";
+    } elseif (op == "trim_start") {
+        return "ppl_s_trim({v0}, 1)";
+    } elseif (op == "trim_end") {
+        return "ppl_s_trim({v0}, 2)";
+    } elseif (op == "pad_start" || op == "pad_end") {
+        return "ppl_s_pad({v0}, {v1}, {v2}, " + (op == "pad_start") + ", {line})";
+    } elseif (op == "bytes") {
+        return "ppl_str_rt({v0})";
+    } elseif (op == "to_base" && types.int_bits(g.t.get(ot).a) == 128) {
+        if (!types.int_signed(g.t.get(ot).a)) {
+            return "ppl_n_to_base_wide({v0}, false, {v1}, {line})";
+        }
+        string n = g.tmp();
+        return "(\{ ppl_i128 {n} = {v0}; ppl_n_to_base_wide({n} < 0 ? (ppl_u128)0 - (ppl_u128){n} : (ppl_u128){n}, {n} < 0, {v1}, {line}); })";
+    } elseif (op == "to_base") {
+        if (!types.int_signed(g.t.get(ot).a)) {
+            return "ppl_n_to_base((uint64_t)({v0}), false, {v1}, {line})";
+        }
+        string n = g.tmp();
+        return "(\{ int64_t {n} = {v0}; ppl_n_to_base({n} < 0 ? (uint64_t)0 - (uint64_t){n} : (uint64_t){n}, {n} < 0, {v1}, {line}); })";
+    } elseif (g.kind(ot) == types.K_COMPLEX) {
+        string f = g.t.get(ot).a == types.F64 ? "" : "f";
+        if (op == "re" || op == "im") {
+            return op == "re" ? "__real__({v0})" : "__imag__({v0})";
+        } elseif (op == "conj") {
+            return "(~({v0}))";
+        }
+        return op == "pow" ? "__builtin_cpow{f}({v0}, {v1})" : "__builtin_c{op}{f}({v0})";
+    } elseif (g.kind(ot) == types.K_DECIMAL) {
+        return dec_op(g, op, ot, t, v0, v1, v2, line);
+    } elseif (op.starts_with("checked_")) {
+        return checked_op(g, op, ot, t, v0, v1, line);
+    } elseif (op == "round" || op == "floor" || op == "ceil" || op == "trunc") {
+        string f = op == "round" ? "ppl_n_round((double)({v0}), {v1})" : "{op}((double)({v0}))";
+        return "((" + ct(g, ot) + "){f})";
+    } elseif (op == "is_nan") {
+        return "isnan({v0})";
+    } elseif (op == "is_finite") {
+        return "isfinite({v0})";
+    } elseif (op == "to_nanos") {
+        return "((int64_t)({v0}))";
+    } elseif (op == "to_millis") {
+        return "((int64_t)({v0}) / 1000000)";
+    } elseif (op == "to_seconds") {
+        return "((double)({v0}) / 1e9)";
+    } elseif (op == "to_string") {
+        return "ppl_str_from_duration({v0})";
+    }
+    return num_op(g, op, ot, v0, v1, v2, line);
+}
+
+// `checked_add`, `checked_sub`, `checked_mul`, `checked_div`,
+// `checked_rem` and `checked_neg` on an integer of type `t`: the result,
+// or an `overflow_error` in the union `rt` (section 5.4).
+fn checked_op(gen g, string op, int t, int rt, string v0, string v1, int line): string {
+    overflow_helper(g);
+    ty x = g.t.get(t);
+    string tc = ct(g, t);
+    string uc = ct(g, rt);
+    bool signed = types.int_signed(x.a);
+    string lo = x.a == types.I128 ? "PPL_I128_MIN" : signed ? (x.a == types.I64 ? "INT64_MIN" : "((" + tc + ")INT64_C(" + int_min(x.a) + "))") : "((" + tc + ")0)";
+    string a = g.tmp();
+    string b = g.tmp();
+    string r = g.tmp();
+    string u = g.tmp();
+    string e = g.tmp();
+    string func = lit_s(g.fn_name);
+    // `fail` is the message when the operation cannot give a result.
+    string test_ = "";
+    string fail = "\"" + op.slice(8) + ": the result does not fit in `" + types.int_name(x.a) + "`\"";
+    string zero = "\"" + op.slice(8) + ": division by zero\"";
+    string msg = "";
+    if (op == "checked_add" || op == "checked_sub" || op == "checked_mul") {
+        string bi = op == "checked_add" ? "add" : op == "checked_sub" ? "sub" : "mul";
+        test_ = "__builtin_{bi}_overflow({a}, {b}, &{r})";
+        msg = fail;
+    } elseif (op == "checked_neg") {
+        test_ = "__builtin_sub_overflow(({tc})0, {a}, &{r})";
+        msg = fail;
+        b = "";
+    } else {
+        string c = op == "checked_div" ? "/" : "%";
+        string over = signed ? " || ({a} == {lo} && {b} == -1)" : "";
+        test_ = "({b} == 0{over}) ? true : (({r} = {a} {c} {b}), false)";
+        msg = "({b} == 0 ? {zero} : {fail})";
+    }
+    string decl_b = b == "" ? "" : "{tc} {b} = {v1}; ";
+    return "(\{ {tc} {a} = {v0}; {decl_b}{tc} {r} = 0; {uc} {u}; if ({test_}) \{ ppl_err_head *{e} = ppl_overflow_err({msg}, {line}, {func}); {u}.tag = {e}->type; {u}.u.err = {e}; } else \{ {u}.tag = " + g.tid(t) + "; {u}.u.m" + g.tid(t) + " = {r}; } {u}; })";
+}
+
+// Defines `ppl_overflow_err`, which makes an `overflow_error`, once.
+fn overflow_helper(gen g) {
+    int et = g.rec_ty(g.c.overflow_rec);
+    string ec = ct(g, et);
+    if (g.first("ppl_overflow_err")) {
+        g.helper("PPL_UNUSED static ppl_err_head *ppl_overflow_err(const char *message, int64_t line, ppl_str function) \{\n    {ec} e = \{ .h = \{ " + g.tid(et) + ", sizeof({ec}), ppl_cstr(message), ppl_cstr(PPL_POS_FILE(line)), PPL_POS_LINE(line), function }, .cause = PPL_LIT(\"\", 0) };\n    return ppl_box(&e, sizeof e);\n}\n\n");
+    }
+}
+
+// The methods of a `decimal` (section 5.13).
+fn dec_op(gen g, string op, int dt, int rt, string v0, string v1, string v2, int line): string {
+    string a = g.tmp();
+    string b = g.tmp();
+    string c = g.tmp();
+    if (op == "abs") {
+        return "ppl_dec_abs({v0})";
+    } elseif (op == "scale") {
+        return "((int64_t)({v0}).s)";
+    } elseif (op == "is_zero") {
+        return "(({v0}).c == 0)";
+    } elseif (op == "min" || op == "max") {
+        string rel = op == "min" ? "<" : ">";
+        return "(\{ ppl_dec {a} = {v0}; ppl_dec {b} = {v1}; ppl_dec_cmp({a}, {b}) {rel} 0 ? {a} : {b}; })";
+    } elseif (op == "clamp") {
+        return "(\{ ppl_dec {a} = {v0}; ppl_dec {b} = {v1}; ppl_dec {c} = {v2}; if (ppl_dec_cmp({b}, {c}) > 0) ppl_panic_c({line}, \"clamp: the low end is above the high end\"); ppl_dec_cmp({a}, {b}) < 0 ? {b} : ppl_dec_cmp({a}, {c}) > 0 ? {c} : {a}; })";
+    } elseif (op.starts_with("checked_")) {
+        overflow_helper(g);
+        string uc = ct(g, rt);
+        string name = op.slice(8);
+        string ok = g.tmp();
+        string z = g.tmp();
+        string r = g.tmp();
+        string u = g.tmp();
+        string e = g.tmp();
+        string func = lit_s(g.fn_name);
+        string call = "";
+        if (name == "add" || name == "sub") {
+            call = "ppl_dec_sum({a}, {b}, " + (name == "sub" ? "true" : "false") + ", &{ok})";
+        } elseif (name == "mul") {
+            call = "ppl_dec_product({a}, {b}, &{ok})";
+        } else {
+            call = "ppl_dec_quotient({a}, {b}, &{ok}, &{z})";
+        }
+        return "(\{ ppl_dec {a} = {v0}; ppl_dec {b} = {v1}; bool {ok} = true; bool {z} = false; ppl_dec {r} = {call}; {uc} {u}; if ({z} || !{ok}) \{ ppl_err_head *{e} = ppl_overflow_err({z} ? \"{name}: division by zero\" : \"{name}: the result does not fit in `decimal`\", {line}, {func}); {u}.tag = {e}->type; {u}.u.err = {e}; } else \{ {u}.tag = " + g.tid(dt) + "; {u}.u.m" + g.tid(dt) + " = {r}; } {u}; })";
+    }
+    string mode = op == "round" ? "PPL_ROUND_HALF_UP" : op == "round_even" ? "PPL_ROUND_HALF_EVEN" : op == "round_up" ? "PPL_ROUND_UP" : op == "trunc" ? "PPL_ROUND_DOWN" : op == "floor" ? "PPL_ROUND_FLOOR" : op == "ceil" ? "PPL_ROUND_CEILING" : "";
+    if (mode == "") {
+        panic("no C for the decimal method `{op}`");
+    }
+    return "ppl_dec_round({v0}, {v1}, {mode})";
+}
+
+// `abs`, `min`, `max`, `clamp` and `pow` on a number of type `t`.
+fn num_op(gen g, string op, int t, string v0, string v1, string v2, int line): string {
+    string tc = ct(g, t);
+    string a = g.tmp();
+    string b = g.tmp();
+    string c = g.tmp();
+    ty x = g.t.get(t);
+    bool is_float = x.k == types.K_FLOAT;
+    string suffix = is_float && x.a == types.F32 ? "f" : "";
+    if (op == "abs") {
+        if (t == types.DURATION) {
+            return "(\{ int64_t {a} = {v0}; {a} < 0 ? ppl_neg_i64({a}, {line}) : {a}; })";
+        } elseif (is_float) {
+            return "fabs{suffix}({v0})";
+        } elseif (!types.int_signed(x.a)) {
+            return v0;
+        }
+        string neg = binop(g, "-", t, "((" + int_c(x.a) + ")0)", a, line);
+        return "(\{ {tc} {a} = {v0}; {a} < 0 ? {neg} : {a}; })";
+    } elseif (op == "min" || op == "max") {
+        if (is_float) {
+            return "f{op}{suffix}({v0}, {v1})";
+        }
+        string rel = op == "min" ? "<" : ">";
+        return "(\{ {tc} {a} = {v0}; {tc} {b} = {v1}; {a} {rel} {b} ? {a} : {b}; })";
+    } elseif (op == "clamp") {
+        return "(\{ {tc} {a} = {v0}; {tc} {b} = {v1}; {tc} {c} = {v2}; if ({b} > {c}) ppl_panic_c({line}, \"clamp: the low end is above the high end\"); {a} < {b} ? {b} : {a} > {c} ? {c} : {a}; })";
+    } elseif (op != "pow") {
+        panic("no C for the method `{op}`");
+    }
+    string e = g.tmp();
+    string rb = binop(g, "*", t, c, a, line);
+    string bb = binop(g, "*", t, a, a, line);
+    string n = idx64(g, v1, types.INT);
+    return "(\{ {tc} {a} = {v0}; int64_t {e} = {n}; if ({e} < 0) ppl_panic_c({line}, \"pow: the exponent is negative\"); {tc} {c} = 1; while ({e} > 0) \{ if ({e} & 1) {c} = {rb}; {e} >>= 1; if ({e} > 0) {a} = {bb}; } {c}; })";
+}
+
+// `s.replace(a, x).replace(b, y) …` where every `a`, `b` … is one literal
+// byte and every `x`, `y` … a literal: one pass over `s`. It is
+// fused only when no later byte to replace appears in an earlier
+// replacement, so that one pass gives what the chain gives; otherwise each
+// call runs on its own, and this is "".
+fn replace_chain(gen g, array<int> args): string {
+    rep r = replace_steps(g, args);
+    if (r.base < 0) {
+        return "";
+    }
+    opnds o = operands(g, [r.base]);
+    return with_pre(o.pre, "ppl_s_replace_set(" + (o.v.first() ?? "") + ", " + c_bytes(r.what) + ", " + r.what.length + ", (ppl_str[])\{" + r.into.join(", ") + "})");
+}
+
+// The bytes of a string or bytes literal.
+fn literal_text(gen g, int x): ?bytes {
+    hx e = g.h(x);
+    if (e.k == X_STR) {
+        return e.s.bytes();
+    } elseif (e.k == X_BYTES) {
+        return g.b.bytes_of(e);
+    }
+    return null;
+}
+
+// What `rep` says of a chain of `replace` calls, given the arguments of
+// its outermost call: every byte to replace is one literal byte, every
+// replacement a literal, and no later byte appears in an earlier
+// replacement. Each byte is given once: a byte replaced twice
+// is gone after the first replace, so the later one does nothing.
+fn replace_steps(gen g, array<int> args): rep {
+    rep none = rep(base: -1);
+    // Outermost call first.
+    array<bytes> whats = [];
+    array<bytes> intos = [];
+    array<int> cur = args;
+    int base = -1;
+    while (true) {
+        ?bytes w = literal_text(g, cur.get(1) ?? -1);
+        ?bytes t = literal_text(g, cur.get(2) ?? -1);
+        if (w is null || t is null || w.length != 1) {
+            // A call further in that cannot join the chain is its base.
+            if (whats.is_empty()) {
+                return none;
+            }
+            break;
+        }
+        whats.push(w);
+        intos.push(t);
+        base = cur.first() ?? -1;
+        hx e = g.h(base);
+        if (e.k != X_BUILTIN || e.s != "prim.replace") {
+            break;
+        }
+        cur = e.xs;
+    }
+    if (whats.length < 2) {
+        return none;
+    }
+    whats.reverse();
+    intos.reverse();
+    foreach (intos as i => t) {
+        for (int j = i + 1; j < whats.length; j++) {
+            if (t.contains(whats.get(j) ?? b"")) {
+                return none;
+            }
+        }
+    }
+    rep out = rep(base: base);
+    foreach (whats as i => w) {
+        if (!out.what.contains(w)) {
+            out.what += w;
+            out.into.push(lit(intos.get(i) ?? b""));
+        }
+    }
+    return out;
+}
+
+// A slice's bound written `^n`, counted from the end (Numeric work, A1).
+fn from_end(gen g, int x): bool {
+    if (x < 0) {
+        return false;
+    }
+    hx h = g.h(x);
+    return h.k == X_BUILTIN && h.s == "from_end";
+}

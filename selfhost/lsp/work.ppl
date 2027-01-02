@@ -1,0 +1,169 @@
+// Work that takes a while, and how the editor hears of it: the progress
+// messages of the protocol (`window/workDoneProgress/create`, `$/progress`).
+// Only an editor that says it takes them gets any.
+//
+// The server has one thread, so nobody looks at a clock meanwhile: what takes
+// long calls `look` now and then.
+import std.io;
+import std.time;
+import lsp.json;
+import lsp.json.{jv};
+
+// How long something takes, in milliseconds, before the editor is told: most
+// checks after an edit are over by then.
+const int SOON = 400;
+
+// While work goes on the editor gets a word at least this often, so that it
+// can tell a long check from a server that hangs.
+const int WORD = 1000;
+
+fn now_ms(): int {
+    return time.monotonic().to_millis();
+}
+
+// Sends a message to the editor.
+fn send(jv msg) {
+    string body = msg.set("jsonrpc", json.text("2.0")).write();
+    discard io.stdout.write("Content-Length: " + body.bytes().length + "\r\n\r\n" + body);
+    discard io.stdout.flush();
+}
+
+// How far the talk about a job is: nothing said, asked whether the editor
+// takes the token, or begun.
+enum stage {
+    quiet;
+    asked;
+    open;
+}
+
+class job {
+    stage at = stage.quiet;
+    string token = "";
+    // When the editor heard of it last.
+    int said = 0;
+    // It ended before the editor answered.
+    bool over = false;
+    construct(public string title, public int since) {}
+}
+
+// What a plugin is asked: how long it took until now, since when it is asked
+// now, or -1, and when it was the last time.
+class errand {
+    int spent = 0;
+    int from = -1;
+    int last = 0;
+    ?job told = null;
+    construct() {}
+}
+
+class work {
+    // Whether the editor takes these messages.
+    bool on = false;
+    array<job> jobs = [];
+    // By the name of the plugin.
+    map<string, errand> errands = [];
+    int last = 0;
+    construct() {}
+
+    // Something begins, or began at `since`.
+    fn begin(string title, int since = -1): job {
+        job j = new job(title, since < 0 ? now_ms() : since);
+        this.jobs.push(j);
+        return j;
+    }
+
+    fn end(job j) {
+        if (j.at == stage.asked) {
+            // The answer to the token comes yet.
+            j.over = true;
+            return;
+        }
+        if (j.at == stage.open) {
+            this.tell(j, json.obj().set("kind", json.text("end")));
+        }
+        this.jobs = this.jobs.filter(fn(job x) => x != j);
+    }
+
+    // Tells the editor of what takes long by now.
+    fn look() {
+        if (!this.on) {
+            return;
+        }
+        int now = now_ms();
+        foreach (this.errands as name => e) {
+            ?job had = e.told;
+            if (e.from >= 0 && had is null && e.spent + now - e.from >= SOON) {
+                e.told = this.begin("Running the {name} plugin", now - SOON);
+            } elseif (e.from < 0 && had is job && now - e.last >= SOON) {
+                // The time goes to something else by now.
+                this.end(had);
+                e.told = null;
+            }
+        }
+        foreach (this.jobs as j) {
+            if (j.at == stage.quiet && now - j.since >= SOON) {
+                this.last++;
+                j.token = "work-{this.last}";
+                j.at = stage.asked;
+                send(json.obj().set("id", json.text(j.token)).set("method", json.text("window/workDoneProgress/create")).set("params", json.obj().set("token", json.text(j.token))));
+            } elseif (j.at == stage.open && now - j.said >= WORD) {
+                this.tell(j, json.obj().set("kind", json.text("report")));
+            }
+        }
+    }
+
+    // An answer of the editor; whether it was to one of these.
+    fn answered(string id, bool well): bool {
+        job|null j = this.jobs.find(fn(job x) => x.token == id && x.at == stage.asked);
+        if (!(j is job)) {
+            return false;
+        }
+        if (!well) {
+            // It wants to hear nothing of this one.
+            this.jobs = this.jobs.filter(fn(job x) => x != j);
+            return true;
+        }
+        j.at = stage.open;
+        this.tell(j, json.obj().set("kind", json.text("begin")).set("title", json.text(j.title)));
+        if (j.over) {
+            // Some editors show a token from the moment that they know it.
+            this.end(j);
+        }
+        return true;
+    }
+
+    fn tell(job j, jv value) {
+        j.said = now_ms();
+        send(json.obj().set("method", json.text("$/progress")).set("params", json.obj().set("token", json.text(j.token)).set("value", value)));
+    }
+
+    // ------------------------------------------------------------ plugins
+
+    fn plugin_begins(string name) {
+        if (this.on) {
+            errand e = this.errands.get(name, new errand());
+            e.from = now_ms();
+            this.errands[name] = e;
+        }
+    }
+
+    fn plugin_ends(string name) {
+        if (this.on && this.errands.has(name)) {
+            errand e = this.errands.get(name, new errand());
+            e.last = now_ms();
+            e.spent += e.from < 0 ? 0 : e.last - e.from;
+            e.from = -1;
+        }
+    }
+
+    // No plugin is asked anything for now.
+    fn plugins_over() {
+        foreach (this.errands as e) {
+            ?job j = e.told;
+            if (j is job) {
+                this.end(j);
+            }
+        }
+        this.errands = [];
+    }
+}

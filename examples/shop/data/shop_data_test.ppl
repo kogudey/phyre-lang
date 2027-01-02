@@ -1,0 +1,104 @@
+// The rules of the shop, without a website or a window: `pplc test .` in this folder.
+import accounts;
+import money;
+import products;
+import products.{product, sort_order, wanted};
+import purchases;
+import purchases.{destination, purchase_status, too_few, wish};
+import shop_data.migrations;
+import std.sql;
+import std.sql.migrate;
+import std.sql.sqlite;
+import std.test;
+import std.types.{email, human_name};
+
+const destination HOME = destination(name: "Ada", address: "Kordon 1", city: "Izmir");
+
+fn fresh(): !sqlite.database {
+    sqlite.database db = try sqlite.open(":memory:");
+    discard try migrate.run(db, migrations.files);
+    return db;
+}
+
+test "money is read and shown" {
+    test.equal(money.shown(1205), "€ 12.05");
+    foreach (["12" => 1200, "12.5" => 1250, "12,50" => 1250, "€ 0.99" => 99] as text => want) {
+        test.equal(try money.read(text), want);
+    }
+    foreach (["", "-1", "1.234", "a", "1.2.3", "12345678"] as text) {
+        test.equal(money.read(text) is error, true);
+    }
+}
+
+test "products are found by text, category and price" {
+    auto db = try fresh();
+    test.equal((try products.search(db, wanted(text: "tea"))).products.map(fn(product p) => p.name), ["Teapot"]);
+    test.equal((try products.search(db, wanted(category: 3))).count, 4);
+    test.equal((try products.search(db, wanted(category: 2, text: "tin"))).products.map(fn(product p) => p.name), ["Paper clips"]);
+    test.equal((try products.search(db, wanted(sort: sort_order.dearest, per_page: 2))).products.map(fn(product p) => p.name), ["Desk lamp", "Kitchen knife"]);
+    // Every page knows how many there are in all, and a `%` is only a sign.
+    products.found second = try products.search(db, wanted(per_page: 5, page: 2));
+    test.equal([second.products.length, second.count], [5, 12]);
+    test.equal((try products.search(db, wanted(text: "%"))).count, 0);
+}
+
+test "what is no longer sold is there for the admin only" {
+    auto db = try fresh();
+    product p = try products.by_id(db, 1) ?? product(category_id: 1, name: "", price: 0);
+    p.on_sale = false;
+    test.equal(try products.save(db, p), 1);
+    test.equal((try products.search(db, wanted())).count, 11);
+    test.equal((try products.search(db, wanted(hidden_too: true))).count, 12);
+    int made = try products.save(db, product(category_id: 2, name: "Ruler", price: 400));
+    test.equal((try products.by_id(db, made))?.name, "Ruler");
+}
+
+test "signing up and in" {
+    auto db = try fresh();
+    int ada = try accounts.sign_up(db, email("ada@example.org"), human_name("Ada"), "a long password");
+    test.equal(accounts.sign_up(db, email("Ada@example.org"), human_name("Ada"), "another one") is accounts.email_taken, true);
+    test.equal((try accounts.sign_in(db, " ADA@example.org", "a long password"))?.id, ada);
+    test.equal((try accounts.sign_in(db, "ada@example.org", "a wrong one")) is null, true);
+    test.equal((try accounts.sign_in(db, "bora@example.org", "a long password")) is null, true);
+    // One admin is made, once.
+    string secret = try accounts.first_admin(db, email("admin@example.org")) ?? "";
+    test.equal((try accounts.sign_in(db, "admin@example.org", secret))?.is_admin, true);
+    test.equal((try accounts.first_admin(db, email("admin@example.org"))) is null, true);
+}
+
+test "a purchase takes everything or nothing" {
+    auto db = try fresh();
+    int ada = try accounts.sign_up(db, email("ada@example.org"), human_name("Ada"), "a long password");
+    int id = try purchases.buy(db, ada, [wish(product: 1, amount: 2), wish(product: 2, amount: 1)], HOME);
+    test.equal((try purchases.by_id(db, id))?.total, 2 * 3450 + 890);
+    test.equal((try products.by_id(db, 1))?.stock, 10);
+    // There are 79 cups left, so the teapot stays too.
+    if (r = purchases.buy(db, ada, [wish(product: 1, amount: 1), wish(product: 2, amount: 80)], HOME) is) {
+        too_few: test.equal([r.product, r.left], [2, 79]);
+        default: test.fail("there were not enough cups");
+    }
+    test.equal((try products.by_id(db, 1))?.stock, 10);
+    test.equal((try purchases.list(db)).length, 1);
+    // Another customer does not see it.
+    test.equal((try purchases.by_id(db, id, account: ada + 1)) is null, true);
+    // A later price changes nothing about it.
+    product p = try products.by_id(db, 1) ?? product(category_id: 1, name: "", price: 0);
+    p.price = 1;
+    discard try products.save(db, p);
+    test.equal((try purchases.lines(db, id)).map(fn(purchases.purchase_line l) => l.price), [890, 3450]);
+}
+
+test "the states of a purchase" {
+    auto db = try fresh();
+    int ada = try accounts.sign_up(db, email("ada@example.org"), human_name("Ada"), "a long password");
+    int first = try purchases.buy(db, ada, [wish(product: 1, amount: 2)], HOME);
+    try purchases.set_status(db, first, purchase_status.sent);
+    test.equal(purchases.set_status(db, first, purchase_status.cancelled) is error, true);
+    int second = try purchases.buy(db, ada, [wish(product: 1, amount: 3)], HOME);
+    test.equal((try products.by_id(db, 1))?.stock, 7);
+    try purchases.set_status(db, second, purchase_status.cancelled);
+    test.equal((try products.by_id(db, 1))?.stock, 10);
+    ?accounts.customer c = (try accounts.customers(db)).first();
+    test.equal([c?.purchases ?? 0, c?.spent ?? 0], [1, 2 * 3450]);
+    test.equal((try purchases.list(db, status: purchase_status.cancelled, search: "izm")).map(fn(purchases.purchase p) => p.id), [second]);
+}

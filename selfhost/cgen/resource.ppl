@@ -1,0 +1,285 @@
+// Resources (section 9.6).
+//
+// A resource is an object like any other, with one owner. Each resource
+// class gets a close function, `ppl_close_K`, which does nothing for
+// `NULL`, runs `destruct`, closes the resource's own resource fields in
+// reverse order and frees the object. A local that owns a resource is
+// closed when its block ends and on every `return`, `break`, `continue` or
+// `try` that leaves the block; `move` and `close` leave it `NULL`, so
+// closing it again does nothing.
+import sema.items;
+import sema.types;
+import sema.types.{ty};
+import sema.checker.{clsinfo, fld};
+import cgen.coll.{map_desc};
+import cgen.gen.{gen, cleanup, scope, named, two, CL_LOCAL, CL_HELD, CL_TEMP, CL_CODE, CL_PIN, has_member, member_c};
+import cgen.mem.{managed, rl_code, unpin};
+import cgen.objects.{static_c, class_desc, ensure_class, obj_field, obj_slot, shares, shared_fn};
+
+fn close_fn(gen g, int c): string {
+    return "ppl_close_" + g.cls_number(c);
+}
+
+// The close function for a resource of type `t`; for a value of a resource
+// interface, the one that asks the object's own class.
+fn close_any(gen g, int t): string {
+    ty x = g.t.get(t);
+    return x.k == types.K_CLASS ? close_fn(g, x.a) : "ppl_close_dyn";
+}
+
+// Closes the resource in the lvalue `code` of type `t`, if it holds one.
+fn close_code(gen g, string code, int t): string {
+    // A `shared` value, an atomic and a channel belong to the scope that
+    // made them (section 11).
+    int h = g.t.handle_kind(t);
+    if (h == types.H_SHARED) {
+        return "ppl_shared_free({code}); ";
+    } elseif (h == types.H_ATOMIC) {
+        return "ppl_free({code}); ";
+    } elseif (h == types.H_CHANNEL) {
+        return "ppl_chan_free({code}); ";
+    }
+    string s = "";
+    array<int> ms = g.t.resource_members(t);
+    if (g.t.is_union(t)) {
+        foreach (ms as m) {
+            string f = close_any(g, m);
+            s += "if (" + has_member(g, code, t, m) + ") \{ {f}(" + member_c(g, code, t, m) + "); } ";
+        }
+    } elseif (!ms.is_empty()) {
+        s = close_any(g, t) + "({code}); ";
+    }
+    return s;
+}
+
+// Empties the lvalue `code` after its resource was moved or closed.
+fn forget_code(gen g, string code, int t): string {
+    string s = "";
+    if (g.t.is_union(t)) {
+        foreach (g.t.resource_members(t) as m) {
+            s += "if (" + has_member(g, code, t, m) + ") \{ " + member_c(g, code, t, m) + " = NULL; } ";
+        }
+    } elseif (g.t.holds_resource(t) || boxed(g, t)) {
+        s = "{code} = NULL; ";
+    }
+    return s;
+}
+
+// A `shared` value or an atomic: a pointer to a box its scope frees.
+fn boxed(gen g, int t): bool {
+    int h = g.t.handle_kind(t);
+    return h == types.H_SHARED || h == types.H_ATOMIC;
+}
+
+// Notes that local `l` owns a resource, or holds something counted, until
+// the current block ends.
+fn own_local(gen g, int l) {
+    int t = g.local(l).ty;
+    if (g.lent.has(l)) {
+        // An item stays with its list; the error in its place is counted.
+        if (managed(g, t)) {
+            g.until_end(cleanup(k: CL_HELD, l: l));
+        }
+        return;
+    }
+    if (!(g.t.holds_resource(t) || boxed(g, t) || managed(g, t))) {
+        return;
+    }
+    ?scope s = g.scopes.last();
+    if (s is scope) {
+        if (!s.xs.any(fn(cleanup c) => c.k == CL_LOCAL && c.l == l)) {
+            s.xs.push(cleanup(k: CL_LOCAL, l: l));
+        }
+    }
+}
+
+// Closes the owned locals of the blocks from `depth` inward, and lets go
+// of what they and the pool temporaries hold, innermost first and each
+// block's in reverse order.
+fn cleanup_from(gen g, int depth): string {
+    string s = "";
+    for (int i = g.scopes.length - 1; i >= depth; i--) {
+        ?scope sc = g.scopes.get(i);
+        if (!(sc is scope)) {
+            continue;
+        }
+        foreach (sc.xs.reversed() as c) {
+            if (c.k == CL_PIN) {
+                s += unpin(c.s);
+            } elseif (c.k == CL_CODE) {
+                s += c.s;
+            } elseif (c.k == CL_TEMP) {
+                s += rl_code(g, c.s, c.t);
+            } else {
+                named l = g.local(c.l);
+                if (g.iters.has(c.l)) {
+                    // Only when it is a resource; an object is counted.
+                    s += "if ({l.name} && {l.name}->cls->close) \{ {l.name}->cls->close({l.name}); {l.name} = NULL; } ";
+                }
+                if (c.k == CL_LOCAL) {
+                    s += close_code(g, l.name, l.ty);
+                    s += forget_code(g, l.name, l.ty);
+                }
+                s += rl_code(g, l.name, l.ty);
+            }
+        }
+    }
+    return s;
+}
+
+// What runs before leaving the function: every owned local, and in the
+// start file of a program the static resources too.
+fn exit_cleanup(gen g): string {
+    string s = cleanup_from(g, 0);
+    return g.is_main && !g.lib_mode ? s + statics_cleanup(g) : s;
+}
+
+// Static resources close at exit, in the reverse of the order they are set
+// up in (section 13.2).
+fn statics_cleanup(gen g): string {
+    array<named> list = [];
+    foreach (g.c.as_read(g.c.classes.map(fn(clsinfo c) => c.file)) as ci) {
+        foreach (g.cls(ci).statics as i => f) {
+            if (g.t.holds_resource(f.ty) || boxed(g, f.ty)) {
+                list.push(named(name: static_c(g, ci, i), ty: f.ty));
+            }
+        }
+    }
+    string s = "";
+    foreach (list.reversed() as x) {
+        s += close_code(g, x.name, x.ty);
+        s += forget_code(g, x.name, x.ty);
+    }
+    return s;
+}
+
+// Whether some class or closure refers to a resource it does not own.
+fn refers_to_resources(gen g): bool {
+    return g.b.refers || g.c.classes.any(fn(clsinfo c) => c.fields.any(fn(fld f) => f.lent));
+}
+
+// Whether the constructor of class `c` may fail (section 9.6).
+fn may_fail(gen g, int c): bool {
+    return g.fun(g.cls(c).ctor).ret != types.VOID;
+}
+
+// Closes a resource whose constructor failed; for one that a child extends,
+// what it has itself, without the memory.
+fn undo_fn(gen g, int c): string {
+    return "ppl_undo_" + g.cls_number(c);
+}
+
+fn undo_part(gen g, int c): string {
+    return "ppl_undone_" + g.cls_number(c);
+}
+
+// What resource class `ci` itself has: its resource fields close, the last
+// one first, and the others are counted like any object's.
+fn end_fields(gen g, int ci): string {
+    string b = "";
+    clsinfo c = g.cls(ci);
+    for (int i = c.fields.length - 1; i >= 0; i--) {
+        int ft = g.cls_field(ci, i).ty;
+        if (g.t.holds_resource(ft)) {
+            string lv = obj_field(g, "o", ci, i);
+            b += "    " + (close_code(g, lv, ft) + forget_code(g, lv, ft)).trim_end() + "\n";
+        }
+    }
+    foreach (c.fields as i => f) {
+        if (shares(g, f.ty)) {
+            b += "    " + shared_fn(g, f.ty, "rl") + "(&" + obj_slot(g, "o", ci, i) + ");\n";
+            continue;
+        }
+        if (g.voidish(f.ty) || !managed(g, f.ty)) {
+            continue;
+        }
+        string lv = obj_field(g, "o", ci, i);
+        b += "    " + rl_code(g, lv, f.ty).trim_end() + "\n";
+    }
+    return b;
+}
+
+// The function that visits the resources in the fields of resource class `c`.
+fn inner_fn(gen g, int c): string {
+    string s = "";
+    for (int k = c; k >= 0; k = g.cls(k).parent) {
+        foreach (g.cls(k).fields as i => f) {
+            if (!g.t.holds_resource(f.ty) || g.t.is_handle(f.ty)) {
+                continue;
+            }
+            string lv = obj_field(g, "o", k, i);
+            if (!g.t.is_union(f.ty)) {
+                s += "    v({lv});\n";
+                continue;
+            }
+            foreach (g.t.resource_members(f.ty) as m) {
+                s += "    if (" + has_member(g, lv, f.ty, m) + ") v(" + member_c(g, lv, f.ty, m) + ");\n";
+            }
+        }
+    }
+    if (items.held_by(g.c, c) >= 0) {
+        // The items, by their places in memory.
+        string lv = obj_field(g, "o", c, 0);
+        int t = g.cls_field(c, 0).ty;
+        if (g.kind(t) == types.K_MAP) {
+            discard map_desc(g, t);
+            string me = "ppl_me_" + g.tid(t);
+            s = "    ppl_mh *h = {lv}.h;\n    for (int64_t j = 0; h && j < h->used; j++) \{\n        {me} *e = &(({me} *)(h + 1))[j];\n        if (e->e.alive) v((ppl_obj *)(intptr_t)e->v);\n    }\n";
+        } else {
+            s = "    ppl_vh *h = {lv}.h;\n    for (int64_t j = 0; h && j < h->len; j++) v((ppl_obj *)(intptr_t)((int64_t *)(h + 1))[j]);\n";
+        }
+    }
+    if (s == "") {
+        return "NULL";
+    }
+    string name = "ppl_inner_" + g.cls_number(c);
+    g.helper("PPL_UNUSED static void {name}(ppl_obj *o, ppl_visit v) \{\n{s}}\n");
+    return name;
+}
+
+// The functions that end each resource class: prototypes (a), then bodies.
+//
+// `ppl_end_K` ends the part of an object that class K declares, and then that
+// of its parent. While the parent's part ends, the object is one of the
+// parent: what the child had is gone, so no method of the child may run.
+fn close_fns(gen g): two {
+    string protos = "";
+    string bodies = "";
+    bool referred = refers_to_resources(g);
+    string link = g.linkage();
+    foreach (g.c.classes as ci => c) {
+        if (!c.is_res) {
+            continue;
+        }
+        ensure_class(g, ci);
+        string name = close_fn(g, ci);
+        string no = g.cls_number(ci);
+        string fields = end_fields(g, ci);
+        string up = c.parent >= 0 ? "ppl_end_" + g.cls_number(c.parent) + "(o);" : "";
+        protos += "{link}void {name}(ppl_obj *o);\n{link}void ppl_end_{no}(ppl_obj *o);\n";
+        string b = "/* close resource {c.name} */\n{link}void ppl_end_{no}(ppl_obj *o) \{\n";
+        if (c.is_abstract) {
+            b += "    o->cls = &" + class_desc(g, ci) + ";\n";
+        }
+        if (c.dtor >= 0) {
+            b += "    " + g.fn_c_name(c.dtor) + "(o);\n";
+        }
+        b += "{fields}    {up}\n}\n\n";
+        string shut = referred ? "    ppl_res_close(o);\n" : "";
+        string let_go = referred ? "    ppl_res_let(o);\n" : "    ppl_free(o);\n";
+        if (!g.b.held_ids.is_empty()) {
+            let_go = "    ppl_hold_end(o);\n" + let_go;
+        }
+        b += "{link}void {name}(ppl_obj *o) \{\n    if (!o) return;\n{shut}    ppl_end_{no}(o);\n{let_go}}\n\n";
+        if (may_fail(g, ci)) {
+            string undo = undo_fn(g, ci);
+            string part = undo_part(g, ci);
+            protos += "PPL_UNUSED {link}void {undo}(ppl_obj *o);\nPPL_UNUSED {link}void {part}(ppl_obj *o);\n";
+            string whole = up == "" ? "" : "    if (!gone) {up}\n";
+            b += "{link}void {part}(ppl_obj *o) \{\n    bool gone = (o->root & 2) != 0;\n    (void)gone;\n{fields}{whole}}\n\n";
+            b += "{link}void {undo}(ppl_obj *o) \{\n{shut}    {part}(o);\n{let_go}}\n\n";
+        }
+        bodies += b;
+    }
+    return two(a: protos, b: bodies);
+}

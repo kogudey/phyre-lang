@@ -1,0 +1,148 @@
+// Types with `@rule.check` (section 3.12). The compiler writes one
+// function for each: it takes a value of the base and gives it back as the
+// type, or the error of the first rule that it breaks. `name.checked(x)` is
+// a call of it, and `name(x)` one that panics with the error.
+import sema.types;
+import sema.types.{rule, ty};
+import sema.checker;
+import sema.checker.{checker, fnsig, glob, psig};
+import sema.body.{bodyck};
+import sema.load.{file};
+import sema.made.{make, maker, lit, place};
+import syntax.ast.{node, nk};
+
+// What `name.checked(x)` may give.
+fn result_of(checker c, int to): int {
+    rule r = c.t.rule(c.t.rule_of(to));
+    array<int> all = [to];
+    if (r.kind == types.R_LENGTH) {
+        all.push(c.t.record_ty(c.length_error()));
+    } elseif (r.kind == types.R_RANGE) {
+        all.push(c.t.record_ty(c.range_error()));
+    }
+    if (!r.checks.is_empty()) {
+        all.push(c.t.record_ty(c.check_error()));
+    }
+    return c.t.union(all);
+}
+
+// The function for type `to`, written and checked on first use; -1 after
+// an error.
+fn tester(bodyck b, int to): int {
+    checker c = b.c;
+    string id = "rule {to}";
+    int have = c.made.get(id, -1);
+    if (have != -1) {
+        return have;
+    }
+    rule r = c.t.rule(c.t.rule_of(to));
+    node an = c.nd(r.file, r.ann);
+    maker g = new maker(r.file, id, r.name + ".checked", "rule", r.name);
+    g.at = an;
+    string base = g.ty(r.base);
+    int ret = result_of(c, to);
+    string src = "fn __rule_fn({base} v): " + g.ty(ret) + " \{\n";
+    if (r.kind == types.R_LENGTH) {
+        string ends = "{r.lo}..{r.hi} for `{r.name}`";
+        src += "    int n = v.length;\n    if (n < {r.lo} || n > {r.hi}) \{\n        return length_error(length: n, min: {r.lo}, max: {r.hi}, message: 'length ' + string(n) + " + lit(" out of range " + ends) + ");\n    }\n";
+    } elseif (r.kind == types.R_RANGE) {
+        string lo = r.tlo != "" ? r.tlo : r.is_float ? string(r.flo) : string(r.lo);
+        string hi = r.thi != "" ? r.thi : r.is_float ? string(r.fhi) : string(r.hi);
+        // Not `v < lo || v > hi`, so that a NaN is in no range.
+        src += "    if (!(v >= {lo} && v <= {hi})) \{\n        return range_error(value: string(v), min: '{lo}', max: '{hi}', message: 'value ' + string(v) + ' out of range {lo}..{hi} for `{r.name}`');\n    }\n";
+    }
+    foreach (r.checks as i => a) {
+        string call = function_of(b, r, a);
+        if (call == "") {
+            c.made[id] = -2;
+            return -2;
+        }
+        if (gives_bool(c, r, a)) {
+            src += "    if (!{call}) \{\n        return check_error(type_name: " + lit(r.name) + ", message: " + lit("does not keep the rule `" + text_of(c, r.file, c.item(r.file, c.nd(r.file, a).c, 0)) + "`") + ");\n    }\n";
+            continue;
+        }
+        src += "    ?string p{i} = {call};\n    if (p{i} is string) \{\n        return check_error(type_name: " + lit(r.name) + ", message: p{i});\n    }\n";
+    }
+    g.src = src + "    return __rule_pass_{to}(v);\n}\n";
+    g.param("v", r.base);
+    g.ret = ret;
+    int fi = make(b, g, place(f: r.file, lo: an.lo, hi: an.hi));
+    if (fi < 0) {
+        c.made[id] = -2;
+    }
+    return fi;
+}
+
+// The call that the annotation `a` stands for, as text: its function, with
+// the values that it names and then `v`. "" after an error.
+fn function_of(bodyck b, rule r, int a): string {
+    checker c = b.c;
+    int f = r.file;
+    node an = c.nd(f, a);
+    int fnode = c.item(f, an.c, 0);
+    int given = c.count(f, an.c) - 1;
+    string name = text_of(c, f, fnode);
+    int saved = c.cur_mod;
+    c.cur_mod = f;
+    node x = c.nd(f, fnode);
+    glob g = x.k == nk.ident || x.k == nk.member_e ? c.global(name) : glob(k: checker.G_NONE);
+    c.cur_mod = saved;
+    string base = c.t.show(r.base);
+    if (g.k != checker.G_FN) {
+        c.error_at(f, fnode, "`@rule.check` takes the name of a function first" + (g.k == checker.G_GENERIC ? ", which cannot be generic" : (x.k == nk.ident || x.k == nk.member_e ? "; there is no function `{name}`" : "")) + " (section 3.12)");
+        return "";
+    }
+    fnsig s = c.sig(g.i);
+    int want = c.t.union([types.STRING, types.NULL]);
+    int last = (s.params.last() ?? psig(name: "", ty: types.UNKNOWN)).ty;
+    if (s.params.length != given + 1 || s.ret != want && s.ret != types.BOOL || last != types.UNKNOWN && !c.t.assignable(r.base, last)) {
+        c.error_at(f, fnode, "`{name}` must take " + (given == 0 ? "" : (given == 1 ? "the value given here and then " : "the {given} values given here and then ")) + (base.starts_with("int") ? "an" : "a") + " `{base}`, and give a `?string`: what is wrong with it, or `null`; or a `bool`, `true` when it is right (section 3.12)");
+        return "";
+    }
+    array<string> args = [];
+    for (int i = 0; i < given; i++) {
+        int e = c.item(f, an.c, i + 1);
+        int before = c.diags.length;
+        discard b.const_expr(f, e, (s.params.get(i) ?? psig(name: "", ty: types.UNKNOWN)).ty);
+        if (c.diags.length > before) {
+            return "";
+        }
+        args.push(text_of(c, f, e));
+    }
+    args.push("v");
+    return name + "(" + args.join(", ") + ")";
+}
+
+// Whether the function of annotation `a` only says yes or no.
+fn gives_bool(checker c, rule r, int a): bool {
+    int saved = c.cur_mod;
+    c.cur_mod = r.file;
+    glob g = c.global(text_of(c, r.file, c.item(r.file, c.nd(r.file, a).c, 0)));
+    c.cur_mod = saved;
+    return g.k == checker.G_FN && c.sig(g.i).ret == types.BOOL;
+}
+
+// The source of node `n`.
+fn text_of(checker c, int f, int n): string {
+    ?file x = c.files.get(f);
+    node d = c.nd(f, n);
+    if (x is file) {
+        if (s = string.from_utf8(x.src.slice(d.lo, d.hi)) is) {
+            string: return s;
+            error: return "";
+        }
+    }
+    return "";
+}
+
+// Writes the function of every type with `@rule.check`, also one that the
+// program does not use, so that a mistake in the annotation is told.
+fn check_all(bodyck b) {
+    checker c = b.c;
+    for (int i = 0; i < c.t.rules.length; i++) {
+        rule r = c.t.rule(i);
+        if (c.t.by_function(r) && (b.only_file < 0 || b.only_file == r.file)) {
+            discard tester(b, c.t.ruled_ty(i));
+        }
+    }
+}

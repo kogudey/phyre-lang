@@ -1,0 +1,261 @@
+@hosting_safe;
+
+// std.tar (section 19.36): archives as tar writes them, plain or packed with gzip. The whole
+// archive is in memory.
+import std.fs;
+import std.gzip;
+import std.path as paths;
+import std.time;
+import std.zip;
+
+// This is no archive, or one that is cut or damaged.
+public error record bad_tar {}
+
+public enum kind {
+    file;
+    folder;
+    link;
+    // A second name of a file that came before.
+    same_file;
+    // A device or a pipe.
+    other;
+}
+
+public record entry {
+    // With `/` between its parts.
+    string name;
+    bytes data = b"";
+    kind what = kind.file;
+    // The permission bits.
+    int mode = 0o644;
+    // In seconds since 1970-01-01 UTC, as `time.from_unix` takes them.
+    int modified = 0;
+    // Where a link leads.
+    string target = "";
+}
+
+// The entries of an archive, unpacked first when it is one of gzip, which may give at most
+// `most` bytes.
+public fn read(bytes packed, int most = gzip.MOST): !array<entry> {
+    bytes b = packed.length > 2 && packed[0] == 0x1f && packed[1] == 0x8b ? try gzip.unpack(packed, most) : packed;
+    array<entry> out = [];
+    // What a head of its own says of the next file, and of all that come.
+    map<string, string> next = [];
+    map<string, string> all = [];
+    int at = 0;
+    while (at + 512 <= b.length) {
+        bytes head = b.slice(at, at + 512);
+        if (head == b"\0".repeat(512)) {
+            return out;
+        }
+        int sum = 256;
+        foreach (head as i => x) {
+            sum += i >= 148 && i < 156 ? 0 : int(x);
+        }
+        if (sum != number(head, 148, 8)) {
+            return bad_tar(message: at == 0 ? "this is no tar archive" : "the archive is damaged: a checksum does not fit");
+        }
+        int size = number(head, 124, 12);
+        string sort = string_at(head, 156, 1);
+        if (next.has("size")) {
+            size = whole(next.get("size", ""), size);
+        }
+        if (size < 0 || at + 512 + size > b.length) {
+            return bad_tar(message: "the archive is cut");
+        }
+        bytes data = b.slice(at + 512, at + 512 + size);
+        at += 512 + (size + 511) / 512 * 512;
+        if (sort == "x" || sort == "g") {
+            foreach (records(data) as k => v) {
+                if (sort == "x") { next[k] = v; } else { all[k] = v; }
+            }
+            continue;
+        }
+        if (sort == "L" || sort == "K") {
+            // GNU's way for long names.
+            next[sort == "L" ? "path" : "linkpath"] = string_at(data, 0, data.length);
+            continue;
+        }
+        string front = string_at(head, 257, 5) == "ustar" && string_at(head, 263, 1) != " " ? string_at(head, 345, 155) : "";
+        string name = (front == "" ? "" : front + "/") + string_at(head, 0, 100);
+        name = next.get("path", all.get("path", name));
+        kind what = if (sort ==) {
+            "", "0", "7": name.ends_with("/") ? kind.folder : kind.file;
+            "5": kind.folder;
+            "2": kind.link;
+            "1": kind.same_file;
+            default: kind.other;
+        };
+        string clock = next.get("mtime", all.get("mtime", "")).split(".").first() ?? "";
+        out.push(entry(
+            name: name.ends_with("/") && name.length > 1 ? name.slice(0, name.length - 1) : name,
+            data: what == kind.file ? data : b"",
+            what: what,
+            mode: number(head, 100, 8) & 0xfff,
+            modified: whole(clock, number(head, 136, 12)),
+            target: next.get("linkpath", all.get("linkpath", string_at(head, 157, 100))),
+        ));
+        next = [];
+    }
+    return out.is_empty() ? bad_tar(message: "this is no tar archive") : out;
+}
+
+fn whole(string s, int otherwise): int {
+    if (n = int.parse(s) is) {
+        int: return n;
+        error: return otherwise;
+    }
+}
+
+// The text in a field, up to a zero.
+fn string_at(bytes b, int from, int length): string {
+    int end = from;
+    while (end < from + length && end < b.length && b[end] != 0) {
+        end++;
+    }
+    return zip.text_of(b.slice(from, end));
+}
+
+// A number in digits from 0 to 7, or for a large one in bytes, as GNU has it.
+fn number(bytes b, int from, int length): int {
+    int out = 0;
+    if (from < b.length && b[from] >= 128) {
+        for (int i = from + length - 8; i < from + length && i < b.length; i++) {
+            out = i >= 0 ? out << 8 | int(b[i]) : out;
+        }
+        return out;
+    }
+    foreach (string_at(b, from, length).trim().chars() as c) {
+        if (c < "0" || c > "7") {
+            return -1;
+        }
+        out = out * 8 + (int(c.bytes().get(0) ?? 48) - 48);
+    }
+    return out;
+}
+
+// The lines `length key=value` of a head of its own (POSIX "pax").
+fn records(bytes b): map<string, string> {
+    map<string, string> out = [];
+    int at = 0;
+    while (at < b.length) {
+        int gap = at;
+        while (gap < b.length && b[gap] != 32) {
+            gap++;
+        }
+        int n = whole(zip.text_of(b.slice(at, gap)), 0);
+        if (n <= gap - at + 1 || at + n > b.length) {
+            break;
+        }
+        string line = zip.text_of(b.slice(gap + 1, at + n - 1));
+        int cut = line.find("=") ?? line.length;
+        out[line.slice(0, cut)] = line.slice(cut + 1);
+        at += n;
+    }
+    return out;
+}
+
+// The archive of these entries; `gzip.pack` makes a `.tar.gz` of it.
+public fn write(array<entry> entries): bytes {
+    array<bytes> out = [];
+    foreach (entries as e) {
+        string name = e.name + (e.what == kind.folder ? "/" : "");
+        string more = "";
+        if (name.bytes().length > 100) {
+            more += long_field("path", name);
+        }
+        if (e.target.bytes().length > 100) {
+            more += long_field("linkpath", e.target);
+        }
+        bytes data = e.what == kind.file ? e.data : b"";
+        if (data.length > 0o77777777777) {
+            more += long_field("size", string(data.length));
+        }
+        if (more != "") {
+            out.push(head("pax", more.bytes().length, "x", 0o644, 0, ""));
+            out.push(padded(more.bytes()));
+        }
+        string sort = if (e.what ==) {
+            kind.file: "0";
+            kind.folder: "5";
+            kind.link: "2";
+            kind.same_file: "1";
+            kind.other: "0";
+        };
+        out.push(head(name, data.length, sort, e.mode, e.modified, e.target));
+        out.push(padded(data));
+    }
+    out.push(b"\0".repeat(1024));
+    return out.join(b"");
+}
+
+fn padded(bytes b): bytes {
+    return b + b"\0".repeat((512 - b.length % 512) % 512);
+}
+
+fn long_field(string key, string value): string {
+    int n = (key + value).bytes().length + 3;
+    // The length counts its own digits.
+    int all = n + string(n).length;
+    all = n + string(all).length;
+    return "{all} {key}={value}\n";
+}
+
+fn field(string s, int size): bytes {
+    bytes b = s.bytes().slice(0, size);
+    return b + b"\0".repeat(size - b.length);
+}
+
+fn octal(int n, int size): bytes {
+    return field(n.max(0).min(8.pow(size - 1) - 1).to_base(8).pad_start(size - 1, "0"), size);
+}
+
+fn head(string name, int size, string sort, int mode, int modified, string target): bytes {
+    bytes a = field(name, 100) + octal(mode, 8) + octal(0, 8) + octal(0, 8) + octal(size, 12) + octal(modified, 12);
+    bytes z = sort.bytes() + field(target, 100) + field("ustar", 6) + b"00" + b"\0".repeat(247);
+    int sum = 256;
+    foreach ([a, z] as part) {
+        foreach (part as x) {
+            sum += int(x);
+        }
+    }
+    return a + sum.to_base(8).pad_start(6, "0").bytes() + b"\0 " + z;
+}
+
+// The entries of a folder and all that is in it, for `write`; `name` is put in front.
+public fn of_folder(string dir, string name = "", array<string> skip = []): !array<entry> {
+    array<entry> out = [];
+    foreach (try fs.walk(dir, skip) as e) {
+        fs.file_info i = try fs.info(e.path, follow: false);
+        string inside = e.path.slice(dir.length);
+        inside = inside.starts_with("/") ? inside.slice(1) : inside;
+        if (e.is_dir || i.is_file) {
+            out.push(entry(name: name == "" ? inside : name + "/" + inside, data: e.is_dir ? b"" : try fs.read_bytes(e.path), what: e.is_dir ? kind.folder : kind.file, mode: i.mode, modified: i.modified / 1000000000));
+        }
+    }
+    return out;
+}
+
+// Writes the files and folders into the folder `dir`, which is made. A name that leads out of
+// it, and a link or a device, are errors before anything is written.
+public fn extract(array<entry> entries, string dir): !void {
+    foreach (entries as e) {
+        string name = e.name;
+        if (!zip.stays_inside(name)) {
+            return bad_tar(message: "`{name}` in the archive leads out of the folder");
+        }
+        if (e.what != kind.file && e.what != kind.folder) {
+            return bad_tar(message: "`{name}` in the archive is a link or a device, which is not written");
+        }
+    }
+    try fs.make_dir(dir);
+    foreach (entries as e) {
+        string to = paths.join(dir, e.name);
+        if (e.what == kind.folder) {
+            try fs.make_dir(to);
+        } else {
+            try fs.make_dir(paths.dir_name(to));
+            try fs.write_bytes(to, e.data);
+        }
+    }
+}

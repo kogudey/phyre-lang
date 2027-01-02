@@ -1,0 +1,228 @@
+unsafe;
+
+// A small, safe wrapper around SQLite (section 15.6). Everything C-only
+// stays in this module: callers see a `database` resource, plain values
+// and errors.
+
+extern c library "sqlite3" header "sqlite3.h" {
+    noresource fn sqlite3_libversion(): cstring;
+    fn sqlite3_open(readonly cstring path, out cpointer db): cint;
+    fn sqlite3_close_v2(mutates cpointer db): cint;
+    fn sqlite3_errmsg(readonly cpointer db): cstring;
+    fn sqlite3_exec(
+        mutates cpointer db,
+        readonly cstring sql,
+        fn(cpointer, cint, cpointer, cpointer): cint callback,
+        mutates cpointer arg,
+        out cpointer errmsg,
+    ): cint;
+    fn sqlite3_free(mutates cpointer p);
+    fn sqlite3_prepare_v2(
+        mutates cpointer db,
+        readonly cstring sql,
+        cint nbyte,
+        out cpointer stmt,
+        out cpointer tail,
+    ): cint;
+    fn sqlite3_bind_null(mutates cpointer stmt, cint i): cint;
+    fn sqlite3_bind_int64(mutates cpointer stmt, cint i, int64 v): cint;
+    fn sqlite3_bind_double(mutates cpointer stmt, cint i, float64 v): cint;
+    fn sqlite3_bind_text(mutates cpointer stmt, cint i, readonly cstring text, cint n, readonly cpointer destructor): cint;
+    fn sqlite3_step(mutates cpointer stmt): cint;
+    fn sqlite3_column_count(readonly cpointer stmt): cint;
+    fn sqlite3_column_name(readonly cpointer stmt, cint i): cstring;
+    fn sqlite3_column_type(readonly cpointer stmt, cint i): cint;
+    fn sqlite3_column_int64(readonly cpointer stmt, cint i): int64;
+    fn sqlite3_column_double(readonly cpointer stmt, cint i): float64;
+    fn sqlite3_column_text(readonly cpointer stmt, cint i): cstring;
+    fn sqlite3_finalize(mutates cpointer stmt): cint;
+    fn sqlite3_changes(readonly cpointer db): cint;
+    fn sqlite3_last_insert_rowid(readonly cpointer db): int64;
+}
+
+extern c header "stdlib.h" {
+    fn calloc(csize n, csize size): cpointer;
+    fn free(mutates cpointer p);
+}
+
+// SQLite's result and type codes.
+const int SQLITE_OK = 0;
+
+const int SQLITE_ROW = 100;
+
+const int SQLITE_DONE = 101;
+
+const int SQLITE_INTEGER = 1;
+
+const int SQLITE_FLOAT = 2;
+
+const int SQLITE_NULL = 5;
+
+// A column's value.
+public type value = int|float|string|null;
+
+// One row: column names and their values, in order.
+public class row {
+    construct(public readonly array<string> names, public readonly array<value> values) {}
+
+    // The value of the column called `name`, or null when there is none.
+    public fn get(string name): value {
+        foreach (this.names as i => n) {
+            if (n == name) {
+                return this.values.get(i);
+            }
+        }
+        return null;
+    }
+}
+
+// A value as text, as SQLite's own shell shows it.
+public fn text(value v): string {
+    if (v is int) {
+        return string(v);
+    }
+    if (v is float) {
+        return string(v);
+    }
+    if (v is string) {
+        return v;
+    }
+    return "null";
+}
+
+// Called by `sqlite3_exec` for each row: counts rows and adds up the
+// lengths of their text, in a C block that `arg` points to.
+fn on_row(cpointer arg, cint count, cpointer texts, cpointer names): cint {
+    arg.write_int64(0, arg.read_int64(0) + 1);
+    for (int i = 0; i < int(count); i++) {
+        cpointer t = texts.read_pointer(i);
+        if (!t.is_null()) {
+            arg.write_int64(1, arg.read_int64(1) + string(cstring(t)).length);
+        }
+    }
+    return 0;
+}
+
+// An open database, closed when it goes out of scope.
+public resource database {
+    private cpointer handle;
+
+    construct(cpointer handle) {
+        this.handle = handle;
+    }
+
+    fn failed(string what): error {
+        return error(what + ": " + string(sqlite3_errmsg(this.handle)));
+    }
+
+    // Runs SQL that returns no rows; several statements may be given.
+    public fn exec(string sql): !void {
+        cpointer msg;
+        cpointer none = cpointer(0);
+        if (int(sqlite3_exec(this.handle, sql, on_row, none, msg)) != SQLITE_OK) {
+            string text = string(cstring(msg));
+            sqlite3_free(msg);
+            return error("exec failed: " + text);
+        }
+    }
+
+    // Runs one statement with `?` parameters and returns its rows.
+    public fn query(string sql, array<value> params): !array<row> {
+        cpointer stmt;
+        cpointer tail;
+        if (int(sqlite3_prepare_v2(this.handle, sql, cint(-1), stmt, tail)) != SQLITE_OK) {
+            return this.failed("prepare failed");
+        }
+        // SQLITE_TRANSIENT: SQLite copies the text before the call returns.
+        cpointer copy = cpointer(-1);
+        foreach (params as i => p) {
+            cint at = cint(i + 1);
+            if (p is int) {
+                sqlite3_bind_int64(stmt, at, p);
+            } elseif (p is float) {
+                sqlite3_bind_double(stmt, at, p);
+            } elseif (p is string) {
+                sqlite3_bind_text(stmt, at, p, cint(-1), copy);
+            } else {
+                sqlite3_bind_null(stmt, at);
+            }
+        }
+        array<row> rows = [];
+        int n = int(sqlite3_column_count(stmt));
+        array<string> names = [];
+        for (int i = 0; i < n; i++) {
+            names.push(string(sqlite3_column_name(stmt, cint(i))));
+        }
+        int rc = int(sqlite3_step(stmt));
+        while (rc == SQLITE_ROW) {
+            array<value> values = [];
+            for (int i = 0; i < n; i++) {
+                cint c = cint(i);
+                int kind = int(sqlite3_column_type(stmt, c));
+                if (kind == SQLITE_INTEGER) {
+                    values.push(sqlite3_column_int64(stmt, c));
+                } elseif (kind == SQLITE_FLOAT) {
+                    values.push(sqlite3_column_double(stmt, c));
+                } elseif (kind == SQLITE_NULL) {
+                    values.push(null);
+                } else {
+                    values.push(string(sqlite3_column_text(stmt, c)));
+                }
+            }
+            rows.push(new row(names, values));
+            rc = int(sqlite3_step(stmt));
+        }
+        sqlite3_finalize(stmt);
+        if (rc != SQLITE_DONE) {
+            return this.failed("query failed");
+        }
+        return rows;
+    }
+
+    // Rows changed by the last statement.
+    public fn changes(): int {
+        return int(sqlite3_changes(this.handle));
+    }
+
+    public fn last_id(): int {
+        return sqlite3_last_insert_rowid(this.handle);
+    }
+
+    // Counts the rows of `sql` through a C callback, and adds up the
+    // lengths of their text.
+    public fn count_rows(string sql): !int[2] {
+        cpointer totals = calloc(csize(2), csize(8));
+        cpointer msg;
+        int rc = int(sqlite3_exec(this.handle, sql, on_row, totals, msg));
+        int[2] out = [totals.read_int64(0), totals.read_int64(1)];
+        free(totals);
+        if (rc != SQLITE_OK) {
+            string text = string(cstring(msg));
+            sqlite3_free(msg);
+            return error("count failed: " + text);
+        }
+        return out;
+    }
+
+    destruct {
+        sqlite3_close_v2(this.handle);
+    }
+}
+
+// Opens or creates a database; ":memory:" is one held in memory.
+public fn open(string path): !database {
+    cpointer h;
+    int rc = int(sqlite3_open(path, h));
+    if (rc != SQLITE_OK) {
+        string why = h.is_null() ? "out of memory" : string(sqlite3_errmsg(h));
+        if (!h.is_null()) {
+            sqlite3_close_v2(h);
+        }
+        return error("cannot open " + path + ": " + why);
+    }
+    return new database(h);
+}
+
+public fn version(): string {
+    return string(sqlite3_libversion());
+}

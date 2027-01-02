@@ -1,0 +1,629 @@
+// What stands apart from the text around it, in several columns: flex boxes,
+// grids, tables and blocks with an own flow are cut between two columns where
+// nothing in them is one piece. `std.ui.flow` lays the content of columns out as
+// one long one, of parts `page` high, and here the rows of a box in it move down
+// as far as their items need to not stand over the end of a part.
+import std.ui.boxes;
+import std.ui.boxes.{facts, facts_of, way};
+import std.ui.css;
+import std.ui.css.{property};
+import std.ui.dom.{element};
+import std.ui.flex;
+import std.ui.flow;
+import std.ui.flow.{laid, laid_of};
+import std.ui.lines;
+import std.ui.lines.{line_box};
+
+// A part of a long column: from where in it on, and how high, and where it stands
+// in the box that has the columns. `across` holds something over all of them.
+public record part {
+    float from;
+    float h;
+    float l = 0.0;
+    float b = 0.0;
+    bool across = false;
+}
+
+// A place where a part may end: before `k`, or with `line` before that line of it.
+public class gap_at {
+    // `last` is what is before `k`; `end` is where what is before ends and `at`
+    // where it starts. With `few` too few lines would stay before or after it.
+    construct(public readonly element k, public readonly int line, public readonly ?element last, public readonly float end, public readonly float at, public readonly bool few) {}
+}
+
+// Of a place that is after what a box holds.
+const int END = -2;
+
+// How many parts there are at most after those that are known, for content that is
+// very high in columns that are very low.
+const float MOST_MORE = 1000.0;
+
+// The parts that a long column is cut into. After the last one more follow, each
+// as high as it and `step` beside the one before.
+public class paging {
+    public array<part> parts = [];
+    public float step = 0.0;
+    // The element with these columns.
+    public ?element whole = null;
+    // Where its content is in the long column that it is in itself.
+    public ?flow.strip_place up = null;
+    // By how much something did not fit into a part, at the least.
+    public float lacks = flow.INF;
+    // Where something in one piece starts a part and is higher than it, and where
+    // it ends.
+    public float burst = flow.INF;
+    public float burst_to = 0.0;
+    // How many over all columns were met, and the first that has no part yet.
+    public int seen = 0;
+    public ?element found = null;
+    public float found_at = 0.0;
+    // How much of the long column those before and what is empty over them take.
+    public float extra = 0.0;
+    // Whether what is out of the flow counts for how high the columns are.
+    public bool counts = false;
+    // How far down the first row had to go to have the room for something.
+    public float late = 0.0;
+
+    // Where parts may end, and those where they have to, as another place would
+    // be worse.
+    public array<gap_at> gaps = [];
+    public array<gap_at> moved = [];
+    // How many parts end as something asks for that.
+    public int forced = 0;
+    // Whether a part ends where it should not, and there is no better place.
+    public bool bad = false;
+
+    construct() {}
+
+    fn moves(element k, int line): bool {
+        foreach (this.moved as g) {
+            if (g.k == k && g.line == line) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn moved_line(element k): int {
+        foreach (this.moved as g) {
+            if (g.k == k && g.line >= 0) {
+                return g.line;
+            }
+        }
+        return -1;
+    }
+
+    // What is after the content of `k` starts in the part that this ends in, when
+    // nothing else is better.
+    fn keeps_end(element k, float end, float inset) {
+        if (inset > 0.0 && inset < this.at(this.index(end - 0.02) + 1).h) {
+            this.gaps.push(new gap_at(k, END, null, end, end + inset - 0.04, false));
+        }
+    }
+
+    // How bad it is when a part ends there: 0 when nothing is against it.
+    private fn against(gap_at g): int {
+        if (g.line == END) {
+            return 3;
+        }
+        ?element last = g.last;
+        if (g.line < 0 && (avoided(g.k, false) || last is element && avoided(last, true))) {
+            return 2;
+        }
+        ?element whole = this.whole;
+        ?element at = g.line < 0 ? g.k.parent : g.k;
+        while (at is element && !(whole is element && at == whole)) {
+            if (keeps(facts_of(at))) {
+                return 2;
+            }
+            at = at.parent;
+        }
+        return g.few ? 1 : 0;
+    }
+
+    // A place where a part ends better than where one does now.
+    fn better(): ?gap_at {
+        foreach (this.gaps as g) {
+            int part = this.index(g.end - 0.02);
+            if (this.index(g.at) <= part || this.moves(g.k, g.line)) {
+                continue;
+            }
+            ?element last = g.last;
+            if (g.line < 0 && (asks(g.k, false) || last is element && asks(last, true))) {
+                continue;
+            }
+            int bad = this.against(g);
+            if (bad == 0) {
+                continue;
+            }
+            float from = this.at(part).from + 0.02;
+            ?gap_at best = null;
+            foreach (this.gaps as c) {
+                if (c.end <= from || c.end > g.end + 0.02 || this.index(c.end - 0.02) != part || this.index(c.at) != part) {
+                    continue;
+                }
+                int its = this.against(c);
+                if (its < bad || best is gap_at && its == bad && c.end >= best.end) {
+                    best = c;
+                    bad = its;
+                }
+            }
+            if (best is gap_at) {
+                return best;
+            }
+            this.bad = true;
+        }
+        return null;
+    }
+
+    // Before the content is laid out in them.
+    fn begin() {
+        this.gaps = [];
+        this.bad = false;
+        this.forced = 0;
+        this.lacks = flow.INF;
+        this.burst = flow.INF;
+        this.seen = 0;
+        this.extra = 0.0;
+        this.found = null;
+    }
+
+    // The part that `b` is in.
+    fn index(float b): int {
+        int last = this.parts.length - 1;
+        foreach (this.parts as i => p) {
+            if (b + 0.01 < p.from + p.h) {
+                return i > 0 || b + 0.01 >= p.from || p.h < 0.01 ? i : css.as_int(((b + 0.01 - p.from) / p.h).floor());
+            }
+        }
+        part p = this.parts.last() ?? part(from: 0.0, h: flow.INF);
+        float more = p.h < 0.01 ? 0.0 : ((b + 0.01 - p.from) / p.h).floor();
+        return last + int(more < MOST_MORE ? more : MOST_MORE);
+    }
+
+    fn at(int i): part {
+        ?part p = this.parts.get(i);
+        if (p is part) {
+            return p;
+        }
+        if (i < 0) {
+            part a = this.parts.first() ?? part(from: 0.0, h: flow.INF);
+            return a with { from: a.from + float(i) * a.h };
+        }
+        part z = this.parts.last() ?? part(from: 0.0, h: flow.INF);
+        float more = float(i - this.parts.length + 1);
+        // The last one has all that is left.
+        return z with { from: z.from + more * z.h, h: more < MOST_MORE ? z.h : flow.INF, l: z.l + more * this.step };
+    }
+
+    // Where the part ends that `b` is in.
+    fn end(float b): float {
+        part p = this.at(this.index(b));
+        return p.from + p.h;
+    }
+
+    // The start of the part after the one that `b` is in; `b` when it is at one.
+    fn next(float b): float {
+        part p = this.at(this.index(b));
+        return b <= p.from + 0.02 || p.h >= flow.INF || p.from + p.h < b ? b : p.from + p.h;
+    }
+
+    // A place from `b` on where something `h` high is not over the end of a part.
+    // One that is `soft` can be cut when it is higher than all of them.
+    fn fit(float b, float h, bool soft = false): float {
+        part p = this.at(this.index(b));
+        float over = b + h - p.from - p.h;
+        if (over <= 0.01) {
+            return b;
+        }
+        // In the next part it lacks only what is more than all of that.
+        float deep = h - this.at(this.index(b) + 1).h;
+        over = deep > 0.01 && deep < over ? deep : over;
+        this.lacks = over < this.lacks ? over : this.lacks;
+        if (soft && h > this.at(this.index(b) + 1).h + 0.01) {
+            this.bad = true;
+            return b;
+        }
+        if (b > p.from + 0.01) {
+            return p.from + p.h;
+        }
+        if (b < this.burst) {
+            this.burst = b;
+            this.burst_to = b + h;
+        }
+        return b;
+    }
+
+    // Something that can be cut goes from `b` up to `to`. When it asks for a break
+    // in it, that says nothing: `had` is how many there were before it.
+    fn cuts(float b, float to, int had = -1) {
+        if (had >= 0 && this.forced > had) {
+            return;
+        }
+        float over = to - this.end(b);
+        if (over > 0.01 && over < this.lacks) {
+            this.lacks = over;
+        }
+    }
+}
+
+// How far something reaches down from its start, with what stands over its end.
+public fn low_of(element k): float {
+    laid y = laid_of(k);
+    if (!k.css_box.flows || flow.is_atom(k) || y.on_line) {
+        return y.h;
+    }
+    facts f = facts_of(k);
+    if (f.over_y != "visible" || f.over_x != "visible" || !breaks(k, f, f.way)) {
+        return y.h;
+    }
+    float first = flow.inset_with(k, f, 0.0).first;
+    float out = y.h;
+    if (y.columns is paging) {
+        // What is in columns ends with them, but not what stands over all.
+        foreach (y.inside as c) {
+            laid z = laid_of(c);
+            float to = z.across ? first + z.b + low_of(c) : 0.0;
+            out = to > out ? to : out;
+        }
+        return out;
+    }
+    foreach (y.inside as c) {
+        laid z = laid_of(c);
+        if (c == k || z.on_line || z.across || facts_of(c).is_out()) {
+            continue;
+        }
+        float to = first + z.b + low_of(c);
+        out = to > out ? to : out;
+    }
+    ?line_box last = y.line_boxes.last();
+    if (last is line_box && first + last.b + last.h > out) {
+        out = first + last.b + last.h;
+    }
+    return out;
+}
+
+fn shares(element e): bool {
+    ?css.passed_style p = e.css_box.passed;
+    return p is css.passed_style && p.is(property.border_collapse, "collapse");
+}
+
+// The same for what stands before `found`, which `k` may hold.
+public fn low_before(element k, ?element found): float {
+    if (found is null || !holds(k, found)) {
+        return low_of(k);
+    }
+    laid y = laid_of(k);
+    float first = flow.inset_with(k, facts_of(k), 0.0).first;
+    float out = 0.0;
+    foreach (y.inside as c) {
+        laid z = laid_of(c);
+        if (c == k || c == found || z.on_line || z.across || facts_of(c).is_out()) {
+            continue;
+        }
+        float to = first + z.b + low_before(c, found);
+        out = to > out ? to : out;
+    }
+    return out;
+}
+
+fn holds(element k, element c): bool {
+    ?element at = c;
+    while (at is element) {
+        if (at == k) {
+            return true;
+        }
+        at = at.parent;
+    }
+    return false;
+}
+
+// Whether it may be cut in two.
+public fn breaks(element e, facts f, way w): bool {
+    if (!e.css_box.flows || flow.is_atom(e) || e.tag == "#ruby" || e.tag == "#first-letter" || f.way.vertical != w.vertical || f.way.first != w.first) {
+        return false;
+    }
+    if (f.scrolls() || f.contains("size")) {
+        return false;
+    }
+    if (f.c.display == css.display.table && shares(e)) {
+        // The lines that its cells share are one thing.
+        return false;
+    }
+    ?css.own_style o = e.css_box.own;
+    return !(o is css.own_style) || o.value_of(property.line_clamp) is null;
+}
+
+const array<string> FORCED = ["always", "all", "column", "left", "right", "page", "recto", "verso"];
+
+public fn forces(facts f, property p): bool {
+    return FORCED.contains(f.word_of(p, "auto"));
+}
+
+// The first or last thing in the flow of `e` that is not only a space.
+fn at_edge(element e, bool last): ?element {
+    array<element> kids = flow.kids_of(e).filter(fn(element k) => !facts_of(k).is_out() && facts_of(k).floats == 0 && !lines.is_blank([k]));
+    return last ? kids.last() : kids.first();
+}
+
+// Whether a break is asked for before `e` or, with `last`, after it: by itself or
+// by what is at that end of it.
+public fn asks(element e, bool last): bool {
+    facts f = facts_of(e);
+    if (forces(f, last ? property.break_after : property.break_before)) {
+        return true;
+    }
+    if (!e.css_box.flows || flow.is_atom(e) || f.scrolls() || f.contains("layout") || f.contains("size")) {
+        return false;
+    }
+    css.display d = e.computed.display;
+    if (d == css.display.flex && f.word_of(property.flex_direction, "row") == "row" && !flex.does_wrap(f)) {
+        array<element> kids = flow.kids_of(e).filter(fn(element k) => !facts_of(k).is_out() && facts_of(k).floats == 0);
+        return kids.any(fn(element k): bool { return asks(k, last); } using (last));
+    }
+    ?element at = at_edge(e, last);
+    return at is element && at.computed.display != css.display.inline && asks(at, last);
+}
+
+public fn keeps(facts f): bool {
+    return f.word_of(property.break_inside, "auto").starts_with("avoid");
+}
+
+// Whether no break should stand before `e` or, with `last`, after it: by itself
+// or by what is at that end of it.
+public fn avoided(element e, bool last): bool {
+    facts f = facts_of(e);
+    if (f.word_of(last ? property.break_after : property.break_before, "auto").starts_with("avoid")) {
+        return true;
+    }
+    if (!e.css_box.flows || flow.is_atom(e) || f.scrolls() || f.contains("layout") || f.contains("size")) {
+        return false;
+    }
+    ?element at = at_edge(e, last);
+    return at is element && at.computed.display != css.display.inline && avoided(at, last);
+}
+
+// Where something starts after a gap or a margin from `end` on: one that goes
+// over the end of a part is gone there.
+public fn after_gap(float end, float b, paging page): float {
+    float to = page.end(end - 0.02);
+    return b > end && b > to ? to : b;
+}
+
+// How far a box has to go down when the first thing in it did not fit into the
+// part where it starts, so that no empty piece of it stays there.
+public fn late(element k, facts f, float at, paging page): float {
+    part p = page.at(page.index(at));
+    float to = p.from + p.h;
+    if (at <= p.from + 0.02 || !flow.is_flow(k)) {
+        return 0.0;
+    }
+    laid y = laid_of(k);
+    ?paging own = y.columns;
+    if (own is paging) {
+        return own.late > 0.0 && flow.inset_of(f, f.way, 0.0).first <= 0.0 ? to - at : 0.0;
+    }
+    float first = flow.inset_of(f, f.way, 0.0).first;
+    ?line_box line = y.line_boxes.first();
+    float b = 1.0e9;
+    if (line is line_box) {
+        b = line.b;
+    }
+    foreach (y.inside as c) {
+        laid z = laid_of(c);
+        if (!z.on_line && !facts_of(c).is_out() && z.b < b) {
+            b = z.b;
+        }
+    }
+    return b < 1.0e8 && at + first + b >= to - 0.02 && first <= 0.0 ? to - at : 0.0;
+}
+
+public record placed {
+    // How far it moved down to the next part.
+    float push = 0.0;
+    float h = 0.0;
+}
+
+// Lays `k` out from `at` on in the long column, `wide` and `high` with its border.
+// With `open` it is as high as its content needs, `least` at the least.
+public fn lay_at(element k, way w, float wide, float high, bool open, float of, float ph, float at, paging page, float least = 0.0): placed {
+    facts f = facts_of(k);
+    laid y = laid_of(k);
+    int had = page.gaps.length;
+    bool cuts = breaks(k, f, w);
+    if (!cuts || keeps(f)) {
+        float to = page.fit(at, high, cuts);
+        if (!cuts || to > at || at + high <= page.end(at) + 0.01) {
+            return placed(push: to - at, h: high);
+        }
+    }
+    float top = cuts ? flow.inset_with(k, f, of).first : 0.0;
+    if (top > 0.0 && at + top > page.end(at) + 0.01 && at > page.at(page.index(at)).from + 0.02 && page.next(at) > at + 0.001) {
+        // Its border starts in the next part.
+        placed next = lay_at(k, w, wide, high, open, of, ph, page.next(at), page, least);
+        return placed(push: page.next(at) - at + next.push, h: next.h);
+    }
+    float h = high;
+    y.page = page;
+    y.page_at = at;
+    if (open) {
+        flow.forget(y);
+        float need = flow.lay(k, w, wide, -1.0, of, ph);
+        h = need > least ? need : least;
+    }
+    float by = open && f.web ? late(k, f, at, page) : 0.0;
+    if (by > 0.001) {
+        page.gaps = page.gaps.slice(0, had);
+        placed next = lay_at(k, w, wide, high, open, of, ph, at + by, page, least);
+        return placed(push: by + next.push, h: next.h);
+    }
+    if (!open || y.h < h - 0.01) {
+        flow.forget(y);
+        page.gaps = page.gaps.slice(0, had);
+        discard flow.lay(k, w, wide, h, of, ph);
+        float down = !open && f.web ? late(k, f, at, page) : 0.0;
+        if (down > 0.001) {
+            page.gaps = page.gaps.slice(0, had);
+            placed next = lay_at(k, w, wide, high, open, of, ph, at + down, page, least);
+            return placed(push: down + next.push, h: next.h);
+        }
+    }
+    y.page = null;
+    flow.forget(y);
+    if (open && h > least + 0.01 && f.web) {
+        float last = flow.inset_with(k, f, of).last;
+        page.keeps_end(k, at + h - last, last);
+    }
+    page.cuts(at, at + h);
+    return placed(h: h);
+}
+
+// An item in some rows of a box, from `from` up to `to`.
+public class held {
+    // How far from the start of its first row, and its margin after it.
+    public float down = 0.0;
+    public float after = 0.0;
+    public float of = 0.0;
+    public float ph = -1.0;
+    // Whether its height is that of its content, and whether it fills its rows.
+    public bool open = false;
+    public bool fills = false;
+    public int from = 0;
+    public int to = 0;
+    float push = 0.0;
+    float h = 0.0;
+    float had = 0.0;
+    float own = 0.0;
+    float least = 0.0;
+
+    construct(public readonly element e) {}
+}
+
+public class row {
+    public float at = 0.0;
+    public float h = 0.0;
+    // Whether it asks for a break before or after it, or to stay in one piece.
+    public bool before = false;
+    public bool after = false;
+    public bool whole = false;
+
+    construct(float at, float h) {
+        this.at = at;
+        this.h = h;
+    }
+}
+
+// Whether no break may stand between the rows `r - 1` and `r`.
+fn avoids(array<held> all, int r): bool {
+    return all.any(fn(held t) => t.from == r && facts_of(t.e).word_of(property.break_before, "auto").starts_with("avoid") || t.to == r && facts_of(t.e).word_of(property.break_after, "auto").starts_with("avoid"));
+}
+
+// Moves rows and what is in them down; `start` is where the content of their box
+// is in the long column. Returns how much more they take together. With `inside`
+// something is before the first one.
+public fn cut(array<row> rows, array<held> all, way w, float start, paging page, bool inside = false): float {
+    array<float> tops = [];
+    array<float> highs = [];
+    foreach (rows as now) {
+        tops.push(now.at);
+        highs.push(now.h);
+    }
+    foreach (all as t) {
+        laid y = laid_of(t.e);
+        t.had = y.h;
+        t.least = t.open && !t.fills ? y.h : 0.0;
+        t.own = y.h;
+        if (t.open && t.fills) {
+            t.own = flow.ask(t.e, w, y.w, -1.0, t.of, t.ph);
+            // It has the places of that now.
+            flow.forget(y);
+            discard flow.lay(t.e, w, y.w, t.own, t.of, t.ph);
+        }
+    }
+    // The rows that go to the next part, as the one after them may not leave them.
+    array<bool> go = rows.map(fn(row x) => false);
+    float had_end = (tops.last() ?? 0.0) + (highs.last() ?? 0.0);
+    int r = 0;
+    int back = 0;
+    while (r < rows.length) {
+        row now = rows.get(r) ?? new row(0.0, 0.0);
+        ?row last = rows.get(r - 1);
+        float had = tops.get(r) ?? 0.0;
+        float end = 0.0;
+        float at = had;
+        if (last is row) {
+            end = last.at + last.h;
+            at = end + had - (tops.get(r - 1) ?? 0.0) - (highs.get(r - 1) ?? 0.0);
+            at = after_gap(start + end, start + at, page) - start;
+        }
+        now.h = highs.get(r) ?? 0.0;
+        if (go.get(r) ?? false) {
+            at = page.next(start + end) - start;
+        } elseif (r > 0 || inside) {
+            if (now.before || last is row && last.after || all.any(fn(held t) => t.from == r && asks(t.e, false) || t.to == r && r > 0 && asks(t.e, true))) {
+                at = page.next(start + (r > 0 ? end : at)) - start;
+            }
+        }
+        if (now.whole) {
+            at = page.fit(start + at, now.h, true) - start;
+        }
+        array<held> mine = all.filter(fn(held t) => t.from == r);
+        for (int i = 0; i < 2; i++) {
+            float least = 1.0e9;
+            foreach (mine as t) {
+                laid y = laid_of(t.e);
+                placed got = lay_at(t.e, w, y.w, t.own, t.open, t.of, t.ph, start + at + t.down, page, t.least);
+                t.push = got.push;
+                t.h = got.h;
+                least = t.push < least ? t.push : least;
+            }
+            if (least <= 0.0 || least > 1.0e8) {
+                break;
+            }
+            // All of them go to the next part: the row does.
+            at = page.next(start + at) - start;
+        }
+        if (last is row && !(go.get(r) ?? false) && page.index(start + at) > page.index(start + end - 0.02) && avoids(all, r) && back < 50) {
+            // The one before it comes along, when it does not start a part itself.
+            int to = r - 1;
+            while (to > 0 && avoids(all, to)) {
+                to--;
+            }
+            float its = start + (rows.get(to) ?? now).at;
+            if (its > page.at(page.index(its)).from + 0.02 && !(go.get(to) ?? true) && (to > 0 || inside || start > 0.02)) {
+                discard go[to] = true;
+                back++;
+                r = to;
+                continue;
+            }
+        }
+        now.at = at;
+        foreach (all as t) {
+            if (t.to == r + 1) {
+                // Not by what stood over its end before.
+                float to = (rows.get(t.from) ?? now).at + t.down + t.push + t.h + t.after - at;
+                float over = t.fills ? 0.0 : to - t.h + t.had - t.push - now.h;
+                to -= over > 0.0 && t.from == r ? over : 0.0;
+                now.h = to > now.h ? to : now.h;
+            }
+        }
+        r++;
+    }
+    ?row z_row = rows.last();
+    float end = z_row is row ? z_row.at + z_row.h : 0.0;
+    foreach (all as t) {
+        ?row a = rows.get(t.from);
+        ?row z = rows.get(t.to - 1);
+        if (a is null || z is null) {
+            continue;
+        }
+        laid y = laid_of(t.e);
+        y.b = a.at + t.down + t.push;
+        float to = z.at + z.h - t.after - y.b;
+        if (t.fills && to > t.h + 0.01) {
+            t.h = lay_at(t.e, w, y.w, to, false, t.of, t.ph, start + y.b, page).h;
+        }
+        y.h = t.h;
+    }
+    return end - had_end;
+}

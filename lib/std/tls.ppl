@@ -1,0 +1,331 @@
+unsafe;
+@hosting_safe;
+
+// std.tls (spec/ocak.md, std.net: a TLS client): a connection that reads
+// and writes through TLS, over OpenSSL. This module is C only; a program
+// that imports it links `-lssl -lcrypto`, so OpenSSL and its headers must
+// be installed where the program is built.
+//
+// The server's certificate is always checked, against the system's
+// certificate authorities (OpenSSL's default paths, or the file that
+// `SSL_CERT_FILE` names) and against the host name; there is no way to
+// turn the check off. TLS 1.2 is the oldest version spoken.
+
+import std.env;
+import std.fs;
+import std.io;
+import std.net;
+import std.time;
+
+extern c library "ssl" header "openssl/ssl.h" {
+    noresource fn TLS_client_method(): cpointer;
+    fn SSL_CTX_new(readonly cpointer method): cpointer;
+    fn SSL_CTX_free(mutates cpointer ctx);
+    fn SSL_CTX_set_default_verify_paths(mutates cpointer ctx): cint;
+    fn SSL_CTX_load_verify_locations(mutates cpointer ctx, readonly cstring file, readonly cpointer path): cint;
+    fn SSL_CTX_set_verify(mutates cpointer ctx, cint mode, readonly cpointer callback);
+    fn SSL_CTX_ctrl(mutates cpointer ctx, cint cmd, int64 larg, readonly cpointer parg): int64;
+    fn SSL_new(mutates cpointer ctx): cpointer;
+    fn SSL_free(mutates cpointer ssl);
+    fn SSL_set_fd(mutates cpointer ssl, cint fd): cint;
+    fn SSL_ctrl(mutates cpointer ssl, cint cmd, int64 larg, readonly cstring parg): int64;
+    fn SSL_set1_host(mutates cpointer ssl, readonly cstring host): cint;
+    noresource fn SSL_get0_param(readonly cpointer ssl): cpointer;
+    fn X509_VERIFY_PARAM_set1_ip_asc(mutates cpointer param, readonly cstring address): cint;
+    fn SSL_connect(mutates cpointer ssl): cint;
+    fn SSL_read(mutates cpointer ssl, mutates cpointer buf, cint n): cint;
+    fn SSL_write(mutates cpointer ssl, readonly bytes buf, cint n): cint;
+    fn SSL_get_error(readonly cpointer ssl, cint ret): cint;
+    fn SSL_shutdown(mutates cpointer ssl): cint;
+    fn SSL_get_verify_result(readonly cpointer ssl): int64;
+}
+
+extern c library "crypto" header "openssl/err.h" {
+    fn ERR_get_error(): uint64;
+    fn ERR_clear_error();
+    noresource fn ERR_reason_error_string(uint64 e): cpointer;
+    noresource fn X509_verify_cert_error_string(int64 n): cstring;
+    noresource fn X509_get_default_cert_file(): cstring;
+    noresource fn X509_get_default_cert_dir(): cstring;
+    noresource fn CRYPTO_malloc(csize n, readonly cstring file, cint line): cpointer;
+    noresource fn CRYPTO_free(mutates cpointer p, readonly cstring file, cint line);
+}
+
+extern c library "crypto" header "openssl/bio.h" {
+    fn BIO_socket_nbio(cint fd, cint mode): cint;
+}
+
+extern c library "c" header "poll.h" {
+    fn poll(mutates cpointer fds, uint64 n, cint timeout): cint;
+}
+
+const int SSL_VERIFY_PEER = 1;
+const int SSL_CTRL_SET_MIN_PROTO_VERSION = 123;
+const int SSL_CTRL_SET_TLSEXT_HOSTNAME = 55;
+const int TLS1_2_VERSION = 771;
+const int SSL_ERROR_WANT_READ = 2;
+const int SSL_ERROR_WANT_WRITE = 3;
+const int SSL_ERROR_ZERO_RETURN = 6;
+const int POLLIN = 1;
+const int POLLOUT = 4;
+const int CHUNK = 65536;
+
+// The certificate of the server could not be trusted for that host, or
+// TLS failed; `message` says why.
+public error record failed {
+    string address;
+}
+
+// A TLS connection to `host`, with the time limit of each wait (10 seconds
+// when none is given).
+public fn connect(string host, net.port port, ?duration timeout = null): !connection {
+    duration limit = timeout ?? 10s;
+    net.connection tcp = try net.connect_tcp(host, port, limit);
+    connection c = new connection(move tcp, host + ":" + port, limit);
+    try c.start(host);
+    return c;
+}
+
+// The same for std.http.client, whose socket never blocks: each wait then ends
+// at its limit, also one for a server that sends nothing.
+fn connect_limited(string host, net.port port, duration limit): !connection {
+    net.connection tcp = try net.connect_tcp(host, port, limit);
+    discard BIO_socket_nbio(cint(tcp.fd()), cint(1));
+    connection c = new connection(move tcp, host + ":" + port, limit);
+    try c.start(host);
+    return c;
+}
+
+// TLS on a connection that is already open, for a protocol that begins in
+// the clear and goes on in TLS, as a database's does: `tcp` becomes the
+// TLS connection's. `host` is the name the server's certificate must be
+// for. With `ca_file`, the certificate may also come from an authority in
+// that file (PEM), as one that an organisation keeps for its own servers;
+// the certificate is checked all the same.
+public fn upgrade(move net.connection tcp, string host, ?duration timeout = null, string ca_file = ""): !connection {
+    duration limit = timeout ?? 10s;
+    string where = tcp.peer();
+    connection c = new connection(move tcp, where, limit);
+    try c.start(host, ca_file);
+    return c;
+}
+
+// Whether `host` is an IPv4 or IPv6 address, and not a name.
+// The system's certificates, where they are not where OpenSSL looks: a
+// program that has OpenSSL in it (`-static`) may run on another system than
+// the one it was made on. "" when OpenSSL finds them by itself.
+fn certificates(): string {
+    if (env.get("SSL_CERT_FILE") is string || env.get("SSL_CERT_DIR") is string || fs.exists(string(X509_get_default_cert_file())) || fs.exists(string(X509_get_default_cert_dir()))) {
+        return "";
+    }
+    foreach (["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem", "/etc/ssl/cert.pem"] as f) {
+        if (fs.exists(f)) {
+            return f;
+        }
+    }
+    return "";
+}
+
+fn is_address(string host): bool {
+    if (host.contains(":")) {
+        return true;
+    }
+    array<string> parts = host.split(".");
+    return parts.length == 4 && parts.all(fn(string p) => p != "" && p.chars().all(fn(string c) => c >= "0" && c <= "9"));
+}
+
+fn now_ms(): int {
+    return time.monotonic().to_nanos() / 1000000;
+}
+
+// A connection that nobody else can read.
+public resource connection implements io.reader, io.writer {
+    net.connection tcp;
+    cpointer ctx = cpointer(0);
+    cpointer ssl = cpointer(0);
+    cpointer buf = cpointer(0);
+    cpointer pfd = cpointer(0);
+    string where;
+    int limit_ms;
+    bool ended = false;
+
+    construct(move net.connection tcp, string where, duration limit) {
+        this.tcp = move tcp;
+        this.where = where;
+        this.limit_ms = limit.to_nanos() / 1000000;
+    }
+
+    // For the pool of `std.sql.mysql`: what the connection is made of goes on
+    // without this object, and `taken` makes another one of it.
+    fn give_away(): array<int> {
+        array<int> all = [this.tcp.give_away(), int64(this.ctx), int64(this.ssl), int64(this.buf), int64(this.pfd)];
+        this.ctx = cpointer(0);
+        this.ssl = cpointer(0);
+        this.buf = cpointer(0);
+        this.pfd = cpointer(0);
+        return all;
+    }
+
+    fn take(array<int> all) {
+        this.tcp.take(all.get(0) ?? 0);
+        this.ctx = cpointer(all.get(1) ?? 0);
+        this.ssl = cpointer(all.get(2) ?? 0);
+        this.buf = cpointer(all.get(3) ?? 0);
+        this.pfd = cpointer(all.get(4) ?? 0);
+    }
+
+    fn start(string host, string ca_file = ""): !void {
+        this.buf = CRYPTO_malloc(csize(CHUNK), "tls.ppl", cint(0));
+        this.pfd = CRYPTO_malloc(csize(8), "tls.ppl", cint(0));
+        this.ctx = SSL_CTX_new(TLS_client_method());
+        if (this.ctx.is_null() || this.buf.is_null() || this.pfd.is_null()) {
+            return this.fail("cannot start TLS");
+        }
+        discard SSL_CTX_ctrl(this.ctx, cint(SSL_CTRL_SET_MIN_PROTO_VERSION), TLS1_2_VERSION, cpointer(0));
+        discard SSL_CTX_set_default_verify_paths(this.ctx);
+        string found = certificates();
+        if (found != "") {
+            discard SSL_CTX_load_verify_locations(this.ctx, found, cpointer(0));
+        }
+        if (ca_file != "") {
+            if (ca_file.contains("\u{0}") || int(SSL_CTX_load_verify_locations(this.ctx, ca_file, cpointer(0))) != 1) {
+                return this.fail("cannot read the certificates in " + ca_file);
+            }
+        }
+        SSL_CTX_set_verify(this.ctx, cint(SSL_VERIFY_PEER), cpointer(0));
+        this.ssl = SSL_new(this.ctx);
+        if (this.ssl.is_null()) {
+            return this.fail("cannot start TLS");
+        }
+        discard SSL_set_fd(this.ssl, cint(this.tcp.fd()));
+        if (is_address(host)) {
+            // A certificate names an address apart from its host names.
+            discard X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(this.ssl), host);
+        } else {
+            discard SSL_ctrl(this.ssl, cint(SSL_CTRL_SET_TLSEXT_HOSTNAME), 0, host);
+            discard SSL_set1_host(this.ssl, host);
+        }
+        int deadline = now_ms() + this.limit_ms;
+        while (true) {
+            ERR_clear_error();
+            int r = int(SSL_connect(this.ssl));
+            if (r == 1) {
+                return;
+            }
+            int e = int(SSL_get_error(this.ssl, cint(r)));
+            if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) {
+                try this.wait(e == SSL_ERROR_WANT_READ, deadline);
+                continue;
+            }
+            int v = SSL_get_verify_result(this.ssl);
+            if (v != 0) {
+                return failed(address: this.where, message: "the certificate of " + this.where + " cannot be trusted: " + string(X509_verify_cert_error_string(v)));
+            }
+            return this.fail("the TLS handshake with " + this.where + " failed");
+        }
+    }
+
+    fn fail(string what): error {
+        uint64 e = ERR_get_error();
+        // OpenSSL has no words for some of its errors.
+        cpointer words = e == uint64(0) ? cpointer(0) : ERR_reason_error_string(e);
+        string why = words.is_null() ? "" : ": " + string(cstring(words));
+        ERR_clear_error();
+        return failed(address: this.where, message: what + why);
+    }
+
+    // Waits until the socket can be read (or written), up to the deadline.
+    fn wait(bool read, int deadline): !void {
+        int left = deadline - now_ms();
+        if (left <= 0) {
+            return net.timed_out(address: this.where, message: "no answer from " + this.where + " in time");
+        }
+        this.pfd.write_int32(0, int32(this.tcp.fd()));
+        this.pfd.write_int32(1, int32(read ? POLLIN : POLLOUT));
+        discard poll(this.pfd, uint64(1), cint(left.min(2147483647)));
+    }
+
+    // What has come, up to `max` bytes; empty bytes at the end.
+    public fn read(int max): !bytes {
+        if (this.ended) {
+            return b"";
+        }
+        int want = max.min(CHUNK).max(1);
+        int deadline = now_ms() + this.limit_ms;
+        while (true) {
+            ERR_clear_error();
+            int r = int(SSL_read(this.ssl, this.buf, cint(want)));
+            if (r > 0) {
+                return this.buf.read_bytes(r);
+            }
+            int e = int(SSL_get_error(this.ssl, cint(r)));
+            if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) {
+                try this.wait(e == SSL_ERROR_WANT_READ, deadline);
+                continue;
+            }
+            if (e == SSL_ERROR_ZERO_RETURN || r == 0) {
+                // The server said it was done, or closed the socket.
+                this.ended = true;
+                ERR_clear_error();
+                return b"";
+            }
+            return this.fail("reading from " + this.where + " failed");
+        }
+    }
+
+    public fn write_bytes(bytes data): !void {
+        int at = 0;
+        int deadline = now_ms() + this.limit_ms;
+        while (at < data.length) {
+            bytes part = data.slice(at, at + (data.length - at).min(CHUNK));
+            ERR_clear_error();
+            int r = int(SSL_write(this.ssl, part, cint(part.length)));
+            if (r > 0) {
+                at += r;
+                continue;
+            }
+            int e = int(SSL_get_error(this.ssl, cint(r)));
+            if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) {
+                try this.wait(e == SSL_ERROR_WANT_READ, deadline);
+                continue;
+            }
+            return this.fail("writing to " + this.where + " failed");
+        }
+    }
+
+    public fn write(string text): !void {
+        try this.write_bytes(text.bytes());
+    }
+
+    // Writes are not buffered, so there is nothing to flush.
+    public fn flush(): !void {}
+
+    // Who is on the other side: "host:port".
+    public fn peer(): string {
+        return this.where;
+    }
+
+    destruct {
+        if (!this.ssl.is_null()) {
+            ERR_clear_error();
+            discard SSL_shutdown(this.ssl);
+            SSL_free(this.ssl);
+        }
+        if (!this.ctx.is_null()) {
+            SSL_CTX_free(this.ctx);
+        }
+        if (!this.buf.is_null()) {
+            CRYPTO_free(this.buf, "tls.ppl", cint(0));
+        }
+        if (!this.pfd.is_null()) {
+            CRYPTO_free(this.pfd, "tls.ppl", cint(0));
+        }
+    }
+}
+
+// The connection that `give_away` gave.
+fn taken(array<int> all, string where, duration limit): connection {
+    connection c = new connection(new net.connection(0), where, limit);
+    c.take(all);
+    return c;
+}

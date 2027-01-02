@@ -1,0 +1,410 @@
+// std.ui.inks: how text is painted beside its color: lines under, over and
+// through it, shadows, marks at each letter, the outline of the letters, and
+// letters that lean or are heavier than the font has them.
+
+import std.math;
+import std.ui.css;
+import std.ui.css.{property, unit, value};
+import std.ui.css_math;
+import std.ui.dom;
+import std.ui.dom.{element, rect};
+import std.ui.draw;
+import std.ui.draw.{painter, text_ink, text_line, text_shade};
+import std.ui.paths;
+import std.ui.platform;
+import std.ui.surface;
+import std.ui.text;
+
+// Of an element and those around it; null when its text is only painted in its
+// color.
+public fn ink_of(element e): ?text_ink {
+    ?css.passed_style p = e.css_box.passed;
+    bool says = p is css.passed_style && !p.given.is_empty();
+    if (!says && !e.css_box.lined || platform.in_cells()) {
+        return null;
+    }
+    text_ink out = p is css.passed_style ? made(p, e) : text_ink();
+    if (e.css_box.lined) {
+        out.lines = lines_of(e);
+    }
+    return out == text_ink() ? null : out;
+}
+
+fn color_in(?value v, element e, int otherwise): int {
+    return v is value && v.kind == css.kind.color ? v.color : otherwise;
+}
+
+fn made(css.passed_style p, element e): text_ink {
+    text_ink out = text_ink();
+    int own = e.computed.color;
+    if (e.computed.italic && !text.has_italic(e.computed)) {
+        ?value style = p.value_of(property.font_style);
+        ?value none = p.value_of(property.font_synthesis_style);
+        if (!(none is value && none.word == "none")) {
+            ?value by = style is value ? css.pieces(style).get(1) : null;
+            out.slant = math.tan(by is value ? css_math.at(by, 0.0) * math.pi / 180.0 : 0.2443);
+        }
+    }
+    if (p.web && e.computed.font_weight >= 600 && text.lacks_bold(e.computed)) {
+        ?value none = p.value_of(property.font_synthesis_weight);
+        out.bold = none is value && none.word == "none" ? 0.0 : e.computed.font_size / 24.0;
+    }
+    ?value shades = p.value_of(property.text_shadow);
+    if (shades is value && shades.word != "none") {
+        foreach (surface.layers(shades) as one) {
+            array<float> far = [];
+            int color = own;
+            foreach (css.pieces(one) as part) {
+                if (part.kind == css.kind.color) {
+                    color = part.color;
+                } elseif (css_math.is_amount(part)) {
+                    far.push(css_math.at(part, 0.0));
+                }
+            }
+            out.shades.push(text_shade(x: far.get(0) ?? 0.0, y: far.get(1) ?? 0.0, blur: far.get(2) ?? 0.0, color: color));
+        }
+    }
+    ?value wide = p.value_of(property.webkit_text_stroke_width);
+    if (wide is value) {
+        out.stroke = wide.kind == css.kind.word ? surface.line_width(wide.word) : css_math.at(wide, 0.0);
+        out.stroke_color = color_in(p.value_of(property.webkit_text_stroke_color), e, own);
+    }
+    ?value fill = p.value_of(property.webkit_text_fill_color);
+    if (fill is value && fill.kind == css.kind.color) {
+        out.fill = fill.color;
+        out.filled = true;
+    }
+    ?value order = p.value_of(property.paint_order);
+    if (order is value) {
+        foreach (css.pieces(order) as o) {
+            if (o.word == "stroke" || o.word == "fill") {
+                out.stroke_first = o.word == "stroke";
+                break;
+            }
+        }
+    }
+    ?value mark = p.value_of(property.text_emphasis_style);
+    if (mark is value && mark.word != "none") {
+        out.mark = mark_of(mark, p);
+        out.mark_color = color_in(p.value_of(property.text_emphasis_color), e, own);
+        ?value at = p.value_of(property.text_emphasis_position);
+        out.mark_under = at is value && is_under(at, p);
+    }
+    return out;
+}
+
+// Whether the marks go below the letters: at the left of lines that go down.
+public fn is_under(value at, css.passed_style p): bool {
+    ?value mode = p.value_of(property.writing_mode);
+    string side = mode is value && mode.word.starts_with("vertical") ? "left" : "under";
+    return css.pieces(at).any(fn(value v) => v.word == side);
+}
+
+// The sign of `text-emphasis-style`.
+fn mark_of(value v, css.passed_style p): string {
+    if (v.kind == css.kind.text) {
+        return v.word.chars().first() ?? "";
+    }
+    bool open = false;
+    string form = "";
+    foreach (css.pieces(v) as w) {
+        if (w.word == "open") {
+            open = true;
+        } elseif (w.word != "filled") {
+            form = w.word;
+        }
+    }
+    if (form == "") {
+        ?value mode = p.value_of(property.writing_mode);
+        form = mode is value && mode.word.starts_with("vertical") ? "sesame" : "circle";
+    }
+    if (form ==) {
+        "dot": return open ? "◦" : "•";
+        "circle": return open ? "○" : "●";
+        "double-circle": return open ? "◎" : "◉";
+        "triangle": return open ? "△" : "▲";
+        default: return open ? "﹆" : "﹅";
+    }
+}
+
+// The lines that an element and those around it have at their text, those of
+// the outer ones first.
+public fn lines_of(element e): array<text_line> {
+    array<text_line> out = [];
+    // The block that the text is in: lines of what is around that go by its font, since it is
+    // its lines that they are at.
+    element block = e;
+    while (block.tag == "#text" || block.computed.display == css.display.inline || block.computed.display == css.display.contents) {
+        ?element up = block.parent;
+        if (up is null) {
+            break;
+        }
+        block = up;
+    }
+    bool outside = false;
+    ?element at = e;
+    while (at is element && at.css_box.lined) {
+        ?css.own_style o = at.css_box.own;
+        ?value kinds = o is css.own_style ? o.value_of(property.text_decoration_line) : null;
+        if (o is css.own_style && kinds is value && kinds.word != "none" && at.computed.display != css.display.contents) {
+            array<text_line> mine = lines_by(at, o, kinds, outside ? block : at);
+            // They stand by the baseline of the element that has them.
+            float by = (e.tag == "#text" ? e.parent ?? e : e).css_box.shift - at.css_box.shift;
+            if (by != 0.0) {
+                mine = mine.map(fn(text_line l) => l with { at: l.at + by });
+            }
+            mine.push(...out);
+            out = mine;
+        }
+        outside = outside || at == block;
+        at = at.parent;
+    }
+    return out;
+}
+
+// Those that `e` has, at text in the font of `like`.
+fn lines_by(element e, css.own_style o, value kinds, element like): array<text_line> {
+    css.computed c = e.computed;
+    int face = text.face(like.computed);
+    float size = like.computed.font_size;
+    ?css.passed_style p = e.css_box.passed;
+    fn(property): ?value passed = fn(property q): ?value {
+        return p is css.passed_style ? p.value_of(q) : null;
+    } using (p);
+    ?value style = o.value_of(property.text_decoration_style);
+    ?value ink = o.value_of(property.text_decoration_color);
+    ?value fill = passed(property.webkit_text_fill_color);
+    int color = color_in(ink, e, color_in(fill, e, c.color));
+    ?value thick = o.value_of(property.text_decoration_thickness);
+    float width = size / 16.0;
+    if (thick is value && thick.word == "from-font") {
+        width = platform.font_length(face, size, platform.font_part.underline_width);
+    } elseif (thick is value && thick.word != "auto") {
+        width = css_math.at(thick, size);
+    }
+    // Whole pixels, and never more than was asked for.
+    width = width < 1.0 ? 1.0 : (thick is value && thick.word == "" ? (width + 0.001).floor() : width.round());
+    ?value skip = passed(property.text_decoration_skip_ink);
+    ?value far = passed(property.text_underline_offset);
+    ?value where = passed(property.text_underline_position);
+    bool below = where is value && css.pieces(where).any(fn(value v) => v.word == "under");
+    bool font = where is value && css.pieces(where).any(fn(value v) => v.word == "from-font");
+    float by = far is value && far.word != "auto" ? css_math.at(far, size) : 0.0;
+    platform.metrics m = platform.font_metrics(face, size);
+    // In lines that go down, those under the text are at its left, or at its
+    // right with `right` and in Japanese and Korean.
+    ?value mode = passed(property.writing_mode);
+    ?value stand = passed(property.text_orientation);
+    bool right = mode is value && mode.word.starts_with("vertical") && !(stand is value && stand.word == "sideways");
+    if (right) {
+        array<string> says = where is value ? css.pieces(where).map(fn(value v) => v.word) : [];
+        string tongue = says.contains("left") || says.contains("right") ? "" : dom.inherited_attribute(e, "lang").lower();
+        right = says.contains("right") || ["ja", "ko", "mn"].contains(tongue.split("-").first() ?? "");
+    }
+    array<text_line> out = [];
+    foreach (css.pieces(kinds) as k) {
+        text_line l = text_line(kind: k.word, style: style is value ? style.word : "solid", color: color, width: width, skips: !(skip is value && skip.word == "none"), all: skip is value && skip.word == "all");
+        if (k.word ==) {
+            "underline", "spelling-error", "grammar-error": {
+                float under = platform.font_length(face, size, platform.font_part.underline);
+                l.at = below ? m.descent + by : (far is value && far.word != "auto" ? by : (font ? under - width / 2.0 : (size / 16.0 + 1.0).round().max(1.0)));
+                l.at = right ? -m.ascent - by - width : l.at;
+                l.kind = "underline";
+                if (k.word != "underline") {
+                    l.style = "wavy";
+                    l.color = k.word == "spelling-error" ? 0xFFE02020 : 0xFF2A8A2A;
+                    l.width = 1.0;
+                }
+            }
+            "overline": l.at = right ? m.descent : -m.ascent - (l.style == "wavy" ? width : (width > size / 16.0 + 1.0 ? width - size / 16.0 : 0.0));
+            "line-through": l.at = -platform.font_length(face, size, platform.font_part.x_height) / 2.0 - width / 2.0;
+            default: continue;
+        }
+        out.push(l);
+    }
+    return out;
+}
+
+// Paints those of the lines that are below the letters, or above them, from `x`
+// for `w`; the text on it, for the gaps where letters reach into a line.
+public fn rules(painter p, array<text_line> given, bool above, float x, float baseline, float w, int font = -1, float size = 0.0, string words = "", float blur = 0.0) {
+    // As a mask, for `background-clip: text`, they are as black as the text.
+    array<text_line> lines = p.black ? given.map(fn(text_line l) => l with { color: 0xFF000000 }) : given;
+    foreach (lines as l) {
+        if ((l.kind == "line-through") != above || w <= 0.0) {
+            continue;
+        }
+        float y = (baseline + l.at).round();
+        if (l.style == "wavy") {
+            wave(p, x, y, w, l);
+            continue;
+        }
+        float high = l.style == "double" ? 3.0 * l.width : l.width;
+        array<float> gaps = font >= 0 && l.skips && !above && l.style != "wavy" ? platform.ink_gaps(font, size, words, y - baseline, y - baseline + high) : [];
+        fn(float, float): void part = fn(float from, float to) {
+            rect r = rect(x: from, y: y, w: to - from, h: high);
+            if (blur <= 0.0) {
+                surface.edge(p, r, false, l.style, l.color);
+                return;
+            }
+            float far = blur * 1.5 + 2.0;
+            p.shape(rect(x: r.x - far, y: r.y - far, w: r.w + 2.0 * far, h: r.h + 2.0 * far), "b " + paths.n(blur / 2.0) + " s " + (l.color & 0xFFFFFFFF) + "|" + paths.boxed(r, paths.SQUARE), l.color);
+        } using (p, y, high, l, blur);
+        float from = x;
+        for (int i = 0; i + 1 < gaps.length; i += 2) {
+            float to = x + (gaps.get(i) ?? 0.0) - l.width;
+            if (to > from) {
+                part(from, to);
+            }
+            from = x + (gaps.get(i + 1) ?? 0.0) + l.width;
+        }
+        if (x + w > from) {
+            part(from, x + w);
+        }
+    }
+}
+
+// The shadow of the lines.
+public fn rules_shade(painter p, array<text_line> lines, text_shade s, float x, float baseline, float w, int font, float size, string words) {
+    if (lines.is_empty() || (s.color >> 24) & 255 == 0) {
+        return;
+    }
+    foreach ([false, true] as above) {
+        rules(p, lines.map(fn(text_line l) => l with { color: s.color }), above, x + s.x, baseline + s.y, w, font, size, words, s.blur);
+    }
+}
+
+fn wave(painter p, float x, float y, float w, text_line l) {
+    float high = 2.0 * l.width + 0.5;
+    float step = 2.0 * high;
+    float mid = y + l.width / 2.0;
+    // Not more waves than a text can show that anybody reads.
+    float end = x + (w < step * 20000.0 ? w : step * 20000.0);
+    fn(float): string half = fn(float by): string {
+        // There and back, so that the wave has a width.
+        string out = "";
+        float at = x - (x / (2.0 * step) - (x / (2.0 * step)).floor()) * 2.0 * step;
+        while (at < end) {
+            out += " C " + paths.ns([at + step, mid + high + by, at + step, mid - high + by, at + 2.0 * step, mid + by]);
+            at += 2.0 * step;
+        }
+        return out;
+    } using (x, end, mid, high, step);
+    float start = x - (x / (2.0 * step) - (x / (2.0 * step)).floor()) * 2.0 * step;
+    array<string> back = [];
+    float at = start;
+    while (at < end) {
+        back.push(" C " + paths.ns([at + step, mid - high + l.width / 2.0, at + step, mid + high + l.width / 2.0, at, mid + l.width / 2.0]));
+        at += 2.0 * step;
+    }
+    back.reverse();
+    rect r = rect(x: x, y: mid - high, w: w, h: 2.0 * high);
+    p.clip(r.x, r.y - 1.0, r.w, r.h + 2.0);
+    p.shape(rect(x: x, y: r.y - 1.0, w: w, h: r.h + 2.0), "s " + (l.color & 0xFFFFFFFF) + "|M " + paths.ns([start, mid - l.width / 2.0]) + half(-l.width / 2.0) + " L " + paths.ns([at, mid + l.width / 2.0]) + back.join("") + " Z", l.color);
+    p.unclip();
+}
+
+// The same words with all that `ink` says.
+public fn paint(painter p, text_ink ink, int font, float size, float x, float baseline, string words, int color, float letter = 0.0, float word = 0.0) {
+    float w = platform.text_width(font, size, words);
+    if (letter != 0.0 || word != 0.0) {
+        w += letter * float(words.length) + word * float(words.chars().filter(fn(string c) => c == " " || c == "\u{A0}").length);
+    }
+    string form = (ink.slant != 0.0 ? "k " + paths.n(ink.slant) + " " : "") + (ink.bold > 0.0 ? "w " + paths.n(ink.bold) + " " : "");
+    if (p.black) {
+        rules(p, ink.lines, false, x, baseline, w, font, size, letter == 0.0 && word == 0.0 ? words : "");
+        glyphs(p, form, letter, word, font, size, x, baseline, words, 0xFF000000);
+        rules(p, ink.lines, true, x, baseline, w);
+        return;
+    }
+    for (int i = ink.shades.length - 1; i >= 0; i--) {
+        ?text_shade s = ink.shades.get(i);
+        if (s is text_shade && (s.color >> 24) & 255 != 0) {
+            rules_shade(p, ink.lines, s, x, baseline, w, font, size, letter == 0.0 && word == 0.0 ? words : "");
+            glyphs(p, form + (s.blur > 0.0 ? "b " + paths.n(s.blur / 2.0) + " " : ""), letter, word, font, size, x + s.x, baseline + s.y, words, s.color);
+        }
+    }
+    if (ink.under) {
+        return;
+    }
+    rules(p, ink.lines, false, x, baseline, w, font, size, letter == 0.0 && word == 0.0 ? words : "");
+    int fill = ink.filled ? ink.fill : color;
+    fn(): void outline = fn() {
+        if (ink.stroke > 0.0 && (ink.stroke_color >> 24) & 255 != 0) {
+            glyphs(p, form + "o " + paths.n(ink.stroke) + " ", letter, word, font, size, x, baseline, words, ink.stroke_color);
+        }
+    } using (p, ink, form, letter, word, font, size, x, baseline, words);
+    if (ink.stroke_first) {
+        outline();
+    }
+    glyphs(p, form, letter, word, font, size, x, baseline, words, fill);
+    if (!ink.stroke_first) {
+        outline();
+    }
+    if (ink.mark != "") {
+        marks(p, ink, font, size, x, baseline, words, letter, word);
+    }
+    rules(p, ink.lines, true, x, baseline, w);
+}
+
+fn glyphs(painter p, string form, float letter, float word, int font, float size, float x, float baseline, string words, int color) {
+    bool spaced = letter != 0.0 || word != 0.0;
+    if (form != "") {
+        p.letters(font, size, x, baseline, words, (spaced ? "g " + paths.ns([letter, word]) + " " : "") + form + "s " + (color & 0xFFFFFFFF), color);
+        return;
+    }
+    if (!spaced) {
+        p.text(font, size, x, baseline, words, color);
+        return;
+    }
+    float at = x;
+    foreach (words.chars() as c) {
+        p.text(font, size, at, baseline, c, color);
+        at += platform.text_width(font, size, c) + letter + (c == " " || c == "\u{A0}" ? word : 0.0);
+    }
+}
+
+// How much room the marks need above the letters, or below them.
+public fn mark_height(int font, float size): float {
+    return size / 2.0;
+}
+
+// Whether a letter gets a mark: spaces and stops get none.
+fn has_mark(string c): bool {
+    return c != " " && c != "\u{A0}" && c != "\u{3000}" && !".,;:!?、。，．\"'()[]\{}*-/\\_«»‘’“”…‥·‐‑–—¡¿〈〉《》「」『』【】〔〕〖〗（）：；？！［］｛｝｢｣､・".contains(c);
+}
+
+// The mark of a letter that stands upright in a line that goes down: beside it,
+// `x` and `y` are the middle of the letter.
+public fn mark_beside(painter p, text_ink ink, int font, float size, float x, float y, string c) {
+    if (ink.mark == "" || !has_mark(c)) {
+        return;
+    }
+    platform.metrics m = platform.font_metrics(font, size);
+    platform.metrics small = platform.font_metrics(font, size / 2.0);
+    // In the middle of a line as high as the letters are.
+    float all = small.ascent.round() + small.descent.round();
+    float in_line = ((size / 2.0 - all) / 2.0).floor() + all / 2.0;
+    float far = (m.ascent.round() + m.descent.round()) / 2.0;
+    float mid = (ink.mark_under ? (x - far - size / 2.0).round() : (x + far).round()) + size / 2.0 - in_line;
+    // On whole pixels, as ruby of half the size is.
+    p.text(font, size / 2.0, (mid - platform.text_width(font, size / 2.0, ink.mark) / 2.0).round(), (y + (small.ascent - small.descent) / 2.0).ceil(), ink.mark, ink.mark_color);
+}
+
+fn marks(painter p, text_ink ink, int font, float size, float x, float baseline, string words, float letter, float word) {
+    platform.metrics m = platform.font_metrics(font, size);
+    platform.metrics small = platform.font_metrics(font, size / 2.0);
+    // As ruby of half the size, in a line as high as its letters.
+    float up = small.ascent.round();
+    float half = ((size / 2.0 - up - small.descent.round()) / 2.0).floor();
+    float y = (ink.mark_under ? baseline + m.descent.round() : baseline - m.ascent.round() - size / 2.0) + half + up;
+    float wide = platform.text_width(font, size / 2.0, ink.mark);
+    float at = x;
+    foreach (words.chars() as c) {
+        float w = platform.text_width(font, size, c);
+        if (has_mark(c)) {
+            p.text(font, size / 2.0, at + (w - wide) / 2.0, y, ink.mark, ink.mark_color);
+        }
+        at += w + letter + (c == " " || c == "\u{A0}" ? word : 0.0);
+    }
+}

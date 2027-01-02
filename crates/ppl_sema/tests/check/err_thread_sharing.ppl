@@ -1,0 +1,207 @@
+// What a thread is lent is left alone until the wait (sections 9.6, 11.1
+// to 11.4 and 12.6).
+class box {
+    public int n = 0;
+    public ?box next = null;
+    fn set(int n): void { this.n = n; }
+    fn get(): int { return this.n; }
+}
+interface counter { fn bump(): void; }
+class by_one implements counter { public int n = 0; fn bump(): void { this.n++; } }
+fn read(box b): int { return b.n; }
+fn write(box b): void { b.n = 1; }
+fn write_deep(box b): void { ?box x = b.next; if (x is box) { x.set(2); } }
+fn read_all(array<box> bs): int { int s = 0; foreach (bs as b) { s += b.n; } return s; }
+fn bump(counter c): void { c.bump(); }
+
+// Neither side changes a class object.
+fn sides(): void {
+    box b = new box();
+    thread<void> w = spawn write(b); //~ the thread running `write` may change a `box` object it is lent through `b`
+    thread<void> d = spawn write_deep(b); //~ the thread running `write_deep` may change a `box` object
+    thread<void> m = spawn { b.set(1); } using (b); //~ this thread may change a `box` object
+    thread<void> s = spawn { b.n++; } using (b); //~ this thread may change a `box` object it is lent through `b`
+    wait w, d, m, s;
+    by_one o = new by_one();
+    thread<void> i = spawn bump(o); //~ the thread running `bump` may change a `by_one` object
+    wait i;
+    thread<int> t = spawn read(b);
+    b.n = 2; //~ this may change a `box` object, lent through `b`, that the thread in `t` uses
+    b.set(3); //~ this may change a `box` object
+    write(b); //~ this may change a `box` object
+    echo b.get();
+    echo wait t;
+    b.n = 4;
+}
+
+// Also through another name for the object.
+fn aliases(box p, box q): void {
+    box b = new box();
+    box other = b;
+    array<box> all = [b];
+    thread<int> t = spawn read_all(all);
+    other.n = 1; //~ this may change a `box` object
+    p.n = 1;
+    echo wait t;
+    thread<int> u = spawn read(p);
+    q.n = 1; //~ this may change a `box` object, lent through `p`, that the thread in `u` uses
+    b.n = 1;
+    echo wait u;
+}
+
+// Also when the thread comes from another function.
+fn start(box b): thread<int> { return spawn read(b); }
+fn started(): void {
+    box b = new box();
+    thread<int> t = start(b);
+    b.n = 1; //~ this may change a `box` object
+    echo wait t;
+}
+
+// Also in a loop, and on only some paths.
+fn loops(bool k): void {
+    box b = new box();
+    array<thread<int>> ts = [];
+    for (int i = 0; i < 3; i++) {
+        b.n = i; //~ this may change a `box` object
+        ts.push(spawn read(b));
+    }
+    array<int> got = wait ts;
+    b.n = got.length;
+}
+
+// A closure may do anything with what it holds.
+fn closures(): void {
+    box b = new box();
+    fn(): void f = fn() => b.set(1);
+    thread<void> t = spawn call(f); //~ the thread running `call` may change a `box` object
+    wait t;
+}
+fn call(fn(): void f): void { f(); }
+
+// Statics are not shared: a thread sets none, and nothing sets one that a
+// running thread reads.
+static int count = 0;
+static box top = new box();
+fn add(): void { count++; }
+fn look(): int { return count; }
+fn set_top(): void { top.n = 1; }
+fn read_top(): int { return top.n; }
+fn statics(): void {
+    thread<void> a = spawn add(); //~ this thread may change `count`
+    thread<void> b = spawn set_top(); //~ the thread running `set_top` may change a `box` object it reaches through a static property
+    wait a, b;
+    thread<int> t = spawn look();
+    count = 1; //~ the thread in `t` uses `count`
+    add(); //~ `add` may change `count`, which the thread in `t` reads
+    echo wait t;
+    thread<int> u = spawn read_top();
+    box mine = top;
+    mine.n = 2; //~ this may change a `box` object
+    set_top(); //~ this may change a `box` object
+    echo wait u;
+}
+
+// Objects in a channel are lent too.
+fn change_received(channel<box> q): void { ?box b = q.receive(); if (b is box) { b.n = 1; } }
+fn read_received(channel<box> q): void { ?box b = q.receive(); if (b is box) { echo b.n; } }
+fn channels(): void {
+    channel<box> q = channel<box>(capacity: 1);
+    box b = new box();
+    thread<void> t = spawn change_received(q); //~ the thread running `change_received` may change a `box` object
+    wait t;
+    thread<void> u = spawn read_received(q);
+    q.send(b);
+    b.n = 1; //~ this may change a `box` object
+    close q; //~ `q` is lent to the thread in `u`, so it cannot be closed
+    wait u;
+}
+
+// What is in a `shared` variable is reached only through its `lock`.
+static array<box> kept = [];
+fn keep(box b): void { kept.push(b); }
+fn shared_objects(box p): box {
+    box b = new box();
+    shared box s = b; //~ this may make an object in the `shared` variable `s` reachable without its `lock`
+    shared box a = new box();
+    shared box c = new box();
+    shared array<box> list = [];
+    box out = p;
+    lock a { out = a; } //~ this may make an object in the `shared` variable `a` reachable without its `lock`
+    lock (a, c) { a.next = c; } //~ reachable through both
+    lock c { keep(c); } //~ this may make an object in the `shared` variable `c` reachable without its `lock`
+    lock list { list.push(p); } //~ this may make an object in the `shared` variable `list` reachable
+    lock read a { a.set(1); } //~ `a` is locked with `lock read`, and this may change an object in it
+    lock a { return a; } //~ this may make an object in the `shared` variable `a` reachable without its `lock`
+}
+
+// A resource lent to a thread is used by it alone, and stays in place.
+resource res {
+    public int n = 0;
+    box part;
+    construct(box part) { this.part = part; }
+    fn change(): void { this.part.n++; }
+    destruct {}
+}
+resource app {
+    public res db;
+    construct() { this.db = new res(new box()); }
+    fn swap(): void { this.db = new res(new box()); }
+    destruct {}
+}
+static res main_res = new res(new box());
+fn use_res(res r): void { r.change(); }
+fn take_res(move res r): void { r.change(); }
+fn use_static(): void { main_res.change(); }
+fn resources(): void {
+    res r = new res(new box());
+    thread<void> t = spawn use_res(r);
+    r.change(); //~ `r` is lent to the thread in `t`, so it cannot be used
+    echo r.n; //~ `r.n` is lent to the thread in `t`, so it cannot be used
+    thread<void> u = spawn use_res(r); //~ `r` is lent to the thread in `t`, so it cannot be used
+    wait t, u;
+    app a = new app();
+    thread<void> v = spawn use_res(a.db);
+    a.swap(); //~ `a` is lent to the thread in `v`, so it cannot be used
+    wait v;
+    thread<void> w = spawn use_static(); //~ this thread may use the resource `main_res`
+    wait w;
+    thread<void> x = spawn use_res(r);
+    close r; //~ `r` is lent to the thread in `x`, so it cannot be closed
+    wait x;
+}
+
+// Giving a resource away does not give away what others still reach.
+fn given(): void {
+    box b = new box();
+    res r = new res(b);
+    thread<void> t = spawn take_res(move r);
+    echo b.n; //~ this may use a `box` object
+    wait t;
+    echo b.n;
+}
+
+// A choice lends either one.
+fn choice(bool k): thread<void> {
+    channel<int> a = channel<int>(capacity: 1);
+    channel<int> b = channel<int>(capacity: 1);
+    return spawn send_one(k ? a : b); //~ this thread uses `a`, which belongs to this function
+}
+fn send_one(channel<int> c): void { c.send(1); }
+resource pair {
+    channel<int> c;
+    construct() { this.c = channel<int>(capacity: 1); }
+    destruct {}
+}
+fn field(): thread<void> {
+    pair p = new pair();
+    return spawn send_one(p.c); //~ this thread uses `p`, which belongs to this function
+}
+
+// The right side of `&&` and one side of `?:` may not run.
+fn one(): int { return 1; }
+fn skipped(bool k): void {
+    thread<int> t = spawn one();
+    bool b = k && (wait t) > 0;
+    echo b; //~ the thread in `t` may still be running when its scope ends
+}

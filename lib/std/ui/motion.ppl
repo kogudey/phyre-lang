@@ -1,0 +1,1278 @@
+// std.ui.motion: what `transition` and `animation` do: which properties of an element
+// are on their way from one value to another, how far each is, and when it
+// starts, turns around or ends. std.ui.dom asks it while it styles a tree, and the window
+// shows the next step when `next` says so.
+
+import std.math;
+import std.ui.between;
+import std.ui.css;
+import std.ui.css.{kind, property, unit, value};
+import std.ui.css_math;
+import std.ui.css_sums;
+import std.ui.css_table;
+import std.ui.platform;
+
+// The whole style of an element: `computed`, and what it says beside that.
+public record look {
+    css.computed c = css.computed();
+    map<int, value> own = [];
+    map<int, value> passed = [];
+    bool web = false;
+    // Values that stand in place of its own.
+    map<int, value> instead = [];
+
+    public fn at(property p): value {
+        if (this.instead.has(p.value)) {
+            return this.instead.get(p.value, css.word(""));
+        }
+        return css.value_in(p, this.c, this.own, this.passed);
+    }
+}
+
+public fn look_of(css.computed c, ?css.own_style own, ?css.passed_style passed): look {
+    return look(c: c, own: own is css.own_style ? own.given : [], passed: passed is css.passed_style ? passed.given : [], web: passed is css.passed_style && passed.web);
+}
+
+// The two again as the styler takes them.
+public fn own_in(look of): ?css.own_style {
+    if (of.own.is_empty()) {
+        return null;
+    }
+    css.own_style out = new css.own_style();
+    out.given = of.own;
+    return out;
+}
+
+public fn passed_in(look of): ?css.passed_style {
+    if (of.passed.is_empty() && !of.web) {
+        return null;
+    }
+    css.passed_style out = new css.passed_style();
+    out.given = of.passed;
+    out.web = of.web;
+    return out;
+}
+
+// How long something takes, in milliseconds, and how it goes.
+public record timing {
+    float delay = 0.0;
+    float time = 0.0;
+    value how;
+    // Whether values with nothing between them change on the way too.
+    bool steps = false;
+}
+
+// A property that is on its way. `name` is set for a custom one.
+public record trip {
+    property property;
+    string name = "";
+    value from;
+    value to;
+    // When it starts to move, which may be later, and how long it takes.
+    float start;
+    float time;
+    value how;
+    // What it would go back to, and how much of the whole way that is.
+    value home;
+    float share = 1.0;
+    // Whether it turns from one to the other at once.
+    bool turns = false;
+    // Whether `interpolate-size` lets it go to and from a word such as `auto`.
+    bool words = false;
+    // The frame that it was made in.
+    int born = 0;
+}
+
+// How often something that moves is shown, in milliseconds.
+public const float FRAME = 16.0;
+// The same in a terminal.
+public const float FRAME_IN_CELLS = 50.0;
+
+// What only paints: a step of these needs no new layout.
+static readonly set<int> PAINTS = numbers([
+    property.opacity,
+    property.background,
+    property.box_shadow,
+    property.border_top_color,
+    property.border_right_color,
+    property.border_bottom_color,
+    property.border_left_color,
+    property.outline_color,
+    property.outline_offset,
+    property.transform,
+    property.translate,
+    property.rotate,
+    property.scale,
+    property.transform_origin,
+    property.filter,
+    property.backdrop_filter,
+    property.clip_path,
+    property.background_position_x,
+    property.background_position_y,
+    property.background_size,
+    property.mask_position,
+    property.mask_size,
+    property.perspective,
+    property.perspective_origin,
+    property.text_decoration_color,
+    property.object_position,
+]);
+
+// What only moves a box that has a place of its own.
+static readonly set<int> PLACES = numbers([property.top, property.right, property.bottom, property.left]);
+
+// What makes a box larger or smaller, and changes no style but its own.
+static readonly set<int> SIZES = numbers([
+    property.margin_top,
+    property.margin_right,
+    property.margin_bottom,
+    property.margin_left,
+    property.padding_top,
+    property.padding_right,
+    property.padding_bottom,
+    property.padding_left,
+    property.width,
+    property.height,
+    property.min_width,
+    property.min_height,
+    property.max_width,
+    property.max_height,
+]);
+
+// What a step needs beside painting: a new place, a new layout, the style of what is
+// in the element, or all of it.
+public enum need: int {
+    paint = 0;
+    place = 1;
+    size = 2;
+    ink = 4;
+    all = 8;
+}
+
+// Those of them that only the box of an element shows, and not what is in it or around
+// it.
+static readonly set<int> OF_BOX = numbers([
+    property.background,
+    property.box_shadow,
+    property.border_top_color,
+    property.border_right_color,
+    property.border_bottom_color,
+    property.border_left_color,
+    property.background_position_x,
+    property.background_position_y,
+    property.background_size,
+]);
+
+// What leaves all that an element paints within the place where it is.
+static readonly set<int> STAYS = numbers([
+    property.opacity,
+    property.background,
+    property.color,
+    property.border_top_color,
+    property.border_right_color,
+    property.border_bottom_color,
+    property.border_left_color,
+    property.outline_color,
+    property.background_position_x,
+    property.background_position_y,
+    property.background_size,
+    property.text_decoration_color,
+    property.object_position,
+]);
+
+fn numbers(array<property> all): set<int> {
+    set<int> out = set();
+    foreach (all as p) {
+        out.add(p.value);
+    }
+    return out;
+}
+
+// Whether a style asks for animations.
+public fn plays(?css.own_style own): bool {
+    return own is css.own_style && own.given.has(property.animation_name.value) && own.given.get(property.animation_name.value, css.word("none")) != css.word("none");
+}
+
+// Whether a style asks for transitions at all.
+public fn asks(?css.own_style own): bool {
+    return own is css.own_style && (own.given.has(property.transition_duration.value) || own.given.has(property.transition_delay.value));
+}
+
+// ---- how it goes ----
+
+// How far something is at the part `x` of its time, both from 0 to 1.
+public fn eased(value how, float x): float {
+    if (how.kind == kind.word) {
+        if (how.word ==) {
+            "linear": return x;
+            "ease-in": return curve(0.42, 0.0, 1.0, 1.0, x);
+            "ease-out": return curve(0.0, 0.0, 0.58, 1.0, x);
+            "ease-in-out": return curve(0.42, 0.0, 0.58, 1.0, x);
+            "step-start": return x < 0.0 ? 0.0 : 1.0;
+            "step-end": return x >= 1.0 ? 1.0 : 0.0;
+            default: return curve(0.25, 0.1, 0.25, 1.0, x);
+        }
+    }
+    array<array<value>> ps = css_math.arguments(how);
+    fn(int): float n = fn(int i): float => css_math.at((ps.get(i) ?? []).first() ?? css.number(0.0), 1.0);
+    if (how.word ==) {
+        "cubic-bezier": return curve(n(0), n(1), n(2), n(3), x);
+        "steps": return stepped(css.as_int(n(0)), ((ps.get(1) ?? []).first() ?? css.word("end")).word, x);
+        "linear": return lined(ps, x);
+        default: return x;
+    }
+}
+
+// The y of a curve from (0, 0) to (1, 1) where its x is `x`.
+public fn curve(float x1, float y1, float x2, float y2, float x): float {
+    if (x <= 0.0) {
+        // Outside, it goes on straight.
+        return x == 0.0 ? 0.0 : x * (x1 > 0.0 ? y1 / x1 : (y1 == 0.0 && x2 > 0.0 ? y2 / x2 : 0.0));
+    }
+    if (x >= 1.0) {
+        return x == 1.0 ? 1.0 : 1.0 + (x - 1.0) * (x2 < 1.0 ? (1.0 - y2) / (1.0 - x2) : (y2 == 1.0 && x1 < 1.0 ? (1.0 - y1) / (1.0 - x1) : 0.0));
+    }
+    fn(float, float, float): float on = fn(float a, float b, float t): float => ((1.0 + 3.0 * a - 3.0 * b) * t + (3.0 * b - 6.0 * a)) * t * t + 3.0 * a * t;
+    float low = 0.0;
+    float high = 1.0;
+    float t = x;
+    for (int i = 0; i < 40; i++) {
+        float d = on(x1, x2, t) - x;
+        if (d.abs() < 1.0e-7) {
+            break;
+        }
+        if (d > 0.0) {
+            high = t;
+        } else {
+            low = t;
+        }
+        t = (low + high) / 2.0;
+    }
+    return on(y1, y2, t);
+}
+
+fn stepped(int count, string where, float x): float {
+    bool first = where == "start" || where == "jump-start" || where == "jump-both";
+    float n = float(count < 1 ? 1 : count);
+    float now = (x * n + 1.0e-9).floor() + (first ? 1.0 : 0.0);
+    float jumps = where == "jump-both" ? n + 1.0 : (where == "jump-none" && n > 1.0 ? n - 1.0 : n);
+    now = x >= 0.0 && now < 0.0 ? 0.0 : now;
+    now = x <= 1.0 && now > jumps ? jumps : now;
+    return now / jumps;
+}
+
+// `linear(0, 0.5 20%, 1)`: straight lines from point to point.
+fn lined(array<array<value>> ps, float x): float {
+    array<float> at = [];
+    array<float> to = [];
+    foreach (ps as one) {
+        float y = (one.find(fn(value v) => v.kind == kind.length && v.unit == unit.number) ?? css.number(0.0)).number;
+        array<value> where = one.filter(fn(value v) => v.kind == kind.length && v.unit == unit.percent);
+        if (where.is_empty()) {
+            at.push(-1.0);
+            to.push(y);
+        }
+        foreach (where as w) {
+            at.push(w.number / 100.0);
+            to.push(y);
+        }
+    }
+    int n = at.length;
+    if (n < 2) {
+        return to.first() ?? x;
+    }
+    if ((at.get(0) ?? 0.0) < 0.0) {
+        discard at[0] = 0.0;
+    }
+    if ((at.get(n - 1) ?? 0.0) < 0.0) {
+        discard at[n - 1] = 1.0;
+    }
+    float most = 0.0;
+    for (int i = 0; i < n; i++) {
+        float here = at.get(i) ?? 0.0;
+        if (here >= 0.0) {
+            most = here > most || i == 0 ? here : most;
+            discard at[i] = most;
+            continue;
+        }
+        // Those without a place are as far from each other.
+        int k = i;
+        while ((at.get(k) ?? 1.0) < 0.0) {
+            k++;
+        }
+        float end = at.get(k) ?? 1.0;
+        end = end < most ? most : end;
+        float each = (end - most) / float(k - i + 1);
+        for (int j = i; j < k; j++) {
+            most += each;
+            discard at[j] = most;
+        }
+        i = k - 1;
+    }
+    int i = 0;
+    while (i < n - 2 && (at.get(i + 1) ?? 1.0) <= x) {
+        i++;
+    }
+    float a = at.get(i) ?? 0.0;
+    float b = at.get(i + 1) ?? 1.0;
+    float p = to.get(i) ?? 0.0;
+    float q = to.get(i + 1) ?? 1.0;
+    return a == b ? (x < a ? p : q) : p + (q - p) * (x - a) / (b - a);
+}
+
+// ---- what is on its way ----
+
+// How far a trip is, as `eased` says.
+public fn far(trip r, float now): float {
+    if (now < r.start) {
+        return 0.0;
+    }
+    return r.time <= 0.0 || now >= r.start + r.time ? 1.0 : eased(r.how, (now - r.start) / r.time);
+}
+
+public fn shown(trip r, float now): value {
+    if (now < r.start) {
+        return r.from;
+    }
+    if (now >= r.start + r.time) {
+        return r.to;
+    }
+    float t = far(r, now);
+    return r.turns ? between.turning(r.property, r.from, r.to, t) : between.of(r.property, r.from, r.to, t, r.words) ?? between.turning(r.property, r.from, r.to, t);
+}
+
+fn same(float a, float b): bool {
+    return (a - b).abs() < 1.0e-9;
+}
+
+// ---- `@keyframes` ----
+
+// One moment of an animation: what it says for some properties, as the element has
+// them there.
+public record key {
+    // From 0 to 1.
+    float at;
+    map<int, value> says = [];
+    map<string, value> vars = [];
+    // How it goes on to the next one, where it says that itself.
+    ?value how = null;
+    string mixes = "";
+}
+
+// An animation of an element.
+public record playing {
+    string name;
+    css.at_rule rule;
+    array<key> keys = [];
+    // The properties that its keys do not all say the same for.
+    set<int> changes = set();
+    // When it began, before its delay; and while it is paused, how long it had
+    // been there.
+    float start;
+    ?float held = null;
+    float delay = 0.0;
+    float time = 0.0;
+    // How many times, below 0 without an end.
+    float times = 1.0;
+    string way = "normal";
+    string fill = "none";
+    string mixes = "replace";
+    value how;
+    // What its keys were made for.
+    array<look> made = [];
+    array<float> room = [];
+    // The frame that it was made in.
+    int born = 0;
+}
+
+// Where an animation is: 0 before it, 1 while it moves, 2 after it.
+fn stage(playing p, float now): int {
+    float t = (p.held ?? now - p.start) - p.delay;
+    return t < 0.0 ? 0 : (p.times < 0.0 && p.time > 0.0 || t < p.time * p.times ? 1 : 2);
+}
+
+fn is_running(playing p, float now): bool {
+    return p.held is null && stage(p, now) < 2;
+}
+
+// What the events at the end of a transition or an animation tell, and go by.
+public record course {
+    // The property, or the name of the `@keyframes`.
+    string name;
+    bool plays = false;
+    // The frame that it began in: a later one of the same name is another one.
+    int born;
+    // When it starts to move, and how long it does, below 0 without an end.
+    float start;
+    float time;
+    // How far it was when it was paused.
+    ?float held = null;
+
+    // When it is there; null when that never comes, or not while it is paused.
+    fn end(): ?float {
+        return this.time < 0.0 || this.held is float ? null : this.start + this.time;
+    }
+
+    fn is_over(float now): bool {
+        return this.time >= 0.0 && (this.held ?? now - this.start) >= this.time;
+    }
+
+    // How long it moved, in milliseconds.
+    fn spent(float now): float {
+        float t = this.held ?? now - this.start;
+        return t < 0.0 ? 0.0 : (this.time >= 0.0 && t > this.time ? this.time : t);
+    }
+}
+
+fn course_of(playing p): course {
+    ?float held = p.held;
+    float time = p.times >= 0.0 ? p.time * p.times : (p.time > 0.0 ? -1.0 : 0.0);
+    return course(name: p.name, plays: true, born: p.born, start: p.start + p.delay, time: time, held: held is float ? held - p.delay : null);
+}
+
+record spot {
+    // From 0 to 1 along the keys, and which way it goes there.
+    float x;
+    bool back = false;
+    // Whether it has not begun, so that a first step has not been made.
+    bool early = false;
+    // What is left of this time through, in milliseconds.
+    float left = 0.0;
+}
+
+// Where along its keys an animation is; null when it shows nothing.
+fn spot_of(playing p, float now): ?spot {
+    int at = stage(p, now);
+    bool keeps = p.fill == "both";
+    if (at == 0 && !keeps && p.fill != "backwards" || at == 2 && !keeps && p.fill != "forwards") {
+        return null;
+    }
+    float turn = 0.0;
+    float x = 0.0;
+    if (at == 1) {
+        float all = ((p.held ?? now - p.start) - p.delay) / p.time;
+        turn = all.floor();
+        x = all - turn;
+    } elseif (at == 2 && p.times != 0.0) {
+        float all = p.times < 0.0 ? 1.0 : p.times;
+        turn = all.ceil() - 1.0;
+        x = all - turn;
+    }
+    bool odd = turn - (turn / 2.0).floor() * 2.0 >= 1.0;
+    bool back = p.way == "reverse" || p.way == "alternate" && odd || p.way == "alternate-reverse" && !odd;
+    float left = (1.0 - x) * p.time;
+    if (at == 1 && p.times >= 0.0) {
+        float end = (p.times - turn - x) * p.time;
+        left = end < left ? end : left;
+    }
+    return spot(x: back ? 1.0 - x : x, back: back, early: at == 0 && !back || at == 2 && back, left: left);
+}
+
+// The two keys of a property around `x`: null where it is what is there without the
+// animation.
+record span {
+    float a = 0.0;
+    float b = 1.0;
+    ?key from = null;
+    ?key to = null;
+}
+
+fn span_of(playing p, float x, fn(key): bool has): span {
+    array<key> all = [];
+    array<float> at = [];
+    foreach (p.keys as k) {
+        if (has(k)) {
+            if (all.is_empty() && k.at > 0.0) {
+                all.push(key(at: -1.0));
+                at.push(0.0);
+            }
+            all.push(k);
+            at.push(k.at);
+        }
+    }
+    if ((at.last() ?? 0.0) < 1.0) {
+        all.push(key(at: -1.0));
+        at.push(1.0);
+    }
+    int i = 0;
+    while (i < at.length - 2 && (at.get(i + 1) ?? 1.0) <= x) {
+        i++;
+    }
+    key from = all.get(i) ?? key(at: -1.0);
+    key to = all.get(i + 1) ?? key(at: -1.0);
+    return span(a: at.get(i) ?? 0.0, b: at.get(i + 1) ?? 1.0, from: from.at < 0.0 ? null : from, to: to.at < 0.0 ? null : to);
+}
+
+// How far it is between the two.
+fn along(playing p, span s, spot at): float {
+    float u = s.b == s.a ? 1.0 : (at.x - s.a) / (s.b - s.a);
+    return at.early && u <= 0.0 ? 0.0 : eased(s.from?.how ?? p.how, u);
+}
+
+fn steps_of(value how): float {
+    if (how.word == "steps") {
+        float n = css_math.at(how.parts.first() ?? css.number(1.0), 1.0);
+        return n < 1.0 ? 1.0 : n;
+    }
+    return how.word.starts_with("step-") ? 1.0 : 0.0;
+}
+
+// How long an animation looks the same, from `now` on, in milliseconds.
+fn stays(playing p, float now): float {
+    if (p.held is float) {
+        return 1.0e9;
+    }
+    int at = stage(p, now);
+    if (at != 1) {
+        return at == 0 ? p.start + p.delay - now : 1.0e9;
+    }
+    ?spot here = spot_of(p, now);
+    if (here is null) {
+        return 0.0;
+    }
+    float out = here.left;
+    fn(span, bool): float until = fn(span s, bool same): float {
+        float size = s.b - s.a;
+        float n = same ? 1.0 : steps_of(s.from?.how ?? p.how);
+        if (n == 0.0 || size <= 0.0) {
+            return 0.0;
+        }
+        // The next place where it jumps; on the way back it does so just behind it.
+        float u = (here.x - s.a) / size * n;
+        if (here.back && (same ? u < 1.0e-6 : (u - u.round()).abs() < 1.0e-6)) {
+            return 0.0;
+        }
+        float to = here.back ? (u - 1.0e-6).ceil() - 1.0 : (u + 1.0e-6).floor() + 1.0;
+        return ((to - u) / n * size * p.time).abs();
+    } using (p, here);
+    foreach (touched_by(p) as k) {
+        span s = span_of(p, here.x, fn(key q) => q.says.has(k));
+        ?key a = s.from;
+        ?key b = s.to;
+        float t = until(s, a is key && b is key && a.mixes == b.mixes && a.says.get(k, p.how) == b.says.get(k, p.how));
+        out = t < out ? t : out;
+    }
+    foreach (named_by(p) as k) {
+        span s = span_of(p, here.x, fn(key q) => q.vars.has(k));
+        float t = until(s, false);
+        out = t < out ? t : out;
+    }
+    return out;
+}
+
+fn touched_by(playing p): set<int> {
+    set<int> out = set();
+    foreach (p.keys as k) {
+        foreach (k.says as n => v) {
+            out.add(n);
+        }
+    }
+    return out;
+}
+
+fn changes_of(playing p, look plain): set<int> {
+    set<int> out = set();
+    foreach (touched_by(p) as n) {
+        array<key> all = p.keys.filter(fn(key k) => k.says.has(n));
+        ?property q = property.from(n);
+        if (q is null) {
+            continue;
+        }
+        bool whole = (all.first()?.at ?? 1.0) == 0.0 && (all.last()?.at ?? 0.0) == 1.0;
+        value there = whole ? all.first()?.says.get(n, p.how) ?? p.how : plain.at(q);
+        if (!all.all(fn(key k) => (k.mixes == "" ? p.mixes : k.mixes) == "replace" && k.says.get(n, p.how) == there)) {
+            out.add(n);
+        }
+    }
+    return out;
+}
+
+fn named_by(playing p): set<string> {
+    set<string> out = set();
+    foreach (p.keys as k) {
+        foreach (k.vars as n => v) {
+            out.add(n);
+        }
+    }
+    return out;
+}
+
+// What animations show, over a style.
+public record effect {
+    map<int, value> of = [];
+    map<string, value> vars = [];
+}
+
+fn takes_words(look l): bool {
+    return l.passed.has(property.interpolate_size.value) && l.at(property.interpolate_size).word == "allow-keywords";
+}
+
+fn effect_of(array<playing> all, look under, float now, map<string, css.registered> known): effect {
+    effect out = effect();
+    bool words = takes_words(under);
+    foreach (all as p) {
+        ?spot here = spot_of(p, now);
+        if (here is null) {
+            continue;
+        }
+        foreach (touched_by(p) as n) {
+            ?property q = property.from(n);
+            if (q is null) {
+                continue;
+            }
+            value there = out.of.has(n) ? out.of.get(n, p.how) : under.at(q);
+            span s = span_of(p, here.x, fn(key k) => k.says.has(n));
+            fn(?key): value at = fn(?key k): value {
+                if (k is null) {
+                    return there;
+                }
+                value v = k.says.get(n, there);
+                string mixes = k.mixes == "" ? p.mixes : k.mixes;
+                return mixes == "replace" ? v : between.over(q, there, v, mixes == "add", words);
+            } using (p, q, n, there, words);
+            value a = at(s.from);
+            value b = at(s.to);
+            float t = along(p, s, here);
+            out.of[n] = between.of(q, a, b, t, words) ?? between.turning(q, a, b, t);
+        }
+        foreach (named_by(p) as n) {
+            css.registered about = known.get(n, css.registered());
+            ?value there = out.vars.has(n) ? out.vars.get(n, p.how) : (under.c.vars.has(n) ? under.c.vars.get(n, p.how) : about.initial);
+            span s = span_of(p, here.x, fn(key k) => k.vars.has(n));
+            fn(?key): ?value at = fn(?key k): ?value => k is key ? k.vars.get(n, p.how) : there;
+            ?value a = at(s.from);
+            ?value b = at(s.to);
+            float t = along(p, s, here);
+            ?value v = a is value && b is value && about.syntax != "*" ? between.of(property.custom, a, b, t) : null;
+            ?value shows = v is value ? v : (t < 0.5 ? a : b);
+            if (shows is value) {
+                out.vars[n] = shows;
+            }
+        }
+    }
+    return out;
+}
+
+// Values that change where an element can stand, or what stands in it, when they
+// come to be or no longer are.
+static readonly set<int> FRAMES = numbers([property.transform, property.translate, property.rotate, property.scale, property.filter, property.backdrop_filter, property.perspective, property.clip_path]);
+
+// The state of one element: what moves, and what it showed last.
+public class moves {
+    public array<trip> trips = [];
+    array<playing> plays = [];
+    // What the element looks like without its animations, and the properties that
+    // these cannot change because of `!important`.
+    look plain = look();
+    set<int> firm = set();
+    map<string, css.registered> known = [];
+    // Values that a trip ended with: while the style asks for the same, none
+    // starts again.
+    array<trip> ended = [];
+    // What the element looked like after it was styled last.
+    public look seen = look();
+    // The same before the frame that is made now, which may be styled more than
+    // once.
+    int frame = -1;
+    array<trip> trips_before = [];
+    array<trip> ended_before = [];
+    look seen_before = look();
+    array<playing> plays_before = [];
+    look plain_before = look();
+    // Whether nothing of it shows as long as nothing else changes, so that no step is
+    // due.
+    public bool asleep = false;
+
+    // Goes back to how it was before this frame.
+    public fn enter(int frame) {
+        if (this.frame == frame) {
+            this.trips = this.trips_before;
+            this.ended = this.ended_before;
+            this.seen = this.seen_before;
+            this.plays = this.plays_before;
+            this.plain = this.plain_before;
+            return;
+        }
+        this.frame = frame;
+        this.trips_before = this.trips;
+        this.ended_before = this.ended;
+        this.seen_before = this.seen;
+        this.plays_before = this.plays;
+        this.plain_before = this.plain;
+    }
+
+    public fn stop() {
+        this.trips = [];
+        this.ended = [];
+    }
+
+    public fn has_plays(): bool {
+        return !this.plays.is_empty();
+    }
+
+    // What it looked like last, with its animations as they are now: where only they
+    // changed something no transition starts. A transition that ended since then is
+    // there, so that the next one goes on from its end.
+    public fn before(float now): look {
+        look out = this.seen;
+        foreach (this.trips as r) {
+            if (now < r.start + r.time) {
+                continue;
+            }
+            if (r.name != "") {
+                out.c.vars[r.name] = r.to;
+            } else {
+                out.instead[r.property.value] = r.property == property.box_shadow ? css.shadow_of(r.to) : r.to;
+            }
+        }
+        if (this.plays.is_empty()) {
+            return out;
+        }
+        effect e = effect_of(this.plays, this.plain, now, this.known);
+        foreach (this.plays as p) {
+            foreach (touched_by(p) as n) {
+                ?property q = property.from(n);
+                if (q is property && !this.firm.has(n)) {
+                    value v = e.of.has(n) ? e.of.get(n, p.how) : this.plain.at(q);
+                    out.instead[n] = q == property.box_shadow ? css.shadow_of(v) : v;
+                }
+            }
+        }
+        return out;
+    }
+
+    // Starts, changes and ends animations as the style `plain` asks for. `find` has the
+    // `@keyframes` of a name, and `make` the keys of them; `inside` is the style of
+    // the parent, and `room` what else the keys are made for. `firm` tells which
+    // properties are `!important`.
+    public fn play(look plain, look inside, array<float> room, float now, map<string, css.registered> known, fn(string): ?css.at_rule find, fn(css.at_rule): array<key> make, fn(): set<int> firm) {
+        array<playing> had = this.plays;
+        this.plays = [];
+        this.plain = plain;
+        this.known = known;
+        fn(property): array<value> read = fn(property p) => firsts(plain.own, p);
+        array<value> names = read(property.animation_name);
+        array<value> times = read(property.animation_duration);
+        array<value> delays = read(property.animation_delay);
+        array<value> hows = read(property.animation_timing_function);
+        array<value> counts = read(property.animation_iteration_count);
+        array<value> ways = read(property.animation_direction);
+        array<value> fills = read(property.animation_fill_mode);
+        array<value> states = read(property.animation_play_state);
+        array<value> mixes = read(property.animation_composition);
+        array<playing> all = [];
+        for (int i = names.length - 1; i >= 0; i--) {
+            value name = names.get(i) ?? css.word("none");
+            if (name.word == "" || name.word == "none" && name.kind == kind.word) {
+                continue;
+            }
+            ?css.at_rule rule = find(name.word);
+            if (rule is null) {
+                continue;
+            }
+            // Of the same name the last one goes on as the last one.
+            ?playing old = null;
+            for (int k = had.length - 1; k >= 0 && old is null; k--) {
+                ?playing q = had.get(k);
+                if (q is playing && q.name == name.word) {
+                    old = q;
+                    discard had.remove(k);
+                }
+            }
+            playing p = old ?? playing(name: name.word, rule: rule, start: now, how: css.word("ease"), born: this.frame);
+            bool same = old is playing && old.rule == rule && old.room == room && old.made == [plain, inside];
+            if (!same) {
+                p.rule = rule;
+                p.keys = make(rule);
+                p.made = [plain, inside];
+                p.room = room;
+            }
+            value count = nth(counts, i, css.number(1.0));
+            value how = nth(hows, i, css.word("ease"));
+            p.time = css_math.at(nth(times, i, css.px(0.0)), 0.0) * 1000.0;
+            p.time = p.time < 0.0 ? 0.0 : p.time;
+            p.delay = css_math.at(nth(delays, i, css.px(0.0)), 0.0) * 1000.0;
+            p.times = count.word == "infinite" ? -1.0 : css_math.at(count, 1.0);
+            p.how = how;
+            p.way = nth(ways, i, css.word("normal")).word;
+            p.fill = nth(fills, i, css.word("none")).word;
+            p.mixes = nth(mixes, i, css.word("replace")).word;
+            if (!same) {
+                p.changes = changes_of(p, plain);
+            }
+            bool waits = nth(states, i, css.word("running")).word == "paused";
+            if (waits && p.held is null) {
+                p.held = now - p.start;
+            } elseif (!waits) {
+                ?float held = p.held;
+                if (held is float) {
+                    p.start = now - held;
+                    p.held = null;
+                }
+            }
+            all.push(p);
+        }
+        for (int i = all.length - 1; i >= 0; i--) {
+            ?playing p = all.get(i);
+            if (p is playing) {
+                this.plays.push(p);
+            }
+        }
+        this.firm = this.plays.is_empty() ? set() : firm();
+    }
+
+    // All that is on its way or was played, as events tell of it.
+    public fn courses(): array<course> {
+        return css_table.chain(this.trips.map(fn(trip r) => course(name: r.name == "" ? css.name_of(r.property) : "--" + r.name, born: r.born, start: r.start, time: r.time)), this.plays.map(fn(playing p) => course_of(p)));
+    }
+
+    // Whether any of that has not ended, or was not there before this frame.
+    public fn goes_on(float now): bool {
+        return !this.trips.is_empty() || this.plays.any(fn(playing p) => stage(p, now) < 2 || p.born == this.frame);
+    }
+
+    public fn no_plays() {
+        this.plays = [];
+    }
+
+    // The declarations that show where all animations are now.
+    public fn played(float now, float zoom): css.decl_set {
+        css.decl_set out = new css.decl_set();
+        if (this.plays.is_empty()) {
+            return out;
+        }
+        effect e = effect_of(this.plays, this.plain, now, this.known);
+        foreach (e.of as n => v) {
+            ?property p = property.from(n);
+            if (p is property && !this.firm.has(n)) {
+                out.add(css.declaration(property: p, value: zoom == 1.0 || zoom == 0.0 ? v : css.zoomed(v, 1.0 / zoom), name: p == property.background ? "background-color" : ""), 3);
+            }
+        }
+        foreach (e.vars as n => v) {
+            out.add(css.declaration(property: property.custom, value: v, name: n), 3);
+        }
+        return out;
+    }
+
+    // Whether anything goes on by itself.
+    public fn is_moving(float now): bool {
+        return !this.trips.is_empty() || this.plays.any(fn(playing p) => is_running(p, now));
+    }
+
+    // Starts, turns around and ends what the change from the style `was` to `after`
+    // asks for. `side` tells which side of the window a property such as
+    // `margin-inline-start` is for.
+    public fn change(look was, look after, float now, map<string, css.registered> known, fn(property): property side) {
+        array<trip> left = [];
+        foreach (this.trips as r) {
+            if (now >= r.start + r.time) {
+                this.ended.push(r);
+            } else {
+                left.push(r);
+            }
+        }
+        this.trips = left;
+        asked all = new asked(after.own, side);
+        array<property> which = differing(was, after);
+        foreach (table_chain(this.trips, this.ended) as r) {
+            if (r.name == "" && !which.contains(r.property)) {
+                which.push(r.property);
+            }
+        }
+        foreach (which as p) {
+            this.one(p, "", was.at(p), after.at(p), all.of(css.name_of(p)), now, null, takes_words(after));
+        }
+        // Custom properties, when a style asks for them: those of `@property` have
+        // values between.
+        if (was.c.vars != after.c.vars && (all.custom || !known.is_empty())) {
+            array<string> names = after.c.vars.keys();
+            foreach (known as name => about) {
+                if (!after.c.vars.has(name)) {
+                    names.push(name);
+                }
+            }
+            foreach (names as name) {
+                css.registered about = known.get(name, css.registered());
+                ?value first = about.initial;
+                ?value had = was.c.vars.has(name) ? was.c.vars.get(name, css.word("")) : first;
+                ?value to = after.c.vars.has(name) ? after.c.vars.get(name, css.word("")) : first;
+                if (had is value && to is value && (had != to || this.trips.any(fn(trip r) => r.name == name))) {
+                    this.one(property.custom, name, had, to, all.of("--" + name), now, about);
+                }
+            }
+        }
+    }
+
+    // One property, as the specification of transitions has it, from 1 to 4.
+    private fn one(property p, string name, value before, value to, ?timing how, float now, ?css.registered about, bool words = false) {
+        ?int at = null;
+        foreach (this.trips as i => r) {
+            if (r.property == p && r.name == name) {
+                at = i;
+            }
+        }
+        array<trip> done = this.ended.filter(fn(trip r) => r.property == p && r.name == name);
+        bool ended_there = done.any(fn(trip r) => r.to == to);
+        if (!done.is_empty() && (!ended_there || how is null)) {
+            this.ended = this.ended.filter(fn(trip r) => r.property != p || r.name != name);
+        }
+        if (how is null) {
+            if (at is int) {
+                discard this.trips.remove(at);
+            }
+            return;
+        }
+        // One that no `@property` describes may be anything, so that nothing is between.
+        bool turns = about is css.registered && about.syntax == "*";
+        float whole = (how.time < 0.0 ? 0.0 : how.time) + how.delay;
+        if (at is null) {
+            if (before != to && whole > 0.0 && !ended_there && this.can(p, before, to, how, turns, words)) {
+                this.trips.push(trip(property: p, name: name, from: before, to: to, start: now + how.delay, time: how.time, how: how.how, home: before, turns: turns, words: words, born: this.frame));
+            }
+            return;
+        }
+        ?trip running = this.trips.get(at);
+        if (running is null || running.to == to) {
+            return;
+        }
+        trip r = running;
+        value here = shown(r, now);
+        discard this.trips.remove(at);
+        if (here == to || whole <= 0.0 || !this.can(p, here, to, how, turns, words)) {
+            return;
+        }
+        if (r.home == to) {
+            // Back to where it came from: in as much of the time as it is of the way.
+            float share = (far(r, now) * r.share + 1.0 - r.share).abs().clamp(0.0, 1.0);
+            this.trips.push(trip(property: p, name: name, from: here, to: to, start: now + how.delay * (how.delay < 0.0 ? share : 1.0), time: how.time * share, how: how.how, home: r.to, share: share, turns: turns, words: words, born: this.frame));
+            return;
+        }
+        this.trips.push(trip(property: p, name: name, from: here, to: to, start: now + how.delay, time: how.time, how: how.how, home: here, turns: turns, words: words, born: this.frame));
+    }
+
+    private fn can(property p, value a, value b, timing how, bool turns, bool words): bool {
+        return !between.is_fixed(p) && (how.steps || !turns && !(between.of(p, a, b, 0.5, words) is null));
+    }
+
+    // The declarations that show where all is now, over all others. `zoom` is that
+    // of the element, which makes lengths larger once more.
+    public fn declarations(float now, float zoom): css.decl_set {
+        css.decl_set out = new css.decl_set();
+        foreach (this.trips as r) {
+            value v = shown(r, now);
+            out.add(css.declaration(property: r.property, value: zoom == 1.0 || zoom == 0.0 ? v : css.zoomed(v, 1.0 / zoom), name: r.property == property.background ? "background-color" : r.name), 3);
+        }
+        return out;
+    }
+
+    // Shows where all is now, in a style that was made for something earlier; only
+    // where `only_paints` said so. Null when all needs its place again.
+    public fn step(float now, look into): ?look {
+        css_sums.moving(true);
+        ?look out = this.stepped(now, into);
+        css_sums.moving(false);
+        return out;
+    }
+
+    private fn stepped(float now, look into): ?look {
+        look out = into;
+        if (!this.plays.is_empty()) {
+            effect e = effect_of(this.plays, this.plain, now, this.known);
+            foreach (e.of as n => v) {
+                ?property p = property.from(n);
+                if (p is null || this.firm.has(n) || !(PAINTS.has(n) || is_length(n))) {
+                    continue;
+                }
+                if (SIZES.has(n) && !is_size(v)) {
+                    return null;
+                }
+                if (FRAMES.has(n) && (v == css.word("none")) != (into.at(p) == css.word("none"))) {
+                    return null;
+                }
+                out = put(out, p, v);
+            }
+        }
+        foreach (this.trips as r) {
+            value v = shown(r, now);
+            if (SIZES.has(r.property.value) && !is_size(v)) {
+                return null;
+            }
+            out = put(out, r.property, v);
+        }
+        if (css.asks_words(out.c) != css.asks_words(into.c)) {
+            // Another part of std.ui lays it out from now on.
+            return null;
+        }
+        this.seen = out;
+        return out;
+    }
+
+    // What the next step of all needs, as `need` numbers it: `at` is when the last one was,
+    // and `taken` has what other elements take from their parents.
+    public fn asks_for(float at, set<int> taken): int {
+        int out = 0;
+        foreach (this.trips as r) {
+            if (r.name != "" || at <= r.start || far(r, at) == 0.0) {
+                return need.all.value;
+            }
+            out = out | need_of(r.property.value, taken);
+        }
+        foreach (this.plays as p) {
+            if (!is_running(p, at)) {
+                continue;
+            }
+            if (!p.keys.all(fn(key k) => k.vars.is_empty())) {
+                return need.all.value;
+            }
+            foreach (p.changes as n) {
+                if (!this.firm.has(n)) {
+                    out = out | need_of(n, taken);
+                }
+            }
+        }
+        return out >= need.all.value ? need.all.value : out;
+    }
+
+    // Whether only its box looks different at the next step.
+    public fn only_box(): bool {
+        return this.trips.all(fn(trip r) => OF_BOX.has(r.property.value)) && this.plays.all(fn(playing p): bool {
+            foreach (p.changes as n) {
+                if (!OF_BOX.has(n)) {
+                    return false;
+                }
+            }
+            return true;
+        });
+    }
+
+    // How far away its steps can take it: 0 for not at all, 1 when it only turns around its
+    // origin, and else 2.
+    public fn strays(): int {
+        int out = 0;
+        foreach (this.trips as r) {
+            int n = r.property.value;
+            out = max_of(out, STAYS.has(n) ? 0 : (r.name == "" && turns(n, r.from) && turns(n, r.to) ? 1 : 2));
+        }
+        foreach (this.plays as p) {
+            foreach (p.changes as n) {
+                out = max_of(out, STAYS.has(n) ? 0 : (p.keys.all(fn(key k) => k.vars.is_empty() && (!k.says.has(n) || turns(n, k.says.get(n, p.how)))) && turns(n, this.plain.at(property.from(n) ?? property.color)) ? 1 : 2));
+            }
+        }
+        return out;
+    }
+
+    // Whether something ended or began since `last`, so that all needs its place.
+    public fn ends_by(float now, float last): bool {
+        return this.trips.any(fn(trip r) => now >= r.start + r.time) || this.plays.any(fn(playing p) => stage(p, now) != stage(p, last));
+    }
+
+    // In how many milliseconds something looks different, when it was shown at `last`.
+    public fn next(float now, float last): float {
+        float out = 1.0e9;
+        foreach (this.trips as r) {
+            float pause = now < r.start ? r.start - now : last + (platform.in_cells() ? FRAME_IN_CELLS : FRAME) - now;
+            if (now >= r.start && (r.how.word == "steps" || r.how.word.starts_with("step-")) && r.time > 0.0) {
+                float n = r.how.word == "steps" ? css_math.at(r.how.parts.first() ?? css.number(1.0), 1.0) : 1.0;
+                float part = r.time / (n < 1.0 ? 1.0 : n);
+                if (last < r.start || far(r, last) != far(r, now)) {
+                    return 0.0;
+                }
+                float jump = r.start + (((now - r.start) / part + 1.0e-6).floor() + 1.0) * part - now;
+                pause = jump > pause ? jump : pause;
+            }
+            out = pause < out ? pause : out;
+        }
+        foreach (this.plays as p) {
+            if (is_running(p, last)) {
+                float same = stays(p, last);
+                float least = platform.in_cells() ? FRAME_IN_CELLS : FRAME;
+                float end = p.times < 0.0 ? 1.0e9 : p.start + p.delay + p.time * p.times - last;
+                float pause = last + (same >= least ? same : (end < least && end > 0.0 ? end : least)) - now;
+                out = pause < out ? pause : out;
+            }
+        }
+        return out < 0.0 ? 0.0 : out;
+    }
+}
+
+// Whether a value of a property only turns an element, in its plane.
+fn turns(int p, value v): bool {
+    if (v == css.word("none")) {
+        return p == property.rotate.value || p == property.transform.value;
+    }
+    if (p == property.rotate.value) {
+        return v.kind == kind.length;
+    }
+    return p == property.transform.value && css.pieces(v).all(fn(value x) => x.kind == kind.call && x.word == "rotate");
+}
+
+fn max_of(int a, int b): int {
+    return a > b ? a : b;
+}
+
+// Whether it is a length, or a sum of some.
+fn is_size(value v): bool {
+    return v.kind == kind.length || v.kind == kind.call && (css_math.is_amount(v) || css_math.is_size_call(v));
+}
+
+fn is_length(int p): bool {
+    return PLACES.has(p) || SIZES.has(p);
+}
+
+fn need_of(int p, set<int> taken): int {
+    if (taken.has(p)) {
+        return need.all.value;
+    }
+    if (PAINTS.has(p)) {
+        return 0;
+    }
+    if (p == property.color.value) {
+        return need.ink.value;
+    }
+    return (PLACES.has(p) ? need.place : (SIZES.has(p) ? need.size : need.all)).value;
+}
+
+// A style with another value of a property that changes no other one.
+fn put(look into, property p, value v): look {
+    look out = into;
+    if (p ==) {
+        property.opacity: out.c.opacity = css_math.at(v, 1.0).clamp(0.0, 1.0);
+        property.background: {
+            bool fades = v.kind == kind.gradient;
+            out.c.background = v.color;
+            out.c.background2 = fades ? v.color2 : v.color;
+            out.c.background_stops = fades ? v.stops : [];
+        }
+        property.color: out.c.color = v.color;
+        property.border_top_color: out.c.border_top_color = v.color;
+        property.border_right_color: out.c.border_right_color = v.color;
+        property.border_bottom_color: out.c.border_bottom_color = v.color;
+        property.border_left_color: out.c.border_left_color = v.color;
+        property.box_shadow: out.c.shadow = css.shadow_of(v);
+        property.margin_top: out.c.margin_top = css.size_of(v);
+        property.margin_right: out.c.margin_right = css.size_of(v);
+        property.margin_bottom: out.c.margin_bottom = css.size_of(v);
+        property.margin_left: out.c.margin_left = css.size_of(v);
+        property.padding_top: out.c.padding_top = css.size_of(v);
+        property.padding_right: out.c.padding_right = css.size_of(v);
+        property.padding_bottom: out.c.padding_bottom = css.size_of(v);
+        property.padding_left: out.c.padding_left = css.size_of(v);
+        property.width: out.c.width = css.size_of(v);
+        property.height: out.c.height = css.size_of(v);
+        property.min_width: out.c.min_width = css.size_of(v);
+        property.min_height: out.c.min_height = css.size_of(v);
+        property.max_width: out.c.max_width = css.size_of(v);
+        property.max_height: out.c.max_height = css.size_of(v);
+        default: {
+            out.own[p.value] = v;
+        }
+    }
+    return out;
+}
+
+fn table_chain(array<trip> a, array<trip> b): array<trip> {
+    return css_table.chain(a, b);
+}
+
+// The properties that differ between two styles, but for shorthands of old and the
+// custom ones.
+fn differing(look a, look b): array<property> {
+    array<property> out = [];
+    css.computed x = a.c;
+    css.computed y = b.c;
+    x.vars = [];
+    y.vars = [];
+    bool same_c = x == y;
+    array<map<int, value>> one = [a.own, a.passed];
+    array<map<int, value>> two = [b.own, b.passed];
+    set<int> keys = set();
+    foreach (a.instead as k => v) {
+        keys.add(k);
+    }
+    if (same_c && one == two && keys.is_empty()) {
+        return [];
+    }
+    if (!same_c) {
+        for (int i = 0; i < property.custom.value; i++) {
+            keys.add(i);
+        }
+    }
+    foreach (one as i => g) {
+        map<int, value> h = two.get(i) ?? [];
+        foreach (g as k => v) {
+            if (!h.has(k) || h.get(k, v) != v) {
+                keys.add(k);
+            }
+        }
+        foreach (h as k => v) {
+            if (!g.has(k)) {
+                keys.add(k);
+            }
+        }
+    }
+    foreach (keys as k) {
+        ?property p = property.from(k);
+        if (p is property && p != property.gap && p != property.overflow && p != property.white_space && css.name_of(p) != "" && a.at(p) != b.at(p)) {
+            out.push(p);
+        }
+    }
+    return out;
+}
+
+// The values of a property that takes a list, each the first word of its part.
+fn firsts(map<int, value> own, property p): array<value> {
+    return css_math.arguments(css.call("", css.pieces(own.get(p.value, css.word(""))))).map(fn(array<value> v) => v.first() ?? css.word(""));
+}
+
+// A list goes on from its start where there are more of another.
+fn nth(array<value> all, int i, value usual): value {
+    value v = all.is_empty() ? usual : all.get(i % all.length) ?? usual;
+    return v.word == "" && v.kind == kind.word ? usual : v;
+}
+
+// What the `transition` properties of a style say.
+class asked {
+    array<string> names = [];
+    array<timing> all = [];
+    readonly fn(property): property side;
+    // Whether a custom property is named.
+    public bool custom = false;
+
+    construct(map<int, value> own, fn(property): property side) {
+        this.side = side;
+        fn(property): array<value> read = fn(property p) => firsts(own, p);
+        array<value> delays = read(property.transition_delay);
+        array<value> times = read(property.transition_duration);
+        array<value> hows = read(property.transition_timing_function);
+        array<value> steps = read(property.transition_behavior);
+        foreach (read(property.transition_property) as i => p) {
+            string name = p.word == "" ? "all" : p.word;
+            this.custom = this.custom || name.starts_with("--");
+            this.names.push(name.starts_with("--") ? name : css_table.plain_name(name.lower()));
+            value none = css.length(0.0, unit.s);
+            this.all.push(timing(delay: css_math.at(nth(delays, i, none), 0.0) * 1000.0, time: css_math.at(nth(times, i, none), 0.0) * 1000.0, how: nth(hows, i, css.word("ease")), steps: nth(steps, i, css.word("normal")).word == "allow-discrete"));
+        }
+    }
+
+    // What they say for a property; the last one that is for it counts.
+    fn of(string name): ?timing {
+        for (int i = this.names.length - 1; i >= 0; i--) {
+            string n = this.names.get(i) ?? "";
+            if (n == "all" || n == name || this.is_part(n, name)) {
+                return this.all.get(i);
+            }
+        }
+        return null;
+    }
+
+    private fn is_part(string of, string name): bool {
+        array<string> sets = css_table.sets_of(of);
+        foreach (sets.is_empty() ? [of] : sets as one) {
+            ?property p = css.property_of(one);
+            if (p is property && css.name_of(this.side(p)) == name) {
+                return true;
+            }
+        }
+        return false;
+    }
+}

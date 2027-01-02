@@ -1,0 +1,397 @@
+// std.sql.tree (section 19.22): what a text of SQL says, as the parser
+// gives it. Every place is in bytes from the start of the text.
+@hosting_safe;
+
+// A name as it is written, without its quotes.
+public record named {
+    string name;
+    int lo;
+    int hi;
+    // In quotes, so PostgreSQL compares it letter by letter.
+    bool quoted = false;
+}
+
+// A type as it is written: `varchar(100)`, `bigint unsigned`.
+public record type_name {
+    // In small letters, with one space between words; "" when a column of
+    // SQLite has none.
+    string name;
+    // What stands in the parentheses: numbers, or the texts of an enum.
+    array<string> args = [];
+    bool unsigned = false;
+    // `int[]` of PostgreSQL.
+    bool list = false;
+    int lo;
+    int hi;
+}
+
+public enum expr_kind {
+    // `null`, `true`, `false`; `text` says which.
+    word;
+    whole;
+    // 1.5 and 1e3; `text` is as it is written.
+    fraction;
+    text;
+    blob;
+    // `:name`; `text` is the name.
+    parameter;
+    // `@name` of MySQL.
+    variable;
+    // `a`, `t.a` or `s.t.a`, in `names`.
+    column;
+    // `*`, or `t.*` with `names` having what stands before.
+    star;
+    // `text` is the operator in small letters: "-", "+", "~", "!", "not",
+    // "binary", "isnull" and "notnull".
+    unary;
+    // `text` is the operator: "=", "and", "||", "is", "is not", "like",
+    // "not like", "regexp", "->", "at time zone" and so on. `like … escape …`
+    // has three `args`.
+    binary;
+    // x, low and high. `text` is "between" or "not between".
+    between;
+    // x and what is in the parentheses, or x and `inner`. `text` is "in" or
+    // "not in".
+    in_list;
+    // `text` is the name in small letters. `args` are the arguments;
+    // `distinct`, `order`, `filter` and `over` as they are written.
+    call;
+    // `cast(x as t)`, `x::t` and `convert(x, t)`; the type is in `of`.
+    cast;
+    // `args`: what stands after `case` when `flag`, then pairs of when and
+    // then, then what stands after `else` when `other`.
+    case_when;
+    // `(select …)`, in `inner`.
+    query;
+    exists;
+    // `= any (select …)` has this on the right; `text` is "any" or "all".
+    any_of;
+    // `(a, b)`.
+    row;
+    // `interval 1 day`; `text` is the unit, "" when the text has it.
+    interval;
+    // `array[1, 2]` of PostgreSQL.
+    list;
+    // `a[1]` of PostgreSQL.
+    item;
+    // `x collate name`; `text` is the name.
+    collate;
+}
+
+public class expr {
+    array<expr> args = [];
+    array<named> names = [];
+    ?type_name of = null;
+    ?select_query inner = null;
+    bool distinct = false;
+    bool flag = false;
+    bool other = false;
+    array<order_item> order = [];
+    ?expr filter = null;
+    ?window over = null;
+    // Where the parentheses around it open, or -1 without any. `lo` and `hi` are of what
+    // is in them.
+    int opens = -1;
+
+    construct(public readonly expr_kind kind, public readonly int lo, public int hi, public readonly string text = "") {}
+}
+
+public class order_item {
+    construct(public readonly expr value, public readonly bool descending = false) {}
+}
+
+// What follows `over`: a name, or what is in the parentheses.
+public class window {
+    ?named base = null;
+    array<expr> partition = [];
+    array<order_item> order = [];
+}
+
+// One thing between `select` and `from`.
+public class select_item {
+    construct(public readonly expr value, public readonly ?named alias, public readonly int lo, public readonly int hi) {}
+}
+
+public enum join_kind {
+    // The first table.
+    first;
+    // `,` and `cross join`.
+    cross;
+    inner;
+    left;
+    right;
+    full;
+}
+
+// A table after `from`, `join`, `update` or `into`, or a query there.
+public class source {
+    ?named schema = null;
+    ?named table = null;
+    ?select_query inner = null;
+    // `json_each(…)`; its name is in `table`.
+    ?expr call = null;
+    // Joins in parentheses.
+    array<source> nested = [];
+    ?named alias = null;
+    // `as x (a, b)`.
+    array<named> columns = [];
+    join_kind join = join_kind.first;
+    bool natural = false;
+    ?expr on = null;
+    array<named> using_columns = [];
+
+    construct(public readonly int lo, public int hi) {}
+}
+
+public class common_table {
+    construct(public readonly named name, public readonly array<named> columns, public readonly statement body) {}
+}
+
+// One `select` without what connects it to others, or `values (…), (…)`.
+public class select_core {
+    // "" for the first, else "union", "union all", "intersect" and so on.
+    string link = "";
+    bool distinct = false;
+    array<select_item> items = [];
+    array<source> from = [];
+    ?expr where = null;
+    array<expr> group = [];
+    ?expr having = null;
+    array<array<expr>> rows = [];
+    // One in parentheses of its own.
+    ?select_query inner = null;
+    map<string, window> windows = [];
+
+    construct(public readonly int lo, public int hi) {}
+}
+
+public abstract class statement {
+    array<common_table> with_tables = [];
+    bool recursive = false;
+
+    construct(public int lo, public int hi) {}
+}
+
+public class select_query extends statement {
+    array<select_core> cores = [];
+    array<order_item> order = [];
+    ?expr limit = null;
+    ?expr offset = null;
+
+    construct(int lo, int hi) {
+        parent.construct(lo, hi);
+    }
+}
+
+// `a = 1`, or `(a, b) = (1, 2)`.
+public class set_item {
+    construct(public readonly array<expr> columns, public readonly expr value) {}
+}
+
+public class insert_row extends statement {
+    readonly source table;
+    // "insert", "replace" or "insert or ignore" and so on.
+    readonly string how;
+    array<named> columns = [];
+    array<array<expr>> rows = [];
+    ?select_query from = null;
+    // `on conflict (…) do update set …` and `on duplicate key update …`.
+    array<set_item> changes = [];
+    array<expr> conflict = [];
+    ?expr where = null;
+    array<select_item> returning = [];
+
+    construct(int lo, int hi, source table, string how) {
+        parent.construct(lo, hi);
+        this.table = table;
+        this.how = how;
+    }
+}
+
+public class update_rows extends statement {
+    // The table that changes is the first.
+    readonly array<source> tables;
+    array<set_item> changes = [];
+    array<source> from = [];
+    ?expr where = null;
+    array<order_item> order = [];
+    ?expr limit = null;
+    array<select_item> returning = [];
+
+    construct(int lo, int hi, array<source> tables) {
+        parent.construct(lo, hi);
+        this.tables = tables;
+    }
+}
+
+public class delete_rows extends statement {
+    readonly array<source> tables;
+    // `delete a, b from …` of MySQL.
+    array<named> only = [];
+    array<source> from = [];
+    ?expr where = null;
+    array<order_item> order = [];
+    ?expr limit = null;
+    array<select_item> returning = [];
+
+    construct(int lo, int hi, array<source> tables) {
+        parent.construct(lo, hi);
+        this.tables = tables;
+    }
+}
+
+public class references {
+    construct(public readonly named table, public readonly array<named> columns) {}
+}
+
+public class column_def {
+    ?bool nullable = null;
+    bool primary = false;
+    bool unique = false;
+    bool automatic = false;
+    ?expr fallback = null;
+    // `generated always as (…)`: nothing can be written to it.
+    ?expr generated = null;
+    ?references target = null;
+    // What `check` asks.
+    ?expr rule = null;
+    // The text after `comment`, or what a `--` after the column says.
+    string comment = "";
+
+    construct(public readonly named name, public readonly type_name of, public readonly int lo, public int hi) {}
+}
+
+public enum key_kind {
+    primary;
+    unique;
+    // An index that is not unique.
+    plain;
+    foreign;
+    check;
+}
+
+public class key_def {
+    ?named name = null;
+    array<named> columns = [];
+    ?references target = null;
+    ?expr rule = null;
+
+    construct(public readonly key_kind kind, public readonly int lo, public int hi) {}
+}
+
+public class create_table extends statement {
+    readonly named name;
+    ?named schema = null;
+    bool if_missing = false;
+    bool temporary = false;
+    array<column_def> columns = [];
+    array<key_def> keys = [];
+    // `create table a like b`.
+    ?named like = null;
+    ?select_query from = null;
+    string comment = "";
+    bool without_rowid = false;
+
+    construct(int lo, int hi, named name) {
+        parent.construct(lo, hi);
+        this.name = name;
+    }
+}
+
+public class create_index extends statement {
+    readonly ?named name;
+    readonly named table;
+    // The columns; one that is an expression has no name here.
+    readonly array<named> columns;
+    readonly bool unique;
+
+    construct(int lo, int hi, ?named name, named table, array<named> columns, bool unique) {
+        parent.construct(lo, hi);
+        this.name = name;
+        this.table = table;
+        this.columns = columns;
+        this.unique = unique;
+    }
+}
+
+public class create_view extends statement {
+    readonly named name;
+    ?named schema = null;
+    array<named> columns = [];
+    bool replaces = false;
+    ?select_query from = null;
+
+    construct(int lo, int hi, named name) {
+        parent.construct(lo, hi);
+        this.name = name;
+    }
+}
+
+public class drop_table extends statement {
+    readonly array<named> names;
+    readonly bool view;
+    readonly bool if_exists;
+
+    construct(int lo, int hi, array<named> names, bool view, bool if_exists) {
+        parent.construct(lo, hi);
+        this.names = names;
+        this.view = view;
+        this.if_exists = if_exists;
+    }
+}
+
+public enum change_kind {
+    add_column;
+    // `modify` and `change`; `name` is the column as it was.
+    replace_column;
+    drop_column;
+    rename_column;
+    rename_table;
+    add_key;
+    drop_key;
+    // The `alter column` forms.
+    set_type;
+    set_default;
+    drop_default;
+    set_not_null;
+    drop_not_null;
+    // One that changes neither columns nor keys.
+    other;
+}
+
+public class table_change {
+    ?named name = null;
+    ?named new_name = null;
+    ?column_def column = null;
+    ?key_def key = null;
+    ?type_name of = null;
+    // What `set default` gives.
+    ?expr value = null;
+    // Where the column goes: "first", or `after` has its name.
+    bool first = false;
+    ?named after = null;
+
+    construct(public readonly change_kind kind, public readonly int lo, public int hi) {}
+}
+
+public class alter_table extends statement {
+    readonly named name;
+    ?named schema = null;
+    array<table_change> changes = [];
+
+    construct(int lo, int hi, named name) {
+        parent.construct(lo, hi);
+        this.name = name;
+    }
+}
+
+// A statement that this library does not look into, as `begin` or
+// `create trigger`; `word` is its first word.
+public class other_statement extends statement {
+    readonly string word;
+
+    construct(int lo, int hi, string word) {
+        parent.construct(lo, hi);
+        this.word = word;
+    }
+}

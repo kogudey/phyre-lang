@@ -1,0 +1,223 @@
+import answers;
+import std.sql;
+import std.sql.sqlite;
+import std.time;
+
+// std.sql and std.sql.sqlite: plain rows, rows read as records, bytes,
+// errors, and the cache of prepared statements.
+
+record product {
+    int id;
+    string name;
+    float price;
+    ?string note;
+    bool active;
+    int stock = 7;
+}
+
+record file_row {
+    string name;
+    bytes data;
+}
+
+record bad_row {
+    int name;
+}
+
+// Works with any driver: it sees only `sql.connection`.
+fn count(sql.connection db, string table): !int {
+    answers.answer<sql.any_row> r = try answers.ask(db, "select count(*) as n from " + table, []);
+    ?sql.any_row first = r.fetch();
+    if (first is sql.any_row) {
+        sql.value n = first.get("n");
+        if (n is int) {
+            return n;
+        }
+    }
+    return error("no count");
+}
+
+fn products(): !void {
+    sqlite.database db = try sqlite.open(":memory:");
+    echo db.dialect(), " ", sqlite.version().length > 0, "\n";
+    try db.exec("create table products (id integer primary key, name text, price real, note text, active integer);");
+    array<array<sql.value>> items = [["Pen", 2, null, true], ["Ink", 4.5, "blue", false], ["Pad", 3.25, "a5", true]];
+    foreach (items as p) {
+        answers.answer<sql.any_row> r = try answers.ask(db, "insert into products (name, price, note, active) values (?, ?, ?, ?)", p);
+        echo "id ", r.last_id() ?? -1, ", changed ", r.affected(), "\n";
+    }
+    echo "count ", try count(db, "products"), "\n";
+
+    answers.answer<product> found = try answers.ask_as(db, product, "select * from products where price > ? order by price", [2.5]);
+    echo found.columns().join(","), "\n";
+    foreach (found.all() as p) {
+        echo p.id, " ", p.name, " ", p.price, " ", p.note ?? "-", " ", p.active, " ", p.stock, "\n";
+    }
+    ?product one = try db.fetch_one(sql.raw(product, "select * from products where id = ?", [1]));
+    if (one is product) {
+        echo "first: ", one.name, " ", one.price, " ", one.note ?? "no note", "\n";
+    }
+    ?product none = try db.fetch_one(sql.raw(product, "select * from products where id = ?", [99]));
+    echo "missing: ", none is null, "\n";
+
+    answers.answer<sql.any_row> up = try answers.ask(db, "update products set price = price * 2 where active = ?", [true]);
+    echo "doubled ", up.affected(), ", id ", up.last_id() ?? -1, "\n";
+    answers.answer<sql.any_row> plain = try answers.ask(db, "select name, price, note from products order by id", []);
+    ?sql.any_row r = plain.fetch();
+    while (r is sql.any_row) {
+        echo r.text("name"), "=", r.text("price"), " ", r.text("note"), " ", r.has("price"), r.has("cost"), "\n";
+        r = plain.fetch();
+    }
+    echo db.quote("it's"), " ", db.quote(1.5), " ", db.quote(true), " ", db.quote(null), "\n";
+
+    if (e = answers.ask_as(db, product, "select id, name from products", []) is) {
+        error: echo e.message, "\n";
+        answers.answer<product>: echo "unexpected\n";
+    }
+    if (e = answers.ask_as(db, bad_row, "select name from products", []) is) {
+        error: echo e.message, "\n";
+        answers.answer<bad_row>: echo "unexpected\n";
+    }
+    if (e = answers.ask(db, "select * from products where id = ?", []) is) {
+        sql.sql_error: echo e.code, " ", e.message, "\n";
+        error: echo "other\n";
+        answers.answer<sql.any_row>: echo "unexpected\n";
+    }
+    if (e = answers.ask(db, "select 1; select 2", []) is) {
+        error: echo e.message, "\n";
+        answers.answer<sql.any_row>: echo "unexpected\n";
+    }
+    if (e = answers.ask(db, "select nope from products", []) is) {
+        sql.sql_error: echo e.code, " ", e.message, " in: ", e.sql, "\n";
+        error: echo "other\n";
+        answers.answer<sql.any_row>: echo "unexpected\n";
+    }
+    if (e = db.exec("insert into nowhere values (1)") is) {
+        error: echo e.message, "\n";
+        void: echo "unexpected\n";
+    }
+    if (e = answers.ask(db, "insert into products (id, name, price, active) values (?, ?, ?, ?)", [1, "Again", 1, 1]) is) {
+        sql.sql_error: echo e.code, " ", e.message, "\n";
+        error: echo "other\n";
+        answers.answer<sql.any_row>: echo "unexpected\n";
+    }
+}
+
+fn files(): !void {
+    sqlite.database db = try sqlite.open(":memory:");
+    db.busy_timeout(250ms);
+    try db.exec("create table files (name text, data blob)");
+    bytes raw = b"PPL\x00SQL";
+    discard try db.run(sql.raw(sql.any_row, "insert into files values (?, ?)", ["a", raw]));
+    discard try db.run(sql.raw(sql.any_row, "insert into files values (?, ?)", ["empty", "".bytes()]));
+    discard try db.run(sql.raw(sql.any_row, "insert into files values (?, ?)", ["text", "plain"]));
+    foreach (try db.fetch_all(sql.raw(file_row, "select * from files")) as f) {
+        echo f.name, " ", f.data.length, " ", sql.hex(f.data), " ", f.data == raw, "\n";
+    }
+}
+
+// More distinct statements than the cache holds: each is prepared,
+// dropped and prepared again, and every answer stays right.
+fn many(): !void {
+    sqlite.database db = try sqlite.open(":memory:");
+    int total = 0;
+    for (int round = 0; round < 3; round++) {
+        for (int i = 0; i < 100; i++) {
+            answers.answer<sql.any_row> r = try answers.ask(db, "select ? + " + i + " as n", [round]);
+            ?sql.any_row row = r.fetch();
+            if (row is sql.any_row) {
+                sql.value n = row.get("n");
+                if (n is int) {
+                    total += n;
+                }
+            }
+        }
+    }
+    echo "total ", total, "\n";
+}
+
+if (r = products() is) {
+    error: echo "error: ", r.message, "\n";
+    void: echo "products done\n";
+}
+if (r = files() is) {
+    error: echo "error: ", r.message, "\n";
+    void: echo "files done\n";
+}
+if (r = many() is) {
+    error: echo "error: ", r.message, "\n";
+    void: echo "many done\n";
+}
+// sqlite.reuse: the connection comes back with its temporary table, but
+// without the transaction that was left open.
+fn leave_open(string path): !void {
+    sqlite.database db = try sqlite.reuse(path);
+    try db.exec("create table if not exists t (n int); create temp table mark (x int)");
+    try db.exec("begin; insert into t values (1)");
+}
+
+fn look_again(string path): !void {
+    sqlite.database db = try sqlite.reuse(path);
+    answers.answer<sql.any_row> marks = try answers.ask(db, "select count(*) as n from temp.mark", []);
+    answers.answer<sql.any_row> rows = try answers.ask(db, "select count(*) as n from t", []);
+    ?sql.any_row row = rows.fetch();
+    string n = row is sql.any_row ? sql.text(row.get("n")) : "?";
+    echo "same connection ", marks.all().length, ", rows ", n, "\n";
+}
+
+if (r = leave_open("reuse.db") is) {
+    error: echo "error: ", r.message, "\n";
+    void: {}
+}
+if (r = look_again("reuse.db") is) {
+    error: echo "error: ", r.message, "\n";
+    void: echo "reuse done\n";
+}
+if (r = sqlite.open("/no/such/folder/x.db") is) {
+    error: echo r.message, "\n";
+    sqlite.database: echo "unexpected\n";
+}
+
+// The collations of std.collation, by name.
+fn in_order(): !void {
+    auto db = try sqlite.open(":memory:");
+    try db.exec("create table city (name text collate turkish); insert into city values ('Şırnak'), ('Isparta'), ('İzmir'), ('Çorum'), ('Siirt'), ('Ordu')");
+    foreach (["order by name", "order by name collate general desc", "where name > 'I' order by name"] as part) {
+        echo (try db.fetch_all(sql.raw(sql.any_row, "select name from city " + part))).map(fn(sql.any_row r) => r.text("name")).join(" "), "\n";
+    }
+    discard try db.run(sql.raw(sql.any_row, "select name from city order by name collate klingon"));
+}
+if (r = in_order() is) {
+    error: echo r.message, "\n";
+    void: echo "unexpected\n";
+}
+
+// A statement that would never end, stopped by another thread.
+fn endless(channel<int> numbers): string {
+    if (db = sqlite.open(":memory:") is) {
+        error: return db.message;
+        sqlite.database: {
+            numbers.send(db.stop_number());
+            string first = "it ended";
+            if (r = db.fetch_all(sql.raw(int, "with recursive n(i) as (select 1 union all select i + 1 from n) select max(i) from n")) is) {
+                sql.sql_error: first = "code {r.code}, {r.message}";
+                error: first = r.message;
+                default: {}
+            }
+            // The next one is another statement.
+            if (r = db.get(sql.raw(int, "select 7")) is) {
+                error: return r.message;
+                int: return first + ", then {r}";
+            }
+        }
+    }
+}
+
+channel<int> numbers = channel<int>(capacity: 1);
+thread<string> t = spawn endless(numbers);
+int number = numbers.receive() ?? 0;
+time.sleep(200ms);
+sqlite.stop(number);
+echo wait t, "\n";
+// Nobody has this number any more.
+sqlite.stop(number);

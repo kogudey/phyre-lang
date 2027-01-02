@@ -1,0 +1,933 @@
+// The joining rule (section 11.3), as the Rust checker's `joins.rs`.
+//
+// This pass reads the checked program. A `thread<T>` local, or an array of
+// threads, must be waited for or returned before its scope ends. A thread
+// handle is used once: by `wait`, by `return`, by handing it to another
+// variable or by adding it to an array of threads. Leaving the function
+// early through `return` or `try` is allowed; the compiled code waits for
+// the threads still running there. A thread that uses data its function
+// owns (a `shared` variable, an atomic, a channel or a lent resource)
+// cannot be returned, and cannot be kept in a variable that outlives that
+// data.
+//
+// While a thread runs, the function must leave alone what the thread was
+// lent: a resource or channel is not closed, moved or given a new value, a
+// resource that is not `shared` is not used at all, and class objects are
+// not changed by either side (sections 11.1 and 12.6, see `sharing`).
+// Static properties are not `shared`, so a thread must not set one, and
+// the function must not set one the thread reads.
+import sema.types;
+import sema.types.{ty};
+import sema.checker.{checker, fld};
+import sema.body.{bodyck};
+import sema.hir.{hx, sx, plc, armx, selx, lcl, fnbody, X_LOCAL, X_UNDEF, X_STATIC, X_OBJFIELD, X_COERCE, X_NARROW, X_MOVE, X_ARRAY, X_WAIT, X_SPAWN, X_COLL, X_COLLMUT, X_INCDEC, X_PLACEADDR, X_BINARY, X_COALESCE, X_TERNARY, X_LOCKTRY, X_MATCH, X_CHECK, P_LOCAL, P_STATIC, P_FIELD, P_INDEX, P_OBJFIELD, S_LET, S_ASSIGN, S_ASSIGNOP, S_EXPR, S_BLOCK, S_IF, S_LOOP, S_FORRANGE, S_FORSTRING, S_FORCOLL, S_BREAK, S_CONTINUE, S_RETURN, S_CLOSE, S_ECHO, S_MATCH, S_CHECK, S_LOCK, S_SELECT};
+import sema.notes.{notes};
+import sema.walk.{parts, place_parts, root};
+import sema.effects.{effects, calls_of, destructs};
+import sema.loans.{lent, lent_by, lent_name, replaced_by, same_start, slot_key, key_class, key_index};
+import sema.sharing.{sharing, started, borrowed, clash_of, at_expr, at_stmt, at_block};
+import sema.setup.{span_at, static_name, strip};
+
+// Holds a running thread, or threads.
+const int LIVE = 0;
+// Waited for, returned or handed over.
+const int DONE = 1;
+// Declared without a value.
+const int EMPTY = 2;
+
+record slot {
+    int status;
+    // Where a `DONE` one was used up, and whether by `wait`.
+    int f = 0;
+    int lo = 0;
+    bool waited = false;
+    // Not the same on every path to here.
+    bool maybe = false;
+    // What the running threads use, as places in `joiner.loans`.
+    set<int> loans = set();
+}
+
+// What one thread uses while it runs.
+record loan {
+    // The `spawn` or call it comes from.
+    int from;
+    // The resources and channels lent to it.
+    array<lent> given;
+    // Those only it may use while it runs: resources that are not a
+    // channel and not `shared`.
+    array<lent> alone;
+    started objects;
+}
+
+record state {
+    map<int, slot> slots = [];
+    bool reachable = false;
+}
+
+// What `s` says about thread local `l`.
+fn slot_of(state s, int l): ?slot {
+    if (!s.slots.has(l)) {
+        return null;
+    }
+    return s.slots.get(l, slot(status: EMPTY));
+}
+
+// What holds after either of two paths.
+fn joined(state a, state b): state {
+    if (!a.reachable) {
+        return b;
+    } elseif (!b.reachable) {
+        return a;
+    }
+    state out = a;
+    foreach (b.slots as k => y) {
+        ?slot x = slot_of(a, k);
+        if (x is slot) {
+            slot s = x;
+            s.maybe = x.maybe || y.maybe || x.status != y.status;
+            s.loans = x.loans.union(y.loans);
+            out.slots[k] = s;
+        } else {
+            out.slots[k] = y;
+        }
+    }
+    return out;
+}
+
+// The local a thread value borrows from, and how deep it is declared; -1
+// when it uses nothing its function owns.
+record borrow {
+    int depth = 0;
+    int l = -1;
+}
+
+// A thread that may run now: the variable it is in, and its loan.
+record runner {
+    int l;
+    loan x;
+}
+
+class around {
+    state breaks = state();
+    state continues = state();
+    // `depth`: how many scopes were open when the loop began.
+    construct(public int depth) {}
+}
+
+class joiner {
+    checker c;
+    types.types t;
+    fnbody cur;
+    int fid = -1;
+    state st = state();
+    // The scope depth each local was declared at; parameters are at 0.
+    map<int, int> depth = [];
+    // The thread locals each open scope declared.
+    array<array<int>> scopes = [];
+    // What the threads in each local use.
+    map<int, borrow> borrows = [];
+    array<around> loops = [];
+    set<string> seen = set();
+    array<loan> loans = [];
+    // What the thread value gone through last uses.
+    set<int> taken = set();
+    // The expression gone through is the `x` of `x.f`.
+    bool in_path = false;
+    // This statement already used what a thread was lent.
+    bool clash = false;
+
+    construct(public bodyck b, public effects eff, public sharing groups, public notes all) {
+        this.c = b.c;
+        this.t = b.c.t;
+        this.cur = b.main;
+    }
+
+    fn run() {
+        // Without a thread type there is nothing to join.
+        if (!this.t.all().any(fn(int i) => this.t.get(i).k == types.K_HANDLE && this.t.get(i).a == types.H_THREAD)) {
+            return;
+        }
+        foreach (this.c.sigs as i => s) {
+            fnbody f = this.b.fun(i);
+            if (!f.no_body && this.all.get(i).threads) {
+                this.fid = i;
+                this.body(f);
+            }
+        }
+        this.fid = -1;
+        this.body(this.b.main);
+    }
+
+    fn error(int f, int lo, int hi, string msg) {
+        if (this.seen.add(span_at(f, lo, hi))) {
+            this.b.err_span(f, lo, hi, msg);
+        }
+    }
+
+    fn err(hx e, string msg) {
+        this.error(e.f, e.lo, e.hi, msg);
+    }
+
+    fn err_s(sx s, string msg) {
+        this.error(s.f, s.lo, s.hi, msg);
+    }
+
+    fn name(int l): string {
+        return (this.cur.locals.get(l) ?? lcl(name: "", ty: 0)).name;
+    }
+
+    fn local_ty(int l): int {
+        return (this.cur.locals.get(l) ?? lcl(name: "", ty: 0)).ty;
+    }
+
+    // Whether local `l` holds a thread or an array of threads.
+    fn threads(int l): bool {
+        return this.t.joins(this.local_ty(l));
+    }
+
+    fn body(fnbody f) {
+        this.cur = f;
+        this.depth = [];
+        this.borrows = [];
+        this.loops = [];
+        this.loans = [];
+        this.scopes = [[]];
+        foreach (f.params as p) {
+            this.depth[p.local] = 0;
+        }
+        this.st = state(reachable: true);
+        this.block(f.block);
+    }
+
+    // --------------------------------------------------------- statements
+
+    fn block(int bl) {
+        if (bl < 0) {
+            return;
+        }
+        this.scopes.push([]);
+        array<int> stmts = this.b.blk(bl);
+        foreach (stmts as s) {
+            this.stmt(s);
+        }
+        array<int> mine = this.scopes.pop() ?? [];
+        if (stmts.is_empty()) {
+            return;
+        }
+        sx end = this.b.st(stmts.last() ?? -1);
+        end.lo = end.hi;
+        this.scope_end(mine, end, "its scope ends");
+        this.touched(at_block(this.fid, bl), end.f, end.lo, end.hi);
+        foreach (stmts as s) {
+            sx x = this.b.st(s);
+            if (x.k == S_LET) {
+                this.runs(destructs(this.c, this.local_ty(x.a)), end.f, end.lo, end.hi);
+            }
+        }
+    }
+
+    // Reports the thread locals in `ls` still running at `at`.
+    fn scope_end(array<int> ls, sx at, string how) {
+        if (!this.st.reachable) {
+            return;
+        }
+        foreach (ls as l) {
+            ?slot s = slot_of(this.st, l);
+            if (!(s is slot)) {
+                continue;
+            }
+            string what = this.t.kind(this.local_ty(l)) == types.K_ARRAY ? "the threads in" : "the thread in";
+            string n = this.name(l);
+            if (s.maybe) {
+                this.err_s(at, "{what} `{n}` may still be running when {how}; wait for it on every path (section 11.3)");
+            } elseif (s.status == LIVE) {
+                this.err_s(at, "{what} `{n}` must be waited for or returned before {how} (section 11.3)");
+            }
+        }
+    }
+
+    fn die() {
+        this.st = state();
+    }
+
+    fn stmt(int i) {
+        sx s = this.b.st(i);
+        int k = s.k;
+        this.clash = false;
+        if (k == S_CLOSE) {
+            this.lent_gone(s.a, "closed", s.f, s.lo, s.hi);
+        }
+        this.touched(at_stmt(this.fid, i), s.f, s.lo, s.hi);
+        if (k == S_LET) {
+            this.let_stmt(s);
+        } elseif (k == S_ASSIGN) {
+            this.assign(s);
+        } elseif (k == S_ASSIGNOP) {
+            this.place(s.a);
+            this.expr(s.b);
+            this.written(s.a, false, s.f, s.lo, s.hi);
+        } elseif (k == S_EXPR) {
+            this.expr(s.a);
+            if (this.b.h(s.a).ty == types.NEVER) {
+                this.die();
+            }
+        } elseif (k == S_BLOCK || k == S_LOCK) {
+            this.block(s.a);
+        } elseif (k == S_IF) {
+            this.expr(s.a);
+            state before = this.st;
+            this.block(s.b);
+            state a = this.st;
+            this.st = before;
+            this.block(s.c);
+            this.st = joined(a, this.st);
+        } elseif (k == S_LOOP || k == S_FORRANGE || k == S_FORSTRING || k == S_FORCOLL) {
+            if (k == S_FORRANGE) {
+                this.expr(s.b);
+            }
+            if (k != S_LOOP) {
+                this.expr(s.c);
+            }
+            this.looped(s);
+        } elseif (k == S_BREAK || k == S_CONTINUE) {
+            ?around l = this.loops.get(this.loops.length - s.a);
+            if (s.a > 0 && l is around) {
+                array<int> leaving = [];
+                foreach (this.scopes as n => ls) {
+                    if (n >= l.depth) {
+                        foreach (ls as x) {
+                            leaving.push(x);
+                        }
+                    }
+                }
+                this.scope_end(leaving, s, k == S_BREAK ? "`break` leaves its scope" : "`continue` leaves its scope");
+                if (k == S_BREAK) {
+                    l.breaks = joined(l.breaks, this.st);
+                } else {
+                    l.continues = joined(l.continues, this.st);
+                }
+            }
+            this.die();
+        } elseif (k == S_RETURN) {
+            this.return_(s.a);
+            // Threads still running here are waited for on the way out.
+            this.die();
+        } elseif (k == S_CLOSE) {
+            this.runs(destructs(this.c, this.local_ty(s.a)), s.f, s.lo, s.hi);
+        } elseif (k == S_ECHO) {
+            foreach (s.xs as x) {
+                this.expr(x);
+            }
+        } elseif (k == S_MATCH || k == S_CHECK) {
+            this.arms(this.b.h(s.a));
+        } elseif (k == S_SELECT) {
+            foreach (s.xs as j) {
+                selx a = this.b.sel(j);
+                this.expr(a.guard);
+                this.expr(a.chan);
+                this.expr(a.value);
+            }
+            state before = this.st;
+            state out = state();
+            foreach (s.xs as j) {
+                this.st = before;
+                this.block(this.b.sel(j).b);
+                out = joined(out, this.st);
+            }
+            this.st = out;
+        }
+    }
+
+    fn let_stmt(sx s) {
+        int l = s.a;
+        this.depth[l] = this.scopes.length;
+        if (!this.threads(l)) {
+            this.expr(s.b);
+            return;
+        }
+        array<int> ls = this.scopes.pop() ?? [];
+        ls.push(l);
+        this.scopes.push(ls);
+        this.taken = set();
+        int status = EMPTY;
+        if (s.b >= 0) {
+            borrow w = this.owned(s.b);
+            hx e = this.b.h(s.b);
+            this.keep(l, w, e);
+            status = e.k == X_UNDEF ? EMPTY : LIVE;
+        }
+        this.st.slots[l] = slot(status: status, loans: this.taken);
+        this.taken = set();
+    }
+
+    fn assign(sx s) {
+        plc p = this.b.pl(s.a);
+        if (p.k == P_LOCAL && this.threads(p.a)) {
+            int l = p.a;
+            ?slot old = slot_of(this.st, l);
+            if (old is slot && this.st.reachable && (old.status == LIVE || old.maybe)) {
+                string n = this.name(l);
+                this.err_s(s, "`{n}` may still hold a running thread; wait for it before giving `{n}` a new one (section 11.3)");
+            }
+            this.taken = set();
+            borrow w = this.owned(s.b);
+            this.keep(l, w, this.b.h(s.b));
+            this.st.slots[l] = slot(status: LIVE, loans: this.taken);
+            this.taken = set();
+            return;
+        }
+        this.place(s.a);
+        this.expr(s.b);
+        this.written(s.a, true, s.f, s.lo, s.hi);
+    }
+
+    fn return_(int x) {
+        hx e = this.b.h(x);
+        if (x < 0 || !this.t.joins(e.ty)) {
+            this.expr(x);
+            return;
+        }
+        this.taken = set();
+        borrow w = this.owned(x);
+        if (w.l >= 0) {
+            string n = this.name(w.l);
+            this.err(e, "this thread uses `{n}`, which belongs to this function, so it cannot be returned (section 11.3)");
+        }
+        foreach (this.taken as i) {
+            ?loan l = this.loans.get(i);
+            if (l is loan && l.objects.lent.any(fn(borrowed o) => !o.changed.is_empty())) {
+                this.err(e, "this thread may change objects that can still be reached elsewhere, so it cannot be returned (section 11.1)");
+                break;
+            }
+        }
+    }
+
+    // One pass through a loop's body; the state when the loop ends
+    // normally.
+    fn once(sx s): state {
+        bool is_loop = s.k == S_LOOP;
+        if (is_loop && s.d == 1) {
+            this.expr(s.a);
+        }
+        state head = this.st;
+        this.block(is_loop ? s.b : s.d);
+        ?around l = this.loops.last();
+        if (l is around) {
+            this.st = joined(this.st, l.continues);
+            l.continues = state();
+        }
+        if (is_loop) {
+            this.block(s.c);
+            if (s.d != 1) {
+                this.expr(s.a);
+            }
+            if (s.a < 0) {
+                return state();
+            }
+        }
+        return joined(head, this.st);
+    }
+
+    // Walks a loop twice: the second time from the state at the end of the
+    // first.
+    fn looped(sx s) {
+        state entry = this.st;
+        state out = state();
+        for (int round = 0; round < 2; round++) {
+            around l = new around(this.scopes.length);
+            this.loops.push(l);
+            out = this.once(s);
+            discard this.loops.pop();
+            out = joined(out, l.breaks);
+            this.st = joined(entry, this.st);
+        }
+        this.st = out;
+    }
+
+    // A `match` or `check`.
+    fn arms(hx m) {
+        this.expr(m.a);
+        state out = state();
+        bool all = m.k == X_CHECK;
+        foreach (m.xs as i) {
+            armx a = this.b.ar(i);
+            foreach (a.values as v) {
+                this.expr(v);
+            }
+            all = all || a.values.is_empty();
+            state before = this.st;
+            if (a.x >= 0) {
+                this.expr(a.x);
+                if (this.b.h(a.x).ty == types.NEVER) {
+                    this.die();
+                }
+            } else {
+                this.block(a.b);
+            }
+            out = joined(out, this.st);
+            this.st = before;
+        }
+        this.st = all ? out : joined(out, this.st);
+    }
+
+    fn place(int p) {
+        plc x = this.b.pl(p);
+        if (x.k == P_FIELD) {
+            this.place(x.a);
+        } elseif (x.k == P_INDEX) {
+            this.place(x.a);
+            this.expr(x.b);
+        } elseif (x.k == P_OBJFIELD) {
+            hx o = this.b.h(x.a);
+            ?lent at = this.path_of(o);
+            if (at is lent) {
+                lent y = at;
+                y.path.push(slot_key(x.cls, x.b));
+                this.used_at(y, o);
+                this.in_path = true;
+            }
+            this.expr(x.a);
+        }
+    }
+
+    // ---------------------------------------------------- running threads
+
+    // The threads that may run now, in the order of their variables.
+    fn running(): array<runner> {
+        array<runner> out = [];
+        if (!this.st.reachable || this.st.slots.is_empty()) {
+            return out;
+        }
+        array<int> ls = this.st.slots.keys();
+        ls.sort();
+        foreach (ls as l) {
+            slot s = this.st.slots.get(l, slot(status: EMPTY));
+            if (!s.maybe && s.status != LIVE) {
+                continue;
+            }
+            array<int> is_ = s.loans.to_array();
+            is_.sort();
+            foreach (is_ as i) {
+                ?loan x = this.loans.get(i);
+                if (x is loan) {
+                    out.push(runner(l: l, x: x));
+                }
+            }
+        }
+        return out;
+    }
+
+    // The part `at` of the program runs: it must not change objects a
+    // running thread uses.
+    fn touched(int at, int f, int lo, int hi) {
+        foreach (this.running() as r) {
+            foreach (r.x.objects.lent as o) {
+                clash_of k = this.groups.conflict(at, o);
+                if (k.cls < 0) {
+                    continue;
+                }
+                string by = this.b.fun(r.x.objects.by).name;
+                string cname = this.c.cls(k.cls).name;
+                string t = this.name(r.l);
+                string via = o.name == "" || o.name == "this argument" ? "" : ", lent through `{o.name}`,";
+                this.error(f, lo, hi, k.here ? "this may change a `{cname}` object{via} that the thread in `{t}` uses; wait for the thread first, or keep the object in a `shared` variable (section 11.1)" : "this may use a `{cname}` object{via} that the thread in `{t}` may be changing (`{by}`); wait for the thread first (section 11.1)");
+                return;
+            }
+        }
+    }
+
+    // Running `fs` here must not set a static a running thread reads, nor
+    // close what it is lent.
+    fn runs(array<int> fs, int at, int lo, int hi) {
+        if (fs.is_empty()) {
+            return;
+        }
+        foreach (this.running() as r) {
+            string t = this.name(r.l);
+            foreach (fs as f) {
+                string what = this.eff.name(f) ?? "the function called here";
+                foreach (r.x.objects.statics as s) {
+                    if (this.eff.writes_static(f, key_class(s), key_index(s))) {
+                        string n = this.static_text(s);
+                        this.error(at, lo, hi, "{what} may change `{n}`, which the thread in `{t}` reads; wait for the thread first (section 11.1)");
+                        return;
+                    }
+                }
+                foreach (r.x.alone as y) {
+                    int s = -1 - y.root;
+                    if (s >= 0 && this.eff.reads_static(f, key_class(s), key_index(s))) {
+                        string n = this.static_text(s);
+                        this.error(at, lo, hi, "{what} may use `{n}`, which is lent to the thread in `{t}`; wait for the thread first (section 11.1)");
+                        return;
+                    }
+                }
+                foreach (r.x.given as y) {
+                    if (replaced_by(this.eff, y, f)) {
+                        string n = lent_name(this.c, this.cur, y);
+                        this.error(at, lo, hi, "{what} may give `{n}`, or what it is in, a new resource, which would close the one lent to the thread in `{t}`; wait for the thread first (section 9.6)");
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    // Static property `s`, a key, as the source names it.
+    fn static_text(int s): string {
+        return static_name(this.c, key_class(s), key_index(s));
+    }
+
+    // `x` is used at `at`.
+    fn used_at(lent x, hx at) {
+        foreach (this.running() as r) {
+            if (r.x.alone.any(fn(lent y) => y.root == x.root && same_start(y.path, x.path))) {
+                string n = lent_name(this.c, this.cur, x);
+                string t = this.name(r.l);
+                this.clash = true;
+                this.err(at, "`{n}` is lent to the thread in `{t}`, so it cannot be used before that thread is waited for; make it `shared` to use it in both (section 11.1)");
+                return;
+            }
+        }
+    }
+
+    // Local `l` is closed, moved or given a new value.
+    fn lent_gone(int l, string what, int f, int lo, int hi) {
+        foreach (this.running() as r) {
+            if (r.x.given.any(fn(lent y) => y.root == l)) {
+                string n = this.name(l);
+                string t = this.name(r.l);
+                this.error(f, lo, hi, "`{n}` is lent to the thread in `{t}`, so it cannot be {what} before that thread is waited for (section 11.1)");
+                return;
+            }
+        }
+    }
+
+    // Place `p` is written; `whole` when it gets a new value.
+    fn written(int p, bool whole, int f, int lo, int hi) {
+        plc r = root(this.b, p);
+        if (r.k == P_LOCAL) {
+            int t = this.local_ty(r.a);
+            if (whole && this.t.holds_resource(t)) {
+                this.lent_gone(r.a, "given a new value", f, lo, hi);
+                this.runs(destructs(this.c, t), f, lo, hi);
+            }
+        } elseif (r.k == P_STATIC) {
+            int s = slot_key(r.a, r.b);
+            foreach (this.running() as x) {
+                if (x.x.objects.statics.contains(s) || x.x.given.any(fn(lent y) => y.root == -1 - s)) {
+                    string t = this.name(x.l);
+                    string n = this.static_text(s);
+                    this.error(f, lo, hi, "the thread in `{t}` uses `{n}`, so it cannot be changed before that thread is waited for (section 11.1)");
+                    return;
+                }
+            }
+        } elseif (r.k == P_OBJFIELD) {
+            int t = (this.c.cls(r.cls).fields.get(r.b) ?? fld(name: "", ty: 0)).ty;
+            if (!whole || !this.t.holds_resource(t)) {
+                return;
+            }
+            this.field_gone(slot_key(r.cls, r.b), f, lo, hi);
+            this.runs(destructs(this.c, t), f, lo, hi);
+        }
+    }
+
+    // Field `k`, a key, gets a new resource.
+    fn field_gone(int k, int f, int lo, int hi) {
+        foreach (this.running() as r) {
+            foreach (r.x.given as y) {
+                if (y.path.contains(k)) {
+                    string n = lent_name(this.c, this.cur, y);
+                    string t = this.name(r.l);
+                    this.error(f, lo, hi, "`{n}` is lent to the thread in `{t}`, so this field cannot be given a new resource before that thread is waited for (section 11.1)");
+                    return;
+                }
+            }
+        }
+    }
+
+    // Notes what the thread made by expression `x` uses.
+    fn lends(int x, array<lent> given, array<lent> alone) {
+        int from = at_expr(this.fid, x);
+        ?started o = this.groups.start_at(from);
+        if (!(o is started)) {
+            return;
+        }
+        foreach (o.refused as r) {
+            this.error(r.f, r.lo, r.hi, r.msg);
+        }
+        foreach (this.loans as i => l) {
+            if (l.from == from) {
+                discard this.taken.add(i);
+                return;
+            }
+        }
+        discard this.taken.add(this.loans.length);
+        this.loans.push(loan(from: from, given: given, alone: alone, objects: o));
+    }
+
+    // ------------------------------------------------------ thread values
+
+    // A thread value that a variable, a `return` or an array takes over.
+    // Gives what it uses that the function owns.
+    fn owned(int x): borrow {
+        int y = x;
+        hx e = this.b.h(y);
+        while (e.k == X_COERCE || e.k == X_NARROW) {
+            y = e.a;
+            e = this.b.h(y);
+        }
+        if (e.k == X_LOCAL && this.threads(e.iv)) {
+            ?slot s = slot_of(this.st, e.iv);
+            if (s is slot) {
+                this.taken = this.taken.union(s.loans);
+            }
+            this.take(e.iv, e, false);
+            return this.borrows.get(e.iv, borrow());
+        } elseif (e.k == X_ARRAY && this.t.joins(e.ty)) {
+            // `[spawn f(), spawn g()]`: the array takes them all over.
+            borrow deepest = borrow();
+            foreach (e.xs as a) {
+                borrow w = this.owned(a);
+                if (w.l >= 0 && (deepest.l < 0 || w.depth > deepest.depth)) {
+                    deepest = w;
+                }
+            }
+            return deepest;
+        } elseif (e.k != X_SPAWN) {
+            this.expr(y);
+            this.lends(y, [], []);
+            return borrow();
+        }
+        borrow out = borrow();
+        array<lent> given = [];
+        array<lent> alone = [];
+        foreach (e.xs as a) {
+            this.expr(a);
+            bool one = only_one(this.t, this.b.h(a).ty);
+            foreach (lent_by(this.b, a) as l) {
+                if (l.root >= 0) {
+                    // A parameter's data belongs to the caller, but a
+                    // thread that is returned would outlive what the
+                    // caller knows it lends.
+                    int d = this.depth.get(l.root, 0);
+                    if (out.l < 0 || d > out.depth) {
+                        out = borrow(depth: d, l: l.root);
+                    }
+                }
+                if (one) {
+                    alone.push(l);
+                }
+                given.push(l);
+            }
+        }
+        if (!this.clash) {
+            this.touched(at_expr(this.fid, y), e.f, e.lo, e.hi);
+        }
+        ?int w = this.eff.static_writes(e.iv).first();
+        if (w is int) {
+            string n = this.static_text(w);
+            this.err(e, "this thread may change `{n}`, which other threads can use at the same time; pass it a `shared` variable and use `lock`, or give the result back through `wait` (section 11.1)");
+        }
+        foreach (this.eff.static_reads(e.iv) as s) {
+            if (only_one(this.t, (this.c.cls(key_class(s)).statics.get(key_index(s)) ?? fld(name: "", ty: 0)).ty)) {
+                string n = this.static_text(s);
+                this.err(e, "this thread may use the resource `{n}`, which other threads can use at the same time; lend it to the thread as an argument, or make it `shared` (section 11.1)");
+                break;
+            }
+        }
+        this.lends(y, given, alone);
+        return out;
+    }
+
+    // Notes that local `l` now holds threads that use `w`.
+    fn keep(int l, borrow w, hx at) {
+        if (w.l < 0) {
+            return;
+        }
+        if (this.depth.get(l, 0) < w.depth || l < w.l) {
+            string n = this.name(l);
+            string m = this.name(w.l);
+            this.err(at, "`{n}` outlives `{m}`, which this thread uses; keep the thread in a variable declared where `{m}` is (section 11.3)");
+        }
+        borrow old = this.borrows.get(l, borrow(depth: -1));
+        if (w.depth > old.depth) {
+            this.borrows[l] = w;
+        }
+    }
+
+    // Uses up the thread handle in `l`.
+    fn take(int l, hx at, bool waited) {
+        if (!this.st.reachable) {
+            return;
+        }
+        string n = this.name(l);
+        ?slot s = slot_of(this.st, l);
+        if (s is slot) {
+            if (s.status == DONE) {
+                string how = s.waited ? "waited for" : "handed over";
+                int line = this.c.line_of(s.f, s.lo);
+                this.err(at, s.maybe ? "the thread in `{n}` may have been {how} on line {line} already; a thread is used once (section 11.2)" : "the thread in `{n}` was {how} on line {line} already; a thread is used once (section 11.2)");
+            } elseif (s.status == EMPTY) {
+                this.err(at, "`{n}` holds no thread here (section 11.2)");
+            } elseif (s.maybe) {
+                this.err(at, "the thread in `{n}` may have been used already; a thread is used once (section 11.2)");
+            }
+        }
+        this.st.slots[l] = slot(status: DONE, f: at.f, lo: at.lo, waited: waited);
+    }
+
+    // -------------------------------------------------------- expressions
+
+    fn expr(int x) {
+        if (x < 0) {
+            return;
+        }
+        hx e = this.b.h(x);
+        bool inner = this.in_path;
+        this.in_path = false;
+        if (!inner) {
+            ?lent y = this.path_of(e);
+            if (y is lent) {
+                this.used_at(y, e);
+            }
+        }
+        this.inside(e);
+        // What `e` does itself comes after its parts.
+        if (this.clash) {
+            return;
+        }
+        this.touched(at_expr(this.fid, x), e.f, e.lo, e.hi);
+        array<int> fs = calls_of(this.b, e);
+        foreach (this.eff.value_calls(e) as f) {
+            fs.push(f);
+        }
+        this.runs(fs, e.f, e.lo, e.hi);
+    }
+
+    fn inside(hx e) {
+        int k = e.k;
+        if (k == X_WAIT) {
+            // Waiting on an array waits for every thread in it; the array
+            // may be filled again afterwards.
+            this.take(e.iv, e, true);
+        } elseif (k == X_LOCAL && this.threads(e.iv)) {
+            string n = this.name(e.iv);
+            this.err(e, "a thread is only waited for, returned, handed to another variable or added to an array of threads, so `{n}` cannot be used here (section 11.3)");
+        } elseif (k == X_SPAWN) {
+            foreach (e.xs as a) {
+                this.expr(a);
+            }
+            this.err(e, "this starts a thread that nothing waits for; keep it in a variable, add it to an array of threads, or return it (section 11.3)");
+        } elseif (k == X_COLL && (e.s == "len" || e.s == "is_empty") && e.xs.length == 1 && this.t.joins(this.b.h(e.xs.first() ?? -1).ty)) {
+            // Only looks at the array.
+            return;
+        } elseif (k == X_COLLMUT && this.holds_threads(e.a)) {
+            this.change_threads(e);
+        } elseif (k == X_MOVE) {
+            this.expr(e.a);
+            hx y = strip(this.b, e.a);
+            if (y.k == X_LOCAL) {
+                this.lent_gone(y.iv, "moved", e.f, e.lo, e.hi);
+            }
+        } elseif (k == X_INCDEC || k == X_COLLMUT) {
+            foreach (place_parts(this.b, e.a) as y) {
+                this.expr(y);
+            }
+            foreach (e.xs as y) {
+                this.expr(y);
+            }
+            this.written(e.a, false, e.f, e.lo, e.hi);
+        } elseif (k == X_PLACEADDR) {
+            foreach (place_parts(this.b, e.a) as y) {
+                this.expr(y);
+            }
+        } elseif (k == X_COALESCE || (k == X_BINARY && (e.s == "&&" || e.s == "||"))) {
+            // Only one side of a choice runs.
+            this.expr(e.a);
+            state before = this.st;
+            this.expr(e.b);
+            this.st = joined(before, this.st);
+        } elseif (k == X_TERNARY) {
+            this.expr(e.a);
+            state before = this.st;
+            this.expr(e.b);
+            state a = this.st;
+            this.st = before;
+            this.expr(e.c);
+            this.st = joined(a, this.st);
+        } elseif (k == X_LOCKTRY) {
+            this.expr(e.a);
+            state before = this.st;
+            this.block(e.b);
+            this.st = joined(before, this.st);
+        } elseif (k == X_MATCH || k == X_CHECK) {
+            this.arms(e);
+        } elseif (k == X_OBJFIELD || k == X_COERCE || k == X_NARROW) {
+            this.in_path = this.path_of(e) is lent;
+            this.expr(e.a);
+        } else {
+            foreach (parts(e) as y) {
+                this.expr(y);
+            }
+        }
+    }
+
+    fn holds_threads(int p): bool {
+        plc x = this.b.pl(p);
+        return x.k == P_LOCAL && this.threads(x.a);
+    }
+
+    // A method that changes an array of threads.
+    fn change_threads(hx e) {
+        if (e.s != "push") {
+            this.err(e, "an array of threads can only have threads added with `push`; wait for it to get their results (section 11.3)");
+            foreach (e.xs as a) {
+                this.expr(a);
+            }
+            return;
+        }
+        int l = this.b.pl(e.a).a;
+        this.taken = set();
+        foreach (e.xs as a) {
+            borrow w = this.owned(a);
+            this.keep(l, w, this.b.h(a));
+        }
+        ?slot old = slot_of(this.st, l);
+        if (old is slot) {
+            slot s = old;
+            // An array waited for is filled again.
+            if (s.maybe || this.st.reachable) {
+                s.status = LIVE;
+            }
+            s.loans = s.loans.union(this.taken);
+            this.st.slots[l] = s;
+        }
+        this.taken = set();
+    }
+
+    // The variable or static `e` reads, or a field reached from one.
+    fn path_of(hx e): ?lent {
+        if (e.k == X_LOCAL) {
+            return lent(root: e.iv, path: []);
+        } elseif (e.k == X_STATIC) {
+            return lent(root: -1 - slot_key(e.b, e.iv), path: []);
+        } elseif (e.k == X_OBJFIELD) {
+            ?lent o = this.path_of(this.b.h(e.a));
+            if (o is lent) {
+                lent l = o;
+                l.path.push(slot_key(e.b, e.iv));
+                return l;
+            }
+            return null;
+        } elseif (e.k == X_COERCE || e.k == X_NARROW) {
+            return this.path_of(this.b.h(e.a));
+        }
+        return null;
+    }
+}
+
+// Whether only one thread at a time may use a value of type `t`: a
+// resource, whose state may also be outside the program.
+fn only_one(types.types t, int x): bool {
+    return t.holds_resource(x) && !t.is_handle(x);
+}

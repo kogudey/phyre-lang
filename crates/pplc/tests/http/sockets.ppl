@@ -1,0 +1,238 @@
+// WebSocket controllers in std.http's own server (section 19.12). The
+// program starts itself a second time as the server, talks to it with
+// `websocket.connect` and with handshakes of its own, and prints what
+// comes back.
+import std.http;
+import std.http.websocket;
+import std.io;
+import std.net;
+import std.process;
+
+resource chat implements http.wscontroller {
+    const string route = '/chat/{room}';
+
+    fn on_open(http.ws ws, string room, string name = "guest"): !void {
+        try ws.subscribe("room:" + room);
+        try ws.data.set("room", room);
+        try ws.data.set("name", name);
+        try ws.send("welcome to " + room + ", " + name);
+    }
+
+    fn on_message(http.ws ws, http.ws_message m): !void {
+        ?string room = ws.data.get("room");
+        ?string text = m.text;
+        if (room is string && text is string) {
+            try ws.publish("room:" + room, (ws.data.get("name") ?? "") + ": " + text);
+        }
+    }
+
+    fn on_close(http.ws ws, int code) {
+        discard io.stderr.write("closed " + (ws.data.get("name") ?? "") + " in " + (ws.data.get("room") ?? "") + " with " + code + "\n");
+    }
+
+    destruct {}
+}
+
+resource echoing implements http.wscontroller {
+    const string route = "/echo";
+
+    fn on_message(http.ws ws, http.ws_message m): !void {
+        ?string text = m.text;
+        if (text is null) {
+            try ws.send_bytes(m.bytes + b"!");
+            return;
+        }
+        if (text == "fail") {
+            return error("asked to fail");
+        }
+        if (text == "close") {
+            try ws.close(4000, "asked to close");
+            return;
+        }
+        if (text == "big") {
+            try ws.data.set("x", "y".repeat(5000));
+        }
+        try ws.send("echo " + text);
+    }
+
+    destruct {}
+}
+
+resource private_room implements http.wscontroller {
+    const string route = "/private";
+
+    fn on_open(http.ws ws): !void {
+        return http.refusal(status: 401, message: "no one may come in");
+    }
+
+    fn on_message(http.ws ws, http.ws_message m) {}
+
+    destruct {}
+}
+
+resource broken implements http.wscontroller {
+    const string route = "/broken";
+
+    fn on_open(http.ws ws): !void {
+        return error("cannot open");
+    }
+
+    fn on_message(http.ws ws, http.ws_message m) {}
+
+    destruct {}
+}
+
+resource announce implements http.controller {
+    const string route = "/announce";
+
+    fn post(http.request req): !http.response {
+        int reached = http.publish("room:a", "announcement: " + (try req.text()));
+        return http.response.text("reached " + reached + "\n");
+    }
+
+    destruct {}
+}
+
+fn shown(!?http.ws_message got): string {
+    if (m = got is) {
+        net.timed_out: return "nothing yet";
+        error: return "error " + m.message;
+        null: return "closed";
+        default: {
+            ?string text = m.text;
+            return text is string ? "text \"" + text + "\"" : "bytes " + m.bytes.length;
+        }
+    }
+}
+
+// Sends a request as it is and prints the first line of the answer and
+// the headers asked for.
+fn raw(net.port port, string title, string head, array<string> show = []) : !void {
+    net.connection c = try net.connect_tcp("127.0.0.1", port, timeout: 5s);
+    c.set_timeout(10s);
+    try c.write(head.replace("\n", "\r\n"));
+    ?string first = try c.read_line();
+    echo title, ": ", (first ?? "").trim(), "\n";
+    while (true) {
+        ?string line = try c.read_line();
+        if (line is null || line.trim() == "") {
+            break;
+        }
+        foreach (show as name) {
+            if (line.lower().starts_with(name + ":")) {
+                echo "  ", line.trim(), "\n";
+            }
+        }
+    }
+}
+
+fn client(net.port port): !void {
+    string base = "ws://127.0.0.1:" + port;
+    echo "--- a chat\n";
+    websocket.socket ann = try websocket.connect(base + "/chat/a?name=ann");
+    websocket.socket bob = try websocket.connect(base + "/chat/a?name=bob");
+    websocket.socket cem = try websocket.connect(base + "/chat/b?name=cem");
+    echo "ann: ", shown(ann.receive(5s)), "\n";
+    echo "bob: ", shown(bob.receive(5s)), "\n";
+    echo "cem: ", shown(cem.receive(5s)), "\n";
+    try ann.send("hello");
+    echo "ann: ", shown(ann.receive(5s)), "\n";
+    echo "bob: ", shown(bob.receive(5s)), "\n";
+    echo "cem: ", shown(cem.receive(500ms)), "\n";
+    echo "--- http.publish from a controller\n";
+    net.connection post = try net.connect_tcp("127.0.0.1", port, timeout: 5s);
+    post.set_timeout(10s);
+    try post.write("POST /announce HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Length: 6\r\n\r\nlunch!");
+    string answer = "";
+    while (true) {
+        ?string line = try post.read_line();
+        if (line is null) {
+            break;
+        }
+        answer = line.trim();
+    }
+    echo answer, "\n";
+    echo "ann: ", shown(ann.receive(5s)), "\n";
+    echo "bob: ", shown(bob.receive(5s)), "\n";
+    try bob.close();
+    try ann.send("bob left");
+    echo "ann: ", shown(ann.receive(5s)), "\n";
+    try ann.close();
+    try cem.close();
+
+    echo "--- echo\n";
+    websocket.socket e = try websocket.connect(base + "/echo");
+    try e.send("one");
+    echo shown(e.receive(5s)), "\n";
+    try e.send_bytes(b"\x01\x02");
+    echo shown(e.receive(5s)), "\n";
+    try e.send("fail");
+    try e.send("still open");
+    echo shown(e.receive(5s)), "\n";
+    try e.send("big");
+    try e.send("after big");
+    echo shown(e.receive(5s)), "\n";
+    for (int i = 0; i < 50; i += 1) {
+        try e.send("m" + i);
+    }
+    bool in_order = true;
+    for (int i = 0; i < 50; i += 1) {
+        if (shown(e.receive(5s)) != "text \"echo m" + i + "\"") {
+            in_order = false;
+        }
+    }
+    echo "50 messages in order: ", in_order, "\n";
+    try e.send("close");
+    echo shown(e.receive(5s)), "\n";
+
+    echo "--- handshakes\n";
+    string key = "sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\n";
+    string up = "upgrade: websocket\nconnection: Upgrade\n";
+    try raw(port, "a plain GET", "GET /echo HTTP/1.1\nhost: t\nconnection: close\n\n");
+    try raw(port, "version 8", "GET /echo HTTP/1.1\nhost: t\n" + up + key + "sec-websocket-version: 8\n\n", ["sec-websocket-version"]);
+    try raw(port, "another origin", "GET /echo HTTP/1.1\nhost: t\norigin: http://evil.example\n" + up + key + "sec-websocket-version: 13\n\n");
+    try raw(port, "its own origin", "GET /echo HTTP/1.1\nhost: t\norigin: http://t\n" + up + key + "sec-websocket-version: 13\n\n", ["sec-websocket-accept", "upgrade"]);
+    try raw(port, "an allowed origin", "GET /echo HTTP/1.1\nhost: t\norigin: https://app.example\n" + up + key + "sec-websocket-version: 13\n\n");
+    try raw(port, "a refusal from on_open", "GET /private HTTP/1.1\nhost: t\n" + up + key + "sec-websocket-version: 13\n\n");
+    try raw(port, "an error from on_open", "GET /broken HTTP/1.1\nhost: t\n" + up + key + "sec-websocket-version: 13\n\n");
+    if (bad = websocket.connect("wss://example.com/") is) {
+        error: echo "wss: ", bad.message, "\n";
+        default: echo "wss: connected\n";
+    }
+}
+
+fn run(): !void {
+    array<string> args = process.args();
+    if ((args.get(1) ?? "") == "serve") {
+        http.server s = try http.listen("127.0.0.1:0", threads: 8, ws_origins: ["https://app.example"]);
+        echo s.port(), "\n";
+        try io.stdout.flush();
+        try s.serve();
+        return;
+    }
+    process.child server = try process.start([args.get(0) ?? "", "serve"]);
+    if (r = talk(server) is) {
+        error: echo "error: ", r.message, "\n";
+        default: {}
+    }
+    try server.kill();
+    discard server.wait();
+    echo "--- what the server wrote to standard error\n";
+    array<string> lines = (try server.stderr.read_all()).split("\n");
+    lines.sort();
+    foreach (lines as line) {
+        if (line != "") {
+            echo line, "\n";
+        }
+    }
+}
+
+fn talk(process.child server): !void {
+    net.port port = try net.port.checked(try int.parse((try server.stdout.read_line()) ?? ""));
+    try client(port);
+}
+
+if (r = run() is) {
+    error: echo "error: ", r.message, "\n";
+    default: {}
+}

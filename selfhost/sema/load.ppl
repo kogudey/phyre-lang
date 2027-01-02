@@ -1,0 +1,877 @@
+// Finding, reading and parsing the files of a program (sections 15.1,
+// 15.3 and 15.9), as the Rust compiler's `project.rs` does: every file of
+// a project's folder, or the start file and the modules it imports, found
+// by their folder paths from the start file's folder; and the standard
+// library modules they import, from the copies in `embed`.
+import std.env;
+import std.fs;
+import embed;
+import cli.paths;
+import cli.paths.{shown, joined, file_key, is_file, is_dir};
+import cli.dsl.{plugins};
+import cli.libraries;
+import sema.restricted.{rules};
+import sema.translate;
+import syntax.lexer;
+import syntax.parser;
+import syntax.token.{block_token, lexed, diag};
+import syntax.ast.{tree, node, nk};
+import syntax.made;
+import syntax.made.{blk, answer, made_set, made_text};
+import sema.controllers;
+import sema.pulse;
+
+// One file of the program.
+class file {
+    // Where each line starts, for the line numbers in notes.
+    array<int> line_starts = [0];
+    // Where it was read from; "" for a standard library module.
+    string path = "";
+    // The DSL blocks that need a plugin, and the code plugins returned.
+    array<blk> blocks = [];
+    ?made_text code = null;
+    // What plugins say of the parts of the blocks, for an editor.
+    array<block_token> tokens = [];
+    // The library that it is from (section 15.13), "" for the program's own,
+    // and by what its imports begin with: the library that this means.
+    string lib = "";
+    map<string, string> uses = [];
+    // Whether its library has no folder of the library's own name, so that the name can
+    // stand for the library in its own files too, as in what plugins make for it.
+    bool by_name = false;
+    // The same for a library that is the project itself: its name, or "".
+    string itself = "";
+    // What a program that runs calls it, as in `mail/smtp.ppl`, for a file of a
+    // library: the same in every program and on every computer.
+    string named = "";
+    construct(public string shown, public string module, public lexed lx, public tree t, public array<diag> diags, public bytes src) {}
+
+    fn at_run(): string {
+        return this.named == "" ? this.shown : this.named;
+    }
+
+    // The place in the file itself; for code from a plugin, that in the block
+    // that it came from.
+    fn real_at(int place): int {
+        ?made_text m = this.code;
+        return m is made_text ? m.real_at(place) : place;
+    }
+
+    // The line a place is on, from 0.
+    fn line_at(int place): int {
+        int at = this.real_at(place);
+        int a = 0;
+        int b = this.line_starts.length - 1;
+        while (a < b) {
+            int m2 = (a + b + 1) / 2;
+            if ((this.line_starts.get(m2) ?? 0) <= at) {
+                a = m2;
+            } else {
+                b = m2 - 1;
+            }
+        }
+        return a;
+    }
+}
+
+// The number of characters from byte `lo` to byte `hi`.
+fn chars_in(bytes src, int lo, int hi): int {
+    int n = 0;
+    for (int i = lo; i < hi && i < src.length; i++) {
+        if ((src[i] & 192) != 128) {
+            n++;
+        }
+    }
+    return n;
+}
+
+// A message about a file, as the checker has them.
+record said {
+    // The number of the file in `program.files`.
+    int file;
+    diag d;
+    bool warning;
+}
+
+// The module that file `f` means by `path` in an import: one of a library that
+// it uses, or else one beside it, in the program or in the same library.
+fn meant(file f, string path): string {
+    int dot = path.find(".") ?? path.length;
+    string first = path.slice(0, dot);
+    if (first == "std") {
+        return path;
+    }
+    if (f.uses.has(first)) {
+        return f.uses.get(first, "") + path.slice(dot);
+    }
+    return f.lib == "" || f.by_name && first == f.lib && dot < path.length ? path : f.lib + "." + path;
+}
+
+// What `path` is without the name of the library that the project itself is, as it says
+// `mail.smtp` in its own tests too; "" when it does not begin so.
+fn in_itself(file f, string path): string {
+    return f.itself != "" && path.starts_with(f.itself + ".") ? path.slice(f.itself.length + 1) : "";
+}
+
+class program {
+    // The libraries (section 15.13).
+    libraries.libraries libs = libraries.libraries();
+    array<file> files = [];
+    // What stopped the load before checking, such as an unreadable file.
+    array<string> errors = [];
+    // What plugins said about DSL blocks, and what went wrong with them.
+    array<said> dsl = [];
+    // The calls of `__()`, for a build that asked for translations, and what
+    // the .po files have for them (section 19.26).
+    array<translate.mark> marks = [];
+    translate.known texts = new translate.known();
+    construct() {}
+}
+
+fn is_ident(string s): bool {
+    bytes b = s.bytes();
+    if (b.is_empty()) {
+        return false;
+    }
+    for (int i = 0; i < b.length; i++) {
+        int c = b[i];
+        bool letter = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95;
+        if (!letter && !(i > 0 && c >= 48 && c <= 57)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The parts of the module name a file gets from its place under `root`.
+fn path_module(string root, string path, program out): ?array<string> {
+    string rel = shown(path);
+    string r = shown(root);
+    while (r.length > 1 && r.ends_with("/")) {
+        r = r.slice(0, r.length - 1);
+    }
+    if (r != "." && rel.starts_with(r + "/")) {
+        rel = rel.slice(r.length + 1);
+    } elseif (r != "." || rel.starts_with("/") || rel.starts_with("../")) {
+        // One may be absolute and the other not, or one may go through a
+        // link.
+        string full = file_key(path);
+        string dir = file_key(root);
+        if (full.starts_with(dir + "/")) {
+            rel = full.slice(dir.length + 1);
+        }
+    }
+    array<string> parts = rel.split("/").filter(fn(string p) => p != "" && p != ".");
+    string last = parts.pop() ?? "";
+    if (last.ends_with(".ppl")) {
+        last = last.slice(0, last.length - 4);
+    }
+    parts.push(last);
+    foreach (parts as p) {
+        if (!is_ident(p)) {
+            out.errors.push(path + ": `" + p + "` cannot be part of a module name; folder and file names use letters, digits and `_`, and do not start with a digit");
+            return null;
+        }
+    }
+    return parts;
+}
+
+// The ending of a file with a module's form for Windows (section 15.4): it
+// stands beside the file of the module and has the same public names.
+const string FOR_WINDOWS = "_windows.ppl";
+
+// The file with the form for Windows of the module in file `path`, or ""
+// when `path` is no module's file or has none.
+fn windows_form(string path): string {
+    if (!path.ends_with(".ppl") || path.ends_with(FOR_WINDOWS)) {
+        return "";
+    }
+    string form = path.slice(0, path.length - 4) + FOR_WINDOWS;
+    return is_file(form) ? form : "";
+}
+
+// Whether `path` is such a form: the module's own file is beside it.
+fn is_windows_form(string path): bool {
+    return path.ends_with(FOR_WINDOWS) && is_file(path.slice(0, path.length - FOR_WINDOWS.length) + ".ppl");
+}
+
+// Every `.ppl` file under `dir`, in a fixed order. Files and folders whose
+// names start with `.` are left out. A link to a folder is followed, but
+// each folder is read once, so links that lead back up do not go on for
+// ever.
+class finder {
+    // Also the folders of libraries inside the project, before it starts.
+    set<string> seen = set();
+    array<string> found = [];
+    string failed = "";
+    construct() {}
+
+    fn look(string dir) {
+        if (this.failed != "" || !this.seen.add(file_key(dir))) {
+            return;
+        }
+        array<string> names = [];
+        if (ns = fs.list(dir) is) {
+            error: {
+                this.failed = "cannot read the folder {dir}: " + paths.os_text(ns);
+                return;
+            }
+            default: names = ns;
+        }
+        names.sort();
+        foreach (names as n) {
+            string p = joined(dir, n);
+            if (n.starts_with(".")) {
+                continue;
+            } elseif (is_dir(p)) {
+                this.look(p);
+            } elseif (n.ends_with(".ppl")) {
+                this.found.push(p);
+            }
+        }
+    }
+}
+
+// The modules in `generated/` of the library `name` (section 14.12), which stand there
+// under the plugin's name and say in `namespace` what they are called.
+fn made_files(string root, string name): map<string, string> {
+    map<string, string> out = [];
+    string dir = joined(root, "generated");
+    if (!is_dir(dir)) {
+        return out;
+    }
+    finder all = new finder();
+    all.look(dir);
+    foreach (all.found as p) {
+        if (text = fs.read_text(p) is) {
+            error: {}
+            string: {
+                string line = text.split("\n").find(fn(string l) => l.starts_with("namespace ")) ?? "";
+                string space = line.slice(10).split(";").first() ?? "";
+                if (space == name || space.starts_with(name + ".")) {
+                    string last = paths.file_name(paths.without_extension(p));
+                    out[space == name ? last : space.slice(name.length + 1) + "." + last] = p;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// The dotted name a qualified-name node spells.
+fn qual_text(tree t, int q): string {
+    node n = t.get(q);
+    array<string> out = [];
+    for (int i = 0; i < t.count(n.a); i++) {
+        out.push(t.get(t.item(n.a, i)).text);
+    }
+    return out.join(".");
+}
+
+fn parse_one(string shown_name, string module, bytes src, bool ellipsis): file {
+    lexed l = lexer.lex(src, ellipsis);
+    auto p = parser.parse(l);
+    array<diag> all = [];
+    foreach (l.diags as d) {
+        all.push(d);
+    }
+    foreach (p.diags as d) {
+        all.push(d);
+    }
+    all.sort(by_place);
+    file out = new file(shown_name, module, l, p.t, all, src);
+    out.blocks = p.blocks;
+    for (int i = 0; i < src.length; i++) {
+        if (src[i] == 10) {
+            out.line_starts.push(i + 1);
+        }
+    }
+    return out;
+}
+
+// Files as they were parsed, for a caller that loads the same program again
+// and again, as the language server does at every request: a file whose
+// text is the same is not lexed and parsed again. The key is the name the
+// file is shown by and its module.
+class parse_cache {
+    map<string, file> files = [];
+    // The same for a file with DSL blocks, parsed with its plugins' code:
+    // by the file's path.
+    map<string, kept_made> made = [];
+    construct() {}
+}
+
+// A file as it was parsed with the code of its blocks. `sig` holds all
+// that the parse came from besides the file's text: what each plugin
+// answered and the modules that the code may name.
+class kept_made {
+    construct(public bytes src, public string sig, public made_text code, public lexed lx, public tree t, public array<diag> diags) {}
+}
+
+// `parse_one` through `keep`. The checker adds nodes and tokens to a file
+// as it works, so what is kept is never given out: the caller gets a file
+// of its own, with its own tree and tokens (arrays are copied, and nothing
+// changes the objects in them after the parse).
+fn parse_kept(?parse_cache keep, string shown_name, string module, bytes src, bool ellipsis): file {
+    if (keep is null) {
+        return parse_one(shown_name, module, src, ellipsis);
+    }
+    string key = (ellipsis ? "1" : "0") + shown_name + "\u{0}" + module;
+    if (had = keep.files[key] is) {
+        key_error: {}
+        default: {
+            if (had.src == src) {
+                return own_file(had);
+            }
+        }
+    }
+    file f = parse_one(shown_name, module, src, ellipsis);
+    // These stay, so the room that they have for more goes: a slice has none.
+    f.lx.tokens = f.lx.tokens.slice(0);
+    f.t.nodes = f.t.nodes.slice(0);
+    keep.files[key] = f;
+    return own_file(f);
+}
+
+fn own_lexed(lexed x): lexed {
+    lexed l = new lexed();
+    l.tokens = x.tokens;
+    l.extras = x.extras;
+    l.diags = x.diags;
+    l.comments = x.comments;
+    return l;
+}
+
+fn own_tree(tree x): tree {
+    tree t = new tree();
+    t.nodes = x.nodes;
+    t.more = x.more;
+    t.shut = true;
+    t.made = x.made;
+    t.kids = x.kids;
+    t.root = x.root;
+    return t;
+}
+
+fn own_file(file f): file {
+    file out = new file(f.shown, f.module, own_lexed(f.lx), own_tree(f.t), f.diags, f.src);
+    out.line_starts = f.line_starts;
+    out.blocks = f.blocks;
+    return out;
+}
+
+// The same for a loaded file, for a second check of it: the first one may have
+// changed its tree.
+fn copy_of(file f): file {
+    file out = own_file(f);
+    out.path = f.path;
+    out.code = f.code;
+    out.tokens = f.tokens;
+    out.lib = f.lib;
+    out.uses = f.uses;
+    out.by_name = f.by_name;
+    out.itself = f.itself;
+    out.named = f.named;
+    return out;
+}
+
+// Asks the plugins for the code of a file's blocks and parses the file
+// again with it; whether any block has a plugin. The plugins are asked
+// every time (they keep their own answers for an editor); with `keep`, the
+// parse is not done again while the file's text, the answers and `modules`,
+// the names that `is_module` knows, are what they were.
+fn expand_blocks(file f, int number, plugins host, fn(string): bool is_module, bool ellipsis, program out, ?parse_cache keep = null, string modules = ""): bool {
+    array<blk> blocks = f.blocks.filter(fn(blk b) => host.knows(b.d.name));
+    if (blocks.is_empty()) {
+        return false;
+    }
+    array<?answer> answers = [];
+    foreach (blocks as b) {
+        int line = f.line_at(b.d.text_lo);
+        int col = chars_in(f.src, f.line_starts.get(line) ?? 0, b.d.text_lo);
+        auto got = host.expand(b, f.path, line + 1, col + 1);
+        answers.push(got.code);
+        foreach (got.tokens as t) {
+            f.tokens.push(t);
+        }
+        foreach (got.said as s) {
+            out.dsl.push(said(file: number, d: s.d, warning: s.warning));
+        }
+    }
+    string sig = "";
+    if (keep is parse_cache) {
+        array<string> parts = [ellipsis ? "1" : "0", modules];
+        foreach (blocks as i => b) {
+            ?answer a = answers.get(i);
+            parts.push(string(b.lo));
+            if (a is null) {
+                parts.push("-");
+            } else {
+                parts.push("+");
+                parts.push(a.plugin);
+                parts.push(a.code);
+                parts.push(a.mode_type);
+                parts.push(a.own_type ?? "\u{1}");
+                parts.push(a.declares);
+            }
+        }
+        sig = parts.join("\u{0}");
+        if (had = keep.made[f.path] is) {
+            key_error: {}
+            default: {
+                if (had.sig == sig && had.src == f.src) {
+                    f.code = had.code;
+                    f.lx = own_lexed(had.lx);
+                    f.t = own_tree(had.t);
+                    f.diags = had.diags;
+                    return true;
+                }
+            }
+        }
+    }
+    made_set all = made.lex_answers(f.src.length, paths.file_name(paths.without_extension(f.path)), blocks, answers, is_module, ellipsis);
+    f.code = all.text;
+    lexed l = lexer.lex(f.src, ellipsis);
+    auto p = parser.parse_made(l, all);
+    array<diag> diags = all.diags;
+    foreach ([l.diags, p.diags] as ds) {
+        foreach (ds as d) {
+            diags.push(d);
+        }
+    }
+    diags = diags.map(fn(diag d) => made.real_diag(all.text, d));
+    diags.sort(by_place);
+    if (keep is parse_cache) {
+        // What is kept is never given out (see parse_kept).
+        keep.made[f.path] = new kept_made(f.src, sig, all.text, l, p.t, diags);
+        f.lx = own_lexed(l);
+        f.t = own_tree(p.t);
+    } else {
+        f.lx = l;
+        f.t = p.t;
+    }
+    f.diags = diags;
+    return true;
+}
+
+fn by_place(diag a, diag b): int {
+    return a.lo != b.lo ? a.lo <=> b.lo : a.hi <=> b.hi;
+}
+
+// A file with nothing in it.
+fn empty_file(): file {
+    return parse_one("", "", b"", false);
+}
+
+// The methods of arrays that are in `std.arrays`, and `sort_by`, which uses it.
+public static readonly array<string> ARRAY_METHODS = ["sort_by", "sorted_by", "unique", "unique_by", "group_by", "chunk", "zip"];
+
+// The standard library modules a file imports.
+fn want_std(file f): array<string> {
+    array<string> out = [];
+    tree t = f.t;
+    node root = t.get(t.root);
+    for (int i = 0; i < t.count(root.c); i++) {
+        node im = t.get(t.item(root.c, i));
+        string path = qual_text(t, im.a);
+        if (path.starts_with("std.") && path != "std.test") {
+            out.push(path);
+        }
+    }
+    if (t.nodes.any(fn(node n) => (n.k == nk.ident || n.k == nk.id) && (n.text == "resource_list" || n.text == "resource_map"))) {
+        // These names are there without an import (section 9.8).
+        out.push("std.resources");
+    }
+    if (t.nodes.any(fn(node n) => (n.k == nk.ident || n.k == nk.id) && n.text == "matrix")) {
+        out.push("std.matrix");
+    }
+    if (t.nodes.any(fn(node n) => (n.k == nk.ident || n.k == nk.id) && ARRAY_METHODS.contains(n.text))) {
+        // And so are these methods (section 19.2).
+        out.push("std.arrays");
+    }
+    return out;
+}
+
+// Reads and parses the program's files: for a project, the start file and
+// every other file under `root`; otherwise the start file and the modules
+// it imports. Only a project can have no start file, which is "" then.
+//
+// A file whose key (`file_key`) is in `overlay` is read from there, as the
+// language server does for files open in an editor that may not be saved.
+// `host` has the plugins for the DSL blocks. With `keep`, files whose text
+// has not changed since an earlier load are not parsed again. `po` says
+// where the translations are.
+fn load(string root, string start, bool project, bool ellipsis, plugins host, map<string, string> overlay = [], rules site = rules(), ?parse_cache keep = null, translate.wishes po = translate.wishes()): program {
+    program out = new program();
+    set<string> seen = set();
+    map<string, string> by_module = [];
+    array<string> std_wanted = [];
+    array<string> frontier = start == "" ? [] : [start];
+    bool windows = site.windows || env.os() == env.os_kind.windows;
+    // By the key of a file: the library that it is of.
+    map<string, string> of_library = [];
+    // By the name of a library: the modules that plugins made for it, and their files.
+    map<string, map<string, string>> made_by_plugins = [];
+    if (project) {
+        if (l = libraries.find(root) is) {
+            error: {
+                out.errors.push(l.message);
+                return out;
+            }
+            default: out.libs = l;
+        }
+        string why = site.restricted ? libraries.restricted_trouble(root, out.libs) : "";
+        if (why != "") {
+            out.errors.push(why);
+            return out;
+        }
+        finder all = new finder();
+        foreach (out.libs.all as l) {
+            all.seen.add(file_key(l.root));
+        }
+        all.look(root);
+        if (all.failed != "") {
+            out.errors.push(all.failed);
+            return out;
+        }
+        foreach (all.found as p) {
+            // A module that has a form for Windows is read from the one
+            // file or the other, by what the build is for.
+            if (windows ? windows_form(p) != "" : is_windows_form(p)) {
+                continue;
+            }
+            frontier.push(p);
+        }
+    }
+    while (!frontier.is_empty()) {
+        array<string> batch = [];
+        array<bytes> texts = [];
+        foreach (frontier as path) {
+            string key = file_key(path);
+            if (seen.has(key)) {
+                continue;
+            }
+            seen.add(key);
+            if (overlay.has(key)) {
+                batch.push(path);
+                texts.push(overlay.get(key, "").bytes());
+                continue;
+            }
+            if (src = fs.read_bytes(path) is) {
+                error: out.errors.push("cannot read {path}: " + paths.os_text(src));
+                bytes: {
+                    if (string.from_utf8(src) is error) {
+                        out.errors.push("cannot read {path}: stream did not contain valid UTF-8");
+                        continue;
+                    }
+                    batch.push(path);
+                    texts.push(src);
+                }
+            }
+        }
+        frontier = [];
+        for (int bi = 0; bi < batch.length; bi++) {
+            discard pulse.waits();
+            string path = batch.get(bi) ?? "";
+            // The form for Windows is the module of the file it stands for.
+            string named = windows && is_windows_form(path) ? path.slice(0, path.length - FOR_WINDOWS.length) + ".ppl" : path;
+            string lib_name = of_library.get(file_key(path), "");
+            ?libraries.library lib = out.libs.all.filter(fn(libraries.library l) => l.name == lib_name).first();
+            ?array<string> got = path_module(lib is libraries.library ? lib.root : root, named, out);
+            file f = parse_kept(keep, shown(path), "", texts.get(bi) ?? b"", ellipsis);
+            if (site.site == "pages" && lib is null && got is array<string> && (got.first() ?? "") == "pages" && got.length > 1 && f.diags.is_empty()) {
+                // A page's statements become a function (spec/ocak.md, Page
+                // mode); its lines and the places in them stay where they were.
+                if (text = page_text(f) is) {
+                    error: out.errors.push(path + ": " + text.message);
+                    string: f = parse_one(shown(path), "", text.bytes(), ellipsis);
+                }
+            }
+            f.path = path;
+            f.lib = lib_name;
+            f.uses = lib is libraries.library ? lib.uses : out.libs.uses;
+            f.by_name = lib is libraries.library && !is_dir(joined(lib.root, lib_name));
+            f.itself = lib is null && out.libs.itself != "" && !is_dir(joined(root, out.libs.itself)) ? out.libs.itself : "";
+            if (got is null) {
+                continue;
+            }
+            array<string> parts = got;
+            f.named = lib_name == "" ? "" : lib_name + "/" + parts.join("/") + ".ppl";
+            tree t = f.t;
+            node fnode = t.get(t.root);
+            if (fnode.a >= 0) {
+                string declared = qual_text(t, fnode.a);
+                string from_path = parts.slice(0, parts.length - 1).join(".");
+                if (declared != from_path && !project) {
+                    out.errors.push(path + ": the file declares `namespace " + declared + ";`, but it was found as part of `" + (from_path == "" ? "the start folder" : from_path) + "`; build it as a project with `pplc -c` so it is found by its namespace");
+                    continue;
+                }
+                parts = [declared, parts.last() ?? ""];
+                if (f.by_name && (declared == lib_name || declared.starts_with(lib_name + "."))) {
+                    // `shop.ddl` of the library `shop`, and not `shop.shop.ddl`.
+                    parts = [declared.slice(lib_name.length + 1), parts.last() ?? ""].filter(fn(string p) => p != "");
+                }
+            }
+            if (lib is null && parts.length > 1 && out.libs.uses.has(parts.first() ?? "")) {
+                out.errors.push(path + ": `" + (parts.first() ?? "") + "` is a library of this project too, so the module `" + parts.join(".") + "` could not be told from one of it; rename the folder, or give the library another name under `[dependencies]` (section 15.13)");
+                return out;
+            }
+            string module = (lib_name == "" ? "" : lib_name + ".") + parts.join(".");
+            string other = by_module.get(module, "");
+            if (other != "") {
+                out.errors.push(other + " and " + path + " are both module `" + module + "`");
+                continue;
+            }
+            by_module[module] = path;
+            f.module = module;
+            foreach (want_std(f) as w) {
+                std_wanted.push(w);
+            }
+            for (int i = 0; i < t.count(fnode.c); i++) {
+                node im = t.get(t.item(fnode.c, i));
+                string ipath = qual_text(t, im.a);
+                if (ipath == "std" || ipath.starts_with("std.")) {
+                    continue;
+                }
+                string whole = meant(f, ipath);
+                string of = "";
+                string from = root;
+                if (lib_name != "" || f.uses.has(ipath.split(".").first() ?? "")) {
+                    of = whole.split(".").first() ?? "";
+                    foreach (out.libs.all as l) {
+                        from = l.name == of ? l.root : from;
+                    }
+                    whole = whole.slice(of.length + 1);
+                }
+                if (of == "" && project) {
+                    // All of the project's own are read already.
+                    continue;
+                }
+                string fp = joined(from, whole.replace(".", "/") + ".ppl");
+                if (of != "" && !is_file(fp)) {
+                    if (!made_by_plugins.has(of)) {
+                        made_by_plugins[of] = made_files(from, of);
+                    }
+                    fp = made_by_plugins.get(of, []).get(whole, fp);
+                }
+                if (is_file(fp)) {
+                    string form = windows ? windows_form(fp) : "";
+                    frontier.push(form == "" ? fp : form);
+                    if (of != "") {
+                        of_library[file_key(form == "" ? fp : form)] = of;
+                    }
+                }
+            }
+            out.files.push(f);
+        }
+    }
+    // A program with errors in its syntax is not built, so nothing is
+    // asked; an editor shows what it can.
+    if (out.errors.is_empty() && (host.editor || out.files.all(fn(file f) => f.diags.is_empty()))) {
+        host.begin();
+        string modules = keep is null ? "" : by_module.keys().join("\n");
+        foreach (out.files as i => f) {
+            fn(string): bool is_module = fn(string m) => by_module.has(meant(f, m)) || by_module.has(in_itself(f, m)) || std_source(m) is string;
+            plugins asked = host;
+            foreach (out.libs.all as l) {
+                if (l.name == f.lib && !f.blocks.is_empty()) {
+                    asked = host.of_library(l.root, l.of.plugins);
+                }
+            }
+            if (expand_blocks(f, i, asked, is_module, ellipsis, out, keep, modules)) {
+                foreach (want_std(f) as w) {
+                    std_wanted.push(w);
+                }
+            }
+        }
+        if (!host.editor) {
+            host.finish();
+        }
+    }
+    if (site.site != "") {
+        // A site library answers through std.http's code.
+        std_wanted.push("std.http");
+    }
+    // The standard library modules the program imports, and the ones
+    // those import.
+    set<string> std_loaded = set();
+    bool translated = po.folder == "";
+    while (!std_wanted.is_empty() || !translated) {
+        if (std_wanted.is_empty()) {
+            // All that can show a text is here now.
+            translated = true;
+            if (translations(out, po)) {
+                std_loaded.add(translate.TABLE);
+                std_wanted.push(translate.HOME);
+            }
+            continue;
+        }
+        string module = std_wanted.pop() ?? "";
+        if (std_loaded.has(module) || by_module.get(module, "") != "") {
+            continue;
+        }
+        discard pulse.waits();
+        std_loaded.add(module);
+        // `std.tls` for Windows is lib/std/tls_windows.ppl, with the same
+        // names; most modules have no such file.
+        string own = (site.windows || env.os() == env.os_kind.windows) && std_source(module + "_windows") is string ? module + "_windows" : module;
+        ?string source = site.modules.has(module) ? site.modules.get(module, "") : std_source(own);
+        if (source is null) {
+            // Reported by the checker at the import.
+            continue;
+        }
+        file f = parse_kept(keep, own.replace(".", "/") + ".ppl", module, source.bytes(), ellipsis);
+        foreach (want_std(f) as w) {
+            std_wanted.push(w);
+        }
+        out.files.push(f);
+    }
+    // A program that uses std.http gets the table of its controllers,
+    // which std.http imports.
+    if (std_loaded.has("std.http")) {
+        foreach (controllers.tables(out, site) as w) {
+            out.files.push(parse_one(w.shown, w.module, w.text.bytes(), ellipsis));
+        }
+    }
+    return out;
+}
+
+// Finds the calls of `__()` in the files and reads the translations;
+// whether there is one, and so the module that has them.
+fn translations(program out, translate.wishes texts): bool {
+    if (!out.errors.is_empty() || !out.files.all(fn(file f) => f.diags.is_empty())) {
+        return false;
+    }
+    map<string, string> homes = [];
+    foreach (out.libs.all as l) {
+        if (translate.has_texts(l.root)) {
+            homes[l.name] = l.root;
+        }
+    }
+    foreach (out.files as i => f) {
+        foreach (translate.marks_in(f, i) as m) {
+            m.home = f.lib == "" ? "" : homes.get(f.lib, "");
+            out.marks.push(m);
+        }
+    }
+    out.texts = translate.read_all(texts, out.marks, std_po);
+    foreach (out.texts.errors as e) {
+        out.errors.push(e);
+    }
+    if (out.texts.table == "") {
+        return false;
+    }
+    out.files.push(parse_one(translate.TABLE.replace(".", "/") + ".ppl", translate.TABLE, out.texts.table.bytes(), false));
+    return true;
+}
+
+// The translations of the standard library's own texts into a language, a
+// .po file: `embed`'s copy, or with `PPL_LIB_DIR` the file in `std/po/`.
+fn std_po(string language): ?string {
+    ?string dir = env.get("PPL_LIB_DIR");
+    if (dir is string) {
+        if (t = fs.read_text(dir + "/std/po/" + language + ".po") is) {
+            error: return null;
+            default: return t;
+        }
+    }
+    return embed.std_po().get(language, "") == "" ? null : embed.std_po().get(language, "");
+}
+
+// The text of a page whose statements are put into `fn page__main(): !void`,
+// with `GET`, `POST` and the others of std.http imported. Nothing moves to
+// another line: the import goes before the first one on its line, and the
+// function begins on the line of the first statement. Its declarations
+// come before its first statement.
+fn page_text(file f): !string {
+    tree t = f.t;
+    node root = t.get(t.root);
+    int first = -1;
+    for (int i = 0; i < t.count(root.d); i++) {
+        node it = t.get(t.item(root.d, i));
+        node c = t.get(it.c);
+        bool decl = c.k == nk.record_decl || c.k == nk.class_decl || c.k == nk.interface_decl || c.k == nk.fninterface || c.k == nk.enum_decl || c.k == nk.alias || c.k == nk.extern_block || c.k == nk.extend_decl || c.k == nk.test_decl || c.k == nk.static_item || c.k == nk.fn_decl || c.k == nk.const_decl;
+        if (!decl && first < 0) {
+            first = it.lo;
+        } elseif (decl && first >= 0) {
+            return error("a page declares its functions and types before its first statement, or in a module outside pages/ (spec/ocak.md, Page mode)");
+        }
+    }
+    string names = "import std.http.\{GET, POST, HEADER, COOKIE, FILES, SERVER}; ";
+    int at = t.count(root.c) > 0 ? t.get(t.item(root.c, 0)).lo : -1;
+    if (at < 0) {
+        at = t.count(root.d) > 0 ? t.get(t.item(root.d, 0)).lo : f.src.length;
+    }
+    bytes src = f.src;
+    if (first < 0) {
+        first = src.length;
+    }
+    bytes out = src.slice(0, at) + names.bytes() + src.slice(at, first) + "fn page__main(): !void \{ ".bytes() + src.slice(first) + "\n}\n".bytes();
+    if (s = string.from_utf8(out) is) {
+        error: return error("the page is not UTF-8");
+        default: return s;
+    }
+}
+
+// The source of a standard library module: the copy in `embed`, or with
+// `PPL_LIB_DIR` set to a folder like `lib/` of this repository, the file
+// in its `std/` folder, so a change to the library can be tried without
+// building the compiler again. For working on the compiler only.
+fn std_source(string module): ?string {
+    ?string dir = env.get("PPL_LIB_DIR");
+    if (dir is string && module.starts_with("std.")) {
+        if (t = fs.read_text(dir + "/std/" + module.slice(4).replace(".", "/") + ".ppl") is) {
+            error: return null;
+            default: return t;
+        }
+    }
+    return embed.std_source(module);
+}
+
+// The C runtime: `embed`'s copy, or with `PPL_LIB_DIR` the files in its
+// `runtime/` folder, joined as tools/embed.ppl joins them.
+fn runtime_text(): string {
+    ?string dir = env.get("PPL_LIB_DIR");
+    if (dir is null) {
+        return embed.runtime();
+    }
+    string out = "";
+    foreach (["ppl_rt.c", "ppl_case.h", "ppl_alpha.h", "\n", "ppl_sigma.h", "ppl_site.h", "ppl_std.c"] as part) {
+        if (part == "\n") {
+            out += "\n";
+            continue;
+        }
+        if (t = fs.read_text(dir + "/runtime/" + part) is) {
+            error: return embed.runtime();
+            default: out += t;
+        }
+    }
+    return out;
+}
+
+// The header for a program that loads sites, as ocak does.
+fn site_header(): string {
+    ?string dir = env.get("PPL_LIB_DIR");
+    if (dir is string) {
+        if (t = fs.read_text(dir + "/runtime/ppl_site.h") is) {
+            string: return t;
+            error: {}
+        }
+    }
+    return embed.rt_site();
+}
+
+// The C files that a program for Windows has beside the runtime, by name.
+fn windows_files(): map<string, string> {
+    map<string, string> out = embed.windows();
+    ?string dir = env.get("PPL_LIB_DIR");
+    if (dir is string) {
+        foreach (out.keys() as name) {
+            if (t = fs.read_text(dir + "/runtime/" + name) is) {
+                string: out[name] = t;
+                error: {}
+            }
+        }
+    }
+    return out;
+}

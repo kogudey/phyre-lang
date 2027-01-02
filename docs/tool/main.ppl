@@ -1,0 +1,205 @@
+// Makes the documents of PPL: a page that says why, a tutorial, the reasons behind the
+// language, and the reference book.
+//
+//   book [--pplc <file>] [--quick] [<folder docs>]
+//
+// Every example is compiled, and run where its first line says so; one that does not do
+// what it should ends this with 1. `--quick` leaves them out.
+import examples;
+import examples.{example, result, runner};
+import markdown;
+import markdown.{block, block_kind, plain};
+import page;
+import page.{places, writer};
+import reference.{book};
+import std.fs;
+import std.path;
+import std.process;
+
+string pplc = "pplc";
+string docs = "docs";
+bool quick = false;
+array<string> args = process.args().slice(1);
+foreach (args as i => a) {
+    if (a == "--pplc") {
+        pplc = args.get(i + 1) ?? pplc;
+    } elseif (a == "--quick") {
+        quick = true;
+    } elseif (i == 0 || (args.get(i - 1) ?? "") != "--pplc") {
+        docs = a;
+    }
+}
+docs = path.absolute(docs);
+string out = path.join(docs, "html");
+string root = path.dir_name(docs);
+
+fn put(string out, string file, string content): !void {
+    string to = path.join(out, file);
+    try fs.make_dir(path.dir_name(to));
+    try fs.write_text(to, content);
+}
+
+fs.temp_folder room = try new fs.temp_folder("book");
+runner r = new runner(pplc, docs, room.path);
+
+// What the examples of these documents do, worked out side by side.
+class work {
+    public array<example> all = [];
+    public array<result> made = [];
+}
+
+fn in_blocks(array<block> all, string name, work w) {
+    foreach (all as b) {
+        if (b.kind == block_kind.code) {
+            example e = examples.read(b.code, name);
+            if (e.how != "as it is") {
+                w.all.push(e);
+            }
+        }
+        in_blocks(b.parts, name, w);
+    }
+}
+
+fn one(runner r, example e, int i): result {
+    result|error x = r.run(e, i);
+    return x is result ? x : result(wrong: x.message);
+}
+
+fn done(runner r, work w) {
+    int i = 0;
+    while (i < w.all.length) {
+        array<thread<result>> now = [];
+        foreach (w.all.slice(i, i + 10) as k => e) {
+            now.push(spawn one(r, e, i + k));
+        }
+        foreach (wait now as x) {
+            w.made.push(x);
+        }
+        i += 10;
+    }
+}
+
+record source {
+    string name;
+    string title;
+    array<block> blocks;
+}
+
+fn part_of(string file): !array<string> {
+    array<string> lines = (try fs.read_text(file)).split("\n");
+    array<int> cuts = [];
+    foreach (lines as i => l) {
+        if (l == "//---" || l == "#---") {
+            cuts.push(i);
+        }
+    }
+    ?int from = cuts.get(0);
+    ?int to = cuts.get(1);
+    if (from is null || to is null) {
+        return error("{file} has no two lines `//---` around what the page shows");
+    }
+    return lines.slice(from + 1, to);
+}
+
+fn load(string docs, string name): !source {
+    array<block> all = markdown.parse(try fs.read_text(path.join(docs, "source/" + name + ".md"))).blocks;
+    foreach (all as i => b) {
+        // `//! file others/query.go GORM`: the part of that file between its two lines
+        // `//---`, and what stands above it beside the language.
+        string first = b.kind == block_kind.code ? b.code.first() ?? "" : "";
+        if (first.starts_with("//! file ")) {
+            block with_file = b;
+            array<string> words = first.slice(9).split(" ");
+            with_file.code = try part_of(path.join(docs, words.first() ?? ""));
+            with_file.language = b.language + " " + words.slice(1).join(" ");
+            all[i] = with_file;
+        }
+    }
+    ?block head = all.find(fn(block b) => b.kind == block_kind.heading);
+    return source(name: name, title: head is block ? plain(head.spans) : name, blocks: all);
+}
+
+array<string> lessons = (try fs.list(path.join(docs, "source/tutorial"))).filter(fn(string n) => n.ends_with(".md") && n != "index.md").sorted().map(fn(string n) => "tutorial/" + n.slice(0, n.length - 3));
+array<source> sources = [];
+foreach (["index", "reasons", "tutorial/index"] as n) {
+    sources.push(try load(docs, n));
+}
+foreach (lessons as n) {
+    sources.push(try load(docs, n));
+}
+work w = new work();
+foreach (sources as s) {
+    in_blocks(s.blocks, s.name, w);
+}
+if (!quick) {
+    done(r, w);
+}
+
+class turn {
+    public int at = 0;
+}
+
+turn t = new turn();
+fn(example): result next = fn(example e): result {
+    t.at += 1;
+    return w.made.get(t.at - 1) ?? result();
+} using (t, w);
+
+book b = new book(root, out, fn(string file, string content) {
+    if (e = put(out, file, content) is) {
+        error: panic(e.message);
+        default: {}
+    }
+} using (out));
+try b.add("language.md", "The language", 2);
+try b.add("dsl.md", "Blocks and plugins", 3);
+try b.add("ui.md", "Windows", 3);
+try b.add("tools.md", "The tools", 3);
+try b.add("library.md", "The library, by subject", 3);
+places far = new places();
+foreach (b.where.sections as n => to) {
+    far.sections[n] = "reference/" + to;
+}
+places farther = new places();
+foreach (b.where.sections as n => to) {
+    farther.sections[n] = "../reference/" + to;
+}
+
+array<string> wrong = [];
+foreach (sources as i => s) {
+    bool lesson = s.name.starts_with("tutorial/");
+    writer p = new writer(s.name, lesson ? farther : far, next);
+    p.blocks(s.blocks);
+    foreach (p.wrong as x) {
+        wrong.push(x);
+    }
+    string content = p.out;
+    string beside = "";
+    if (lesson) {
+        beside = "<ol class=\"lessons\">";
+        foreach (sources.filter(fn(source x) => x.name.starts_with("tutorial/") && x.name != "tutorial/index") as x) {
+            string file = path.base_name(x.name) + ".html";
+            string on = x.name == s.name ? " aria-current=\"page\"" : "";
+            beside += "<li><a href=\"{file}\"{on}>{x.title}</a></li>";
+        }
+        beside += "</ol>";
+        ?source after = s.name == "tutorial/index" ? sources.get(3) : sources.get(i + 1);
+        if (after is source) {
+            string file = path.base_name(after.name) + ".html";
+            content += "<nav class=\"turn\"><a class=\"next\" href=\"{file}\">{after.title} →</a></nav>";
+        }
+    }
+    string now = lesson ? "Tutorial" : (s.name == "reasons" ? "Reasons" : "Why PPL");
+    try put(out, s.name + ".html", page.whole(s.title, content, lesson ? "../" : "", now, beside, lesson ? "tutorial" : s.name));
+}
+process.result listed = try process.run([pplc, "doc", "--json"], dir: room.path);
+try b.library(try listed.out_text());
+try b.pages();
+foreach (["style.css", "site.js"] as f) {
+    try put(out, f, try fs.read_text(path.join(docs, "source/" + f)));
+}
+foreach (wrong as x) {
+    echo x, "\n";
+}
+echo w.all.length, " examples, ", wrong.length, " wrong; ", sources.length, " pages, ", b.chapters.length, " chapters and ", b.names.length, " modules in ", out, "\n";
+return wrong.is_empty() ? 0 : 1;

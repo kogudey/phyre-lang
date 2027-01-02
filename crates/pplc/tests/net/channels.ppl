@@ -1,0 +1,120 @@
+// std.shm channels (section 19.10): messages of bytes with descriptors,
+// between a parent and a forked child, with a large message, several
+// descriptors, a channel sent over a channel, sockets kept as numbers,
+// waiting with a time limit, and the end of the other side.
+unsafe;
+
+import std.env;
+import std.fs;
+import std.io;
+import std.os.unix;
+import std.process;
+
+extern c header "unistd.h" {
+    noresource fn fork(): cint;
+}
+extern c header "sys/wait.h" {
+    noresource fn waitpid(cint pid, out cint status, cint options): cint;
+}
+
+fn fork_now(): int {
+    discard io.stdout.flush();
+    return int(fork());
+}
+
+fn exit_code(int pid): int {
+    cint st;
+    discard waitpid(cint(pid), st, cint(0));
+    return (int(st) / 256) % 256;
+}
+
+fn text(bytes b): string {
+    if (s = string.from_utf8(b) is) {
+        error: return "?";
+        default: return s;
+    }
+}
+
+// The child: sends an open file, a large message, three descriptors at
+// once, and the end of a second channel, then answers on that one.
+fn child(move unix.channel c, string path): !void {
+    io.file f = try io.file.open(path);
+    try c.send(b"a file", [f.fd()]);
+    bytes big = b"";
+    for (int i = 0; i < 3000; i++) {
+        big = big + b"0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuv";
+    }
+    try c.send(big);
+    try c.send(b"three", [f.fd(), f.fd(), f.fd()]);
+    unix.channel_ends p = try unix.channel_pair();
+    unix.channel mine = p.take_first();
+    unix.channel theirs = p.take_second();
+    try c.send(b"a channel", [theirs.fd()]);
+    close theirs;
+    unix.message m = try mine.receive();
+    try mine.send(b"you said " + m.data);
+}
+
+fn run(): !void {
+    string path = env.temp_dir() + "/ppl-channels-" + process.id();
+    try fs.write_text(path, "hello from a file\n");
+    unix.channel_ends p = try unix.channel_pair();
+    unix.channel here = p.take_first();
+    int kid = fork_now();
+    if (kid == 0) {
+        if (r = child(p.take_second(), path) is) {
+            error: process.exit(3);
+            default: process.exit(0);
+        }
+    }
+    close p;
+
+    unix.message m = try here.receive();
+    echo text(m.data), ": ", m.fds.length, " descriptor\n";
+    io.file f = try unix.adopt_file(m.fds.get(0) ?? -1, "the file");
+    echo "it reads: ", try f.read_all();
+
+    m = try here.receive();
+    echo "a large message of ", m.data.length, " bytes, ", m.fds.length, " descriptors\n";
+
+    m = try here.receive();
+    echo text(m.data), ": ", m.fds.length, " descriptors\n";
+    foreach (m.fds as fd) {
+        unix.close_fd(fd);
+    }
+
+    m = try here.receive();
+    echo text(m.data), ": ", m.fds.length, " descriptor\n";
+    unix.channel other = unix.adopt_channel(m.fds.get(0) ?? -1);
+    try other.send(b"hi");
+    echo text((try other.receive()).data), "\n";
+
+    echo "child exit ", exit_code(kid), "\n";
+    if (e = here.receive() is) {
+        unix.closed: echo "closed: ", e.message, "\n";
+        error: echo "other error: ", e.message, "\n";
+        default: echo "unexpected message\n";
+    }
+
+    // A socket kept as a number, and a wait that runs out.
+    unix.channel_ends q = try unix.channel_pair();
+    unix.channel first = q.take_first();
+    int a = first.detach();
+    unix.channel b = q.take_second();
+    if (w = b.receive_within(30) is) {
+        error: echo "error: ", w.message, "\n";
+        default: echo "nothing came: ", w is null, "\n";
+    }
+    try unix.send_on(a, b"by number", []);
+    ?unix.message n = try unix.receive_on(b.fd(), 1000);
+    if (n is unix.message) {
+        echo text(n.data), "\n";
+    }
+    unix.close_fd(a);
+    try fs.remove(path);
+}
+
+if (r = run() is) {
+    error: echo "error: ", r.message, "\n";
+    default: {}
+}

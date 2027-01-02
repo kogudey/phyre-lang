@@ -1,0 +1,126 @@
+// What a resource, channel or `shared` value lent to a call or a thread
+// depends on, as the Rust checker's `loans.rs`: the variable or static
+// property it is reached from, and the fields on the way. While it is
+// lent, none of those may be moved, closed or given a new value, since
+// that would close it (section 9.6).
+import sema.checker.{checker, fld};
+import sema.body.{bodyck};
+import sema.hir.{hx, plc, fnbody, lcl, X_LOCAL, X_DEREF, X_STATIC, X_OBJFIELD, X_COERCE, X_NARROW, X_TRY, X_TERNARY, X_COALESCE, X_MATCH, X_CHECK, P_FIELD, P_INDEX, P_OBJFIELD};
+import sema.effects.{effects};
+import sema.setup.{static_name};
+
+// A class and one of its fields or statics, as one number.
+fn slot_key(int cls, int i): int {
+    return (cls << 28) | i;
+}
+
+fn key_class(int k): int {
+    return k >> 28;
+}
+
+fn key_index(int k): int {
+    return k & ((1 << 28) - 1);
+}
+
+record lent {
+    // The local it is reached from; or -1 - key of a static property.
+    int root;
+    // The fields on the way, as keys.
+    array<int> path;
+}
+
+// Whether a value of type `t` is lent rather than copied or counted.
+fn lends(checker c, int t): bool {
+    return c.t.holds_resource(t) || c.t.is_handle(t);
+}
+
+// `app.db`, as it is written in the source.
+fn lent_name(checker c, fnbody f, lent l): string {
+    if (l.root < 0) {
+        int s = -1 - l.root;
+        return path_text(c, static_name(c, key_class(s), key_index(s)), l.path);
+    }
+    return path_text(c, (f.locals.get(l.root) ?? lcl(name: "", ty: 0)).name, l.path);
+}
+
+fn path_text(checker c, string start, array<int> path): string {
+    string n = start;
+    foreach (path as k) {
+        n += "." + (c.cls(key_class(k)).fields.get(key_index(k)) ?? fld(name: "", ty: 0)).name;
+    }
+    return n;
+}
+
+// Whether running `f` may give something on the way a new value.
+fn replaced_by(effects eff, lent l, int f): bool {
+    int s = -1 - l.root;
+    return l.path.any(fn(int k) => eff.drops_field(f, key_class(k), key_index(k))) || (l.root < 0 && eff.writes_static(f, key_class(s), key_index(s)));
+}
+
+// Whether one path is the start of the other, or they are the same.
+fn same_start(array<int> a, array<int> b): bool {
+    int n = a.length.min(b.length);
+    return a.slice(0, n) == b.slice(0, n);
+}
+
+class lent_list {
+    array<lent> xs = [];
+    construct() {}
+
+    fn add(int root, array<int> rest) {
+        lent l = lent(root: root, path: rest.reversed());
+        if (!this.xs.contains(l)) {
+            this.xs.push(l);
+        }
+    }
+}
+
+// What `x` lends when it is passed on; `c ? a : b` may lend either. Empty
+// for a value that is copied, counted or handed over.
+fn lent_by(bodyck b, int x): array<lent> {
+    lent_list out = new lent_list();
+    if (lends(b.c, b.h(x).ty)) {
+        find_lent(b, x, [], out);
+    }
+    return out.xs;
+}
+
+// The same for a place that is written: the resource it is a field of.
+fn lent_by_place(bodyck b, int p): array<lent> {
+    plc x = b.pl(p);
+    if (x.k == P_FIELD || x.k == P_INDEX) {
+        return lent_by_place(b, x.a);
+    }
+    return x.k == P_OBJFIELD ? lent_by(b, x.a) : [];
+}
+
+// Adds what `x` followed by the fields in `rest` (last one first) lends.
+fn find_lent(bodyck b, int x, array<int> rest, lent_list out) {
+    hx e = b.h(x);
+    int k = e.k;
+    if (k == X_LOCAL || k == X_DEREF) {
+        out.add(e.iv, rest);
+    } elseif (k == X_STATIC) {
+        out.add(-1 - slot_key(e.b, e.iv), rest);
+    } elseif (k == X_OBJFIELD) {
+        array<int> more = rest;
+        more.push(slot_key(e.b, e.iv));
+        find_lent(b, e.a, more, out);
+    } elseif (k == X_COERCE || k == X_NARROW || k == X_TRY) {
+        find_lent(b, e.a, rest, out);
+    } elseif (k == X_TERNARY) {
+        find_lent(b, e.b, rest, out);
+        find_lent(b, e.c, rest, out);
+    } elseif (k == X_COALESCE) {
+        find_lent(b, e.a, rest, out);
+        find_lent(b, e.b, rest, out);
+    } elseif (k == X_MATCH || k == X_CHECK) {
+        foreach (e.xs as i) {
+            int y = b.ar(i).x;
+            if (y >= 0) {
+                find_lent(b, y, rest, out);
+            }
+        }
+    }
+    // Anything else is handed over, or a value made here.
+}

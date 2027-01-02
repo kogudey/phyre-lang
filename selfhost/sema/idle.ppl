@@ -1,0 +1,354 @@
+// Names that nothing uses (section 4.9): variables, `private` members and
+// imports, and the fields that ask for it with `@warn.unset` and
+// `@warn.unused`. All of these are warnings, and are given only for a program
+// without errors: in one with errors, what uses a name may be missing.
+import sema.ends;
+import sema.types;
+import sema.checker;
+import sema.checker.{checker, cdiag};
+import sema.body.{bodyck, bcx};
+import sema.hir.{hx, plc, sx, lcl, fnbody, X_OBJFIELD, X_COLLMUT, P_OBJFIELD, P_FIELD, P_INDEX, S_ASSIGN};
+import sema.load.{file};
+import sema.walk.{visitor};
+import syntax.ast.{node, nk};
+import syntax.token.{token, token_extra, kind, dsl_block};
+
+// ------------------------------------------------------------ variables
+
+// Notes in `body` the variables of `cx`, once it is checked, that nothing
+// reads.
+fn note(bodyck b, bcx cx, fnbody body) {
+    body.idle = [];
+    foreach (cx.lets as l) {
+        lcl x = cx.local(l);
+        if (cx.used.has(l) || cx.live.has(l) || !plain(b, x.ty) || own_library(b.c, x.f) || b.from_plugin(x.f, x.lo)) {
+            continue;
+        }
+        string how = cx.sets.has(l) ? "set but never read" : "declared but never used";
+        body.idle.push(cdiag(file: x.f, lo: x.lo, hi: x.hi, message: "`{x.name}` is {how}; write `discard {x.name};` when that is meant (section 4.9)", warning: true));
+    }
+}
+
+fn own_library(checker c, int f): bool {
+    return c.md(f).name.starts_with("std.") || c.md(f).lib != "";
+}
+
+// Whether only the value of type `t` matters, and not that it lives.
+fn plain(bodyck b, int t): bool {
+    types.types ts = b.c.t;
+    if (t == types.UNKNOWN || ts.holds_resource(t) || ts.handle_kind(t) >= 0 || ts.joins(t)) {
+        return false;
+    }
+    foreach (ts.members(t) as m) {
+        int k = ts.kind(m);
+        if (k == types.K_CLASS || k == types.K_IFACE) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// ------------------------------------------------------------ all of them
+
+fn look(bodyck b) {
+    checker c = b.c;
+    if (c.diags.any(fn(cdiag d) => !d.warning) || c.dsl_diags.any(fn(cdiag d) => !d.warning)) {
+        return;
+    }
+    // A generic function is checked once for each use of it.
+    set<string> told = set();
+    array<cdiag> idle = b.main.idle;
+    foreach (b.fns as i => x) {
+        foreach (x.idle as d) {
+            idle.push(d);
+        }
+    }
+    foreach (idle as d) {
+        if (told.add("{d.file} {d.lo}")) {
+            c.diags.push(d);
+        }
+    }
+    for (int f = 0; f < c.files.length; f++) {
+        if (!own_library(c, f)) {
+            by_words(b, f);
+        }
+    }
+    foreach (c.classes as k) {
+        if (k.file >= 0 && !own_library(c, k.file) && !b.from_plugin(k.file, c.nd(k.file, k.decl).lo)) {
+            ?cdiag d = ends.needless(c, k);
+            // A generic resource is there once for each use of it.
+            if (d is cdiag && told.add("{d.file} {d.lo}")) {
+                c.diags.push(d);
+            }
+        }
+    }
+    asked(b);
+}
+
+// ------------------------------------------------------------ imports and private members
+
+// How often each word stands in file `f`: as a name, in a text or in a
+// block, and in what plugins made of the blocks. A name that is there only
+// where it is declared is used by nothing; where a word means something
+// else, no warning is given.
+fn words_of(checker c, int f): map<string, int> {
+    map<string, int> out = [];
+    ?file x = c.files.get(f);
+    if (x is null) {
+        return out;
+    }
+    foreach (x.lx.tokens as t) {
+        if (t.k == kind.ident || t.k == kind.keyword) {
+            out[t.text] = out.get(t.text, 0) + 1;
+            continue;
+        }
+        ?token_extra e = t.extra < 0 ? null : x.lx.extras.get(t.extra);
+        if (e is token_extra) {
+            foreach (e.parts as p) {
+                if (!p.is_text) {
+                    foreach (p.path as n) {
+                        out[n.name] = out.get(n.name, 0) + 1;
+                    }
+                }
+            }
+            ?dsl_block d = e.block;
+            if (d is dsl_block) {
+                out[d.name] = out.get(d.name, 0) + 1;
+                string word = "";
+                foreach (d.text + " " as ch) {
+                    bool in_word = ch == "_" || ch >= "0" && ch <= "9" || ch >= "a" && ch <= "z" || ch >= "A" && ch <= "Z";
+                    if (in_word) {
+                        word += ch;
+                    } elseif (word != "") {
+                        out[word] = out.get(word, 0) + 1;
+                        word = "";
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+fn by_words(bodyck b, int f) {
+    checker c = b.c;
+    node root = c.nd(f, c.tr(f).root);
+    map<string, int> words = words_of(c, f);
+    for (int i = 0; i < c.count(f, root.c); i++) {
+        int at = c.item(f, root.c, i);
+        node d = c.nd(f, at);
+        if (d.k == nk.import_decl && !b.from_plugin(f, d.lo)) {
+            imported(c, f, d, words);
+        }
+    }
+    for (int i = 0; i < c.count(f, root.d); i++) {
+        node d = c.nd(f, c.nd(f, c.item(f, root.d, i)).c);
+        if (d.k == nk.class_decl) {
+            for (int j = 0; j < c.count(f, d.e); j++) {
+                member(b, f, c.nd(f, c.item(f, d.e, j)), words);
+            }
+        }
+    }
+}
+
+fn warn(checker c, int f, node at, string message) {
+    c.diags.push(cdiag(file: f, lo: at.lo, hi: at.hi, message: message + " (section 4.9)", warning: true));
+}
+
+fn imported(checker c, int f, node d, map<string, int> words) {
+    string whole = c.qual(f, d.a);
+    if (d.b >= 0) {
+        for (int i = 0; i < c.count(f, d.b); i++) {
+            node n = c.nd(f, c.item(f, d.b, i));
+            node id = c.nd(f, n.b >= 0 ? n.b : n.a);
+            string name = id.text;
+            if (words.get(name, 0) <= 1) {
+                warn(c, f, id, "nothing here uses `{name}`, which this imports");
+            }
+        }
+        return;
+    }
+    string name = d.c >= 0 ? c.text(f, d.c) : whole.split(".").last() ?? whole;
+    int here = whole.split(".").filter(fn(string p) => p == name).length + (d.c >= 0 ? 1 : 0);
+    if (words.get(name, 0) > here) {
+        return;
+    }
+    // Its extension methods are used without its name, and `std.test` is
+    // there for the tests, which a program does not run.
+    int m = c.md(f).aliases.get(name, -1);
+    if (m >= 0 && extends_types(c, m)) {
+        return;
+    }
+    warn(c, f, d, "nothing here uses `{whole}`, which this imports");
+}
+
+fn extends_types(checker c, int m): bool {
+    node root = c.nd(m, c.tr(m).root);
+    for (int i = 0; i < c.count(m, root.d); i++) {
+        if (c.nd(m, c.nd(m, c.item(m, root.d, i)).c).k == nk.extend_decl) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn member(bodyck b, int f, node m, map<string, int> words) {
+    checker c = b.c;
+    if (!c.has_word(f, m.b, "private") || c.count(f, m.a) > 0 || b.from_plugin(f, m.lo)) {
+        return;
+    }
+    node k = c.nd(f, m.c);
+    int id = k.k == nk.field || k.k == nk.const_decl ? k.b : k.k == nk.fn_decl ? k.a : -1;
+    if (id < 0) {
+        return;
+    }
+    string name = c.text(f, id);
+    if (words.get(name, 0) <= 1) {
+        warn(c, f, c.nd(f, id), "nothing in the class uses `{name}`, which is `private`");
+    }
+}
+
+// ------------------------------------------------------------ @warn
+
+// A field that asks for a warning.
+record wish {
+    int cls;
+    int i;
+    int f;
+    int lo;
+    int hi;
+    // Where its member begins, which its initializer has as its place.
+    int at;
+    string name;
+    bool unset;
+}
+
+class uses extends visitor {
+    set<int> sets = set();
+    set<int> reads = set();
+    set<int> starts;
+    sx now = sx(k: 0, f: 0, lo: 0, hi: 0);
+
+    construct(bodyck b, set<int> starts) {
+        parent.construct(b);
+        this.starts = starts;
+    }
+
+    fn on_stmt(sx s) {
+        this.now = s;
+    }
+
+    fn on_expr(int x) {
+        hx e = this.b.h(x);
+        if (e.k == X_OBJFIELD) {
+            discard this.reads.add(key(e.b, e.iv));
+        } elseif (e.k == X_COLLMUT) {
+            this.written(e.a);
+        }
+    }
+
+    fn on_place(int p, bool whole) {
+        // What a plugin writes for each field, as the attributes that an
+        // element has got, says nothing of whether there is one.
+        if (this.b.from_plugin(this.now.f, this.now.lo)) {
+            return;
+        }
+        if (!(this.now.k == S_ASSIGN && this.starts.has(key(this.now.f, this.now.lo)))) {
+            this.written(p);
+        }
+    }
+
+    fn written(int p) {
+        plc x = this.b.pl(p);
+        while (x.k == P_FIELD || x.k == P_INDEX) {
+            x = this.b.pl(x.a);
+        }
+        if (x.k == P_OBJFIELD) {
+            discard this.sets.add(key(x.cls, x.b));
+        }
+    }
+}
+
+// The names that stand before a `=` in the blocks of the program: a field of
+// an element of its own may get its value there. "*" when a block has its
+// text from a file, which is not read here.
+fn attributes(checker c): set<string> {
+    set<string> out = set();
+    foreach (c.files as x) {
+        foreach (x.lx.extras as e) {
+            ?dsl_block d = e.block;
+            if (d is null) {
+                continue;
+            }
+            if (d.modes.contains("src")) {
+                discard out.add("*");
+            }
+            foreach (d.text.split("=") as part) {
+                string word = "";
+                string all = part.trim_end();
+                for (int i = all.length - 1; i >= 0; i--) {
+                    string ch = all.get(i) ?? " ";
+                    if (!(ch == "_" || ch == "-" || ch.is_letter() || ch >= "0" && ch <= "9")) {
+                        break;
+                    }
+                    word = ch + word;
+                }
+                discard out.add(word.replace("-", "_"));
+            }
+        }
+    }
+    return out;
+}
+
+fn key(int cls, int i): int {
+    return cls << 32 | i;
+}
+
+fn asked(bodyck b) {
+    checker c = b.c;
+    if (c.warn_ann.is_empty()) {
+        return;
+    }
+    array<wish> all = [];
+    set<int> starts = set();
+    foreach (c.classes as cls => k) {
+        if (k.file < 0 || k.decl < 0) {
+            continue;
+        }
+        node d = c.nd(k.file, k.decl);
+        for (int j = 0; j < c.count(k.file, d.e); j++) {
+            node m = c.nd(k.file, c.item(k.file, d.e, j));
+            array<string> ws = c.warn_ann.get(key(k.file, m.c), []);
+            if (ws.is_empty()) {
+                continue;
+            }
+            node id = c.nd(k.file, c.nd(k.file, m.c).b);
+            int i = -1;
+            foreach (k.fields as n => x) {
+                if (x.name == id.text) {
+                    i = n;
+                }
+            }
+            discard starts.add(key(k.file, m.lo));
+            foreach (ws as w) {
+                all.push(wish(cls: cls, i: i, f: k.file, lo: id.lo, hi: id.hi, at: m.lo, name: id.text, unset: w == "warn.unset"));
+            }
+        }
+    }
+    uses u = new uses(b, starts);
+    foreach (b.fns as i => x) {
+        u.block(x.block);
+    }
+    u.block(b.main.block);
+    set<string> given = attributes(c);
+    foreach (all as w) {
+        if (w.unset && b.from_plugin(w.f, w.at) && (given.has(w.name) || given.has("*") || b.answered.has("{w.f} " + w.name))) {
+            continue;
+        }
+        if (w.i < 0 || (w.unset ? u.sets : u.reads).has(key(w.cls, w.i))) {
+            continue;
+        }
+        string what = w.unset ? "nothing in the program sets `{w.name}`" : "nothing in the program reads `{w.name}`";
+        c.diags.push(cdiag(file: w.f, lo: w.lo, hi: w.hi, message: what + " (section 4.9)", warning: true));
+    }
+}

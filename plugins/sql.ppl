@@ -1,0 +1,862 @@
+// The sql DSL. It writes the tables of a project (section 14.15 of the
+// specification): `generated/sql/ddl.ppl`, with an object for each table of
+// its `.sql` files, `generated/sql/migrations.ppl`, with the files themselves, and
+// `generated/sql/rows.ppl`, with the records to write
+// rows with. A block becomes a query object, which a connection runs, and
+// is checked against those tables (section 14.16).
+//
+//     [sql]
+//     dialect = mysql
+//     db = sql
+import protocol;
+import protocol.{insert, inserted, answer, colored, dsl, file_maker, file_reader, helpful, input_problem, made, mode, source_file, token, told};
+import sql_block;
+import sql_help;
+import sql_block.{binder, block_code, block_text};
+import sql_names;
+import sql_settings;
+import sql_settings.{database};
+import sql_names.{field, namer, want};
+import std.data;
+import std.fs;
+import std.io;
+import std.process;
+import std.sql.ddl;
+import std.sql.ddl.{column, key_kind, table, value_kind};
+import std.sql.schema;
+import std.sql.parser;
+import std.sql.tokens;
+import std.sql.tokens.{dialect};
+
+process.exit(run());
+
+fn run(): int {
+    if (e = protocol.serve(new sql_dsl()) is) {
+        error: {
+            discard io.stderr.write("the sql plugin: " + e.message + "\n");
+            return 1;
+        }
+        default: return 0;
+    }
+}
+
+class sql_dsl implements dsl, told, file_reader, file_maker, colored, helpful, inserted {
+    fn inserts(): array<insert> {
+        return [insert(title: "SQL query", shortcut: "Shift+Alt+S")];
+    }
+
+    private string folder = "";
+    private string space = "";
+    private map<string, string> settings = [];
+    private sql_settings.sql_settings said = new sql_settings.sql_settings([]);
+    // The tables of each database by its name, and the text of the files
+    // that they were read from.
+    private map<string, schema.schema> tables = [];
+    private map<string, string> read_from = [];
+
+    fn modes(): array<mode> {
+        array<mode> out = [mode(name: "", gives: "std.sql.block"), mode(name: "prep", gives: "std.sql.block", live: true)];
+        foreach (this.said.databases as d) {
+            if (d.name != "") {
+                out.push(mode(name: d.name, gives: "", combine: true));
+            }
+        }
+        return out;
+    }
+
+    fn reads(): array<string> {
+        array<string> out = [];
+        foreach (this.said.databases as d) {
+            foreach (d.patterns as p) {
+                out.push(p);
+            }
+        }
+        return out;
+    }
+
+    // The namespace of the modules of a database.
+    fn space_of(database d): string {
+        return this.space + (d.name == "" ? "" : "." + d.name);
+    }
+
+    fn known(database d): schema.schema {
+        array<schema.sql_file> files = [];
+        string all = "";
+        foreach (d.files(this.folder) as p) {
+            if (t = fs.read_text(this.folder + "/" + p) is) {
+                error: {}
+                string: {
+                    files.push(schema.sql_file(name: p, text: t));
+                    all += p + "\u{0}" + t + "\u{0}";
+                }
+            }
+        }
+        if (!this.tables.has(d.name) || all != this.read_from.get(d.name, "")) {
+            this.tables[d.name] = schema.read(files, d.of() ?? dialect.sqlite);
+            this.read_from[d.name] = all;
+        }
+        return this.tables.get(d.name, new schema.schema(dialect.sqlite));
+    }
+
+    fn expand(string mode, string text): answer {
+        database|string d = this.said.of_block(mode);
+        if (d is string) {
+            return answer(problems: [protocol.problem(line: 1, column: 1, message: d)]);
+        }
+        return new expander(text, this.known(d), this.space_of(d) + ".rows", this.most(), mode.split(":").contains("prep")).answer();
+    }
+
+    // The database of a block for an editor, which gets help also while the
+    // modes or the settings are wrong.
+    fn some(string mode): database {
+        database|string d = this.said.of_block(mode);
+        return d is string ? this.said.usual ?? this.said.databases.first() ?? new database("") : d;
+    }
+
+    fn helper_at(protocol.spot s): sql_help.helper {
+        database d = this.some(s.mode);
+        return new sql_help.helper(s, this.known(d), this.space_of(d) + ".rows");
+    }
+
+    fn offer(protocol.spot s): protocol.offered {
+        return this.helper_at(s).offer();
+    }
+
+    fn tip(protocol.spot s): ?protocol.tip {
+        return this.helper_at(s).tip();
+    }
+
+    // How many ways of the conditions are checked.
+    fn most(): int {
+        if (n = int.parse(this.settings.get("paths", "1024")) is) {
+            int: return n.max(1);
+            error: return 1024;
+        }
+    }
+
+    // The words and signs of the block, by the database's own rules.
+    fn tokens(string mode, string text): array<token> {
+        dialect of = this.some(mode).of() ?? dialect.sqlite;
+        array<string> chars = text.chars();
+        protocol.marks out = new protocol.marks(chars);
+        tokens.tokenizer t = new tokens.tokenizer(text, of);
+        // From bytes to characters.
+        array<int> at = [];
+        foreach (chars as i => c) {
+            for (int k = 0; k < c.bytes().length; k++) {
+                at.push(i);
+            }
+        }
+        at.push(chars.length);
+        foreach (t.comments as c) {
+            out.add(at.get(c.lo) ?? 0, at.get(c.hi) ?? chars.length, "comment");
+        }
+        string last = "";
+        foreach (t.tokens as x) {
+            string k = if (x.kind ==) {
+                tokens.token_kind.word: last == "%" || !parser.is_plain_name(x.value, of) || SOFT.has(x.low) ? "keyword" : "identifier";
+                tokens.token_kind.quoted: "identifier";
+                tokens.token_kind.text, tokens.token_kind.blob: "string";
+                tokens.token_kind.number: "number";
+                tokens.token_kind.parameter, tokens.token_kind.variable: "variable";
+                default: "operator";
+            }
+            out.add(at.get(x.lo) ?? 0, at.get(x.hi) ?? chars.length, k);
+            last = x.value;
+        }
+        return out.tokens();
+    }
+
+    fn project(string folder, string name, map<string, string> settings) {
+        this.folder = folder;
+        this.settings = settings;
+        this.space = settings.get("namespace", name);
+        this.said = new sql_settings.sql_settings(settings);
+    }
+
+    fn ways(): array<string> {
+        return ["from-source"];
+    }
+
+    fn make(string way, array<string> inputs): made {
+        if (this.said.trouble != "") {
+            return only(this.said.trouble);
+        }
+        if (this.space == "") {
+            return only("project.ini has to give the project a `name`, or `namespace` in the section [sql], as the namespace of the tables' modules");
+        }
+        made out = made();
+        foreach (this.said.databases as d) {
+            array<schema.sql_file> files = [];
+            foreach (d.files(this.folder) as p) {
+                if (t = fs.read_text(this.folder + "/" + p) is) {
+                    error: return only("cannot read {p}: " + t.message);
+                    string: files.push(schema.sql_file(name: p, text: t));
+                }
+            }
+            made one = new writer(files, schema.read(files, d.of() ?? dialect.sqlite), this.space_of(d)).write();
+            foreach (one.files as f) {
+                out.files.push(f with { path: (d.name == "" ? "" : d.name + "/") + f.path });
+            }
+            foreach (one.problems as p) {
+                out.problems.push(p);
+            }
+        }
+        return out;
+    }
+}
+
+// Something wrong that has no place in a file.
+fn only(string message): made {
+    return made(problems: [input_problem(file: "", line: 1, column: 1, message: message)]);
+}
+
+// Names of types and of what the two files import, which a table cannot
+// have, and names that an enum has already.
+static readonly set<string> TYPES = set("any", "array", "assert", "bool", "byte", "bytes", "channel", "column", "data", "decimal", "duration", "float", "float64", "int", "int8", "int16", "int32", "int64", "int128", "float32", "key", "key_kind", "map", "never", "panic", "parent", "range", "reference", "rows", "set", "sql", "string", "table_of", "tables", "time", "types", "uint8", "uint16", "uint32", "uint64", "uint128", "value_kind", "void", "wrap");
+static readonly set<string> OF_ENUMS = set("from", "value");
+
+// The types of `std.types` for something other than a text.
+static readonly map<string, string> NUMBERS = ["port" => "int", "positive" => "int", "percent" => "float", "latitude" => "float", "longitude" => "float"];
+static readonly set<string> TEXTS = set("line", "text", "human_name", "company", "username", "code", "slug", "c_identifier", "file_name", "email", "url", "hostname", "ipv4", "ipv6", "ip_address", "cidr", "mac_address", "phone", "phone_e164", "country_code", "currency_code", "language_code", "iban", "card_number", "gtin", "isbn", "hex_color", "rgb_color", "uuid", "mime_type", "semver", "json_text", "regex_pattern");
+
+fn named(string name): string {
+    string n = ddl.plain_name(name);
+    return sql_settings.RESERVED.has(n) ? n + "_" : n;
+}
+
+fn table_name(table t): string {
+    string n = ddl.plain_name(t.__name);
+    return sql_settings.RESERVED.has(n) || TYPES.has(n) ? n + "_" : n;
+}
+
+fn case_name(string value): string {
+    string n = ddl.plain_name(value);
+    return sql_settings.RESERVED.has(n) || OF_ENUMS.has(n) ? n + "_" : n;
+}
+
+fn text(string s): string {
+    return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\{", "\\\{").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t") + "\"";
+}
+
+fn texts(array<string> all): string {
+    return "[" + all.map(fn(string s) => text(s)).join(", ") + "]";
+}
+
+fn kind(value_kind k): string {
+    return "value_kind." + if (k ==) {
+        value_kind.whole: "whole";
+        value_kind.big_unsigned: "big_unsigned";
+        value_kind.fraction: "fraction";
+        value_kind.exact: "exact";
+        value_kind.truth: "truth";
+        value_kind.text: "text";
+        value_kind.blob: "blob";
+        value_kind.date: "date";
+        value_kind.clock: "clock";
+        value_kind.date_time: "date_time";
+        value_kind.instant: "instant";
+        value_kind.json: "json";
+        value_kind.one_of: "one_of";
+        value_kind.some_of: "some_of";
+        value_kind.other: "other";
+    }
+}
+
+// Writes the two files of one schema.
+class writer {
+    private array<input_problem> problems = [];
+    // The modules that `rows` imports, by the name that it uses for them.
+    private map<string, string> imports = [];
+    // What each name in the two files is, to find two of the same.
+    private map<string, string> in_rows = [];
+    private map<string, string> in_ddl = [];
+
+    construct(private array<schema.sql_file> files, private schema.schema all, private string space) {}
+
+    fn write(): made {
+        foreach (this.all.problems as p) {
+            this.wrong(p.file, p.lo, p.hi, p.message);
+        }
+        if (!this.problems.is_empty()) {
+            return made(problems: this.problems);
+        }
+        array<string> tables = [];
+        array<string> records = [];
+        string objects = "";
+        foreach (this.all.tables() as t) {
+            string n = table_name(t);
+            this.take_names(t);
+            tables.push(this.table_code(t));
+            records.push(this.record_code(t));
+            objects += "public static readonly " + ddl.plain_name(t.__name) + "_table {n} = new " + ddl.plain_name(t.__name) + "_table();\n";
+        }
+        if (!this.problems.is_empty()) {
+            return made(problems: this.problems);
+        }
+        string head = "// The tables of " + this.files.map(fn(schema.sql_file f) => f.name).join(", ") + ".\nnamespace {this.space};\n\n";
+        string code = tables.join("\n") + "\n" + objects;
+        // Only what the tables need, since an import that nothing uses is told.
+        array<string> used = ["column", "key", "key_kind", "reference", "table_of", "value_kind"].filter(fn(string n) => n == "column" || n == "table_of" || n == "key" || code.contains(n + "(") || code.contains(n + "."));
+        string uses = "";
+        foreach (this.imports as name => module) {
+            uses += "import " + module + (module.ends_with("." + name) ? "" : " as " + name) + ";\n";
+        }
+        return made(files: [
+            source_file(path: "ddl.ppl", code: head + "import {this.space}.rows;\nimport std.data;\n" + (code.contains("tables.") ? "import std.sql.ddl as tables;\n" : "") + "import std.sql.ddl.\{" + used.join(", ") + "};\n\n" + code),
+            source_file(path: "migrations.ppl", code: this.files_code()),
+            source_file(path: "rows.ppl", code: head + (uses == "" ? "" : uses + "\n") + records.join("\n")),
+        ]);
+    }
+
+    // The texts of the files, for `std.sql.migrate`.
+    fn files_code(): string {
+        string out = "// The .sql files of the project, for `migrate.run` (section 19.40 of the specification).\nnamespace {this.space};\n\nimport std.sql.migrate.\{file};\n\npublic static readonly array<file> files = [\n";
+        foreach (this.files as f) {
+            out += "    file(name: " + text(f.name) + ", text: " + text(f.text) + "),\n";
+        }
+        return out + "];\n";
+    }
+
+    fn wrong(string file, int lo, int hi, string message) {
+        foreach (this.files as f) {
+            if (f.name == file) {
+                tokens.position a = tokens.position_of(f.text, lo);
+                tokens.position b = tokens.position_of(f.text, hi);
+                this.problems.push(input_problem(file: file, line: a.line, column: a.column, length: a.line == b.line && b.column > a.column ? b.column - a.column : 1, message: message));
+                return;
+            }
+        }
+        this.problems.push(input_problem(file: "", line: 1, column: 1, message: message));
+    }
+
+    // A mistake about `what`, at the first place where the files have it.
+    fn wrong_at(string what, string message) {
+        foreach (this.files as f) {
+            ?int at = f.text.find(what);
+            if (at is int) {
+                int lo = f.text.slice(0, at).bytes().length;
+                this.wrong(f.name, lo, lo + what.bytes().length, message);
+                return;
+            }
+        }
+        this.wrong("", 0, 0, message);
+    }
+
+    fn take_names(table t) {
+        string n = t.__name;
+        this.in_rows = this.taken(this.in_rows, table_name(t), "table `{n}`", n);
+        this.in_ddl = this.taken(this.in_ddl, table_name(t), "table `{n}`", n);
+        this.in_ddl = this.taken(this.in_ddl, ddl.plain_name(n) + "_table", "the class of table `{n}`", n);
+        map<string, string> fields = [];
+        foreach (t.__columns() as c) {
+            if (c.name.starts_with("__")) {
+                this.wrong_at(c.name, "column `{n}.{c.name}`: names that start with `__` are for what a table has beside its columns");
+            }
+            fields = this.taken(fields, named(c.name), "column `{n}.{c.name}`", c.name);
+            if (!c.values.is_empty()) {
+                this.in_rows = this.taken(this.in_rows, enum_of(t, c), "the enum of column `{n}.{c.name}`", c.name);
+                this.in_rows = this.taken(this.in_rows, enum_of(t, c) + "_text", "a function for column `{n}.{c.name}`", c.name);
+                map<string, string> cases = [];
+                foreach (c.values as v) {
+                    cases = this.taken(cases, case_name(v), "the value '{v}' of `{n}.{c.name}`", v);
+                }
+            }
+        }
+    }
+
+    fn taken(map<string, string> names, string name, string what, string at): map<string, string> {
+        map<string, string> out = names;
+        if (out.has(name)) {
+            this.wrong_at(at, "{what} and " + out.get(name, "") + " are both `{name}` in PPL; give one of them another name");
+        }
+        out[name] = what;
+        return out;
+    }
+
+    // The type of a column's field, without `undefined` and `null`.
+    fn type_of(table t, column c): string {
+        string base = if (c.kind ==) {
+            value_kind.whole: "int";
+            value_kind.big_unsigned: "uint64";
+            value_kind.fraction: "float";
+            value_kind.exact: "decimal";
+            value_kind.truth: "bool";
+            value_kind.blob: "bytes";
+            value_kind.date: "time.date";
+            value_kind.clock: "time.clock_time";
+            value_kind.date_time: "time.datetime";
+            value_kind.instant: "time.instant";
+            value_kind.one_of: enum_of(t, c);
+            value_kind.some_of: "set<" + enum_of(t, c) + ">";
+            default: "string";
+        }
+        string own = ddl.directive(c.comment, "type");
+        if (own != "") {
+            return this.own_type(t, c, base, own);
+        }
+        if (base.starts_with("time.")) {
+            this.imports["time"] = "std.time";
+        }
+        return base;
+    }
+
+    // The type that a comment names with `type:`.
+    fn own_type(table t, column c, string base, string own): string {
+        string at = "type:" + own;
+        string what = "column `{t.__name}.{c.name}`";
+        if (!c.values.is_empty()) {
+            this.wrong_at(at, "{what} has an enum of its own, so it takes no `type:`");
+            return base;
+        }
+        int cut = own.find_last(".") ?? -1;
+        if (own.split(".").any(fn(string p) => p == "" || ddl.plain_name(p) != p)) {
+            this.wrong_at(at, "{what}: `{own}` is not the name of a type; write a type of std.types, as `type:email`, or one of the program with its module, as `type:app.types.age`");
+            return base;
+        }
+        if (cut >= 0) {
+            return this.import_of(own.slice(0, cut)) + "." + own.slice(cut + 1);
+        }
+        string of = TEXTS.has(own) ? "string" : NUMBERS.get(own, "");
+        if (of == "") {
+            this.wrong_at(at, "{what}: std.types has no type `{own}`; a type of the program is written with its module, as `type:app.types.{own}`");
+            return base;
+        }
+        if (of != base) {
+            this.wrong_at(at, "{what} is `{c.sql_type}`, which gives `{base}`, but `{own}` is a type of `{of}`");
+            return base;
+        }
+        return this.import_of("std.types") + "." + own;
+    }
+
+    // The name that `rows` uses for a module.
+    fn import_of(string module): string {
+        string last = module.slice((module.find_last(".") ?? -1) + 1);
+        string whole = module.replace(".", "_");
+        foreach ([last, whole] as name) {
+            bool ours = this.all.tables().any(fn(table t) => table_name(t) == name);
+            if (!ours && name != "time" && this.imports.get(name, module) == module) {
+                this.imports[name] = module;
+                return name;
+            }
+        }
+        return whole;
+    }
+
+    fn record_code(table t): string {
+        string out = "";
+        foreach (t.__columns() as c) {
+            if (!c.values.is_empty()) {
+                out += "public enum " + enum_of(t, c) + ": string \{\n";
+                foreach (c.values as v) {
+                    out += "    " + case_name(v) + " = " + text(v) + ";\n";
+                }
+                out += "}\n\n";
+                // For the blocks, which send the text.
+                out += "public fn " + enum_of(t, c) + "_text(?" + enum_of(t, c) + " v): ?string \{\n    return v is " + enum_of(t, c) + " ? v.value : null;\n}\n\n";
+            }
+        }
+        out += "public record " + table_name(t) + " \{\n";
+        foreach (t.__columns() as c) {
+            if (!c.generated) {
+                out += "    " + (c.nullable ? "??" : "undefined|") + this.type_of(t, c) + " " + named(c.name) + ";\n";
+            }
+        }
+        return out + "}\n";
+    }
+
+    fn table_code(table t): string {
+        string out = "public class " + ddl.plain_name(t.__name) + "_table extends table_of<rows." + table_name(t) + "> \{\n";
+        foreach (t.__columns() as c) {
+            out += column_code(c);
+        }
+        array<string> keys = [];
+        foreach (t.__keys as k) {
+            string what = if (k.kind ==) {
+                key_kind.primary: "primary";
+                key_kind.unique: "unique";
+                key_kind.foreign: "foreign";
+                key_kind.plain: "plain";
+            }
+            keys.push("            key(kind: key_kind.{what}" + (k.name == "" ? "" : ", name: " + text(k.name)) + ", columns: " + texts(k.columns) + (k.target == "" ? "" : ", target: " + text(k.target) + ", target_columns: " + texts(k.target_columns)) + "),\n");
+        }
+        string list = keys.is_empty() ? "[]" : "[\n" + keys.join("") + "        ]";
+        out += "\n    construct() \{\n        parent.construct(" + text(t.__name) + ", " + text(t.__label) + ", {list}" + (t.__comment == "" ? "" : ", " + text(t.__comment)) + ");\n    }\n";
+        out += "\n    public fn __columns(): array<column> \{\n        return [" + t.__columns().map(fn(column c) => "this." + named(c.name)).join(", ") + "];\n    }\n";
+        out += "\n    public fn __values(rows." + table_name(t) + " r): array<undefined|data.value> \{\n        return [" + t.__columns().map(fn(column c) => value_code(t, c)).join(", ") + "];\n    }\n";
+        return out + "}\n";
+    }
+}
+
+fn enum_of(table t, column c): string {
+    return ddl.plain_name(t.__name) + "_" + ddl.plain_name(c.name);
+}
+
+// What a record says of a column, as the database takes it.
+fn value_code(table t, column c): string {
+    string f = "r." + named(c.name);
+    if (c.generated) {
+        return "undefined";
+    }
+    return if (c.kind ==) {
+        value_kind.one_of: "{f} is rows." + enum_of(t, c) + " ? {f}.value : {f}";
+        value_kind.some_of: "{f} is set<rows." + enum_of(t, c) + "> ? {f}.to_array().map(fn(rows." + enum_of(t, c) + " x) => x.value).join(\",\") : {f}";
+        value_kind.big_unsigned: "tables.big({f})";
+        default: f;
+    }
+}
+
+fn default_code(column c): string {
+    data.value v = c.default_value;
+    if (v is null) {
+        return "";
+    }
+    if (v is string) {
+        return text(v);
+    }
+    if (v is decimal) {
+        return string(v) + "d";
+    }
+    return data.text(v);
+}
+
+fn column_code(column c): string {
+    array<string> a = ["name: " + text(c.name), "sql_type: " + text(c.sql_type), "kind: " + kind(c.kind)];
+    foreach (["primary" => c.primary, "nullable" => c.nullable, "unique" => c.unique && !c.primary, "automatic" => c.automatic, "generated" => c.generated] as name => yes) {
+        if (yes) {
+            a.push(name + ": true");
+        }
+    }
+    ?int m = c.max_length;
+    if (m is int) {
+        a.push("max_length: {m}");
+    }
+    ?int s = c.scale;
+    if (s is int) {
+        a.push("scale: {s}");
+    }
+    if (!c.values.is_empty()) {
+        a.push("values: " + texts(c.values));
+    }
+    ?string d = c.default_sql;
+    if (d is string) {
+        a.push("default_sql: " + text(d));
+        string code = default_code(c);
+        if (code != "") {
+            a.push("default_value: " + code);
+        }
+    }
+    if (c.comment != "") {
+        a.push("comment: " + text(c.comment));
+    }
+    ?ddl.reference r = c.references;
+    if (r is ddl.reference) {
+        a.push("references: reference(table: " + text(r.table) + ", column: " + text(r.column) + ")");
+    }
+    if (c.label != ddl.label_of(c.name)) {
+        a.push("label: " + text(c.label));
+    }
+    return "    public readonly column " + named(c.name) + " = new column(" + a.join(", ") + ");\n";
+}
+
+// ------------------------------------------------------------- blocks
+
+// Words that SQL lets be names, but that are seldom meant so.
+static readonly set<string> SOFT = set("asc", "desc", "begin", "end", "first", "last", "key", "if", "replace", "ignore", "duplicate", "offset", "recursive", "returning", "conflict", "nothing", "escape", "row", "rows", "over", "partition", "nulls", "true", "false");
+
+record told_once {
+    int lo;
+    int hi;
+    string message;
+    // The ways that have it, by their number.
+    array<int> ways;
+}
+
+// Adds what way number `way` has, each once.
+fn with_these(array<told_once> all, array<sql_block.mistake> more, int way): array<told_once> {
+    array<told_once> out = all;
+    foreach (more as m) {
+        ?int at = null;
+        foreach (out as j => f) {
+            if (f.lo == m.lo && f.message == m.message) {
+                at = j;
+            }
+        }
+        ?told_once old = at is int ? out.get(at) : null;
+        if (at is int && old is told_once) {
+            array<int> ways = old.ways;
+            if (!ways.contains(way)) {
+                ways.push(way);
+            }
+            discard out[at] = old with { ways: ways };
+        } else {
+            out.push(told_once(lo: m.lo, hi: m.hi, message: m.message, ways: [way]));
+        }
+    }
+    return out;
+}
+
+class expander {
+    private array<string> chars;
+    private block_text text;
+    private array<sql_block.mistake> lists = [];
+
+    construct(private string source, private schema.schema tables, private string rows, private int most, private bool prepared) {
+        this.chars = source.chars();
+        this.text = new block_text(source, tables.of);
+    }
+
+    fn problem_at(int lo, int hi, string message): protocol.problem {
+        int from = this.text.piece(0, lo).chars().length;
+        int to = this.text.piece(0, hi).chars().length;
+        // Not over the end of a line.
+        for (int i = from; i < to; i++) {
+            if (i > from && (this.chars.get(i) ?? "\n") == "\n") {
+                to = i;
+            }
+        }
+        protocol.position p = protocol.place(this.chars, from);
+        return protocol.problem(line: p.line, column: p.column, length: (to - from).max(1), message: message, fix: this.meant(message));
+    }
+
+    // The name that a message proposes, as SQL takes it.
+    fn meant(string message): ?string {
+        array<string> parts = message.split("; did you mean `");
+        string name = (parts.get(1) ?? "").split("`?").first() ?? "";
+        if (parts.length != 2 || name == "") {
+            return null;
+        }
+        if (parser.is_plain_name(name, this.tables.of)) {
+            return name;
+        }
+        string q = this.tables.of == dialect.mysql ? "`" : "\"";
+        return q + name.replace(q, q + q) + q;
+    }
+
+    fn failed(array<sql_block.mistake> all): answer {
+        return answer(problems: all.map(fn(sql_block.mistake m) => this.problem_at(m.lo, m.hi, m.message)));
+    }
+
+    fn answer(): answer {
+        block_text t = this.text;
+        if (!t.mistakes.is_empty()) {
+            return this.failed(t.mistakes);
+        }
+        array<sql_block.path> ways = t.ways(this.most);
+        array<told_once> found = [];
+        array<told_once> doubts = [];
+        array<namer> read = [];
+        foreach (ways as i => w) {
+            namer n = new namer(this.tables, this.rows);
+            if (s = parser.parse_one(w.text, this.tables.of) is) {
+                error: {
+                    if (s is parser.bad_sql) {
+                        n.mistakes.push(sql_block.mistake(lo: s.lo, hi: s.hi, message: s.message + this.hint(w.text, s.lo)));
+                    } else {
+                        n.mistakes.push(sql_block.mistake(lo: 0, hi: 1, message: s.message));
+                    }
+                }
+                default: n.read(s);
+            }
+            // From the places in this text to those in the block.
+            n.move(w.at);
+            read.push(n);
+            found = with_these(found, n.mistakes, i);
+            doubts = with_these(doubts, n.doubts, i);
+        }
+        if (!t.unchecked && !found.is_empty()) {
+            found.sort(fn(told_once a, told_once b) => a.lo <=> b.lo);
+            return answer(problems: found.map(fn(told_once f) => this.problem_at(f.lo, f.hi, f.message + this.text.when(f.ways, ways))));
+        }
+        answer a = this.code(read);
+        if (!t.unchecked && !a.problems.any(fn(protocol.problem p) => !p.warning)) {
+            doubts.sort(fn(told_once x, told_once y) => x.lo <=> y.lo);
+            a.problems = doubts.map(fn(told_once f) => this.problem_at(f.lo, f.hi, f.message + this.text.when(f.ways, ways)) with { warning: true, fix: this.in_parens(f) });
+        }
+        return a;
+    }
+
+    // The part in parentheses, when it is in one line and has no directive in it.
+    fn in_parens(told_once f): ?string {
+        string part = this.text.piece(f.lo, f.hi);
+        return part.contains("\n") || part.contains("%if") || part.contains("%else") || part.contains("%foreach") ? null : "(" + part + ")";
+    }
+
+    // More about a mistake at byte `lo`.
+    fn hint(string text, int lo): string {
+        string before = "";
+        string word = "";
+        foreach (new tokens.tokenizer(text, this.tables.of).tokens as x) {
+            if (x.lo < lo) {
+                before += " " + x.low;
+            } elseif (x.lo == lo) {
+                word = x.low;
+            }
+        }
+        if (word != "and" && word != "or") {
+            return "";
+        }
+        if (!before.contains(" where") && !before.contains(" on") && !before.contains(" having")) {
+            return "; there is no `where` before it: `where 1 = 1` outside of the conditions lets each of them begin with `and`";
+        }
+        return before.ends_with(" where") ? "; `where 1 = 1` lets each condition begin with `and`" : "";
+    }
+
+    fn code(array<namer> read): answer {
+        binder how = new binder();
+        foreach (read as n) {
+            foreach (n.wants as at => w) {
+                if (!how.before.has(at)) {
+                    bool list = n.heads.has(at);
+                    how.before[at] = list ? list_before(w) : this.before(w);
+                    how.after[at] = list ? list_after(w) : after(w);
+                }
+            }
+            foreach (n.heads as at => from) {
+                how.heads[at] = from;
+                how.none[at] = n.none.get(at, false);
+            }
+        }
+        this.look_at_lists(this.text.parts, how);
+        array<sql_block.mistake> wrong = this.lists;
+        namer first = read.first() ?? new namer(this.tables, this.rows);
+        bool rows = first.rows || this.text.unchecked && this.source.trim().lower().starts_with("select");
+        array<field> gives = first.result;
+        bool dynamic = first.open || this.text.unchecked && !first.mistakes.is_empty();
+        foreach (read as n) {
+            if (n.result.length != gives.length || n.rows != first.rows) {
+                dynamic = true;
+                continue;
+            }
+            foreach (n.result as i => f) {
+                ?field g = gives.get(i);
+                if (g is field) {
+                    if (g.name.lower() != f.name.lower()) {
+                        dynamic = true;
+                    }
+                    discard gives[i] = g with { gives: sql_names.together(g.gives, f.gives) };
+                }
+            }
+        }
+        string declares = "";
+        string start = "new std.sql.change(";
+        string end = ")";
+        string own = "std.sql.change";
+        if (rows && dynamic) {
+            own = "std.sql.query_of<std.sql.any_row>";
+            start = "new " + own + "(";
+            end = ", fn(std.sql.raw_rows t) => std.sql.any_rows(t))";
+        } elseif (rows) {
+            array<string> names = [];
+            string fields = "";
+            foreach (gives as f) {
+                string name = f.name == "" && gives.length == 1 ? "value" : f.name;
+                if (name == "") {
+                    wrong.push(sql_block.mistake(lo: f.lo, hi: f.hi, message: "this column needs a name for the row's field, as `… as total`"));
+                    continue;
+                }
+                if (ddl.plain_name(name) != name) {
+                    wrong.push(sql_block.mistake(lo: f.lo, hi: f.hi, message: "`{name}` cannot name a field of the row; give the column another name with `as`"));
+                    continue;
+                }
+                name = named(name);
+                if (names.contains(name)) {
+                    wrong.push(sql_block.mistake(lo: f.lo, hi: f.hi, message: "the row has a column `{name}` already; give this one another name with `as`"));
+                    continue;
+                }
+                if (f.gives.name == "?" || f.gives.name == "null" || f.gives.name == "") {
+                    wrong.push(sql_block.mistake(lo: f.lo, hi: f.hi, message: "the type of this column cannot be told; give it one, as `cast(… as " + (this.tables.of == dialect.mysql ? "signed" : "integer") + ") as {name}`"));
+                    continue;
+                }
+                names.push(name);
+                fields += "    " + (f.gives.nullable ? "?" : "") + f.gives.name + " " + name + ";\n";
+            }
+            declares = "namespace any;\n\nrecord _ \{\n" + fields + "}\n";
+            string read_rows = ", fn(std.sql.raw_rows t) => std.sql.records(t, " + (first.star ? "[]" : texts(names)) + ", _)";
+            ?field only = gives.first();
+            if (gives.length == 1 && only is field) {
+                own = "std.sql.value_of<_, " + (only.gives.nullable ? "?" : "") + only.gives.name + ">";
+                start = "new " + own + "(";
+                end = read_rows + ", fn(_ r) => r." + (names.first() ?? "") + ")";
+            } else {
+                own = "std.sql.query_of<_>";
+                start = "new " + own + "(";
+                end = read_rows + ")";
+            }
+        }
+        if (!wrong.is_empty()) {
+            return this.failed(wrong);
+        }
+        block_code c = new block_code(this.text, how, this.chars);
+        c.lines.push(start);
+        c.write(this.text.parts);
+        c.lines.push(this.prepared ? end.slice(0, end.length - 1) + ", true)" : end);
+        return answer(code: c.lines.join("\n"), declares: declares, gives: own);
+    }
+
+    // Each `...:name` is the whole list of a test that stands before it.
+    fn look_at_lists(array<sql_block.part> parts, binder how) {
+        foreach (parts as i => p) {
+            foreach (p.branches as x) {
+                this.look_at_lists(x.body, how);
+            }
+            if (p.kind != sql_block.part_kind.spread) {
+                continue;
+            }
+            ?sql_block.part before = i > 0 ? parts.get(i - 1) : null;
+            if (this.prepared) {
+                this.lists.push(sql_block.mistake(lo: p.lo, hi: p.hi, message: "a list has another number of values each time, so it cannot go into a prepared statement; leave out `:prep`"));
+                continue;
+            }
+            int from = how.heads.get(p.lo + 3, -1);
+            if (from < 0 || !(before is sql_block.part) || before.kind != sql_block.part_kind.text || before.lo > from) {
+                this.lists.push(sql_block.mistake(lo: p.lo, hi: p.hi, message: "`...:{p.name}` is the whole list of an `in (…)` after a plain column, as `id in (...:{p.name})`"));
+            }
+        }
+    }
+
+    // ---- values ----
+
+    // The code before and after a value that has to be a `w`.
+    fn before(want w): string {
+        string t = w.gives.name;
+        string may = w.never_null ? "" : "|null";
+        if (w.gives.cases != "") {
+            string e = w.gives.cases;
+            return t.starts_with("set<") ? "std.sql.fit<string{may}>(" : "std.sql.fit<?string>(" + e + "_text(std.sql.given<" + e + "{may}>(";
+        }
+        string b = w.exact ? t : (w.gives.base == "" ? t : w.gives.base);
+        if (b == "uint64") {
+            return "std.sql.fit_big(";
+        }
+        if (b == "float" || b == "decimal") {
+            b += "|int";
+        }
+        return "std.sql.fit<{b}{may}>(";
+    }
+}
+
+fn after(want w): string {
+    return w.gives.cases != "" && !w.gives.name.starts_with("set<") ? ")))" : ")";
+}
+
+fn list_before(want w): string {
+    if (w.gives.cases != "") {
+        return "std.sql.list<string>((";
+    }
+    if (ruled(w)) {
+        return "std.sql.listed(fn(): array<std.sql.value> \{ array<std.sql.value> all_ = []; foreach (";
+    }
+    return w.gives.base == w.gives.name && w.gives.name != "" ? "std.sql.list<{w.gives.name}>(" : "std.sql.list(";
+}
+
+fn list_after(want w): string {
+    if (ruled(w)) {
+        return " as one_) \{ all_.push(std.sql.given<{w.gives.base}>(one_)); } return all_; })";
+    }
+    return w.gives.cases != "" ? ").map(fn({w.gives.cases} v) => v.value))" : ")";
+}
+
+fn ruled(want w): bool {
+    return w.gives.cases == "" && w.gives.base != "" && w.gives.base != w.gives.name;
+}

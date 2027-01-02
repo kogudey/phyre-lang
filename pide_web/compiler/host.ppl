@@ -1,0 +1,287 @@
+// cli/host.ppl for the compiler in a page (pide_web/README.md): what the
+// command line needs from the system, where there is no system. It is in place
+// of selfhost/cli/host.ppl, with the same functions.
+//
+// Standard input comes from the page that started this program, and the DSL
+// plugins are in here and are no programs of their own.
+import std.fs;
+import std.io;
+import std.page;
+import std.path;
+import css.{css_dsl};
+import embed;
+import protocol;
+import regex.{regex_dsl};
+import ui.{ui_dsl};
+
+// Where the plugins seem to be. The files only say of which pplc they are.
+const string PLUGINS = "/ppl/libexec/pplc/dsl";
+static readonly array<string> NAMES = ["css", "regex", "ui"];
+// The panels of plugins, which are programs of the page.
+const array<string> PANELS = ["ui-view"];
+
+// Makes them; before anything else.
+fn begin() {
+    discard fs.make_dir(PLUGINS);
+    discard fs.make_dir("/ppl/bin");
+    discard fs.make_dir("/tmp");
+    discard fs.write_text("/ppl/bin/pplc", "");
+    foreach (NAMES as n) {
+        discard fs.write_text(PLUGINS + "/" + n, "PPL: pplc build " + embed.BUILD);
+    }
+    foreach (PANELS as n) {
+        discard fs.write_text(PLUGINS + "/" + n, "");
+    }
+}
+
+// The plugin of a DSL that this compiler has in it, whatever the project
+// says; "" for none.
+fn built_in(string name): string {
+    return NAMES.contains(name) ? PLUGINS + "/" + name : "";
+}
+
+// Why a DSL has no plugin, or "" for the usual words.
+fn missing_plugin(string name): string {
+    return "the `{name}` DSL is not there on the web, which has `css`, `regex` and `ui`";
+}
+
+fn plugin(string name): protocol.dsl {
+    if (name == "css") {
+        return new css_dsl();
+    }
+    return name == "regex" ? new regex_dsl() : new ui_dsl();
+}
+
+fn is_terminal(int file): bool {
+    return false;
+}
+
+fn own_path(): string {
+    return "/ppl/bin/pplc";
+}
+
+// There are no links.
+fn real_path(string p): ?string {
+    if (p == "" || p.contains("\u{0}")) {
+        return null;
+    }
+    string full = path.absolute(p);
+    return fs.exists(full) ? full : null;
+}
+
+fn input_within(int ms): bool {
+    return page.input_within(ms);
+}
+
+fn input_now(): bytes {
+    return page.input_now();
+}
+
+// The pieces one after another. They are joined in pairs, so a long text
+// is not copied over and over.
+fn joined(array<bytes> pieces): bytes {
+    array<bytes> parts = pieces;
+    while (parts.length > 1) {
+        array<bytes> half = [];
+        for (int i = 0; i < parts.length; i += 2) {
+            half.push((parts.get(i) ?? b"") + (parts.get(i + 1) ?? b""));
+        }
+        parts = half;
+    }
+    return parts.first() ?? b"";
+}
+
+// The bytes as text, or "" when they are not UTF-8.
+fn text_of(bytes b): string {
+    if (s = string.from_utf8(b) is) {
+        string: return s;
+        default: return "";
+    }
+}
+
+// The value of a hex digit given as a byte, or -1.
+fn hex_digit(int c): int {
+    if (c >= 48 && c <= 57) {
+        return c - 48;
+    } elseif (c >= 97 && c <= 102) {
+        return c - 87;
+    }
+    return c >= 65 && c <= 70 ? c - 55 : -1;
+}
+
+// The number `s` spells, or nothing.
+fn number(string s): ?int {
+    if (n = int.parse(s) is) {
+        int: return n;
+        default: return null;
+    }
+}
+
+fn make_private_dir(string p): bool {
+    return !fs.exists(p) && !(fs.make_dir(p) is error);
+}
+
+fn cores(): int {
+    return 1;
+}
+
+fn caught(): int {
+    return 0;
+}
+
+fn watch_signals() {}
+
+fn grow_stack() {}
+
+fn hold_open(string p): int {
+    return -1;
+}
+
+fn become(int held, array<string> args) {}
+
+fn run_program(array<string> args): int {
+    return -1;
+}
+
+const int RUNNING = -1;
+const int LOST = -2;
+
+fn start_group(array<string> cmd, string dir, string out, string err): int {
+    return -2;
+}
+
+fn may_run(string p): bool {
+    return fs.exists(p);
+}
+
+fn stop_group(int pid) {}
+
+fn end_signal(int status): int {
+    return 0;
+}
+
+fn end_code(int status): int {
+    return status;
+}
+
+// ------------------------------------------------------------ the plugins
+
+// A plugin at work: what was written to it and is no whole line yet, and what
+// it answered. It answers at once, when a line is there.
+class at_work {
+    protocol.talk heard;
+    bytes came = b"";
+    bytes answers = b"";
+    bool over = false;
+
+    construct(protocol.dsl p) {
+        this.heard = new protocol.talk(p);
+    }
+
+    fn take(bytes b) {
+        this.came = this.came + b;
+        while (true) {
+            int at = this.came.find(b"\n") ?? -1;
+            if (at < 0 || this.over) {
+                return;
+            }
+            string line = text_of(this.came.slice(0, at));
+            this.came = this.came.slice(at + 1);
+            if (a = this.heard.answer(line) is) {
+                error: this.over = true;
+                string: {
+                    this.answers = this.answers + (a + "\n").bytes();
+                    this.over = this.heard.over;
+                }
+            }
+        }
+    }
+}
+
+// Those that run; the number of one, from 1 on, is its process and both ends
+// of its pipes.
+class workers {
+    static array<at_work> all = [];
+}
+
+record piped {
+    int pid = 0;
+    int input = -1;
+    int output = -1;
+    string trouble = "";
+}
+
+fn start_piped(string p, bool show_errors): piped {
+    string name = p.split("/").last() ?? "";
+    if (!NAMES.contains(name)) {
+        return piped(trouble: "a page starts no other programs");
+    }
+    workers.all.push(new at_work(plugin(name)));
+    int n = workers.all.length;
+    return piped(pid: n, input: n, output: n);
+}
+
+fn worker(int n): ?at_work {
+    return workers.all.get(n - 1);
+}
+
+fn close_file(int file) {}
+
+fn can_write(int file): bool {
+    return true;
+}
+
+fn write_now(int file, bytes b): int {
+    ?at_work w = worker(file);
+    if (w is null || w.over) {
+        return -1;
+    }
+    w.take(b);
+    return b.length;
+}
+
+fn can_read(int file, int ms): bool {
+    return true;
+}
+
+fn read_now(int file): bytes {
+    ?at_work w = worker(file);
+    if (w is null) {
+        return b"";
+    }
+    bytes out = w.answers;
+    w.answers = b"";
+    return out;
+}
+
+fn ended(int pid): int {
+    ?at_work w = worker(pid);
+    return w is at_work && !w.over ? RUNNING : 0;
+}
+
+fn stop_program(int pid) {
+    ?at_work w = worker(pid);
+    if (w is at_work) {
+        w.over = true;
+    }
+}
+
+fn stop(int pid, int group) {}
+
+record access {
+    int mode;
+    int owner;
+    int group;
+    bool link;
+}
+
+fn access_of(string p): ?access {
+    if (i = fs.info(p) is) {
+        error: return null;
+        default: return access(mode: i.mode, owner: 0, group: 0, link: false);
+    }
+}
+
+fn finish(string p, access like): int {
+    return 0;
+}

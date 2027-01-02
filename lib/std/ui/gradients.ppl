@@ -1,0 +1,301 @@
+// std.ui.gradients: the gradients of CSS as what fills a shape (ui_shapes.h):
+// where they start and end, and their colors, each with its place.
+
+import std.math;
+import std.ui.css;
+import std.ui.css.{unit, value};
+import std.ui.css_color;
+import std.ui.css_color.{ink, way};
+import std.ui.css_math;
+import std.ui.dom.{rect};
+import std.ui.paths;
+import std.ui.paths.{n, ns, point};
+
+public fn is_gradient(value v): bool {
+    return v.kind == css.kind.gradient || v.kind == css.kind.call && v.word.ends_with("-gradient");
+}
+
+record mark {
+    int color = 0;
+    // With all its parts, where it was written with them.
+    ink full = ink();
+    bool newer = false;
+    // As a part of the whole, or far below 0 when it is not said.
+    float at = -1.0e18;
+    bool hint = false;
+}
+
+const float UNSAID = -1.0e17;
+
+fn far_of(value p, float length): float {
+    if (p.kind == css.kind.length && (p.unit == unit.deg || p.unit == unit.number)) {
+        return p.number / 360.0;
+    }
+    if (length <= 0.0) {
+        return css_math.at(p, 0.0) > 0.0 ? 1.0e6 : css_math.at(p, 0.0);
+    }
+    float part = css_math.at(p, length) / length;
+    // Infinity as a part of infinity is all of it.
+    return part == part ? part : 1.0;
+}
+
+// The colors with their places; `length` is what a percentage is of.
+fn marks_of(array<array<value>> args, float length, bool around): array<mark> {
+    array<mark> out = [];
+    foreach (args as a) {
+        ?value color = null;
+        array<float> at = [];
+        foreach (a as p) {
+            if (p.kind == css.kind.color) {
+                color = p;
+            } elseif (css_math.is_amount(p)) {
+                at.push(around && p.kind == css.kind.length && p.unit == unit.percent ? p.number / 100.0 : (around && p.kind == css.kind.call ? css_math.at(p, 360.0) / 360.0 : far_of(p, length)));
+            } else {
+                ?value c = css_color.exact(p, new css_color.around());
+                color = c is value ? c : color;
+            }
+        }
+        if (color is null) {
+            out.push(mark(at: at.get(0) ?? 0.0, hint: true));
+            continue;
+        }
+        mark one = mark(color: color.color, full: css_color.exact_ink(color), newer: css_color.is_newer(color));
+        out.push(one with { at: at.get(0) ?? -1.0e18 });
+        if (at.length > 1) {
+            out.push(one with { at: at.get(1) ?? 0.0 });
+        }
+    }
+    int count = out.length;
+    if (count == 0) {
+        return out;
+    }
+    // Those at the ends that say nothing are at 0 and 1; in between they
+    // stand evenly, and none comes before the one before it.
+    fn(int): mark get = fn(int i): mark => out.get(i) ?? mark();
+    if (get(0).at < UNSAID) {
+        discard out[0] = get(0) with { at: 0.0 };
+    }
+    if (get(count - 1).at < UNSAID) {
+        discard out[count - 1] = get(count - 1) with { at: 1.0 };
+    }
+    float most = (out.get(0) ?? mark()).at;
+    for (int i = 1; i < count; i++) {
+        mark m = out.get(i) ?? mark();
+        if (m.at >= UNSAID) {
+            most = m.at > most ? m.at : most;
+            discard out[i] = m with { at: most };
+        }
+    }
+    int i = 1;
+    while (i < count) {
+        if ((out.get(i) ?? mark()).at >= UNSAID) {
+            i++;
+            continue;
+        }
+        int k = i;
+        while (k < count && (out.get(k) ?? mark()).at < UNSAID) {
+            k++;
+        }
+        float a = (out.get(i - 1) ?? mark()).at;
+        float z = (out.get(k) ?? mark()).at;
+        for (int j = i; j < k; j++) {
+            discard out[j] = (out.get(j) ?? mark()) with { at: a + (z - a) * float(j - i + 1) / float(k - i + 1) };
+        }
+        i = k;
+    }
+    return out;
+}
+
+// One that repeats itself without a length is only its last color.
+fn flat(array<mark> all, bool repeats): array<mark> {
+    ?mark a = all.first();
+    ?mark z = all.last();
+    return repeats && a is mark && z is mark && z.at <= a.at ? [z with { at: 0.0 }, z with { at: 1.0 }] : all;
+}
+
+// Without what is far outside of what shows, as places that large are not exact.
+fn near(array<mark> all, ?way how): array<mark> {
+    array<mark> out = all;
+    fn(mark, mark, float): mark cut = fn(mark a, mark b, float at): mark {
+        float t = (at - a.at) / (b.at - a.at);
+        ink c = css_color.between(a.full, b.full, t, how ?? way(space: a.newer || b.newer ? "oklab" : "srgb"));
+        return mark(color: css_color.to_int(c), full: c, newer: a.newer || b.newer, at: at);
+    } using (how);
+    if (out.length < 2 || out.any(fn(mark m) => m.hint) || !((out.first() ?? mark()).at < -100.0 || (out.last() ?? mark()).at > 100.0)) {
+        return all;
+    }
+    while (out.length > 1 && (out.get(1) ?? mark()).at <= -2.0) {
+        out = out.slice(1);
+    }
+    while (out.length > 1 && (out.get(out.length - 2) ?? mark()).at >= 3.0) {
+        discard out.pop();
+    }
+    mark a = out.get(0) ?? mark();
+    if (a.at < -2.0 && out.length > 1) {
+        discard out[0] = cut(a, out.get(1) ?? mark(), -2.0);
+    }
+    int n = out.length;
+    mark z = out.get(n - 1) ?? mark();
+    if (z.at > 3.0 && n > 1) {
+        discard out[n - 1] = cut(out.get(n - 2) ?? mark(), z, 3.0);
+    }
+    return out;
+}
+
+// The marks as text, with more between two where the colors do not go in a
+// straight way.
+fn text_of(array<mark> all, ?way said, bool plain = false): string {
+    // `plain` when it says `in srgb`.
+    ?way how = said is null && !plain && all.any(fn(mark m) => m.newer) ? way(space: "oklab") : said;
+    array<string> out = [];
+    fn(int): mark get = fn(int i): mark => all.get(i) ?? mark();
+    int count = 0;
+    for (int i = 0; i < all.length; i++) {
+        mark m = get(i);
+        if (m.hint) {
+            continue;
+        }
+        out.push(n4(m.at) + " " + (m.color & 0xFFFFFFFF));
+        count++;
+        mark next = get(i + 1);
+        float middle = 0.5;
+        int to = i + 1;
+        if (next.hint && i + 2 < all.length) {
+            to = i + 2;
+            mark end = get(to);
+            middle = end.at > m.at ? (next.at - m.at) / (end.at - m.at) : 0.5;
+            next = end;
+        }
+        if (to >= all.length || next.at <= m.at || how is null && middle == 0.5 && m.full.missing == 0 && next.full.missing == 0 || next.color == m.color && m.full == next.full) {
+            continue;
+        }
+        if (middle <= 0.0 || middle >= 1.0) {
+            float at = middle <= 0.0 ? m.at : next.at;
+            int color = middle <= 0.0 ? next.color : m.color;
+            out.push(n4(at) + " " + (color & 0xFFFFFFFF));
+            count++;
+            continue;
+        }
+        ink a = m.full;
+        ink b = next.full;
+        // Colors go around the wheel in more steps, as they bend more.
+        int parts = how is null ? 16 : (["hsl", "hwb", "lch", "oklch"].contains(how.space) ? 120 : 24);
+        for (int k = 1; k < parts; k++) {
+            float t = float(k) / float(parts);
+            float c = middle == 0.5 ? t : math.pow(t, math.log(0.5) / math.log(middle));
+            int color = css_color.to_int(css_color.between(a, b, c, how ?? way(space: "srgb")));
+            out.push(n4(m.at + (next.at - m.at) * t) + " " + (color & 0xFFFFFFFF));
+            count++;
+        }
+    }
+    return count + " " + out.join(" ");
+}
+
+fn n4(float v): string {
+    float r = (v * 100000.0).round() / 100000.0;
+    int whole = r < 1.0e9 && r > -1.0e9 ? int(r) : 0;
+    return float(whole) == r ? string(whole) : string(r);
+}
+
+// What fills a shape for the gradient `v` in the box `r`.
+public fn fill_of(value v, rect r): string {
+    if (v.kind == css.kind.gradient) {
+        array<mark> all = v.stops.is_empty() ? [mark(color: v.color, full: css_color.from_int(v.color), at: 0.0), mark(color: v.color2, full: css_color.from_int(v.color2), at: 1.0)] : v.stops.map(fn(css.stop s) => mark(color: s.color, full: css_color.from_int(s.color), at: s.at));
+        return "l " + ns([r.x, r.y, r.x, r.y + r.h]) + " 0 " + text_of(all, null);
+    }
+    bool repeats = v.word.starts_with("repeating-");
+    string kind = repeats ? v.word.slice(10) : v.word;
+    array<array<value>> args = css_math.arguments(v);
+    array<value> first = args.first() ?? [];
+    // The first part may say the way of it all.
+    bool colored = first.any(fn(value p) => p.kind == css.kind.color || p.kind == css.kind.word && css_color.color_of(p, new css_color.around()) is int && p.word != "none" || p.kind == css.kind.call && !css_math.is_amount(p));
+    ?way how = null;
+    if (!colored) {
+        args = args.slice(1);
+        int at = first.index_of(css.word("in")) ?? -1;
+        if (at >= 0) {
+            how = css_color.way_at(first, at);
+            int used = css_color.way_length(first, at);
+            array<value> rest = first.slice(0, at);
+            rest.push(...first.slice(at + used));
+            first = rest;
+        }
+    } else {
+        first = [];
+    }
+    bool plain = how is way && how.space == "srgb";
+    how = plain ? null : how;
+    string again = repeats ? " 1 " : " 0 ";
+    if (kind == "linear-gradient") {
+        array<float> d = direction(first, r);
+        float dx = d.get(0) ?? 0.0;
+        float dy = d.get(1) ?? 1.0;
+        float length = abs(dx) * r.w + abs(dy) * r.h;
+        float cx = r.x + r.w / 2.0;
+        float cy = r.y + r.h / 2.0;
+        return "l " + [cx - dx * length / 2.0, cy - dy * length / 2.0, cx + dx * length / 2.0, cy + dy * length / 2.0].map(fn(float x) => paths.exact(x)).join(" ") + again + text_of(repeats ? flat(marks_of(args, length, false), repeats) : near(marks_of(args, length, false), plain ? way(space: "srgb") : how), how, plain);
+    }
+    int at = first.index_of(css.word("at")) ?? first.length;
+    point c = paths.position_in(at < first.length ? first.slice(at + 1) : [], r);
+    array<value> main = first.slice(0, at);
+    if (kind == "conic-gradient") {
+        float from = main.length > 1 ? css_math.at(main.get(1) ?? css.px(0.0), 0.0) : 0.0;
+        return "c " + ns([c.x, c.y, from]) + again + text_of(flat(marks_of(args, 1.0, true), repeats), how, plain);
+    }
+    array<value> sizes = main.filter(fn(value p) => !(p.kind == css.kind.word && (p.word == "circle" || p.word == "ellipse")));
+    bool circle = main.contains(css.word("circle")) || sizes.length == 1 && css_math.is_amount(sizes.first() ?? css.px(0.0));
+    array<float> q = paths.radial_size(sizes.is_empty() ? [css.word("farthest-corner")] : sizes, c, r, circle);
+    float rx = q.get(0) ?? 0.0;
+    float ry = q.get(1) ?? rx;
+    if (rx <= 0.0 || ry <= 0.0) {
+        // One without a size shows its last color, or is very thin.
+        rx = rx <= 0.0 ? 0.00001 : (rx > 1.0e6 ? rx : rx);
+        ry = ry <= 0.0 ? 0.00001 : ry;
+    }
+    return "r " + [c.x, c.y, rx, ry].map(fn(float x) => paths.exact(x)).join(" ") + again + text_of(flat(marks_of(args, rx, false), repeats), how, plain);
+}
+
+// The way that a linear gradient goes, as a length of 1.
+fn direction(array<value> ps, rect r): array<float> {
+    if (ps.is_empty()) {
+        return [0.0, 1.0];
+    }
+    value a = ps.get(0) ?? css.word("");
+    if (a.kind == css.kind.word && a.word == "to") {
+        float x = 0.0;
+        float y = 0.0;
+        foreach (ps.slice(1) as p) {
+            x = p.word == "left" ? -1.0 : (p.word == "right" ? 1.0 : x);
+            y = p.word == "top" ? -1.0 : (p.word == "bottom" ? 1.0 : y);
+        }
+        if (x != 0.0 && y != 0.0) {
+            // Its middle goes through the two other corners.
+            float l = math.sqrt(r.w * r.w + r.h * r.h);
+            return l > 0.0 ? [x * r.h / l, y * r.w / l] : [0.0, 1.0];
+        }
+        return [x, y];
+    }
+    float deg = css_math.at(a, 0.0);
+    array<float> m = paths.rotation(0.0, 0.0, 1.0, deg);
+    // 0 degrees goes up.
+    return [m.get(1) ?? 0.0, -(m.get(0) ?? 1.0)];
+}
+
+fn abs(float v): float {
+    return v < 0.0 ? -v : v;
+}
+
+// A color that is about that of all of it.
+public fn about(value v): int {
+    if (v.kind == css.kind.gradient) {
+        return css.mixed(v.color, v.color2, 0.5);
+    }
+    array<int> all = [];
+    foreach (v.parts as p) {
+        if (p.kind == css.kind.color) {
+            all.push(p.color);
+        }
+    }
+    int first = all.first() ?? 0;
+    return css.mixed(first, all.last() ?? first, 0.5);
+}

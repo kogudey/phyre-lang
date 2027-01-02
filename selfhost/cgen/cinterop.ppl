@@ -1,0 +1,332 @@
+// Calls into C libraries (section 15.6).
+//
+// A block with a header includes it, and a call uses the header's own
+// declaration. Pointers go through `void *`, which C turns into any object
+// pointer, so `cpointer` fits `sqlite3 *` and an `out` argument fits
+// `sqlite3 **`. Without a header the compiler declares the function from
+// its PPL types, under a name of its own bound to the C symbol, so the
+// declaration cannot clash with one in a system header.
+import sema.types;
+import sema.types.{ty};
+import sema.checker;
+import sema.checker.{fnsig};
+import sema.hir.{hx, X_LOCAL, X_BUILTIN};
+import cgen.gen.{gen, two, opnds, ct, ct_known, c_letter};
+import cgen.expr.{expr, operands_in, written_order};
+import cgen.coll.{elem_ty};
+
+// The C type of an exported function's parameter or result: numbers,
+// `bool`, `cstring`, `cpointer` or `void` (checked).
+fn export_ct(gen g, int t): string {
+    int k = g.kind(t);
+    bool ok = k == types.K_BOOL || k == types.K_INT || k == types.K_FLOAT || k == types.K_CSTR || k == types.K_CPTR;
+    return ok ? ct_known(g, t) : "void";
+}
+
+static readonly set<string> c_words = set("auto", "char", "double", "float", "long", "register", "restrict", "short", "signed", "unsigned", "volatile", "int", "void", "bool", "inline", "goto", "sizeof", "typedef", "union", "struct", "static", "extern", "const", "default", "case", "switch", "asm", "typeof");
+
+// A parameter's name in C: its PPL name, or `a<i>` where that name is one
+// of C's keywords or pplc's own.
+fn export_param(string name, int i): string {
+    bytes b = name.bytes();
+    bool plain = b.length > 0;
+    for (int j = 0; j < b.length; j++) {
+        int c = int(b[j]);
+        plain = plain && c_letter(c) && !(j == 0 && c >= 48 && c <= 57);
+    }
+    if (plain && !c_words.has(name) && !name.starts_with("ppl") && !name.starts_with("_")) {
+        return name;
+    }
+    return "a{i}";
+}
+
+// `RET name(P0 a0, …)` for an exported function.
+fn export_proto(gen g, int f): string {
+    fnsig s = g.c.sig(f);
+    array<string> ps = [];
+    foreach (s.params as i => p) {
+        ps.push(export_ct(g, p.ty) + " " + export_param(p.name, i));
+    }
+    return export_ct(g, s.ret) + " {s.name}(" + (ps.is_empty() ? "void" : ps.join(", ")) + ")";
+}
+
+// The function of a library that takes the allocator to use.
+fn allocator_proto(gen g): string {
+    string name = g.set_allocator;
+    return "bool {name}(void *(*alloc)(void *ctx, size_t size), void *(*resize)(void *ctx, void *block, size_t size), void (*release)(void *ctx, void *block), void *ctx)";
+}
+
+// What the header says about it.
+const string ABOUT_ALLOCATOR = "\n/* Makes the library take its memory from these functions and not from malloc.\n * Call it before any other function of the library. The result is false, and\n * nothing changes, when the library has already run, or when only some of the\n * functions are given. With all three NULL it uses malloc.\n *\n * They work like malloc, realloc and free: a block is aligned for any type,\n * `alloc` and `resize` give NULL when there is no memory (the library then\n * ends the program), and `resize` and `release` never get a NULL block. Each\n * gets `ctx` as it was given here. They may be called from every thread that\n * uses the library, at the same time, and must not call the library. What the\n * library keeps between calls stays in use until the library is ended. Some\n * small tables of its own still come from malloc. */\n";
+
+// The function of a library that takes the hook for panics.
+fn panic_hook_proto(gen g): string {
+    string name = g.panic_hook;
+    return "bool {name}(void (*hook)(const char *message, const char *trace, void *ctx), void *ctx)";
+}
+
+const string ABOUT_PANICS = "\n/* Makes a panic end only the call it happens in (section 8.5). Call it before\n * any other function of the library; the result is false, and nothing\n * changes, when the library has already run. With a hook, a panic in a call\n * from C gives the hook its message and where it happened, on the thread of\n * the call, and the call returns at once with the zero value of its type\n * (0, false or NULL). What the call's PPL code held is not freed, and a lock it\n * held stays held. That thread must not call the library again: its later\n * calls return the zero value at once. A panic in a call made from C code that\n * the library called leaves that C code too, back to the outermost call. The\n * hook must not call the library. Without a hook, a panic ends the program. */\n";
+
+const string ABOUT_PANICKED = "\n/* Whether a call of this thread panicked, so that its zero value means that. */\n";
+
+// And about the function that ends the library.
+const string ABOUT_END = "\n/* Ends the library: closes its static resources, the last one first, and\n * frees the memory it still holds. It must be the last call into the library,\n * made while no other thread is in it or still runs for it; a later call of\n * one of its functions ends the program with a message. A program that ends\n * anyway need not call it, unless it wants those resources closed. */\n";
+
+// The C header for the program's `export c fn` functions (section 15.6),
+// or "" when it has none. `guard` names its include guard.
+fn exports_header(gen g, string guard): string {
+    if (g.c.c_exports.is_empty()) {
+        return "";
+    }
+    string out = "/* Generated by pplc: the functions the PPL program exports to C\n * (`export c fn`). Link with -pthread -lm. */\n\n#ifndef {guard}\n#define {guard}\n\n#include <stdbool.h>\n" + (g.lib_mode ? "#include <stddef.h>\n" : "") + "#include <stdint.h>\n\n#ifdef __cplusplus\nextern \"C\" \{\n#endif\n\n";
+    foreach (g.c.c_exports as f) {
+        out += export_proto(g, f) + ";\n";
+    }
+    if (g.lib_mode) {
+        out += ABOUT_ALLOCATOR + allocator_proto(g) + ";\n";
+        out += ABOUT_END + "void " + g.end_name + "(void);\n";
+        out += ABOUT_PANICS + panic_hook_proto(g) + ";\n";
+        out += ABOUT_PANICKED + "bool " + g.panicked + "(void);\n";
+    }
+    return out + "\n#ifdef __cplusplus\n}\n#endif\n\n#endif\n";
+}
+
+// The prototypes (a) and definitions (b) of the `export c fn` functions:
+// each is a C function with its own name that calls the PPL function. In a
+// library, the first call runs the start file's statements.
+fn c_exports_code(gen g): two {
+    if (g.c.c_exports.is_empty()) {
+        return two(a: "", b: "");
+    }
+    string protos = "";
+    string bodies = "\n/* Exported to C (section 15.6) */\n\n";
+    foreach (g.c.c_exports as f) {
+        string proto = export_proto(g, f);
+        // All other names of a library are hidden (`-fvisibility`).
+        protos += (g.lib_mode ? "__attribute__((visibility(\"default\"))) " : "") + "{proto};\n";
+        fnsig s = g.c.sig(f);
+        array<string> args = [];
+        foreach (s.params as i => p) {
+            args.push(export_param(p.name, i));
+        }
+        string call = g.fn_c_name(f) + "(" + args.join(", ") + ");";
+        if (!g.lib_mode) {
+            bodies += "{proto} \{\n    PPL_INSIDE;\n    " + (g.voidish(s.ret) ? "" : "return ") + "{call}\n}\n\n";
+            continue;
+        }
+        if ((s.name == "ppl_site_abi" || s.name == "ppl_site_info") && g.c.is_entry(s.file)) {
+            // A site's host asks these before it sets the panic hook and
+            // starts the library (lib/runtime/ppl_site.h), so they do not
+            // start it; they only give a constant.
+            bodies += "{proto} \{\n    ppl_lib_check();\n    PPL_INSIDE;\n    return {call}\n}\n\n";
+            continue;
+        }
+        // With a panic hook, the outermost call from C is where a panic
+        // goes back to (section 8.5).
+        bool v = g.voidish(s.ret);
+        string rt = export_ct(g, s.ret);
+        string zero = v ? "return;" : "\{ {rt} ppl_z; memset(&ppl_z, 0, sizeof ppl_z); return ppl_z; }";
+        string keep = v ? "" : "{rt} ppl_r; ";
+        string take = v ? "" : "ppl_r = ";
+        string give = v ? "" : "\n    return ppl_r;";
+        bodies += "{proto} \{\n    ppl_lib_init();\n    if (!ppl_hook) \{\n        PPL_INSIDE;\n        " + (v ? "" : "return ") + "{call}" + (v ? "\n        return;" : "") + "\n    }\n    if (ppl_thread_spent) {zero}\n    jmp_buf ppl_jb;\n    volatile int ppl_was = ppl_inside;\n    bool ppl_outer = !ppl_call_jb;\n    if (ppl_outer) \{\n        if (setjmp(ppl_jb)) \{\n            ppl_left_by_panic(ppl_was);\n            {zero}\n        }\n        ppl_call_jb = &ppl_jb;\n    }\n    {keep}\{\n        PPL_INSIDE;\n        {take}{call}\n    }\n    if (ppl_outer) ppl_call_jb = NULL;{give}\n}\n\n";
+    }
+    if (g.lib_mode) {
+        protos += "__attribute__((visibility(\"default\"))) " + allocator_proto(g) + ";\n";
+        bodies += allocator_proto(g) + " \{\n    return ppl_set_allocator((ppl_allocator)\{alloc, resize, release, ctx});\n}\n\n";
+        protos += "__attribute__((visibility(\"default\"))) " + panic_hook_proto(g) + ";\n";
+        bodies += panic_hook_proto(g) + " \{\n    return ppl_set_panic_hook(hook, ctx);\n}\n\n";
+        string spent = "bool " + g.panicked + "(void)";
+        protos += "__attribute__((visibility(\"default\"))) {spent};\n";
+        bodies += "{spent} \{\n    return ppl_thread_spent;\n}\n\n";
+        string end = "void " + g.end_name + "(void)";
+        protos += "__attribute__((visibility(\"default\"))) {end};\n";
+        bodies += "{end} \{\n    ppl_lib_finish();\n}\n\n";
+    }
+    return two(a: protos, b: bodies);
+}
+
+// The `#include`s and declarations for the program's C functions.
+fn c_imports_decls(gen g): string {
+    checker.checker c = g.c;
+    if (c.c_import_ids.is_empty()) {
+        return "";
+    }
+    string out = "/* C libraries (section 15.6) */\n\n";
+    out += "#define PPL_CSYM2(p, n) #p n\n#define PPL_CSYM1(p, n) PPL_CSYM2(p, n)\n#define PPL_CSYM(n) PPL_CSYM1(__USER_LABEL_PREFIX__, n)\n";
+    foreach (c.c_headers as h) {
+        out += "#include \"{h}\"\n";
+    }
+    foreach (c.c_import_ids as at => id) {
+        if (c.c_in_header.has(id)) {
+            continue;
+        }
+        fnsig f = c.sig(id);
+        string ret = ct(g, f.ret);
+        array<int> uses = c.c_uses.get(id, []);
+        array<string> ps = [];
+        foreach (f.params as i => x) {
+            int k = g.kind(x.ty);
+            int u = uses.get(i) ?? checker.CU_VALUE;
+            // `readonly bytes` goes as a pointer to the data (section 15.6).
+            bool pointer = k == types.K_CSTR || k == types.K_CPTR || k == types.K_FUNC || k == types.K_BYTES;
+            bool by_pointer = u == checker.CU_OUT || (u == checker.CU_MUTATES && !pointer) || c.is_aggregate(x.ty);
+            // A function goes as a plain pointer.
+            ps.push(by_pointer || k == types.K_FUNC || k == types.K_BYTES ? "void *" : ct(g, x.ty));
+        }
+        string name = c.c_import_names.get(at) ?? "";
+        out += "extern {ret} " + c_import_name(g, id) + "(" + (ps.is_empty() ? "void" : ps.join(", ")) + ") __asm__(PPL_CSYM(\"{name}\"));\n";
+    }
+    return out + "\n";
+}
+
+// The C name a call uses.
+fn c_import_name(gen g, int f): string {
+    string name = g.c.sig(f).name;
+    return g.c.c_in_header.has(f) ? name : "pplc_c" + g.fn_number(f) + "_{name}";
+}
+
+// A PPL function passed to C: a C function with the plain signature that
+// calls it, written once per function.
+fn c_fn_ptr(gen g, int x): string {
+    int f = g.h(x).iv;
+    string name = "pplcb_" + g.fn_number(f);
+    if (g.first(name)) {
+        int ret = g.fun(f).ret;
+        string rc = ct(g, ret);
+        array<string> ps = [];
+        array<string> args = [];
+        foreach (g.fun(f).params as i => p) {
+            ps.push(ct(g, p.ty) + " a{i}");
+            args.push("a{i}");
+        }
+        string list = ps.is_empty() ? "void" : ps.join(", ");
+        string call = g.fn_c_name(f) + "(" + args.join(", ") + ");";
+        g.helper("/* Called from C (section 15.6). */\nPPL_UNUSED static {rc} {name}({list}) \{\n    PPL_INSIDE;\n    " + (g.voidish(ret) ? "" : "return ") + "{call}\n}\n");
+    }
+    return "((void *){name})";
+}
+
+// The memory methods of `cpointer`. Reads and writes go through `memcpy`,
+// so a pointer need not be aligned for the type.
+fn c_memory(gen g, hx e, int line): string {
+    array<string> vals = [];
+    string s = "";
+    foreach (e.xs as a) {
+        string c = expr(g, a);
+        string t = g.tmp();
+        s += ct(g, g.h(a).ty) + " {t} = {c}; ";
+        vals.push(t);
+    }
+    string p = vals.get(0) ?? "";
+    string a = vals.get(1) ?? "";
+    string v = vals.get(2) ?? "";
+    string read = "if (!{p}) ppl_panic_c({line}, \"read through a null pointer\"); ";
+    string write = "if (!{p}) ppl_panic_c({line}, \"write through a null pointer\"); ";
+    if (e.s == "c_read") {
+        string et = ct(g, e.ty);
+        string r = g.tmp();
+        return "(\{ {s}{read}{et} {r}; memcpy(&{r}, (char *){p} + {a} * (int64_t)sizeof({et}), sizeof {r}); {r}; })";
+    } elseif (e.s == "c_write") {
+        string et = ct(g, g.h(e.xs.get(2) ?? -1).ty);
+        return "(\{ {s}{write}memcpy((char *){p} + {a} * (int64_t)sizeof({et}), &{v}, sizeof {v}); })";
+    } elseif (e.s == "c_offset") {
+        return "(\{ {s}(void *)((char *){p} + {a}); })";
+    } elseif (e.s == "c_read_bytes") {
+        string out = g.tmp();
+        string r = g.tmp();
+        return "(\{ {s}{read}if ({a} < 0) ppl_panic_c({line}, \"read_bytes got a negative count\"); char *{out}; ppl_str {r} = ppl_str_new({a}, &{out}); if ({a} > 0) memcpy({out}, {p}, (size_t){a}); {r}; })";
+    }
+    return "(\{ {s}{write}if ({a}.len > 0) memcpy({p}, {a}.p, (size_t){a}.len); })";
+}
+
+// `r.c_size()`, `r.c_align()` and `r.c_offset(path)`: C works them out for
+// the struct the record becomes.
+fn c_layout_query(gen g, hx e): string {
+    int t = g.h(e.xs.first() ?? -1).ty;
+    string c = ct(g, t);
+    if (e.s == "c_size_of") {
+        return "((int64_t)sizeof({c}))";
+    } elseif (e.s == "c_align_of") {
+        return "((int64_t)__alignof__({c}))";
+    }
+    int cur = t;
+    string path = "";
+    foreach (e.xs as i => s) {
+        if (i == 0) {
+            continue;
+        }
+        int k = g.h(s).iv;
+        if (k >= 0) {
+            int r = g.t.get(cur).a;
+            path += (path == "" ? "" : ".") + g.field_c(r, k);
+            cur = g.field(r, k).ty;
+        } else {
+            path += ".a[" + (-1 - k) + "]";
+            cur = elem_ty(g, cur);
+        }
+    }
+    return "((int64_t)__builtin_offsetof({c}, {path}))";
+}
+
+// A call of a C function. The arguments are borrowed; a string for a
+// `readonly cstring` parameter is copied with a NUL byte at its end, and
+// the copy is freed after the call.
+fn c_call(gen g, hx e): string {
+    int line = g.line(e.f, e.lo);
+    array<int> inner = [];
+    array<string> how = [];
+    foreach (e.xs as a) {
+        hx x = g.h(a);
+        bool made = x.k == X_BUILTIN && (x.s == "c_str_temp" || x.s == "c_val_addr" || x.s == "c_bytes_ptr");
+        inner.push(made ? (x.xs.first() ?? -1) : a);
+        how.push(made ? x.s : "");
+    }
+    opnds o = operands_in(g, inner, written_order(g, e.xs, e), []);
+    string s = o.pre;
+    string frees = "";
+    array<string> v = [];
+    foreach (o.v as i => c) {
+        string h = how.get(i) ?? "";
+        hx x = g.h(inner.get(i) ?? -1);
+        int k = g.kind(x.ty);
+        if (h == "c_str_temp") {
+            string t = g.tmp();
+            s += "char *{t} = ppl_cstr_tmp({c}, {line}); ";
+            frees += "free({t}); ";
+            v.push("(void *){t}");
+        } elseif (h == "c_bytes_ptr") {
+            // The data of the bytes, which stay held for the call.
+            v.push("(void *)({c}).p");
+        } elseif (h == "c_val_addr") {
+            // A local is passed in place; anything else is copied into a
+            // temporary for the call.
+            if (x.k == X_LOCAL) {
+                v.push("(void *)&" + g.local(x.iv).name);
+            } else {
+                string t = g.tmp();
+                s += ct(g, x.ty) + " {t} = {c}; ";
+                v.push("(void *)&{t}");
+            }
+        } elseif (k == types.K_CSTR || k == types.K_CPTR) {
+            v.push("(void *)({c})");
+        } else {
+            v.push(c);
+        }
+    }
+    string call = c_import_name(g, e.iv) + "(" + v.join(", ") + ")";
+    int rk = g.kind(e.ty);
+    if (rk == types.K_CSTR) {
+        call = "(char *){call}";
+    } elseif (rk == types.K_CPTR) {
+        call = "(void *){call}";
+    }
+    if (s == "" && frees == "") {
+        return call;
+    } elseif (g.voidish(e.ty)) {
+        return "(\{ {s}{call}; {frees}})";
+    }
+    string r = g.tmp();
+    string rt = ct(g, e.ty);
+    return "(\{ {s}{rt} {r} = {call}; {frees}{r}; })";
+}

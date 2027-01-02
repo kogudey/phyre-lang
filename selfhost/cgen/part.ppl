@@ -1,0 +1,253 @@
+// Long runs of plain statements, as C functions of their own.
+//
+// The time a C compiler takes grows with the square of the number of calls
+// in one function that take or give strings: GCC spends it in `combine`,
+// Clang in SROA. The start file's statements are one function, so a script
+// of some hundred lines took a minute. Here the statements of a long block
+// go into functions of at most `PART` statements each.
+//
+// Only `echo` and expression statements that write no local, and leave the
+// block in no way but by their end, are moved. The locals they read are
+// passed by value and only lent, as to a function that reads its
+// parameters. A statement inside a loop stays where it is.
+//
+// The items of a large array literal, as a style sheet or a table of
+// records is, go into such functions too: each fills some places of the
+// array. One literal with 1,450 temporaries took GCC 45 seconds.
+import sema.types;
+import sema.hir.{hx, sx, S_ECHO, S_EXPR, X_INT, X_FLOAT, X_BOOL, X_STR, X_BYTES, X_DUR, X_NULL, X_UNDEF, X_INTERP, X_LOCAL, X_CONST, X_ENUMCASE, X_UNARY, X_BINARY, X_CONCAT, X_IS, X_TERNARY, X_COALESCE, X_FIELD, X_CALL, X_BUILTIN, X_RECORD, X_COERCE, X_ARRAY, X_MAP, X_SET, X_INDEX, X_COLL, X_NARROW, X_OBJFIELD, X_STATIC, X_NEW, X_VIRTUAL, X_IFACECALL, X_CLOSURE, X_FNREF, X_CALLVALUE};
+import cgen.gen.{gen, text, named, scope, ct, conv_o};
+import cgen.mem.{pool_decl_text, take_temps};
+import cgen.expr.{owned};
+import cgen.stmt.{stmt, children};
+
+// A block with fewer statements is left as it is.
+const int LONG = 64;
+// The most statements in one function.
+const int PART = 16;
+// The fewest statements worth a function.
+const int FEW = 4;
+// The most locals passed to one function.
+const int MAX_ARGS = 16;
+
+// How many expressions an array literal has, all levels together, for its
+// items to be made in functions of their own, and about how many go into
+// one function.
+const int LARGE = 400;
+const int PIECE = 120;
+
+// The statements that make one function, and the locals they read, in
+// order.
+record run_of {
+    int n;
+    array<int> reads;
+}
+
+// Whether the runs in a block go into functions of their own.
+fn is_long(gen g, array<int> stmts): bool {
+    return stmts.length >= LONG && g.loops.is_empty();
+}
+
+// How many of the statements from `at` on make one function, and the
+// locals they read; 0 when they stay where they are.
+fn part_len(gen g, array<int> stmts, int at): run_of {
+    reads_of r = new reads_of(g);
+    set<int> reads = set();
+    int n = 0;
+    while (n < PART && at + n < stmts.length) {
+        if (!r.plain_stmt(g.b.st(stmts.get(at + n) ?? -1)) || r.reads.length > MAX_ARGS) {
+            break;
+        }
+        reads = r.reads;
+        n++;
+    }
+    if (n < FEW) {
+        return run_of(n: 0, reads: []);
+    }
+    array<int> ls = reads.to_array();
+    ls.sort();
+    return run_of(n: n, reads: ls);
+}
+
+// Makes a function of `stmts`, which read the locals `reads`; the call of
+// it.
+fn part(gen g, array<int> stmts, array<int> reads): string {
+    return apart(g, reads, "", "", fn(text body) {
+        foreach (stmts as s) {
+            stmt(g, s, body);
+        }
+    } using (g, stmts));
+}
+
+// Makes a function whose body `make` writes. It gets the locals `reads`
+// and, unless that is "", the parameter `more`, for which the call has
+// `given`.
+fn apart(gen g, array<int> reads, string more, string given, fn(text): void make): string {
+    g.part_n += 1;
+    string name = g.now < 0 ? "ppl_part_{g.part_n}" : "f" + g.fn_number(g.now) + "_part{g.part_n}";
+    array<string> ps = [];
+    array<string> args = [];
+    if (more != "") {
+        ps.push(more);
+        args.push(given);
+    }
+    foreach (reads as l) {
+        named x = g.local(l);
+        ps.push(ct(g, x.ty) + " {x.name}");
+        // One that is reached by its place, `(*v1_from)`, is declared so in the
+        // part too, which then gets the place.
+        args.push(x.name.starts_with("(*") ? "&" + x.name : x.name);
+    }
+    // What belongs to the function around it waits.
+    array<scope> scopes = g.scopes;
+    array<named> pool = g.pool_decls;
+    array<string> scratch = g.scratch_decls;
+    int indent = g.indent;
+    bool within = g.in_part;
+    array<int> loops = g.loops;
+    g.in_part = true;
+    g.loops = [];
+    g.scopes = [];
+    g.pool_decls = [];
+    g.scratch_decls = [];
+    g.indent = 1;
+    text body = new text();
+    g.open_scope();
+    make(body);
+    string decls = pool_decl_text(g);
+    g.in_part = within;
+    g.loops = loops;
+    g.scopes = scopes;
+    g.pool_decls = pool;
+    g.scratch_decls = scratch;
+    g.indent = indent;
+    string list = ps.is_empty() ? "void" : ps.join(", ");
+    g.parts_out += "PPL_APART static void {name}({list}) \{\n{decls}" + body.s + "}\n\n";
+    return "{name}(" + args.join(", ") + ");";
+}
+
+// How many expressions `x` is made of; no more than `most` are counted.
+fn weight(gen g, int x, int most): int {
+    int n = 1;
+    foreach (children(g, g.h(x)) as y) {
+        if (n >= most) {
+            break;
+        }
+        n += weight(g, y, most - n);
+    }
+    return n;
+}
+
+// Whether an object or a closure in `x` is on the stack of its function or
+// in one of its arenas (section 12.2), where only that function can make it.
+fn stays_here(gen g, int x): bool {
+    hx e = g.h(x);
+    if (e.k == X_NEW && g.plan.group_of.has(x) || e.k == X_CLOSURE && g.plan.closures.has(x)) {
+        return true;
+    }
+    return children(g, e).any(fn(int y) => stays_here(g, y));
+}
+
+// The calls that put `items` into the array whose first element `into`
+// points to, for a large literal; "" when it is not one, or an item can
+// only be made where it stands.
+fn fill_parts(gen g, array<int> items, int elem, string into): string {
+    int all = 0;
+    array<int> weights = [];
+    foreach (items as x) {
+        int w = weight(g, x, LARGE);
+        weights.push(w);
+        all += w;
+    }
+    if (items.length < 2 || all < LARGE) {
+        return "";
+    }
+    reads_of r = new reads_of(g);
+    if (!r.all(items) || r.reads.length > MAX_ARGS || items.any(fn(int x) => stays_here(g, x))) {
+        return "";
+    }
+    string calls = "";
+    int from = 0;
+    int have = 0;
+    foreach (items as i => x) {
+        have += weights.get(i) ?? 0;
+        if (have >= PIECE || i == items.length - 1) {
+            calls += fill_part(g, items, from, i + 1, elem, into);
+            from = i + 1;
+            have = 0;
+        }
+    }
+    return calls;
+}
+
+// Makes a function that puts the items from `from` up to `to` into their
+// places; the call of it.
+fn fill_part(gen g, array<int> items, int from, int to, int elem, string into): string {
+    reads_of r = new reads_of(g);
+    discard r.all(items.slice(from, to));
+    array<int> reads = r.reads.to_array();
+    reads.sort();
+    return apart(g, reads, ct(g, elem) + " *_d", into, fn(text body) {
+        for (int i = from; i < to; i++) {
+            int x = items.get(i) ?? -1;
+            int m = g.mark();
+            string c = conv_o(g, owned(g, x), g.h(x).ty, elem);
+            body.s += "    _d[{i}] = {c}; " + take_temps(g, m) + "\n";
+        }
+    } using (g, items, from, to, elem));
+}
+
+static readonly set<string> plain_builtins = set("dec_lit", "wide_lit", "assert", "plain_error", "str_len", "str_index", "convert", "parse", "enum_value", "enum_from", "wrap", "cause_text", "from_end", "test_equal", "test_near", "test_is_error", "identity", "byte_at", "byte_len", "bytes_of", "from_utf8", "from_code_point");
+
+// Collects the locals that plain statements read.
+class reads_of {
+    set<int> reads = set();
+    construct(public gen g) {}
+
+    fn plain_stmt(sx s): bool {
+        if (s.k == S_ECHO) {
+            return this.all(s.xs);
+        }
+        return s.k == S_EXPR && this.g.h(s.a).ty != types.NEVER && this.plain(s.a);
+    }
+
+    fn all(array<int> xs): bool {
+        foreach (xs as x) {
+            if (!this.plain(x)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Whether `x` writes no local and cannot leave the statement; adds the
+    // locals it reads to `reads`.
+    fn plain(int x): bool {
+        gen g = this.g;
+        hx e = g.h(x);
+        int k = e.k;
+        if (k == X_INT || k == X_FLOAT || k == X_BOOL || k == X_STR || k == X_BYTES || k == X_DUR || k == X_NULL || k == X_UNDEF || k == X_CONST || k == X_ENUMCASE || k == X_STATIC || k == X_FNREF) {
+            return true;
+        } elseif (k == X_LOCAL) {
+            int t = g.local(e.iv).ty;
+            discard this.reads.add(e.iv);
+            // A resource or a thread has one owner, and a shared value is
+            // reached only through its lock.
+            int tk = g.kind(t);
+            return !g.voidish(t) && !g.t.holds_resource(t) && !g.t.joins(t) && tk != types.K_HANDLE && tk != types.K_FIXED;
+        } elseif (k == X_UNARY || k == X_IS || k == X_FIELD || k == X_COERCE || k == X_NARROW || k == X_OBJFIELD) {
+            return this.plain(e.a);
+        } elseif (k == X_BINARY || k == X_CONCAT || k == X_COALESCE || k == X_INDEX) {
+            return this.plain(e.a) && this.plain(e.b);
+        } elseif (k == X_TERNARY) {
+            return this.plain(e.a) && this.plain(e.b) && this.plain(e.c);
+        } elseif (k == X_CALLVALUE) {
+            return this.plain(e.a) && this.all(e.xs);
+        } elseif (k == X_INTERP || k == X_CALL || k == X_RECORD || k == X_ARRAY || k == X_SET || k == X_MAP || k == X_COLL || k == X_NEW || k == X_VIRTUAL || k == X_IFACECALL || k == X_CLOSURE) {
+            return this.all(e.xs);
+        } elseif (k == X_BUILTIN) {
+            return (e.s.starts_with("prim.") || plain_builtins.has(e.s)) && this.all(e.xs);
+        }
+        return false;
+    }
+}

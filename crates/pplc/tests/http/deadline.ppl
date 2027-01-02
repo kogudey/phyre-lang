@@ -1,0 +1,118 @@
+// The deadline of a request (`request_time`, section 19.12): a controller
+// whose call waits past it answers 504, and the server goes on serving.
+// The program starts itself a second time as the server.
+import std.http;
+import std.io;
+import std.net;
+import std.process;
+import std.time;
+
+// Reads from a socket that never answers.
+resource quiet implements http.controller {
+    const string route = '/quiet/{port}';
+
+    fn get(int port): !http.response {
+        net.connection c = try net.connect_tcp("127.0.0.1", try net.port.checked(port));
+        bytes b = try c.read(10);
+        return http.response.text("read " + b.length + "\n");
+    }
+
+    destruct {}
+}
+
+// A nap past the deadline ends at it; the answer still goes out.
+resource nap implements http.controller {
+    const string route = "/nap";
+
+    fn get(): http.response {
+        duration t0 = time.monotonic();
+        time.sleep(10s);
+        duration took = time.monotonic() - t0;
+        return http.response.text("awake, early: " + (took < 5s) + "\n");
+    }
+
+    destruct {}
+}
+
+// A shorter deadline inside the request's own.
+resource inner implements http.controller {
+    const string route = '/inner/{port}';
+
+    fn get(int port): http.response {
+        bytes|error got = time.within(50ms, fn(): !bytes {
+            net.connection c = try net.connect_tcp("127.0.0.1", try net.port.checked(port));
+            return c.read(10);
+        } using (port));
+        return http.response.text("inner cancelled: " + (got is time.cancelled) + "\n");
+    }
+
+    destruct {}
+}
+
+resource about implements http.controller {
+    fn get(): http.response {
+        return http.response.text("about, with a deadline: " + (time.deadline() is time.instant) + "\n");
+    }
+
+    destruct {}
+}
+
+fn ask(net.port port, string title, string path): !void {
+    echo "--- ", title, "\n";
+    net.connection c = try net.connect_tcp("127.0.0.1", port, timeout: 5s);
+    c.set_timeout(10s);
+    try c.write("GET " + path + " HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+    array<bytes> parts = [];
+    while (true) {
+        bytes got = try c.read(65536);
+        if (got.is_empty()) {
+            break;
+        }
+        parts.push(got);
+    }
+    bytes all = parts.join(b"");
+    array<string> lines = (try string.from_utf8(all)).split("\r\n");
+    // The status line, and the body.
+    echo lines.first() ?? "(nothing)", "\n", lines.last() ?? "";
+}
+
+fn client(net.port port): !void {
+    net.listener silent = try net.listen_tcp("127.0.0.1", 0);
+    int q = silent.port();
+    try ask(port, "a controller that waits past the deadline", "/quiet/" + q);
+    try ask(port, "the server goes on", "/about");
+    try ask(port, "a nap ends at the deadline", "/nap");
+    try ask(port, "a shorter deadline inside", "/inner/" + q);
+    try ask(port, "again", "/quiet/" + q);
+    try ask(port, "and after them", "/about");
+}
+
+fn run(): !void {
+    array<string> args = process.args();
+    if ((args.get(1) ?? "") == "serve") {
+        http.server s = try http.listen("127.0.0.1:0", threads: 2, request_time: 300ms);
+        echo s.port(), "\n";
+        try io.stdout.flush();
+        try s.serve();
+        return;
+    }
+    process.child server = try process.start([args.get(0) ?? "", "serve"]);
+    if (r = talk(server) is) {
+        error: echo "error: ", r.message, "\n";
+        default: {}
+    }
+    try server.kill();
+    discard server.wait();
+    string err = try server.stderr.read_all();
+    echo "--- the server wrote that the deadline passed: ", err.contains("the deadline passed"), "\n";
+}
+
+fn talk(process.child server): !void {
+    net.port port = try net.port.checked(try int.parse((try server.stdout.read_line()) ?? ""));
+    try client(port);
+}
+
+if (r = run() is) {
+    error: echo "error: ", r.message, "\n";
+    default: {}
+}

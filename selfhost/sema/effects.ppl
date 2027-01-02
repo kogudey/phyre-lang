@@ -1,0 +1,487 @@
+// What each function may do, through everything it calls, as the Rust
+// checker's `effects.rs`: the static properties it reads and writes, the
+// fields it reads, and the resource fields it gives a new value, which
+// closes the old one.
+//
+// Calls through a virtual table or an interface count every method that
+// may run, and a function value counts every function of its type that the
+// program turns into a value (`runnable`). One that is written in a call of
+// `map` or the like runs in that call and nowhere else, so it counts there
+// and is no such value. A C function may call back the functions the program
+// gave to C or exports (section 15.6). Code that runs without being written
+// counts too: the `destruct` of a resource that a scope closes, and the
+// `compare` of the records that `sort()` compares.
+import sema.items;
+import sema.types;
+import sema.types.{ty};
+import sema.checker.{checker, clsinfo};
+import sema.body.{bodyck};
+import sema.hir.{hx, X_CLOSURE, X_COERCE, X_FNREF, X_CALL, X_NEW, X_VIRTUAL, X_IFACECALL, X_COLL, X_COLLMUT, X_CALLVALUE, X_SPAWN};
+import sema.notes.{notes, note};
+import sema.order.{callees_first};
+
+// The kinds of facts. A fact is one number: the kind, the class and the
+// index of the field or static property.
+const int F_READS_STATIC = 0;
+const int F_WRITES_STATIC = 1;
+const int F_READS_FIELD = 2;
+// The field holds a resource and gets a new one.
+const int F_DROPS_FIELD = 3;
+// Calls a function whose result holds an argument (`@holds`), or lends a
+// resource to a thread: the passes that follow either see each parameter
+// by itself.
+const int F_KEEPS = 4;
+
+fn fact(int kind, int cls, int index): int {
+    return (kind << 56) | (cls << 28) | index;
+}
+
+// How many facts one word of a set of bits holds. JavaScript is quick with 31,
+// for the compiler in a page.
+const int WORD = 31;
+
+// Facts about one function, a bit for each.
+class bits {
+    array<int> w = [];
+    construct(int words) {
+        for (int i = 0; i < words; i++) {
+            this.w.push(0);
+        }
+    }
+
+    fn add(int k) {
+        int i = k / WORD;
+        int v = (this.w.get(i) ?? 0) | (1 << (k % WORD));
+        discard this.w[i] = v;
+    }
+
+    fn has(int k): bool {
+        return (((this.w.get(k / WORD) ?? 0) >> (k % WORD)) & 1) == 1;
+    }
+
+    // Adds the bits of `o`; whether that added any.
+    fn join(bits o): bool {
+        bool grew = false;
+        foreach (o.w as i => x) {
+            int old = this.w.get(i) ?? 0;
+            if ((old | x) != old) {
+                grew = true;
+                discard this.w[i] = old | x;
+            }
+        }
+        return grew;
+    }
+}
+
+// Which functions a call may run that names none. A number behind those of
+// the functions stands for each type of function value, and for the functions
+// that C may call back; so it can be asked like a function. A function type
+// fits only itself, so a call of a value runs one of exactly its type.
+class runnable {
+    // The first number, which is that for C, when C has any function.
+    int first = 0;
+    bool from_c = false;
+    // The number of each function type.
+    map<int, int> numbers = [];
+    // For each number, from the first on, what may run.
+    array<set<int>> runs = [];
+    checker c;
+
+    construct(checker c, notes on) {
+        this.c = c;
+        int n = c.sigs.length;
+        this.first = n + 1;
+        set<int> of_c = set();
+        foreach (c.c_exports as f) {
+            discard of_c.add(f);
+        }
+        set<int> given = set();
+        this.runs.push(set());
+        for (int i = 0; i <= n; i++) {
+            note x = on.get(i);
+            foreach (x.gives_c as f) {
+                discard of_c.add(f);
+            }
+            foreach (x.gives_types as t) {
+                discard given.add(this.number(t));
+            }
+            foreach (x.calls_types as t) {
+                discard this.number(t);
+            }
+            foreach (x.value_uses as f => times) {
+                // One that is only written in a call of `map` and the like
+                // runs there and nowhere else.
+                if (times > x.lent_uses.get(f, 0)) {
+                    this.add(this.number(x.value_types.get(f, -1)), f);
+                }
+            }
+        }
+        this.from_c = !of_c.is_empty();
+        // What the runtime was given counts with C.
+        foreach (given as g) {
+            discard of_c.add(g);
+        }
+        discard this.runs[0] = of_c;
+    }
+
+    // The number that stands for the values of function type `t`.
+    fn number(int t): int {
+        int k = t < 0 ? t : this.c.t.base_of(t);
+        if (!this.numbers.has(k)) {
+            this.numbers[k] = this.first + this.runs.length;
+            this.runs.push(set());
+        }
+        return this.numbers.get(k, 0);
+    }
+
+    fn add(int number, int f) {
+        set<int> had = this.runs.get(number - this.first) ?? set();
+        discard had.add(f);
+        discard this.runs[number - this.first] = had;
+    }
+
+    // The numbers for what a body calls: function values of these types, and
+    // C or not.
+    fn called(set<int> ts, bool c): array<int> {
+        array<int> out = [];
+        foreach (ts as t) {
+            out.push(this.number(t));
+        }
+        if (c && this.from_c) {
+            out.push(this.first);
+        }
+        return out;
+    }
+
+    // Whether `f` is one of these numbers and no function.
+    fn is_number(int f): bool {
+        return f >= this.first;
+    }
+}
+
+class effects {
+    // What the call of a function value, or of C, may run.
+    runnable open;
+    // Every fact, in order, and where each one is.
+    array<int> facts = [];
+    map<int, int> index = [];
+    // For each function, and the start file last, the facts about it.
+    array<bits> has = [];
+
+    construct(public bodyck b, notes on) {
+        checker c = b.c;
+        int n = c.sigs.length;
+        this.open = new runnable(c, on);
+        array<set<int>> facts = [];
+        array<set<int>> calls = [];
+        set<int> every = set();
+        for (int i = 0; i <= n; i++) {
+            note x = on.get(i);
+            facts.push(x.facts);
+            foreach (x.facts as k) {
+                discard every.add(k);
+            }
+            set<int> cs = x.calls;
+            foreach (x.lent_uses.keys() as f) {
+                discard cs.add(f);
+            }
+            foreach (this.open.called(x.calls_types, x.calls_c) as f) {
+                discard cs.add(f);
+            }
+            calls.push(cs);
+        }
+        foreach (this.open.runs as fs) {
+            facts.push(set());
+            calls.push(fs);
+        }
+        this.facts = every.to_array();
+        this.facts.sort();
+        foreach (this.facts as i => x) {
+            this.index[x] = i;
+        }
+        this.spread(facts, calls);
+    }
+
+    // Gives each function the facts about those it calls, until nothing
+    // changes.
+    fn spread(array<set<int>> facts, array<set<int>> calls) {
+        int words = (this.facts.length + WORD - 1) / WORD;
+        array<array<int>> callees = calls.map(fn(set<int> cs) => cs.to_array().filter(fn(int c) => c >= 0 && c < facts.length));
+        foreach (facts as fs) {
+            bits w = new bits(words);
+            foreach (fs as x) {
+                w.add(this.index.get(x, 0));
+            }
+            this.has.push(w);
+        }
+        spread_bits(this.has, callees);
+    }
+
+    // The functions that run when `e` calls a function value, or gives one to
+    // a method such as `map` that calls it: a number of `open`, and those that
+    // are written there.
+    fn value_calls(hx e): array<int> {
+        if (!calls_value(this.b, e, this.open.from_c)) {
+            return [];
+        }
+        if (e.k == X_CALL) {
+            return [this.open.first];
+        }
+        if (e.k == X_CALLVALUE) {
+            return [this.open.number(this.b.h(e.a).ty)];
+        }
+        set<int> out = set();
+        foreach (given_functions(this.b, e) as g) {
+            discard out.add(g.f >= 0 ? g.f : this.open.number(g.ty));
+        }
+        return out.to_array();
+    }
+
+    // How a message names `f`, which runs: null when it has no name.
+    fn name(int f): ?string {
+        string n = this.open.is_number(f) ? "" : this.b.c.sig(f).name;
+        return n == "" || n.contains("@") ? null : "`{n}`";
+    }
+
+    fn does(int f, int kind, int cls, int i): bool {
+        int k = this.index.get(fact(kind, cls, i), -1);
+        ?bits w = this.has.get(f);
+        return k >= 0 && w is bits && w.has(k);
+    }
+
+    // The facts of kind `kind` about `f`, in order.
+    fn all(int f, int kind): array<int> {
+        array<int> out = [];
+        ?bits w = this.has.get(f);
+        if (w is bits) {
+            foreach (this.facts as k => x) {
+                if (x >> 56 == kind && w.has(k)) {
+                    out.push(x & ((1 << 56) - 1));
+                }
+            }
+        }
+        return out;
+    }
+
+    fn static_reads(int f): array<int> {
+        return this.all(f, F_READS_STATIC);
+    }
+
+    fn static_writes(int f): array<int> {
+        return this.all(f, F_WRITES_STATIC);
+    }
+
+    fn reads_static(int f, int cls, int i): bool {
+        return this.does(f, F_READS_STATIC, cls, i);
+    }
+
+    fn writes_static(int f, int cls, int i): bool {
+        return this.does(f, F_WRITES_STATIC, cls, i);
+    }
+
+    fn reads_field(int f, int cls, int i): bool {
+        return this.does(f, F_READS_FIELD, cls, i);
+    }
+
+    fn drops_field(int f, int cls, int i): bool {
+        return this.does(f, F_DROPS_FIELD, cls, i);
+    }
+
+    fn keeps(int f): bool {
+        return this.does(f, F_KEEPS, 0, 0);
+    }
+}
+
+// Gives each function in `has` the facts about those it calls, until nothing
+// changes.
+fn spread_bits(array<bits> has, array<array<int>> callees) {
+    array<int> order = callees_first(callees);
+    bits none = new bits(0);
+    // The first time all of it, then what calls one that grew. Only those
+    // that call each other need more than two times.
+    array<bool> grew = has.map(fn(bits b) => true);
+    bool more = true;
+    while (more) {
+        more = false;
+        array<bool> now = has.map(fn(bits b) => false);
+        foreach (order as i) {
+            bits mine = has.get(i) ?? none;
+            bool any = false;
+            foreach (callees.get(i) ?? [] as c) {
+                if (((grew.get(c) ?? false) || (now.get(c) ?? false)) && c != i && mine.join(has.get(c) ?? none)) {
+                    any = true;
+                }
+            }
+            if (any) {
+                discard now[i] = true;
+                more = true;
+            }
+        }
+        grew = now;
+    }
+}
+
+// Whether `e` calls a function value itself. `map`, `filter`, `sort(by)`
+// and the like call the function they are given.
+fn calls_value(bodyck b, hx e, bool from_c): bool {
+    if (e.k == X_CALL) {
+        return from_c && b.c.c_imports.has(e.iv);
+    }
+    return e.k == X_CALLVALUE || takes_function(b, e);
+}
+
+fn takes_function(bodyck b, hx e): bool {
+    return (e.k == X_COLL || e.k == X_COLLMUT) && e.xs.any(fn(int a) => b.c.t.kind(b.h(a).ty) == types.K_FUNC);
+}
+
+// A function that a method keeps, as `push` does, and does not call.
+const int KEPT = -2;
+
+// A function value that a method gets, and its type.
+record given_fn {
+    int f;
+    int ty;
+}
+
+// The functions that `e`, a method of a collection, is given: each that it
+// calls and that is written there, -1 for another one that it calls, and
+// `KEPT`.
+fn given_functions(bodyck b, hx e): array<given_fn> {
+    array<given_fn> out = [];
+    foreach (e.xs as i => a) {
+        if (b.c.t.kind(b.h(a).ty) != types.K_FUNC) {
+            continue;
+        }
+        bool runs = e.k == X_COLLMUT ? e.s == "sort" : ["map_fn", "filter", "find", "any", "all", "sorted"].contains(e.s) || e.s == "reduce" && i == 2;
+        if (!runs) {
+            out.push(given_fn(f: KEPT, ty: b.h(a).ty));
+            continue;
+        }
+        hx f = b.h(a);
+        while (f.k == X_COERCE) {
+            f = b.h(f.a);
+        }
+        out.push(given_fn(f: f.k == X_CLOSURE || f.k == X_FNREF ? f.iv : -1, ty: b.h(a).ty));
+    }
+    return out;
+}
+
+// The methods in slot `slot` that `decl` declares, of every class.
+fn overriding(checker c, int decl, int slot): array<int> {
+    array<int> out = [];
+    foreach (c.classes as k) {
+        int f = k.vtable.get(slot) ?? -1;
+        if ((k.slot_decl.get(slot) ?? -1) == decl && f >= 0) {
+            out.push(f);
+        }
+    }
+    return out;
+}
+
+// The methods of every class that are method `slot` of interface `i`.
+fn implementing(checker c, int i, int slot): array<int> {
+    array<int> out = [];
+    foreach (c.classes as k) {
+        foreach (k.itab_i as n => x) {
+            if (x == i) {
+                int f = (k.itab_f.get(n) ?? []).get(slot) ?? -1;
+                if (f >= 0) {
+                    out.push(f);
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// The functions an expression may call by itself. A call of a function
+// value is not here: it may be any function that is used as a value.
+fn calls_of(bodyck b, hx e): array<int> {
+    checker c = b.c;
+    array<int> out = [];
+    if (e.k == X_CALL || e.k == X_SPAWN) {
+        out.push(e.iv);
+    } elseif (e.k == X_NEW) {
+        out.push(c.cls(e.iv).ctor);
+    } elseif (e.k == X_VIRTUAL || e.k == X_IFACECALL) {
+        // The same ones for each call of the method.
+        int decl = e.k == X_VIRTUAL ? c.cls(e.b).slot_decl.get(e.iv) ?? -1 : e.b;
+        int key = (((decl + 1) << 20) | e.iv) * 2 + (e.k == X_VIRTUAL ? 0 : 1);
+        if (b.runs_of != c.classes.length) {
+            b.runs_of = c.classes.length;
+            b.runs = [];
+        }
+        if (!b.runs.has(key)) {
+            b.runs[key] = e.k == X_VIRTUAL ? overriding(c, decl, e.iv) : implementing(c, e.b, e.iv);
+        }
+        return b.runs.get(key, []);
+    } elseif (e.k == X_COLL && e.s == "sorted") {
+        out = compares(c, b.h(e.xs.first() ?? -1).ty);
+    } elseif (e.k == X_COLLMUT && e.s == "sort") {
+        // A place does not keep its type, so any `compare` may run.
+        foreach (c.records as r) {
+            if (r.compare >= 0) {
+                out.push(r.compare);
+            }
+        }
+    }
+    return out;
+}
+
+// The `compare` of the elements of a collection.
+fn compares(checker c, int t): array<int> {
+    ty x = c.t.get(t);
+    if (x.k == types.K_ARRAY || x.k == types.K_SET || x.k == types.K_FIXED) {
+        ty e = c.t.get(x.a);
+        if (e.k == types.K_RECORD) {
+            int f = c.rec(e.a).compare;
+            return f >= 0 ? [f] : [];
+        }
+    }
+    return [];
+}
+
+// The `destruct` blocks that run when a value of type `t` is closed: its
+// own and those of the resources in its fields.
+fn destructs(checker c, int t): array<int> {
+    array<int> out = [];
+    if (!c.t.holds_resource(t)) {
+        return out;
+    }
+    set<int> seen = set();
+    array<int> todo = [t];
+    while (!todo.is_empty()) {
+        foreach (c.t.resource_members(todo.pop() ?? 0) as m) {
+            ty x = c.t.get(m);
+            array<int> cs = [];
+            if (x.k == types.K_CLASS) {
+                cs.push(x.a);
+            } else {
+                // A resource behind an interface may be any of them.
+                foreach (c.classes as i => k) {
+                    if (k.is_res) {
+                        cs.push(i);
+                    }
+                }
+            }
+            foreach (cs as i) {
+                int at = i;
+                while (at >= 0 && seen.add(at)) {
+                    clsinfo k = c.cls(at);
+                    if (k.dtor >= 0) {
+                        out.push(k.dtor);
+                    }
+                    foreach (k.fields as f) {
+                        todo.push(f.ty);
+                    }
+                    int item = items.held_by(c, at);
+                    if (item >= 0) {
+                        todo.push(item);
+                    }
+                    at = k.parent;
+                }
+            }
+        }
+    }
+    return out;
+}

@@ -1,0 +1,454 @@
+// The `check` of `ppl-sqlite`, `ppl-mysql` and `ppl-pgsql` (section 14.16 of the
+// specification): asks a database to read every text that the `sql` blocks
+// of a project can give. Nothing is run, and nothing in the database
+// changes.
+import sql_block;
+import sql_block.{block_text, path};
+import sql_settings;
+import sql_settings.{database};
+import std.env;
+import std.fs;
+import std.io;
+import std.path as paths;
+import std.process;
+import std.sql;
+import std.sql.tokens;
+import std.sql.tokens.{dialect};
+import std.time;
+import std.ui.blocks;
+
+// What the command line and the settings say.
+public class plan {
+    // How to reach the database: `file`, or `host`, `user` and so on.
+    map<string, string> connect = [];
+    // The folder that a path in the settings is meant from.
+    string from = "";
+    string folder = "";
+    // The section [sql] of project.ini, and the database that this is about.
+    sql_settings.sql_settings said = new sql_settings.sql_settings([]);
+    database db = new database("");
+    duration limit = 10m;
+    // Of `migrate`, such as `--dry-run`.
+    array<string> options = [];
+    // How many paths of one block are tried at most, as for the plugin.
+    int most = 1024;
+
+    construct(public readonly dialect of) {}
+
+    fn setting(string name, string without = ""): string {
+        return this.connect.get(name, without);
+    }
+}
+
+// The longest that a database may take for one statement.
+public const duration EACH = 10s;
+
+public fn usage(string program): string {
+    return "usage: {program} check [db.ini] [--db:<name>] [--timeout:10m] [<project>]\n       {program} from-db [db.ini] [--db:<name>] [<project>]\n       {program} migrate [db.ini] [--db:<name>] [--dry-run] [--mark-done] [--strict] [--fresh] [<project>]\n";
+}
+
+// Reads the command line; an error for one that cannot be used. `keys` are
+// what a connection of this database may have, the first of them what a
+// lone word in `connect` means, and `options` those of `migrate`.
+public fn plan_of(dialect of, array<string> args, array<string> keys, array<string> options = []): !plan {
+    plan p = new plan(of);
+    string ini = "";
+    string project = "";
+    ?string name = null;
+    foreach (args.slice(1) as a) {
+        if ((args.first() ?? "") == "check" && (a.starts_with("--timeout:") || a.starts_with("--timeout="))) {
+            p.limit = try duration_of(a.slice(10));
+        } elseif ((args.first() ?? "") == "migrate" && options.contains(a)) {
+            p.options.push(a);
+        } elseif (a.starts_with("--db:")) {
+            name = a.slice(5);
+        } elseif (a.starts_with("-")) {
+            return error("I do not know `{a}`");
+        } elseif (a.ends_with(".ini") && paths.base_name(a) != "project.ini" && ini == "") {
+            ini = a;
+        } elseif (project == "") {
+            project = a;
+        } else {
+            return error("`{a}` is one too many");
+        }
+    }
+    project = project == "" ? "." : project;
+    string file = project.ends_with(".ini") ? project : paths.join(project, "project.ini");
+    p.folder = project.ends_with(".ini") ? folder_of(project) : project;
+    map<string, string> all = [];
+    foreach (try settings_in(file) as k => v) {
+        if (k.starts_with("sql.")) {
+            all[k.slice(4)] = v;
+        }
+    }
+    p.said = new sql_settings.sql_settings(all);
+    if (p.said.trouble != "") {
+        return error(p.said.trouble);
+    }
+    p.db = try chosen(p.said, of, name);
+    if (n = int.parse(all.get("paths", "1024")) is) {
+        int: p.most = n.max(1);
+        error: {}
+    }
+    if (ini != "") {
+        // A section with the name of a database is for that one; others only
+        // make the file readable.
+        map<string, string> own = [];
+        foreach (try settings_in(ini) as k => v) {
+            int cut = (k.find_last(".") ?? -1) + 1;
+            string section = k.slice(0, (cut - 1).max(0));
+            if (section != "" && section == p.db.name) {
+                own[k.slice(cut)] = v;
+            } elseif (section == "" || p.said.database(section) is null) {
+                p.connect[k.slice(cut)] = v;
+            }
+        }
+        foreach (own as k => v) {
+            p.connect[k] = v;
+        }
+        p.from = folder_of(ini);
+    } else {
+        if (p.db.connect == "") {
+            return error("where is the database? Give a file such as db.ini, or set `connect" + (p.db.name == "" ? "" : "." + p.db.name) + "` in the section [sql] of {file}");
+        }
+        foreach ((try value_of(p.db.connect)).split(" ") as word) {
+            ?int eq = word.find("=");
+            if (word != "") {
+                p.connect[eq is int ? word.slice(0, eq) : keys.first() ?? ""] = eq is int ? word.slice(eq + 1) : word;
+            }
+        }
+        p.from = p.folder;
+    }
+    foreach (p.connect.keys() as k) {
+        if (!keys.contains(k)) {
+            return error("a connection to {of.value} has no `{k}`; it may have `" + keys.join("`, `") + "`");
+        }
+        p.connect[k] = try value_of(p.setting(k));
+    }
+    return p;
+}
+
+// The database that `--db:` names; else the usual one of the project, or
+// the only one that this program is for.
+fn chosen(sql_settings.sql_settings said, dialect of, ?string name): !database {
+    if (name is string) {
+        ?database d = said.database(name);
+        if (d is null) {
+            return error("there is no database `{name}`" + said.named());
+        }
+        ?dialect its = d.of();
+        return its is dialect && its == of ? d : error("the database `{name}` is {d.dialect_}, and this program is for {of.value}");
+    }
+    array<database> all = said.databases.filter(fn(database d) => d.dialect_ == of.value);
+    ?database usual = said.usual;
+    if (usual is database && usual.dialect_ == of.value) {
+        return usual;
+    }
+    ?database first = all.first();
+    if (first is null) {
+        return error("project.ini says `dialect = " + (said.databases.first()?.dialect_ ?? "") + "`, and this program is for {of.value}");
+    }
+    return all.length == 1 ? first : error("which database? Name it, as `--db:{first.name}`" + said.named());
+}
+
+fn folder_of(string file): string {
+    string d = paths.dir_name(file);
+    return d == "" ? "." : d;
+}
+
+// `env:NAME` is what the environment has under that name.
+fn value_of(string s): !string {
+    if (!s.starts_with("env:")) {
+        return s;
+    }
+    ?string v = env.get(s.slice(4));
+    return v is string ? v : error("the environment has no `" + s.slice(4) + "`");
+}
+
+// The settings of a file, each by its section, a dot and its key.
+fn settings_in(string file): !map<string, string> {
+    map<string, string> out = [];
+    string section = "";
+    foreach ((try fs.read_text(file)).lines() as raw) {
+        string l = raw.trim();
+        ?int eq = l.find("=");
+        if (l.starts_with("[") && l.ends_with("]")) {
+            section = l.slice(1, l.length - 1).trim();
+        } elseif (l != "" && !l.starts_with(";") && !l.starts_with("#") && eq is int) {
+            string v = l.slice(eq + 1);
+            ?int remark = v.find(" ;");
+            v = (remark is int ? v.slice(0, remark) : v).trim();
+            out[(section == "" ? "" : section + ".") + l.slice(0, eq).trim()] = v;
+        }
+    }
+    return out;
+}
+
+// `90s`, `10m`, `1h` or `1h30m`.
+fn duration_of(string s): !duration {
+    duration out = 0s;
+    string digits = "";
+    bool some = false;
+    foreach (s.chars() as c) {
+        if (c >= "0" && c <= "9" && digits.length < 6) {
+            digits += c;
+            continue;
+        }
+        int n = digits == "" ? -1 : try int.parse(digits);
+        if (n < 0 || !["h", "m", "s"].contains(c)) {
+            return error("`{s}` is no time; write it as `90s`, `10m` or `1h30m`");
+        }
+        out = out + (c == "h" ? 1h : (c == "m" ? 1m : 1s)) * n;
+        digits = "";
+        some = true;
+    }
+    return some && digits == "" ? out : error("`{s}` is no time; write it as `90s`, `10m` or `1h30m`");
+}
+
+// Every .ppl file of a project, by its path from the folder. Other projects
+// in it and what is made anew by each build are left out.
+fn files_in(string folder, string below, array<string> found): !array<string> {
+    array<string> out = found;
+    array<string> names = try fs.list(folder);
+    names.sort();
+    foreach (names as n) {
+        string at = paths.join(folder, n);
+        fs.file_info i = try fs.info(at, follow: false);
+        if (n.starts_with(".") || i.is_link) {
+            continue;
+        }
+        if (!i.is_dir) {
+            if (n.ends_with(".ppl")) {
+                out.push(below + n);
+            }
+        } elseif (n != "generated" && !fs.exists(paths.join(at, "project.ini"))) {
+            out = try files_in(at, below + n + "/", out);
+        }
+    }
+    return out;
+}
+
+// One message of the database, and which paths have it.
+record complaint {
+    string message;
+    // What it has in common with that of another path.
+    string about;
+    array<int> ways;
+}
+
+class checker {
+    private int blocks = 0;
+    private int tried = 0;
+    private int wrong = 0;
+    private int left = 0;
+    // The blocks for other databases, by their name.
+    private map<string, int> others = [];
+    // Why nothing is asked any more; "" while it goes on.
+    private string over = "";
+    private duration start;
+
+    construct(private plan p, private ?fn(string): !void reads) {
+        this.start = time.monotonic();
+    }
+
+    // Asks for everything; gives the exit code.
+    fn run(sql.connection db): !int {
+        foreach (try files_in(this.p.folder, "", []) as f) {
+            array<string> lines = (try fs.read_text(paths.join(this.p.folder, f))).split("\n");
+            foreach (blocks.blocks_in(lines) as b) {
+                if (b.name != "sql") {
+                    continue;
+                }
+                database|string d = this.p.said.of_block(b.modes.join(":"));
+                if (d is string) {
+                    this.blocks++;
+                    this.tell(f, b, new block_text(b.text, this.p.of), 0, d);
+                } elseif (d.name == this.p.db.name) {
+                    this.look(db, f, b);
+                } else {
+                    this.others[d.name] = this.others.get(d.name, 0) + 1;
+                }
+            }
+        }
+        string end = count(this.blocks, "block") + ", " + count(this.tried, "statement") + ": " + (this.wrong == 0 ? "no mistakes" : count(this.wrong, "mistake"));
+        echo end, this.left > 0 ? ", {this.left} not tried" : "", "\n";
+        if (this.over != "") {
+            echo this.over, "\n";
+        }
+        foreach (this.others as name => n) {
+            echo "for `{name}` there " + (n == 1 ? "is " : "are ") + count(n, "block"), ", which --db:{name} looks at\n";
+        }
+        return this.wrong > 0 || this.over != "" && this.tried == 0 && this.left > 0 ? 1 : 0;
+    }
+
+    fn look(sql.connection db, string file, blocks.block b) {
+        this.blocks++;
+        block_text t = new block_text(b.text, this.p.of);
+        if (!t.mistakes.is_empty()) {
+            // The compiler tells it better, but it must not look right.
+            sql_block.mistake m = t.mistakes.first() ?? sql_block.mistake(lo: 0, hi: 0, message: "");
+            this.tell(file, b, t, m.lo, m.message);
+            return;
+        }
+        array<path> ways = t.ways(this.p.most);
+        array<complaint> found = [];
+        int asked = 0;
+        foreach (ways as i => w) {
+            if (this.over == "" && time.monotonic() - this.start > this.p.limit) {
+                this.over = "The time of " + this.p.limit.to_string() + " was over; --timeout: gives it more.";
+            }
+            if (this.over != "") {
+                this.left++;
+                continue;
+            }
+            if (e = this.ask(db, asked_text(w.text, this.p.of)) is) {
+                error: {
+                    if (e is sql.sql_error && (this.p.of == dialect.mysql && (e.code == 2002 || e.code == 2013) || this.p.of == dialect.postgres && e.state.starts_with("08"))) {
+                        this.over = "The connection ended: " + e.message;
+                        this.left++;
+                        continue;
+                    }
+                    // Where a server repeats the rest of the text, each path
+                    // has a message of its own for the same mistake.
+                    string about = this.p.of == dialect.postgres ? e.message : e.message.split(" near ").first() ?? "";
+                    ?int old = null;
+                    foreach (found as k => c) {
+                        old = c.about == about ? k : old;
+                    }
+                    ?complaint before = old is int ? found.get(old) : null;
+                    if (old is int && before is complaint) {
+                        array<int> all = before.ways;
+                        all.push(i);
+                        discard found[old] = before with { ways: all };
+                    } else {
+                        found.push(complaint(message: e.message, about: about, ways: [i]));
+                    }
+                }
+                default: {}
+            }
+            asked++;
+            this.tried++;
+        }
+        foreach (found as c) {
+            path w = ways.get(c.ways.first() ?? 0) ?? path(truth: [], turns: [], text: "", at: []);
+            this.tell(file, b, t, place_in(w, c.message, this.p.of), c.message + t.when(c.ways, ways));
+            foreach (shown(w).trim().lines() as l) {
+                if (l.trim() != "") {
+                    echo "    ", l.trim(), "\n";
+                }
+            }
+        }
+        if (asked == 0) {
+            echo file, ":", b.head_row + 1, ": not tried\n";
+        } elseif (found.is_empty()) {
+            echo file, ":", b.head_row + 1, ": ", asked == ways.length ? count(asked, "way") + ", right" : "{asked} of {ways.length} ways tried, right so far", "\n";
+        }
+    }
+
+    // Has the database read a statement, without running it.
+    fn ask(sql.connection db, string text): !void {
+        ?fn(string): !void reads = this.reads;
+        if (reads is null) {
+            try db.exec(db.dialect() == "sqlite" ? "explain " + text : "prepare ppl_check from " + db.quote(text));
+        } else {
+            try reads(text);
+        }
+    }
+
+    fn tell(string file, blocks.block b, block_text t, int at, string message) {
+        this.wrong++;
+        auto r = blocks.place_of(b, t.piece(0, at).chars().length);
+        echo file, ":", r.from_row + 1, ":", r.from_col + 1, ": error: ", message, "\n";
+    }
+}
+
+public fn count(int n, string what): string {
+    return "{n} {what}" + (n == 1 ? "" : "s");
+}
+
+// The text of a path without the room that was put around its values.
+fn shown(path w): string {
+    array<byte> out = [];
+    bytes b = w.text.bytes();
+    for (int i = 0; i < b.length; i++) {
+        byte c = b.get(i) ?? byte(32);
+        if (c != byte(32) || (w.at.get(i) ?? -1) != (w.at.get(i + 1) ?? -1)) {
+            out.push(c);
+        }
+    }
+    if (t = string.from_utf8(bytes.of(out)) is) {
+        string: return t;
+        error: return w.text;
+    }
+}
+
+// The text with `?` for each value.
+fn asked_text(string text, dialect of): string {
+    bytes b = text.bytes();
+    array<byte> out = [];
+    int from = 0;
+    foreach (new tokens.tokenizer(text, of).tokens as x) {
+        if (x.kind == tokens.token_kind.parameter) {
+            for (int i = from; i < x.lo; i++) {
+                out.push(b.get(i) ?? byte(32));
+            }
+            out.push(byte(63));
+            from = x.hi;
+        }
+    }
+    for (int i = from; i < b.length; i++) {
+        out.push(b.get(i) ?? byte(32));
+    }
+    if (t = string.from_utf8(bytes.of(out)) is) {
+        string: return t;
+        error: return text;
+    }
+}
+
+// Where in the block a message is about: the last name in it that stands in
+// the statement, or else the block's start.
+fn place_in(path w, string message, dialect of): int {
+    array<string> named = [];
+    string word = "";
+    foreach ((of == dialect.postgres ? message : message.split(" near ").first() ?? "").replace("n't", "").chars() as c) {
+        if (blocks.is_name(c)) {
+            word += c;
+        } else {
+            named.push(word.lower());
+            word = "";
+        }
+    }
+    named.push(word.lower());
+    int at = w.at.first() ?? 0;
+    int best = -1;
+    foreach (new tokens.tokenizer(w.text, of).tokens as x) {
+        if (x.kind != tokens.token_kind.word && x.kind != tokens.token_kind.quoted) {
+            continue;
+        }
+        string name = x.value.lower();
+        ?int k = named.index_of(name);
+        if (k is int && name != "" && k > best && !COMMON.contains(name)) {
+            best = k;
+            at = w.at.get(x.lo) ?? at;
+        }
+    }
+    return at;
+}
+
+// Words of SQL that messages have in their sentences.
+const array<string> COMMON = ["column", "table", "in", "where", "from", "on", "order", "group", "by", "field", "list", "clause", "select", "insert", "update", "delete", "set", "values", "for", "to", "as", "not", "no", "is", "and", "or", "having", "of", "a", "the", "with", "have"];
+
+// The whole of `check`, once the program has made the connection. `reads` has the
+// database read a statement, where the driver has a way of its own for that.
+public fn check(plan p, sql.connection db, ?fn(string): !void reads = null): int {
+    if (n = new checker(p, reads).run(db) is) {
+        int: return n;
+        error: return fails(n.message);
+    }
+}
+
+public fn fails(string why): int {
+    discard io.stderr.write((process.args().first() ?? "").split("/").last() ?? "");
+    discard io.stderr.write(": " + why + "\n");
+    return 2;
+}

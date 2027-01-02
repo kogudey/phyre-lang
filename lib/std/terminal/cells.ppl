@@ -1,0 +1,580 @@
+// std.terminal.cells: a picture made of characters, and the codes that turn
+// one picture on a terminal into another. Nothing here needs a terminal.
+import std.terminal.palette.{far, OWN_BACK, OWN_TEXT, pair, palette};
+import std.terminal.widths;
+
+// How characters look. Colors are 0xRRGGBB; -1 is the terminal's own, which
+// may be light or dark. As a background KEEP leaves what is there.
+public record style {
+    int color = -1;
+    int background = -1;
+    bool bold = false;
+    bool dim = false;
+    bool italic = false;
+    bool underline = false;
+    bool strike = false;
+    bool reverse = false;
+}
+
+public const int KEEP = -2;
+
+// How many colors a terminal has: none, 16, 256, or all. With `chosen` it has
+// 16 that the program sets, as the console of Linux.
+public enum color_depth {
+    none;
+    basic;
+    chosen;
+    indexed;
+    full;
+}
+
+record area {
+    int x;
+    int y;
+    int right;
+    int bottom;
+}
+
+// The code point of a character.
+public fn code_of(string c): int {
+    bytes b = c.bytes();
+    int first = int(b.get(0) ?? byte(0));
+    if (first < 0x80) {
+        return first;
+    }
+    int out = first < 0xE0 ? first & 0x1F : (first < 0xF0 ? first & 0x0F : first & 0x07);
+    for (int i = 1; i < b.length; i++) {
+        int next = int(b[i]);
+        if ((next & 0xC0) != 0x80) {
+            break;
+        }
+        out = out * 64 + (next & 0x3F);
+    }
+    return out;
+}
+
+// How many cells a text takes in one row.
+public fn width(string s): int {
+    int out = 0;
+    foreach (s.chars() as c) {
+        out += c < "\u{300}" ? 1 : widths.of_code(code_of(c));
+    }
+    return out;
+}
+
+// The start of a text that fits into so many cells.
+public fn cut(string s, int cells): string {
+    int used = 0;
+    int taken = 0;
+    foreach (s.chars() as c) {
+        used += c < "\u{300}" ? 1 : widths.of_code(code_of(c));
+        if (used > cells) {
+            break;
+        }
+        taken++;
+    }
+    return s.slice(0, taken);
+}
+
+// Characters that show nothing and change the order or the look of others.
+// A text from outside could use them to seem to be another.
+fn is_hidden(int c): bool {
+    return c == 0x61C || c == 0x200E || c == 0x200F || c >= 0x202A && c <= 0x202E || c >= 0x2060 && c <= 0x206F || c == 0xFEFF;
+}
+
+// Rows of cells. A character that takes two has "" in the second one.
+public class grid {
+    public private(set) int width = 0;
+    public private(set) int height = 0;
+    array<string> texts = [];
+    // The look of each cell, as one number.
+    array<int> looks = [];
+    array<area> clips = [];
+    // Where the terminal's cursor stands; it is hidden while x is negative.
+    public int cursor_x = -1;
+    public int cursor_y = 0;
+
+    construct(int width, int height) {
+        this.resize(width, height);
+    }
+
+    // Gives it another size; it is empty then.
+    fn resize(int width, int height) {
+        this.width = width < 0 ? 0 : width;
+        this.height = height < 0 ? 0 : height;
+        int n = this.width * this.height;
+        array<string> texts = [];
+        array<int> looks = [];
+        int empty = packed(style());
+        for (int i = 0; i < n; i++) {
+            texts.push(" ");
+            looks.push(empty);
+        }
+        this.texts = texts;
+        this.looks = looks;
+        this.clips = [];
+        this.cursor_x = -1;
+    }
+
+    // Until `unclip`, nothing changes outside this part, nor outside those
+    // that were set before it.
+    fn clip(int x, int y, int width, int height) {
+        area a = this.inside();
+        this.clips.push(area(x: max(a.x, x), y: max(a.y, y), right: min(a.right, x + width), bottom: min(a.bottom, y + height)));
+    }
+
+    fn unclip() {
+        discard this.clips.pop();
+    }
+
+    fn inside(): area {
+        return this.clips.last() ?? area(x: 0, y: 0, right: this.width, bottom: this.height);
+    }
+
+    // Empties all of it, without a clip, and hides the cursor.
+    fn clear(style s = style()) {
+        this.clips = [];
+        this.cursor_x = -1;
+        this.fill(0, 0, this.width, this.height, s);
+    }
+
+    // Fills a part with a character of one cell.
+    fn fill(int x, int y, int width, int height, style s, string with_text = " ") {
+        area a = this.inside();
+        int look = packed(s);
+        for (int row = max(a.y, y); row < min(a.bottom, y + height); row++) {
+            for (int col = max(a.x, x); col < min(a.right, x + width); col++) {
+                this.put(col, row, with_text, look, s.background == KEEP);
+            }
+        }
+    }
+
+    // Writes a text into one row, and gives the column after it. A control
+    // character shows as `?`, so a text cannot send codes to the terminal.
+    fn text(int x, int y, string s, style look = style()): int {
+        area a = this.inside();
+        if (y < a.y || y >= a.bottom) {
+            return x + width(s);
+        }
+        int number = packed(look);
+        bool keep = look.background == KEEP;
+        int at = x;
+        // The cell that a mark goes on.
+        int last = -1;
+        foreach (s.chars() as c) {
+            int code = code_of(c);
+            int w = widths.of_code(code);
+            if (w == 0) {
+                if (last >= 0 && !is_hidden(code)) {
+                    string marked = (this.texts.get(last) ?? "") + c;
+                    discard this.texts[last] = marked;
+                }
+                continue;
+            }
+            if (at >= a.x && at + w <= a.right) {
+                this.put(at, y, code < 32 || code >= 127 && code < 160 ? "?" : c, number, keep);
+                last = y * this.width + at;
+                if (w == 2) {
+                    this.second(at + 1, y);
+                }
+            } else {
+                last = -1;
+                // Half of a character shows as nothing.
+                for (int i = max(a.x, at); i < min(a.right, at + w); i++) {
+                    this.put(i, y, " ", number, keep);
+                }
+            }
+            at += w;
+        }
+        return at;
+    }
+
+    // Whether a cell is there and in the clip.
+    fn shows(int x, int y): bool {
+        area a = this.inside();
+        return x >= a.x && y >= a.y && x < a.right && y < a.bottom;
+    }
+
+    // Mixes a color into what is there, text and background, `alpha` of 255:
+    // as a shade over it.
+    fn tint(int x, int y, int width, int height, int color, int alpha) {
+        area a = this.inside();
+        for (int row = max(a.y, y); row < min(a.bottom, y + height); row++) {
+            for (int col = max(a.x, x); col < min(a.right, x + width); col++) {
+                int i = row * this.width + col;
+                int look = this.looks.get(i) ?? 0;
+                style s = unpacked(look);
+                s.color = mixed(s.color < 0 ? 0 : s.color, color, alpha);
+                s.background = mixed(s.background < 0 ? 0xFFFFFF : s.background, color, alpha);
+                discard this.looks[i] = packed(s);
+            }
+        }
+    }
+
+    // Underlines what is there.
+    fn underline(int x, int y, int width) {
+        area a = this.inside();
+        if (y < a.y || y >= a.bottom) {
+            return;
+        }
+        for (int col = max(a.x, x); col < min(a.right, x + width); col++) {
+            int i = y * this.width + col;
+            int look = this.looks.get(i) ?? 0;
+            discard this.looks[i] = look | 8 << 50;
+        }
+    }
+
+    // A frame of lines, one cell wide, at the edge of a part.
+    fn frame(int x, int y, int width, int height, style s) {
+        if (width < 2 || height < 2) {
+            return;
+        }
+        this.text(x, y, "┌" + "─".repeat(width - 2) + "┐", s);
+        this.text(x, y + height - 1, "└" + "─".repeat(width - 2) + "┘", s);
+        this.fill(x, y + 1, 1, height - 2, s, "│");
+        this.fill(x + width - 1, y + 1, 1, height - 2, s, "│");
+    }
+
+    fn put(int x, int y, string s, int look, bool keep) {
+        int i = y * this.width + x;
+        // The other half of a character that loses one.
+        if ((this.texts.get(i) ?? " ") == "" && x > 0) {
+            discard this.texts[i - 1] = " ";
+        }
+        if (x + 1 < this.width && (this.texts.get(i + 1) ?? " ") == "") {
+            discard this.texts[i + 1] = " ";
+        }
+        discard this.texts[i] = s;
+        // Read first: in one statement with the change it would copy them all.
+        int before = keep ? this.looks.get(i) ?? 0 : 0;
+        discard this.looks[i] = look | before & (BITS << 25);
+    }
+
+    // Makes a cell the second half of the character before it.
+    fn second(int x, int y) {
+        int i = y * this.width + x;
+        if (x + 1 < this.width && (this.texts.get(i + 1) ?? " ") == "") {
+            discard this.texts[i + 1] = " ";
+        }
+        discard this.texts[i] = "";
+        int first = this.looks.get(i - 1) ?? 0;
+        discard this.looks[i] = first;
+    }
+
+    // What is in a cell; "" for the second half of a character and for a
+    // place that is not there.
+    fn at(int x, int y): string {
+        return x < 0 || y < 0 || x >= this.width || y >= this.height ? "" : this.texts.get(y * this.width + x) ?? "";
+    }
+
+    fn style_at(int x, int y): style {
+        return x < 0 || y < 0 || x >= this.width || y >= this.height ? style() : unpacked(this.looks.get(y * this.width + x) ?? 0);
+    }
+
+    // A row as text, without the spaces at its end.
+    fn row(int y): string {
+        return y < 0 || y >= this.height ? "" : this.texts.slice(y * this.width, (y + 1) * this.width).join("").trim_end();
+    }
+
+    // Becomes the same as another one.
+    fn take(grid other) {
+        this.width = other.width;
+        this.height = other.height;
+        this.texts = other.texts;
+        this.looks = other.looks;
+        this.cursor_x = other.cursor_x;
+        this.cursor_y = other.cursor_y;
+    }
+}
+
+const int BITS = 0x1FFFFFF;
+
+fn mixed(int from, int to, int alpha): int {
+    int out = 0;
+    foreach ([16, 8, 0] as shift) {
+        out |= ((((to >> shift) & 255) * alpha + ((from >> shift) & 255) * (255 - alpha) + 127) / 255) << shift;
+    }
+    return out;
+}
+
+fn packed(style s): int {
+    int flags = (s.bold ? 1 : 0) | (s.dim ? 2 : 0) | (s.italic ? 4 : 0) | (s.underline ? 8 : 0) | (s.strike ? 16 : 0) | (s.reverse ? 32 : 0);
+    return color_number(s.color) | color_number(s.background) << 25 | flags << 50;
+}
+
+fn color_number(int c): int {
+    return c < 0 ? 0 : (c & 0xFFFFFF) + 1;
+}
+
+fn unpacked(int look): style {
+    int flags = look >> 50;
+    return style(
+        color: (look & BITS) - 1,
+        background: ((look >> 25) & BITS) - 1,
+        bold: (flags & 1) != 0,
+        dim: (flags & 2) != 0,
+        italic: (flags & 4) != 0,
+        underline: (flags & 8) != 0,
+        strike: (flags & 16) != 0,
+        reverse: (flags & 32) != 0,
+    );
+}
+
+// The codes that make a terminal that shows `before` show `now`; with
+// `before` null, or of another size, one that may show anything. `slots` is
+// for `color_depth.chosen`, the same one each time. `signs` are the
+// characters that the terminal's letters have, when that is known.
+public fn changes(?grid before, grid now, color_depth depth = color_depth.full, bool unicode = true, ?palette slots = null, ?set<int> signs = null): string {
+    bool all = before is null || before.width != now.width || before.height != now.height;
+    array<string> old_texts = all ? [] : before?.texts ?? [];
+    array<int> old_looks = all ? [] : before?.looks ?? [];
+    array<string> out = [];
+    // How the terminal writes now, and where; -1 when that is not known.
+    int pen = -1;
+    int at_x = -1;
+    int at_y = -1;
+    // With colors of its own: how each look is drawn, and those that were
+    // drawn in another way before.
+    map<int, pair> pairs = [];
+    set<int> moved_looks = set();
+    bool sets = depth == color_depth.chosen && slots is palette;
+    if (slots is palette && sets) {
+        if (before is null) {
+            slots.forget();
+        }
+        // The grid before was drawn with the colors that are there still.
+        map<int, pair> old_pairs = all ? [] : pairs_of(old_looks, slots);
+        string codes = fit(now.looks, slots);
+        pairs = pairs_of(now.looks, slots);
+        if (codes != "") {
+            out.push(codes);
+        }
+        foreach (pairs as look => p) {
+            if (old_pairs.get(look, NO_PAIR) != p) {
+                discard moved_looks.add(look);
+            }
+        }
+    } elseif (all) {
+        out.push("\u{1b}[0m\u{1b}[2J");
+        // What was cleared need not be written.
+        array<string> spaces = [];
+        array<int> looks = [];
+        int empty = packed(style());
+        for (int i = 0; i < now.width * now.height; i++) {
+            spaces.push(" ");
+            looks.push(empty);
+        }
+        old_texts = spaces;
+        old_looks = looks;
+    }
+    for (int y = 0; y < now.height; y++) {
+        int start = y * now.width;
+        for (int x = 0; x < now.width; x++) {
+            int i = start + x;
+            string t = now.texts.get(i) ?? " ";
+            int look = now.looks.get(i) ?? 0;
+            if (t == "" || t == (old_texts.get(i) ?? "") && look == (old_looks.get(i) ?? -1) && (!sets || !moved_looks.has(look))) {
+                continue;
+            }
+            if (at_x != x || at_y != y) {
+                out.push(go_to(x, y));
+            }
+            if (look != pen) {
+                out.push(sets ? codes_for(pairs.get(look, NO_PAIR)) : codes_of(unpacked(look), depth));
+                pen = look;
+            }
+            bool wide = (now.texts.get(i + 1) ?? " ") == "" && x + 1 < now.width;
+            int code = code_of(t);
+            // Terminals do not agree on the width of these.
+            bool unusual = code >= 0x2E80 && !(wide && code < 0x1F000) || code >= 0x300 && t.length > 1;
+            if (unusual && wide && unicode) {
+                out.push("  " + go_to(x, y));
+            }
+            bool known = code < 127 && t.length == 1 || (signs is null ? unicode : unicode && t.length == 1 && signs.has(code));
+            out.push(known ? t : like(t, unicode ? signs : null) ?? plain_for(code, wide));
+            at_x = unusual && unicode ? -1 : x + (wide ? 2 : 1);
+            at_y = y;
+            if (at_x >= now.width) {
+                // Whether it stands after the last column or on it.
+                at_x = -1;
+            }
+        }
+    }
+    bool moved = before is null || before.cursor_x != now.cursor_x || before.cursor_y != now.cursor_y;
+    if (out.is_empty() && !moved) {
+        return "";
+    }
+    bool shows = now.cursor_x >= 0 && now.cursor_x < now.width && now.cursor_y >= 0 && now.cursor_y < now.height;
+    string end = shows ? go_to(now.cursor_x, now.cursor_y) + "\u{1b}[?25h" : "";
+    // Terminals that know this show all of it at once.
+    return "\u{1b}[?2026h\u{1b}[?25l" + out.join("") + (pen > 0 ? "\u{1b}[0m" : "") + end + "\u{1b}[?2026l";
+}
+
+const pair NO_PAIR = pair(text: -1, back: 0, text_color: 0, back_color: 0);
+
+// The colors of a look as they show: the text and what is behind it.
+fn colors_of(int look): array<int> {
+    style s = unpacked(look);
+    int text = s.color < 0 ? OWN_TEXT : s.color;
+    int back = s.background < 0 ? OWN_BACK : s.background;
+    if (s.reverse) {
+        int t = text;
+        text = back;
+        back = t;
+    }
+    return [s.dim ? mixed(text, back, 110) : text, back];
+}
+
+// How many cells have each look.
+fn counted(array<int> looks): map<int, int> {
+    map<int, int> out = [];
+    int last = -1;
+    int n = 0;
+    foreach (looks as look) {
+        if (look != last && n > 0) {
+            out[last] = out.get(last, 0) + n;
+            n = 0;
+        }
+        last = look;
+        n++;
+    }
+    if (n > 0) {
+        out[last] = out.get(last, 0) + n;
+    }
+    return out;
+}
+
+fn fit(array<int> looks, palette slots): string {
+    map<int, int> texts = [];
+    map<int, int> backs = [];
+    foreach (counted(looks) as look => n) {
+        array<int> c = colors_of(look);
+        int text = c.get(0) ?? 0;
+        int back = c.get(1) ?? 0;
+        texts[text] = texts.get(text, 0) + n;
+        backs[back] = backs.get(back, 0) + n;
+    }
+    return slots.fit(texts, backs);
+}
+
+fn pairs_of(array<int> looks, palette slots): map<int, pair> {
+    map<int, pair> out = [];
+    foreach (counted(looks) as look => n) {
+        array<int> c = colors_of(look);
+        out[look] = slots.pair_of(c.get(0) ?? 0, c.get(1) ?? 0);
+    }
+    return out;
+}
+
+// Bold is how the text gets one of the second 8 there. Lines under it and
+// slanted letters would change its color.
+fn codes_for(pair p): string {
+    return "\u{1b}[0" + (p.text < 8 ? ";" + (30 + p.text) : ";1;" + (22 + p.text)) + ";" + (40 + p.back) + "m";
+}
+
+fn go_to(int x, int y): string {
+    return "\u{1b}[" + (y + 1) + ";" + (x + 1) + "H";
+}
+
+fn codes_of(style s, color_depth depth): string {
+    string out = "\u{1b}[0";
+    // With 16 colors bold makes a dark color a light one, and black grey.
+    bool bold = s.bold && !(depth == color_depth.basic && s.color >= 0 && nearest_16(s.color) < 8);
+    out += (bold ? ";1" : "") + (s.dim ? ";2" : "") + (s.italic ? ";3" : "") + (s.underline ? ";4" : "") + (s.reverse ? ";7" : "") + (s.strike ? ";9" : "");
+    return out + color_codes(s.color, 30, depth) + color_codes(s.background, 40, depth) + "m";
+}
+
+// The codes for a color; `base` is 30 for the text and 40 for what is behind.
+fn color_codes(int c, int base, color_depth depth): string {
+    if (c < 0 || depth == color_depth.none) {
+        return "";
+    }
+    if (depth == color_depth.full) {
+        return ";" + (base + 8) + ";2;" + (c >> 16) + ";" + ((c >> 8) & 255) + ";" + (c & 255);
+    }
+    if (depth == color_depth.indexed) {
+        return ";" + (base + 8) + ";5;" + nearest_256(c);
+    }
+    int n = nearest_16(c);
+    return ";" + (n < 8 ? base + n : base + 52 + n);
+}
+
+const array<int> BASIC = [0x000000, 0xAA0000, 0x00AA00, 0xAA5500, 0x0000AA, 0xAA00AA, 0x00AAAA, 0xAAAAAA, 0x555555, 0xFF5555, 0x55FF55, 0xFFFF55, 0x5555FF, 0xFF55FF, 0x55FFFF, 0xFFFFFF];
+
+public fn nearest_16(int c): int {
+    int best = 0;
+    foreach (BASIC as i => b) {
+        if (far(c, b) < far(c, BASIC.get(best) ?? 0)) {
+            best = i;
+        }
+    }
+    return best;
+}
+
+const array<int> STEPS = [0, 95, 135, 175, 215, 255];
+
+// Of the 216 colors and the 24 greys that are the same everywhere; the first
+// 16 are often changed by the user.
+public fn nearest_256(int c): int {
+    int r = step_of(c >> 16);
+    int g = step_of((c >> 8) & 255);
+    int b = step_of(c & 255);
+    int cube = (STEPS.get(r) ?? 0) << 16 | (STEPS.get(g) ?? 0) << 8 | (STEPS.get(b) ?? 0);
+    int light = ((c >> 16) + ((c >> 8) & 255) + (c & 255)) / 3;
+    int grey = light < 8 ? 0 : (light > 238 ? 23 : (light - 3) / 10);
+    int shade = 8 + 10 * grey;
+    return far(c, shade << 16 | shade << 8 | shade) < far(c, cube) ? 232 + grey : 16 + 36 * r + 6 * g + b;
+}
+
+fn step_of(int v): int {
+    int best = 0;
+    foreach (STEPS as i => s) {
+        int before = v - (STEPS.get(best) ?? 0);
+        if ((v - s) * (v - s) < before * before) {
+            best = i;
+        }
+    }
+    return best;
+}
+
+// A character like this one that the terminal's letters have, or null.
+fn like(string c, ?set<int> signs): ?string {
+    if (signs is null) {
+        return null;
+    }
+    foreach (LIKE.get(c, "").chars() as other) {
+        if (signs.has(code_of(other))) {
+            return other;
+        }
+    }
+    return null;
+}
+
+const map<string, string> LIKE = ["▲" => "△▴↑", "▼" => "▽▾↓", "▽" => "▼↓", "▶" => "►▸→", "◀" => "◄◂←", "✓" => "√", "●" => "•■", "•" => "·■", "×" => "x"];
+
+// What stands for a character on a terminal without Unicode.
+fn plain_for(int c, bool wide): string {
+    if (wide) {
+        return "??";
+    }
+    if (c >= 0x2500 && c < 0x2580) {
+        return c <= 0x2501 || c == 0x2550 ? "-" : (c <= 0x2503 || c == 0x2551 ? "|" : "+");
+    }
+    if (c >= 0x2580 && c < 0x25A0) {
+        return "#";
+    }
+    if (one = string.from_code_point(c) is) {
+        string: return PLAIN.get(one, "?");
+        error: return "?";
+    }
+}
+
+const map<string, string> PLAIN = ["▲" => "^", "△" => "^", "↑" => "^", "▴" => "^", "▼" => "v", "▽" => "v", "↓" => "v", "▾" => "v", "◀" => "<", "◂" => "<", "←" => "<", "▶" => ">", "▸" => ">", "→" => ">", "•" => "*", "●" => "*", "■" => "#", "…" => ".", "–" => "-", "—" => "-", "‘" => "'", "’" => "'", "“" => "\"", "”" => "\"", "✓" => "x", "×" => "x", "\u{a0}" => " "];
+
+fn min(int a, int b): int {
+    return a < b ? a : b;
+}
+
+fn max(int a, int b): int {
+    return a > b ? a : b;
+}

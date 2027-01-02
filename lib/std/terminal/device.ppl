@@ -1,0 +1,412 @@
+// std.terminal.device: what `terminal.screen` does, as a class, for a library
+// that keeps the terminal in an object of its own, as std.ui does.
+
+import std.encoding;
+import std.env;
+import std.io;
+import std.terminal.cells;
+import std.terminal.cells.{color_depth, grid};
+import std.terminal.keys;
+import std.terminal.palette.{palette};
+import std.terminal.keys.{event, event_kind};
+import std.terminal.system;
+import std.time;
+
+// There is no terminal: the program runs from a script, a service or a pipe,
+// or `TERM` says that it can only write lines.
+public error record missing {}
+
+// The program has a screen already.
+public error record taken {}
+
+// The terminal is gone, as when its window was closed.
+public error record gone {}
+
+// Another program, for which the terminal was given, did not start.
+public error record failed_to_run {}
+
+// What the terminal can do, as far as its environment tells.
+public record abilities {
+    color_depth colors;
+    // Whether it shows more than ASCII. Without, frames and arrows are drawn
+    // with `+`, `-`, `|`, `^` and the like, and other characters are `?`.
+    bool unicode;
+}
+
+// The codes to send, by the terminal's name.
+const string MOUSE_ON = "\u{1b}[?1000h\u{1b}[?1002h\u{1b}[?1003h\u{1b}[?1006h";
+const string MOUSE_OFF = "\u{1b}[?1006l\u{1b}[?1003l\u{1b}[?1002l\u{1b}[?1000l";
+
+// Pastes and focus are told, and keys such as Ctrl+Shift+A and Ctrl+M are not
+// the same as others: first xterm's way, then kitty's.
+const string KEYS_ON = "\u{1b}[?2004h\u{1b}[?1004h\u{1b}[>4;2m\u{1b}[>1u";
+const string KEYS_OFF = "\u{1b}[<u\u{1b}[>4m\u{1b}[?1004l\u{1b}[?2004l";
+
+// On Windows the C side has the keys and the focus from the system, and the
+// console would take the codes for more keys for others.
+const string KEYS_ON_WINDOWS = "\u{1b}[?2004h";
+const string KEYS_OFF_WINDOWS = "\u{1b}[?2004l";
+
+// How long after an Escape byte more of a code may come.
+public const duration ESCAPE = 50ms;
+
+// Takes the terminal of the program. Without `mouse` its own selecting of text
+// works as before. `can` is for a terminal that says too little, or too much.
+public fn open(bool mouse = true, ?abilities can = null): !device {
+    bool windows = env.os() == env.os_kind.windows;
+    string name = env.get("TERM") ?? (windows ? "xterm" : "");
+    if (name == "" || name == "dumb") {
+        return missing(message: name == "" ? "TERM is not set, so there is no terminal here" : "this terminal can only write lines (TERM=dumb)");
+    }
+    // The console of Linux and old terminals show codes that they do not know.
+    bool plain = name == "linux" || name.starts_with("vt") || name == "ansi" || name == "cons25";
+    string enter = "\u{1b}[?1049h\u{1b}[?25l\u{1b}[?7l" + (plain ? "" : (windows ? KEYS_ON_WINDOWS : KEYS_ON)) + (mouse ? MOUSE_ON : "");
+    // It has no second screen to go back from, and gets its own colors back.
+    string clean = (name == "linux" ? "\u{1b}]R" : "") + (plain ? "\u{1b}[0m\u{1b}[H\u{1b}[2J" : "");
+    string leave = (mouse ? MOUSE_OFF : "") + clean + (plain ? "" : (windows ? KEYS_OFF_WINDOWS : KEYS_OFF) + "\u{1b}[0 q") + "\u{1b}[0m\u{1b}[?7h\u{1b}[?25h\u{1b}[?1049l";
+    int e = system.open(enter, leave);
+    if (e == -1) {
+        return missing(message: "the program has no terminal");
+    }
+    if (e == -2) {
+        return taken(message: "the program has the terminal already");
+    }
+    if (e != 0) {
+        return missing(message: "the terminal cannot be opened (error {e})");
+    }
+    return new device(can ?? find_abilities(), plain);
+}
+
+// Puts a text on the clipboard of the terminal that the program has.
+public fn to_clipboard(string text) {
+    if (system.copy(text)) {
+        return;
+    }
+    string term = env.get("TERM") ?? "";
+    if (term != "linux" && !term.starts_with("vt")) {
+        bytes b = ("\u{1b}]52;c;" + encoding.base64(text.bytes()) + "\u{1b}\\").bytes();
+        int at = 0;
+        // A few tries: a terminal that takes nothing is not worth a wait.
+        for (int i = 0; i < 50 && at < b.length; i++) {
+            int n = system.write(b.slice(at));
+            at += n > 0 ? n : 0;
+            if (n < 0) {
+                return;
+            }
+            if (n == 0) {
+                time.sleep(10ms);
+            }
+        }
+    }
+}
+
+// What the environment says of the terminal.
+public fn find_abilities(): abilities {
+    if (env.os() == env.os_kind.windows && env.get("TERM") is null) {
+        return abilities(colors: color_depth.full, unicode: true);
+    }
+    abilities out = abilities_of(env.get("TERM") ?? "", env.get("COLORTERM") ?? "", locale());
+    // xterm itself, as `XTerm(390)`: it has had all colors since 331, and says
+    // so nowhere else.
+    string version = env.get("XTERM_VERSION") ?? "";
+    if (out.colors == color_depth.indexed && version.starts_with("XTerm(") && version >= "XTerm(331)" && version.length == 10) {
+        out.colors = color_depth.full;
+    }
+    return out;
+}
+
+fn locale(): string {
+    foreach (["LC_ALL", "LC_CTYPE", "LANG"] as name) {
+        string v = env.get(name) ?? "";
+        if (v != "") {
+            return v;
+        }
+    }
+    return "";
+}
+
+const array<string> ALL_COLORS = ["xterm-kitty", "xterm-ghostty", "alacritty", "foot", "wezterm", "contour"];
+
+fn abilities_of(string term, string colorterm, string locale): abilities {
+    string l = locale.lower();
+    bool unicode = l.contains("utf-8") || l.contains("utf8");
+    color_depth colors = color_depth.basic;
+    if (colorterm == "truecolor" || colorterm == "24bit" || term.contains("direct") || ALL_COLORS.any(fn(string n) => term.starts_with(n))) {
+        colors = color_depth.full;
+    } elseif (term.contains("256color") || ["xterm", "screen", "tmux", "rxvt"].any(fn(string n) => term.starts_with(n))) {
+        colors = color_depth.indexed;
+    } elseif (term == "linux") {
+        colors = color_depth.chosen;
+    } elseif (term.starts_with("vt1") || term.starts_with("vt2") || term.starts_with("vt3")) {
+        colors = color_depth.none;
+    }
+    return abilities(colors: colors, unicode: unicode);
+}
+
+public enum cursor_shape: int {
+    // As the user has it.
+    usual = 0;
+    block = 2;
+    underline = 4;
+    bar = 6;
+}
+
+// The terminal while the program has it. `close` gives it back.
+public class device {
+    public readonly abilities can;
+    // The picture to be. It has the size of the terminal, and is empty after
+    // each change of that.
+    public readonly grid cells;
+    // What the terminal shows, or null when that is not known.
+    ?grid shown = null;
+    // Its 16 colors, where the program sets them.
+    readonly palette slots = new palette();
+    // The characters that it can show, where it says so.
+    ?set<int> signs = null;
+    keys.decoder decoder = new keys.decoder();
+    array<event> waiting = [];
+    // Knows fewer codes.
+    bool plain;
+    bool is_gone = false;
+    // What the program asked for.
+    cursor_shape shape = cursor_shape.usual;
+    string title = "";
+
+    construct(abilities can, bool plain) {
+        this.can = can;
+        this.plain = plain;
+        this.signs = system.signs();
+        system.size_of z = size_now();
+        this.cells = new grid(z.width, z.height);
+    }
+
+    fn width(): int {
+        return this.cells.width;
+    }
+
+    fn height(): int {
+        return this.cells.height;
+    }
+
+    // Sends what is not the same as the last time.
+    fn show(): !void {
+        if (this.is_gone) {
+            return gone(message: "the terminal is gone");
+        }
+        string s = cells.changes(this.shown, this.cells, this.can.colors, this.can.unicode, this.slots, this.signs);
+        grid now = this.shown ?? new grid(0, 0);
+        now.take(this.cells);
+        this.shown = now;
+        try this.send(s);
+    }
+
+    // Has the next `show` send everything, for when another program wrote on
+    // the terminal.
+    fn show_all() {
+        this.shown = null;
+    }
+
+    // Waits for the next event. After `resize` the program has to draw again.
+    fn next(): !event {
+        ?event e = null;
+        while (e is null) {
+            e = try this.wait_for(null);
+        }
+        return e;
+    }
+
+    // The next event, or null when none came in that time.
+    fn next_within(duration timeout): !?event {
+        return this.wait_for(timeout);
+    }
+
+    fn wait_for(?duration timeout): !?event {
+        duration end = time.monotonic() + (timeout ?? 0s);
+        while (this.waiting.is_empty()) {
+            if (this.is_gone) {
+                return gone(message: "the terminal is gone");
+            }
+            duration left = end - time.monotonic();
+            bool half = this.decoder.waits();
+            ?duration nap = timeout is null ? null : (left < 0s ? 0s : left);
+            if (half && (nap is null || nap > ESCAPE)) {
+                nap = ESCAPE;
+            }
+            array<io.ready> all = try io.wait_any(this.fds(), timeout: nap);
+            foreach (all as r) {
+                if (r.index == 1) {
+                    this.hear(system.news());
+                } else {
+                    this.take_keys();
+                }
+            }
+            if (all.is_empty()) {
+                if (half) {
+                    // No more came, so it was the key.
+                    this.waiting = this.decoder.flush();
+                } elseif (timeout is duration && time.monotonic() >= end) {
+                    return null;
+                }
+            }
+        }
+        return this.waiting.remove(0);
+    }
+
+    // The descriptors that `next` waits for, for a program that waits for others
+    // too: when one can be read, `next_within(0s)` has something, or soon will.
+    fn fds(): array<int> {
+        return [system.fd(), system.news_fd()];
+    }
+
+    // The events that came, without waiting. With `at_end` the start of a code
+    // is the key that it looks like.
+    fn take_all(bool at_end): array<event> {
+        if (!this.is_gone) {
+            this.hear(system.news());
+        }
+        if (!this.is_gone) {
+            this.take_keys();
+        }
+        if (at_end) {
+            this.waiting.push(...this.decoder.flush());
+        }
+        array<event> out = this.waiting;
+        this.waiting = [];
+        return out;
+    }
+
+    // Whether the start of a code is there, see `ESCAPE`.
+    fn is_half(): bool {
+        return this.decoder.waits();
+    }
+
+    // The terminal is gone. Whoever reads hears of it, also when a write was
+    // the first to notice.
+    fn lose() {
+        this.is_gone = true;
+        this.waiting.push(event(kind: event_kind.closed));
+    }
+
+    fn take_keys() {
+        ?bytes b = system.read();
+        if (b is bytes && b.is_empty()) {
+            return;
+        }
+        if (b is null) {
+            this.lose();
+            return;
+        }
+        this.waiting.push(...this.decoder.feed(b, time.monotonic().to_millis()));
+    }
+
+    fn hear(int news) {
+        if ((news & 3) != 0) {
+            system.size_of z = size_now();
+            if ((news & 2) != 0) {
+                this.shown = null;
+                // Or another font.
+                this.signs = system.signs();
+                // Another program may have changed these meanwhile.
+                if (this.shape != cursor_shape.usual) {
+                    discard this.set_cursor(this.shape);
+                }
+                if (this.title != "") {
+                    discard this.set_title(this.title);
+                }
+            }
+            if (z.width != this.cells.width || z.height != this.cells.height || (news & 2) != 0) {
+                this.cells.resize(z.width, z.height);
+                this.waiting.push(event(kind: event_kind.resize, width: z.width, height: z.height));
+            }
+        }
+        if ((news & 4) != 0) {
+            this.waiting.push(event(kind: event_kind.wake));
+        }
+    }
+
+    // Sends codes as they are.
+    fn send(string s): !void {
+        bytes b = s.bytes();
+        int at = 0;
+        while (at < b.length) {
+            int n = system.write(at == 0 ? b : b.slice(at));
+            if (n < 0) {
+                this.lose();
+                return gone(message: "the terminal is gone");
+            }
+            at += n;
+            if (n == 0) {
+                discard try io.wait_any([], [system.fd()], timeout: 1s);
+            }
+        }
+    }
+
+    // The title of the terminal's window.
+    fn set_title(string title): !void {
+        this.title = title;
+        if (!this.plain) {
+            try this.send("\u{1b}]2;" + title.chars().filter(fn(string c) => c >= " " && !(c >= "\u{7f}" && c < "\u{a0}")).join("") + "\u{1b}\\");
+        }
+    }
+
+    // Puts a text on the clipboard, over SSH too. Some terminals do not allow
+    // it, or ask, or take only some of a long text; none says so.
+    fn copy(string text): !void {
+        if (system.copy(text)) {
+            return;
+        }
+        if (!this.plain) {
+            try this.send("\u{1b}]52;c;" + encoding.base64(text.bytes()) + "\u{1b}\\");
+        }
+    }
+
+    fn set_cursor(cursor_shape shape): !void {
+        this.shape = shape;
+        if (!this.plain) {
+            try this.send("\u{1b}[" + shape.value + " q");
+        }
+    }
+
+    fn bell(): !void {
+        try this.send("\u{7}");
+    }
+
+    // Stops the program, as Ctrl+Z does for others, and returns when the user
+    // brings it back. `next` then gives a `resize`.
+    fn stop() {
+        system.stop();
+    }
+
+    // Gives the terminal to another program, waits until it ends and takes
+    // the terminal again; gives the exit code. `next` then gives a `resize`.
+    fn run(array<string> command, string dir = ""): !int {
+        if (command.is_empty() || this.is_gone) {
+            return failed_to_run(message: command.is_empty() ? "no program was given" : "the terminal is gone");
+        }
+        array<string> all = command;
+        bool windows = env.os() == env.os_kind.windows;
+        if (dir != "" && !windows) {
+            all = ["sh", "-c", "cd \"$0\" && exec \"$@\"", dir];
+            all.push(...command);
+        }
+        int code = system.run(all, windows ? dir : "");
+        if (code < 0) {
+            string name = command.first() ?? "";
+            return failed_to_run(message: "cannot start `{name}`");
+        }
+        return code;
+    }
+
+    fn close() {
+        this.is_gone = true;
+        system.close();
+    }
+}
+
+fn size_now(): system.size_of {
+    ?system.size_of z = system.size();
+    if (z is system.size_of) {
+        return z;
+    }
+    return system.size_of(width: 80, height: 24);
+}

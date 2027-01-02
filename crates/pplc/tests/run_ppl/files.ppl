@@ -1,0 +1,91 @@
+// std.io and std.fs for the daemon (sections 19.4): reads that give what
+// has come, a wait over several descriptors, unnamed files, the details of
+// links, opening beneath a folder, and the file mode mask.
+import std.env;
+import std.fs;
+import std.io;
+import std.os.linux;
+import std.process;
+import std.time;
+
+fn pipes(): !void {
+    process.child slow = try process.start(["sh", "-c", "printf one; sleep 0.3; printf two"]);
+    duration t0 = time.monotonic();
+    bytes first = try slow.stdout.read_some(100);
+    echo "read_some gives what came: ", try string.from_utf8(first), ", at once: ", time.monotonic() - t0 < 250ms, "\n";
+    bytes second = try slow.stdout.read_some(100);
+    echo "then the rest: ", try string.from_utf8(second), "\n";
+    bytes end = try slow.stdout.read_some(100);
+    echo "then the end: ", end.is_empty(), "\n";
+    discard slow.wait();
+
+    process.child a = try process.start(["sh", "-c", "sleep 2"]);
+    process.child b = try process.start(["sh", "-c", "sleep 0.2; printf b"]);
+    array<io.ready> ready = try io.wait_any([a.stdout.fd(), b.stdout.fd()]);
+    foreach (ready as r) {
+        echo "ready: ", r.index, " readable ", r.readable, "\n";
+    }
+    array<io.ready> none = try io.wait_any([a.stdout.fd()], timeout: 50ms);
+    echo "nothing within 50ms: ", none.is_empty(), "\n";
+    array<io.ready> writes = try io.wait_any([], [a.stdin.fd()]);
+    echo "a pipe to a program can be written: ", (writes.first() ?? io.ready(index: -1, readable: false, writable: false, closed: false)).writable, "\n";
+    int afd = a.stdout.fd();
+    array<io.ready>|error late = time.within(50ms, fn(): !array<io.ready> => io.wait_any([afd]));
+    echo "it stops at the deadline: ", late is time.cancelled, "\n";
+    try a.kill();
+    discard a.wait();
+    discard b.wait();
+}
+
+fn files(string root): !void {
+    io.file u = try linux.open_unnamed(root);
+    try u.write("held by a descriptor only");
+    try u.seek(0);
+    echo "unnamed: ", try u.read_all(), "\n";
+    echo "nothing in the folder: ", (try fs.list(root)).is_empty(), "\n";
+
+    try fs.write_text(root + "/real.txt", "real");
+    try fs.make_dir(root + "/inner");
+    try fs.write_text(root + "/inner/ok.txt", "ok");
+    discard try process.run(["ln", "-s", root + "/real.txt", root + "/link.txt"]);
+    discard try process.run(["ln", "-s", "../real.txt", root + "/inner/up.txt"]);
+    fs.file_info through = try fs.info(root + "/link.txt");
+    fs.file_info itself = try fs.info(root + "/link.txt", follow: false);
+    echo "a link, followed: is_file ", through.is_file, ", is_link ", through.is_link, ", size ", through.size, "\n";
+    echo "a link itself: is_file ", itself.is_file, ", is_link ", itself.is_link, "\n";
+    fs.file_info real = try fs.info(root + "/real.txt");
+    echo "same file through the link: ", real.inode == through.inode && real.device == through.device, "\n";
+    echo "owner is this user: ", real.owner == (try int(try process.output(["id", "-u"]))), "\n";
+
+    io.file ok = try io.file.open_beneath(root, "inner/ok.txt");
+    echo "beneath: ", try ok.read_all(), "\n";
+    foreach (["link.txt", "inner/up.txt", "../" + root, "inner/../../x", "missing.txt", "/etc/hostname"] as p) {
+        io.file|error bad = io.file.open_beneath(root, p);
+        echo "beneath, refused: ", bad is fs.not_found, "\n";
+    }
+    io.file made = try io.file.open_beneath(root, "inner/new.txt", io.open_mode.write);
+    try made.write("new");
+    try made.flush();
+    echo "made beneath: ", try fs.read_text(root + "/inner/new.txt"), "\n";
+
+    int old = fs.set_umask(0o077);
+    try fs.write_text(root + "/private.txt", "p");
+    echo "the old mask comes back: ", fs.set_umask(old) == 0o077, "\n";
+    echo "umask 077 gives mode ", (try fs.info(root + "/private.txt")).mode.to_base(8), "\n";
+}
+
+fn run(): !void {
+    try pipes();
+    string root = env.temp_dir() + "/ppl-files-" + process.id();
+    try fs.make_dir(root);
+    if (r = files(root) is) {
+        error: echo "error: ", r.message, "\n";
+        default: {}
+    }
+    try fs.remove_all(root);
+}
+
+if (r = run() is) {
+    error: echo "error: ", r.message, "\n";
+    default: {}
+}

@@ -1,0 +1,310 @@
+// The checked program: every name resolved, every expression typed, as
+// the Rust compiler's `hir.rs` has it.
+//
+// Expressions, places, statements, blocks and arms each live in one
+// array of `bodyck`, and name each other by their place in it. Implicit
+// conversions are expressions of kind `X_COERCE` here, and a call lists
+// its arguments in parameter order with the defaults filled in.
+//
+// What each kind of expression keeps, by slot (`hx`):
+//
+//   X_INT, X_BOOL      iv the value; a `uint64` of 2^63 or more is kept
+//                      as the `int` with the same bits (`wide_int`), with
+//                      c = 1
+//   X_FLOAT            fv
+//   X_STR              s
+//   X_BYTES            iv the place of its token in file `f`, -1 for none
+//   X_DUR              iv nanoseconds
+//   X_INTERP           xs the parts; a piece of text is an X_STR with no span
+//   X_LOCAL, X_CONST   iv its number
+//   X_ENUMCASE         iv the enum, b the case
+//   X_UNARY            s operator, a operand
+//   X_BINARY           s operator, c the operands' type, a, b
+//   X_CONCAT, X_COALESCE    a, b
+//   X_IS               a value, iv type
+//   X_TERNARY          a condition, b, c
+//   X_FIELD            a record, iv field
+//   X_CALL             iv function, xs arguments
+//   X_BUILTIN          s which, xs arguments
+//   X_RECORD           iv record, xs every field
+//   X_WITH             a record, xs a field's number and value in turn
+//   X_TRY, whose iv is 1 + class for a parent's constructor, X_MOVE, X_COERCE, X_NARROW, X_FILL    a
+//   X_MATCH            a subject, iv 1 for `if (true ==)`, xs arms
+//   X_CHECK            b the local the arms see, a its first value or -1,
+//                      xs arms
+//   X_ARRAY, X_SET     xs; X_MAP xs a key and a value in turn
+//   X_NARROW           iv the claim that this holds, from 1, or 0 for none
+//                      (`trust.ppl`)
+//   X_INDEX            a object, b index, iv 1 when proven
+//   X_COLL             s method, xs the collection and arguments
+//   X_COLLMUT          s method, a place, xs arguments; `push_all` is
+//                      `push` given `...`, with one array
+//   X_INCDEC           s operator, a place
+//   X_OBJFIELD         a object, b class, iv field
+//   X_STATIC           b class, iv property
+//   X_NEW              iv class, xs arguments
+//   X_VIRTUAL          b class, iv slot, xs the object and arguments
+//   X_IFACECALL        b interface, iv method, xs the object and arguments
+//   X_CLOSURE          iv the lifted function, xs captured values
+//   X_FNREF            iv function
+//   X_CALLVALUE        a the function value, xs arguments
+//   X_PLACEADDR        a place
+//   X_SPAWN            iv function, xs arguments
+//   X_WAIT             iv the local that holds the thread or threads
+//   X_DEREF            iv a `shared` local, whose data this is
+//   X_LOCKTRY          a timeout or -1, b body, iv 1 for `read`, xs the
+//                      `shared` locals
+//   X_SYNC             s which, xs operands: "new_channel", or a method
+//                      of an atomic or channel
+
+import sema.trust.{doubt};
+import sema.checker.{cdiag};
+
+// What an expression is, after checking.
+const int X_INT = 0;
+const int X_FLOAT = 1;
+const int X_BOOL = 2;
+const int X_STR = 3;
+const int X_BYTES = 4;
+const int X_DUR = 5;
+const int X_NULL = 6;
+const int X_UNDEF = 7;
+const int X_INTERP = 8;
+const int X_LOCAL = 9;
+const int X_CONST = 10;
+const int X_ENUMCASE = 11;
+const int X_UNARY = 12;
+const int X_BINARY = 13;
+const int X_CONCAT = 14;
+const int X_IS = 15;
+const int X_TERNARY = 16;
+const int X_COALESCE = 17;
+const int X_FIELD = 18;
+const int X_CALL = 19;
+const int X_BUILTIN = 20;
+const int X_RECORD = 21;
+const int X_WITH = 22;
+const int X_TRY = 23;
+const int X_MOVE = 24;
+const int X_MATCH = 25;
+const int X_CHECK = 26;
+const int X_COERCE = 27;
+const int X_ARRAY = 28;
+const int X_MAP = 29;
+const int X_SET = 30;
+const int X_INDEX = 31;
+const int X_COLL = 32;
+const int X_COLLMUT = 33;
+const int X_INCDEC = 34;
+const int X_ZERO = 35;
+const int X_NARROW = 36;
+const int X_TYPEVAL = 37;
+const int X_OBJFIELD = 38;
+const int X_STATIC = 39;
+const int X_NEW = 40;
+const int X_VIRTUAL = 41;
+const int X_IFACECALL = 42;
+const int X_CLOSURE = 43;
+const int X_FNREF = 44;
+const int X_CALLVALUE = 45;
+const int X_FILL = 46;
+const int X_PLACEADDR = 47;
+const int X_SPAWN = 48;
+const int X_WAIT = 49;
+const int X_DEREF = 50;
+const int X_LOCKTRY = 51;
+const int X_SYNC = 52;
+
+// A checked expression. `a`, `b` and `c` are its parts, `xs` a list of
+// them; `iv`, `fv` and `s` hold a literal's value or an operator.
+record hx {
+    int k;
+    int ty;
+    int f = 0;
+    int lo = 0;
+    int hi = 0;
+    int a = -1;
+    int b = -1;
+    int c = -1;
+    int iv = 0;
+    float fv = 0.0;
+    string s = "";
+    array<int> xs = [];
+}
+
+// A place that can be assigned.
+const int P_LOCAL = 0;
+const int P_FIELD = 1;
+const int P_INDEX = 2;
+// An object's field and a static property: `a` is the object (or the
+// class), `b` the field, and `elem` the type.
+const int P_OBJFIELD = 3;
+const int P_STATIC = 4;
+// `cls` of a `P_FIELD` that is no field: place `a`, of a union type, which
+// holds a value of its member `elem` here.
+const int OPENED = -2;
+// The data of the `shared` local `a`, inside a `lock`.
+const int P_DEREF = 5;
+
+// How a write handles an index that may miss (section 7.8).
+const int M_PROVEN = 0;
+const int M_TRY = 1;
+const int M_DISCARD = 2;
+const int M_NONE = -1;
+
+record plc {
+    int k;
+    // The local, or the place this one is a field or element of.
+    int a = -1;
+    // The field, or the index expression.
+    int b = -1;
+    // An element's type and how its write handles a miss.
+    int elem = 0;
+    int miss = M_PROVEN;
+    bool is_map = false;
+    // The class that declares an object's field.
+    int cls = -1;
+}
+
+record lcl {
+    string name;
+    int ty;
+    int f = 0;
+    int lo = 0;
+    int hi = 0;
+    // A resource that something else owns: an item of a `resource_list` or a
+    // `resource_map` (section 9.8).
+    bool lent = false;
+    // The iterator of a `foreach`, which is closed at the end when it is a
+    // resource (section 6.3).
+    bool iter = false;
+}
+
+// Statements.
+const int S_LET = 0;
+const int S_ASSIGN = 1;
+const int S_ASSIGNOP = 2;
+const int S_EXPR = 3;
+const int S_BLOCK = 4;
+const int S_IF = 5;
+const int S_LOOP = 6;
+const int S_FORRANGE = 7;
+const int S_FORSTRING = 8;
+const int S_FORCOLL = 9;
+const int S_BREAK = 10;
+const int S_CONTINUE = 11;
+const int S_RETURN = 12;
+const int S_CLOSE = 13;
+const int S_ECHO = 14;
+const int S_MATCH = 15;
+const int S_CHECK = 16;
+const int S_LOCK = 17;
+const int S_SELECT = 18;
+
+// A checked statement. What its slots hold, by kind, -1 for none:
+//
+//   S_LET         a local, b first value
+//   S_ASSIGN      a place, b value
+//   S_ASSIGNOP    a place, b value, c the type it works on, s operator
+//   S_EXPR        a
+//   S_MATCH, S_CHECK    a, an X_MATCH or X_CHECK whose arms are blocks
+//   S_BLOCK       a block
+//   S_IF          a condition, b block, c else block
+//   S_LOOP        a condition, b body, c step block, d 1 when the
+//                 condition is tested before the body
+//   S_FORRANGE    a local, b start, c end, d body
+//   S_FORSTRING   a local, b index local, c string or bytes, d body
+//   S_FORCOLL     a local, b key local, c collection, d body
+//   S_BREAK, S_CONTINUE    a how many loops
+//   S_RETURN      a value
+//   S_CLOSE       a local
+//   S_ECHO        xs
+//   S_LOCK        a body, b 1 for `read`, xs the `shared` locals
+//   S_SELECT      xs the arms, as places in `bodyck.sels`
+record sx {
+    int k;
+    int f = 0;
+    int lo = 0;
+    int hi = 0;
+    int a = -1;
+    int b = -1;
+    int c = -1;
+    int d = -1;
+    string s = "";
+    array<int> xs = [];
+}
+
+// An arm of an `if (x ==)` or `if (x is)`: the values it matches, none
+// for `default`, or the type it takes; and its body, the expression `x`
+// or the block `b`.
+record armx {
+    array<int> values = [];
+    int ty = 0;
+    int x = -1;
+    int b = -1;
+}
+
+// An arm of a `select`: what it waits for, with a guard or -1, and its
+// body. `value` is what it sends or how long a timeout is.
+const int SEL_RECEIVE = 0;
+const int SEL_SEND = 1;
+const int SEL_TIMEOUT = 2;
+const int SEL_DEFAULT = 3;
+
+record selx {
+    int k;
+    int guard = -1;
+    int chan = -1;
+    int value = -1;
+    // The local that gets what was received, or -1.
+    int bind = -1;
+    int b = -1;
+}
+
+record fparam {
+    string name;
+    int ty;
+    int local;
+    bool moved = false;
+    // A resource that a closure captured: it refers to it, as an object does
+    // (section 10.4).
+    bool refers = false;
+}
+
+// A function and its checked body.
+class fnbody {
+    // The warnings about variables that nothing reads (`idle.ppl`).
+    array<cdiag> idle = [];
+    array<lcl> locals = [];
+    array<fparam> params = [];
+    int ret = 0;
+    // The block, or -1.
+    int block = -1;
+    // An abstract method, or a function of the C runtime or a C library.
+    bool no_body = false;
+    int f = 0;
+    int lo = 0;
+    int hi = 0;
+    // What is left to judge of fields that it takes for more than their type
+    // says (`trust.ppl`).
+    array<doubt> doubts = [];
+    construct(public string name) {}
+}
+
+const uint64 half = 9223372036854775808u64;
+const int min_int = -9223372036854775808;
+
+// The `int` with the same bits as `v`.
+fn wide_int(uint64 v): int {
+    return v < half ? int(v) : int(v - half) + min_int;
+}
+
+// The `uint64` with the same bits as `v`.
+fn wide_uint(int v): uint64 {
+    return v >= 0 ? uint64(v) : uint64(v - min_int) + half;
+}
+
+// An integer value kept as in an X_INT.
+fn show_int(int v, bool big): string {
+    return big ? string(wide_uint(v)) : string(v);
+}

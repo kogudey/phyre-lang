@@ -1,0 +1,150 @@
+// connection.send_file (section 19.11): the bytes of an open file go to a
+// connection without coming into the program.
+import std.env;
+import std.fs;
+import std.io;
+import std.net;
+import std.process;
+
+fn result(!void r) {
+    if (r is) {
+        net.timed_out: echo "timed out\n";
+        net.closed: echo "closed\n";
+        // Without the names, which differ from run to run.
+        error: echo "error: ", r.message.split(": ").last() ?? "", "\n";
+        default: echo "sent\n";
+    }
+}
+
+// Reads to the end: how many bytes came and the sum of them.
+fn count(move net.connection c): array<int> {
+    int total = 0;
+    int sum = 0;
+    while (true) {
+        if (got = c.read(65536) is) {
+            error: return [-1, 0];
+            default: {
+                if (got.is_empty()) {
+                    return [total, sum];
+                }
+                total += got.length;
+                for (int i = 0; i < got.length; i += 1) {
+                    sum += got[i];
+                }
+            }
+        }
+    }
+}
+
+// A whole large file, once without a time limit and once with one.
+fn large(string path, ?duration limit): !void {
+    net.listener l = try net.listen_tcp("127.0.0.1", 0);
+    net.connection out = try net.connect_tcp("127.0.0.1", l.port(), timeout: 5s);
+    net.connection inc = try l.accept(timeout: 5s);
+    out.set_timeout(limit);
+    thread<array<int>> reader = spawn count(move inc);
+    io.file f = try io.file.open(path);
+    try out.write("head:");
+    result(out.send_file(f));
+    try out.close_write();
+    array<int> got = wait reader;
+    echo "read ", got.get(0) ?? 0, " bytes, sum ", got.get(1) ?? 0, "\n";
+    // The file's own position did not move.
+    echo "the file still starts with ", try string.from_utf8(try f.read(4)), "\n";
+}
+
+fn parts(string path): !void {
+    net.listener l = try net.listen_tcp("127.0.0.1", 0);
+    net.connection out = try net.connect_tcp("127.0.0.1", l.port(), timeout: 5s);
+    net.connection inc = try l.accept(timeout: 5s);
+    inc.set_timeout(5s);
+    io.file f = try io.file.open(path);
+    try out.send_file(f, 2, 6);
+    echo "a part: ", try string.from_utf8(try inc.read_exactly(6)), "\n";
+    try out.send_file(f, 3000000 - 3);
+    echo "the end: ", try string.from_utf8(try inc.read_exactly(3)), "\n";
+    try out.send_file(f, 3000000);
+    try out.send_file(f, 10, 0);
+    try out.write("!");
+    echo "nothing, then: ", try string.from_utf8(try inc.read_exactly(1)), "\n";
+
+    // What the file does not hold is refused before anything is sent.
+    result(out.send_file(f, 0, 3000001));
+    result(out.send_file(f, 3000001));
+    result(out.send_file(f, -1));
+    result(out.send_file(f, 0, -1));
+    io.file w = try io.file.open(path + ".w", io.open_mode.write);
+    result(out.send_file(w));
+    try out.write("?");
+    echo "still in step: ", try string.from_utf8(try inc.read_exactly(1)), "\n";
+
+    // What was written to a file by this program is sent too.
+    io.file rw = try io.file.open(path + ".rw", io.open_mode.read_write);
+    try rw.write("fresh");
+    try out.send_file(rw);
+    echo "just written: ", try string.from_utf8(try inc.read_exactly(5)), "\n";
+}
+
+// The other side has gone: an error, and the program goes on.
+fn gone(string path): !void {
+    net.listener l = try net.listen_tcp("127.0.0.1", 0);
+    net.connection out = try net.connect_tcp("127.0.0.1", l.port(), timeout: 5s);
+    {
+        net.connection inc = try l.accept(timeout: 5s);
+    }
+    io.file f = try io.file.open(path);
+    out.set_timeout(5s);
+    // The first sends may still fit in the system's buffers.
+    bool closed = false;
+    for (int i = 0; i < 20 && !closed; i += 1) {
+        if (r = out.send_file(f) is) {
+            net.closed: closed = true;
+            error: echo "unexpected: ", r.message, "\n";
+            default: {}
+        }
+    }
+    echo "a peer that has gone: ", closed ? "closed" : "never closed", "\n";
+}
+
+// A peer that does not read: the time limit ends the wait.
+fn slow(string path): !void {
+    net.listener l = try net.listen_tcp("127.0.0.1", 0);
+    net.connection out = try net.connect_tcp("127.0.0.1", l.port(), timeout: 5s);
+    net.connection inc = try l.accept(timeout: 5s);
+    io.file f = try io.file.open(path);
+    out.set_timeout(200ms);
+    bool timed = false;
+    for (int i = 0; i < 40 && !timed; i += 1) {
+        if (r = out.send_file(f) is) {
+            net.timed_out: timed = true;
+            error: echo "unexpected: ", r.message, "\n";
+            default: {}
+        }
+    }
+    echo "a peer that does not read: ", timed ? "timed out" : "never timed out", "\n";
+}
+
+fn run(): !void {
+    string path = env.temp_dir() + "/ppl-net-files-" + process.id();
+    try fs.write_text(path, "0123456789".repeat(300000));
+    if (r = all(path) is) {
+        error: echo "error: ", r.message, "\n";
+        default: {}
+    }
+    try fs.remove(path);
+    try fs.remove(path + ".w");
+    try fs.remove(path + ".rw");
+}
+
+fn all(string path): !void {
+    try large(path, null);
+    try large(path, 20s);
+    try parts(path);
+    try gone(path);
+    try slow(path);
+}
+
+if (r = run() is) {
+    error: echo "error: ", r.message, "\n";
+    default: {}
+}

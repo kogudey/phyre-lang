@@ -1,0 +1,970 @@
+// std.time (section 19.5): clocks, dates and time zones.
+//
+// `instant` is one moment, as nanoseconds since 1970-01-01 UTC. `datetime`,
+// `date` and `clock_time` are what a wall clock and a calendar show, with
+// no zone. `zone` holds a zone's rules, read from the system's time zone
+// database. The calendar is the Gregorian one, extended backwards.
+//
+// The records are ordered by their `compare` methods, so `<`, `<=>` and
+// `sort()` work on them. Make them with the `make_` and `parse_`
+// functions, which check the values; a record written out by hand is not
+// checked.
+
+@hosting_safe;
+
+extern c {
+    fn now_c(): int;
+    fn monotonic_c(): int;
+    fn sleep_c(int ns);
+    fn days_c(int year, int month, int day): int;
+    fn year_of(int days): int;
+    fn month_of(int days): int;
+    fn day_of(int days): int;
+    fn load_c(string name): int;
+    fn local_c(): int;
+    fn zone_name(int handle): string;
+    fn offset_c(int handle, int unix_seconds): int;
+    fn to_utc_c(int handle, int wall_seconds): int;
+    fn deadline_c(): int;
+    fn set_deadline_c(int at);
+    fn deadline_passed_c(): bool;
+}
+
+// A date or time that does not exist, such as 31 February.
+public error record invalid_date {}
+
+// Text that is not a date or time in the expected form.
+public error record parse_error {
+    string text;
+    int position;
+}
+
+// What a call that waits gives once this thread's deadline has passed
+// (see `within`): a read, a write, `accept`, a connection, a program run
+// or waited for, a query. `deadline` is when it passed.
+public error record cancelled {
+    instant deadline;
+}
+
+// A zone name the time zone database does not have.
+public error record unknown_zone {
+    string name;
+}
+
+// ISO 8601 numbers: Monday is 1 and Sunday is 7.
+public enum weekday: int {
+    monday = 1;
+    tuesday = 2;
+    wednesday = 3;
+    thursday = 4;
+    friday = 5;
+    saturday = 6;
+    sunday = 7;
+}
+
+const int second_ns = 1000000000;
+
+const int day_s = 86400;
+
+// The furthest year the calendar works with, before and after year 0.
+const int max_year = 1000000000;
+
+// ------------------------------------------------------------ clocks
+
+// The system clock, which can be changed while the program runs.
+public fn now(): instant {
+    return instant(nanos: now_c());
+}
+
+// A clock that never goes back: subtract two readings to measure time.
+public fn monotonic(): duration {
+    return monotonic_c() * 1ns;
+}
+
+// Waits, as `time.sleep(200ms)`.
+public fn sleep(duration d) {
+    sleep_c(d.to_nanos());
+}
+
+// ------------------------------------------------------------ deadlines
+
+// This thread's deadline, or `null` when it has none. Calls that wait and
+// can fail give `cancelled` once it has passed.
+public fn deadline(): ?instant {
+    int at = deadline_c();
+    if (at == 0) {
+        return null;
+    }
+    // The deadline is kept on the monotonic clock.
+    return instant(nanos: now_c() + (at - monotonic_c()));
+}
+
+// Runs `body` with a deadline `limit` from now, or the thread's own
+// deadline when that comes sooner: a deadline can be made shorter, never
+// longer. The thread's deadline is as before when `body` returns.
+public fn within<T>(duration limit, fn(): !T body): !T {
+    int before = deadline_c();
+    int at = monotonic_c() + (limit < 0s ? 0 : limit.to_nanos());
+    if (before != 0 && before < at) {
+        at = before;
+    }
+    // 0 means no deadline, so the earliest is 1.
+    set_deadline_c(at < 1 ? 1 : at);
+    T|error got = body();
+    set_deadline_c(before);
+    return got;
+}
+
+// For servers, which give each request a deadline: `at` on the monotonic
+// clock in nanoseconds, or 0 for none.
+fn set_deadline_nanos(int at) {
+    set_deadline_c(at);
+}
+
+fn deadline_nanos(): int {
+    return deadline_c();
+}
+
+fn deadline_passed(): bool {
+    return deadline_passed_c();
+}
+
+// The error for a call that gave up at the deadline.
+fn cancelled_error(string message): cancelled {
+    return cancelled(deadline: deadline() ?? now(), message: message);
+}
+
+// The instant so many seconds after the start of 1970.
+public fn from_unix(int seconds): instant {
+    return instant_at(seconds, 0);
+}
+
+// ------------------------------------------------------------ zones
+
+// The time zone that all others are counted from.
+public fn utc(): zone {
+    return new zone(0);
+}
+
+// The zone this computer is set to: $TZ, then /etc/localtime, then UTC.
+public fn local_zone(): zone {
+    return new zone(local_c());
+}
+
+// A zone by its name in the time zone database, as in "Europe/Istanbul".
+public fn load_zone(string name): !zone {
+    int h = load_c(name);
+    if (h < 0) {
+        return unknown_zone(name: name, message: "unknown time zone \"{name}\"");
+    }
+    return new zone(h);
+}
+
+// The date that it is now in a time zone.
+public fn today(zone z): date {
+    return now().in_zone(z).date();
+}
+
+// A time zone and its rules.
+public class zone {
+    private int handle;
+    public readonly string name;
+
+    construct(int handle) {
+        this.handle = handle;
+        this.name = zone_name(handle);
+    }
+
+    // How far the zone's clocks are ahead of UTC at `at`.
+    public fn offset(instant at): duration {
+        return offset_c(this.handle, at.unix_seconds()) * 1s;
+    }
+
+    // The moment the zone's clocks show `local`. In a gap made by a clock
+    // change it moves forward by the gap; a time that comes twice gives
+    // the earlier moment.
+    public fn instant_of(datetime local): instant {
+        return instant_at(to_utc_c(this.handle, local.wall_seconds()), local.nanosecond);
+    }
+
+    public fn to_string(): string {
+        return this.name;
+    }
+}
+
+// ------------------------------------------------------------ the calendar
+
+fn floor_div(int a, int b): int {
+    int q = a / b;
+    if (a % b != 0 && (a < 0) != (b < 0)) {
+        q -= 1;
+    }
+    return q;
+}
+
+fn floor_mod(int a, int b): int {
+    int m = a % b;
+    return m != 0 && (m < 0) != (b < 0) ? m + b : m;
+}
+
+fn is_leap(int year): bool {
+    return (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+}
+
+fn days_in_month(int year, int month): int {
+    if (month == 2) {
+        return is_leap(year) ? 29 : 28;
+    }
+    if (month == 4 || month == 6 || month == 9 || month == 11) {
+        return 30;
+    }
+    return 31;
+}
+
+// The parts of a date and of a time of day: types with rules (section 3.12),
+// so that a `date`, a `clock_time` and a `datetime` never hold a month 13 or
+// an hour 24. Whether a month has a day 31 only `make_date` can tell.
+@rule.range(1, 12)
+public type month_of_year = int;
+
+// A day in a month.
+@rule.range(1, 31)
+public type day_of_month = int;
+
+// An hour of a day.
+@rule.range(0, 23)
+public type hour_of_day = int;
+
+// A minute of an hour.
+@rule.range(0, 59)
+public type minute_of_hour = int;
+
+// A second of a minute.
+@rule.range(0, 59)
+public type second_of_minute = int;
+
+// The part of a second.
+@rule.range(0, 999999999)
+public type nanos_of_second = int;
+
+// The date with these parts, which `date_ok` took.
+fn date_with(int year, int month, int day): date {
+    return date(year: year, month: month_of_year(month), day: day_of_month(day));
+}
+
+// The time of day with these parts, which `clock_ok` took.
+fn clock_with(int hour, int minute, int second, int nanosecond): clock_time {
+    return clock_time(hour: hour_of_day(hour), minute: minute_of_hour(minute), second: second_of_minute(second), nanosecond: nanos_of_second(nanosecond));
+}
+
+fn date_ok(int year, int month, int day): bool {
+    return year >= -9999 && year <= 9999 && month >= 1 && month <= 12 && day >= 1 && day <= days_in_month(year, month);
+}
+
+fn clock_ok(int hour, int minute, int second, int nanosecond): bool {
+    return hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59 && second >= 0 && second <= 59 && nanosecond >= 0 && nanosecond < second_ns;
+}
+
+// An instant counts nanoseconds, which reach from 1677-09-21T00:12:43.145224192Z
+// to 2262-04-11T23:47:16.854775807Z. This gives null outside that.
+fn nanos_at(int seconds, int nanosecond): ?int {
+    int carry = floor_div(nanosecond, second_ns);
+    int rest = nanosecond - carry * second_ns;
+    if (seconds > 9300000000 || seconds < -9300000000 || carry > 9300000000 || carry < -9300000000) {
+        return null;
+    }
+    int whole = seconds + carry;
+    if (whole > 9223372036 || (whole == 9223372036 && rest > 854775807)) {
+        return null;
+    }
+    if (whole < -9223372037 || (whole == -9223372037 && rest < 145224192)) {
+        return null;
+    }
+    // The first second in reach begins before the first nanosecond.
+    return whole < 0 ? (whole + 1) * second_ns + (rest - second_ns) : whole * second_ns + rest;
+}
+
+fn instant_at(int seconds, int nanosecond): instant {
+    return instant(nanos: nanos_at(seconds, nanosecond) ?? panic("time: an instant reaches only from the year 1677 to 2262"));
+}
+
+// Days since 1970-01-01.
+fn day_number(int year, int month, int day): int {
+    int far = max_year * 366;
+    if (year > max_year || year < -max_year || month > far || month < -far || day > far || day < -far) {
+        panic("time: the date is too far away");
+    }
+    return days_c(year, month, day);
+}
+
+fn date_of_days(int days): date {
+    if (days > max_year * 365 || days < -max_year * 365) {
+        panic("time: the date is too far away");
+    }
+    return date_with(year_of(days), month_of(days), day_of(days));
+}
+
+// The wall clock reading `seconds` after 1970-01-01 00:00.
+fn datetime_of(int seconds, int nanosecond): datetime {
+    int days = floor_div(seconds, day_s);
+    int rest = seconds - days * day_s;
+    return date_with(year_of(days), month_of(days), day_of(days)).at(clock_with(rest / 3600, rest / 60 % 60, rest % 60, nanosecond));
+}
+
+fn bad_date(string shown): error {
+    return invalid_date(message: "{shown} is not a valid date or time");
+}
+
+fn shown_date(int year, int month, int day): string {
+    return pad4(year) + "-" + pad2(month) + "-" + pad2(day);
+}
+
+// A date, or an error for one that there is not, as February 30.
+public fn make_date(int year, int month, int day): !date {
+    if (!date_ok(year, month, day)) {
+        return bad_date(shown_date(year, month, day));
+    }
+    return date_with(year, month, day);
+}
+
+// A time of a day, or an error.
+public fn make_clock(int hour, int minute, int second = 0): !clock_time {
+    if (!clock_ok(hour, minute, second, 0)) {
+        return bad_date(pad2(hour) + ":" + pad2(minute) + ":" + pad2(second));
+    }
+    return clock_with(hour, minute, second, 0);
+}
+
+// A date with a time, or an error.
+public fn make_datetime(
+    int year,
+    int month,
+    int day,
+    int hour = 0,
+    int minute = 0,
+    int second = 0,
+): !datetime {
+    if (!date_ok(year, month, day) || !clock_ok(hour, minute, second, 0)) {
+        return bad_date(
+            shown_date(year, month, day) + " " + pad2(hour) + ":" + pad2(minute) + ":" + pad2(second),
+        );
+    }
+    return date_with(year, month, day).at(clock_with(hour, minute, second, 0));
+}
+
+// ------------------------------------------------------------ instant
+
+// A moment, the same everywhere.
+public record instant {
+    readonly int nanos;
+
+    fn add(duration d): instant {
+        return instant(nanos: this.nanos + d.to_nanos());
+    }
+
+    fn since(instant earlier): duration {
+        return (this.nanos - earlier.nanos) * 1ns;
+    }
+
+    fn is_before(instant other): bool {
+        return this.nanos < other.nanos;
+    }
+
+    fn is_after(instant other): bool {
+        return this.nanos > other.nanos;
+    }
+
+    fn compare(instant other): int {
+        return this.nanos <=> other.nanos;
+    }
+
+    fn unix_seconds(): int {
+        return floor_div(this.nanos, second_ns);
+    }
+
+    fn unix_nanos(): int {
+        return this.nanos;
+    }
+
+    // What the clocks of zone `z` show at this moment.
+    fn in_zone(zone z): datetime {
+        int secs = this.unix_seconds();
+        int off = z.offset(this).to_nanos() / second_ns;
+        return datetime_of(secs + off, floor_mod(this.nanos, second_ns));
+    }
+
+    // In UTC.
+    fn format(string pattern): string {
+        return this.in_zone(utc()).format(pattern);
+    }
+
+    // ISO 8601 in UTC, as in 2026-12-13T12:16:26Z.
+    fn to_string(): string {
+        return this.in_zone(utc()).to_string() + "Z";
+    }
+}
+
+// ------------------------------------------------------------ datetime
+
+// A date with a time, as a clock on a wall shows it, without a time zone.
+public record datetime {
+    readonly int year;
+    readonly month_of_year month;
+    readonly day_of_month day;
+    readonly hour_of_day hour;
+    readonly minute_of_hour minute;
+    readonly second_of_minute second;
+    readonly nanos_of_second nanosecond;
+
+    // Seconds since 1970-01-01 00:00, as if this clock were UTC.
+    fn wall_seconds(): int {
+        return day_number(this.year, this.month, this.day) * day_s + this.hour * 3600 + this.minute * 60 + this.second;
+    }
+
+    fn add(duration d): datetime {
+        int ns = this.nanosecond + d.to_nanos();
+        int carry = floor_div(ns, second_ns);
+        return datetime_of(this.wall_seconds() + carry, ns - carry * second_ns);
+    }
+
+    fn since(datetime earlier): duration {
+        return (this.wall_seconds() - earlier.wall_seconds()) * 1s + (this.nanosecond - earlier.nanosecond) * 1ns;
+    }
+
+    fn compare(datetime other): int {
+        int c = this.wall_seconds() <=> other.wall_seconds();
+        if (c != 0) {
+            return c;
+        }
+        return this.nanosecond <=> other.nanosecond;
+    }
+
+    fn is_before(datetime other): bool {
+        return this.compare(other) < 0;
+    }
+
+    fn is_after(datetime other): bool {
+        return this.compare(other) > 0;
+    }
+
+    fn to_instant(zone z): instant {
+        return z.instant_of(this);
+    }
+
+    fn date(): date {
+        return date(year: this.year, month: this.month, day: this.day);
+    }
+
+    fn clock(): clock_time {
+        return clock_time(
+            hour: this.hour,
+            minute: this.minute,
+            second: this.second,
+            nanosecond: this.nanosecond,
+        );
+    }
+
+    fn add_days(int n): datetime {
+        return this.date().add_days(n).at(this.clock());
+    }
+
+    fn add_months(int n): datetime {
+        return this.date().add_months(n).at(this.clock());
+    }
+
+    fn add_years(int n): datetime {
+        return this.date().add_years(n).at(this.clock());
+    }
+
+    fn format(string pattern): string {
+        return format_parts(
+            pattern,
+            this.year,
+            this.month,
+            this.day,
+            this.hour,
+            this.minute,
+            this.second,
+            this.nanosecond,
+        );
+    }
+
+    // ISO 8601, as in 2026-12-13T15:16:26.
+    fn to_string(): string {
+        return this.date().to_string() + "T" + this.clock().to_string();
+    }
+}
+
+// ------------------------------------------------------------ date
+
+// A day of the calendar.
+public record date {
+    readonly int year;
+    readonly month_of_year month;
+    readonly day_of_month day;
+
+    fn days(): int {
+        return day_number(this.year, this.month, this.day);
+    }
+
+    fn compare(date other): int {
+        return this.days() <=> other.days();
+    }
+
+    fn add_days(int n): date {
+        return date_of_days(this.days() + n);
+    }
+
+    // The same day `n` months on, or the last day of that month.
+    fn add_months(int n): date {
+        int total = this.year * 12 + this.month - 1 + n;
+        int y = floor_div(total, 12);
+        int m = total - y * 12 + 1;
+        return date_with(y, m, this.day.min(days_in_month(y, m)));
+    }
+
+    fn add_years(int n): date {
+        return this.add_months(n * 12);
+    }
+
+    fn days_until(date other): int {
+        return other.days() - this.days();
+    }
+
+    fn weekday(): weekday {
+        return weekday.from(floor_mod(this.days() + 3, 7) + 1) ?? weekday.monday;
+    }
+
+    fn at(clock_time t): datetime {
+        return datetime(
+            year: this.year,
+            month: this.month,
+            day: this.day,
+            hour: t.hour,
+            minute: t.minute,
+            second: t.second,
+            nanosecond: t.nanosecond,
+        );
+    }
+
+    fn format(string pattern): string {
+        return format_parts(pattern, this.year, this.month, this.day, 0, 0, 0, 0);
+    }
+
+    // ISO 8601, as in 2026-12-13.
+    fn to_string(): string {
+        return shown_date(this.year, this.month, this.day);
+    }
+}
+
+// ------------------------------------------------------------ clock_time
+
+// A time of a day.
+public record clock_time {
+    readonly hour_of_day hour;
+    readonly minute_of_hour minute;
+    readonly second_of_minute second;
+    readonly nanos_of_second nanosecond;
+
+    fn compare(clock_time other): int {
+        int a = (this.hour * 60 + this.minute) * 60 + this.second;
+        int b = (other.hour * 60 + other.minute) * 60 + other.second;
+        if (a != b) {
+            return a <=> b;
+        }
+        return this.nanosecond <=> other.nanosecond;
+    }
+
+    // With the date letters reading 1970-01-01.
+    fn format(string pattern): string {
+        return format_parts(pattern, 1970, 1, 1, this.hour, this.minute, this.second, this.nanosecond);
+    }
+
+    // ISO 8601, as in 15:16:26, with a fraction only when there is one.
+    fn to_string(): string {
+        string s = pad2(this.hour) + ":" + pad2(this.minute) + ":" + pad2(this.second);
+        if (this.nanosecond == 0) {
+            return s;
+        }
+        string f = ("" + this.nanosecond).pad_start(9, "0");
+        while (f.ends_with("000")) {
+            f = f.slice(0, f.length - 3);
+        }
+        return s + "." + f;
+    }
+}
+
+// ------------------------------------------------------------ text
+
+// The names of the days from Monday and of the months from January: a table of
+// exactly 7 and one of exactly 12, so that a place worked out from a day of
+// the week or a month is known to be in it (section 7.8).
+@rule.length(7, 7)
+type week_of_names = array<string>;
+
+@rule.length(12, 12)
+type year_of_names = array<string>;
+
+const week_of_names DAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+const year_of_names MONTH_NAMES = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+
+fn pad2(int n): string {
+    return ("" + n).pad_start(2, "0");
+}
+
+fn pad4(int n): string {
+    if (n < 0) {
+        return "-" + ("" + (0 - n)).pad_start(4, "0");
+    }
+    return ("" + n).pad_start(4, "0");
+}
+
+// PHP's letters (section 19.5): Y m d H i s v D l M F, and a backslash
+// before a letter to write it as it is.
+fn format_parts(
+    string pattern,
+    int year,
+    month_of_year month,
+    day_of_month day,
+    hour_of_day hour,
+    minute_of_hour minute,
+    second_of_minute second,
+    nanos_of_second nanosecond,
+): string {
+    string out = "";
+    bool plain = false;
+    foreach (pattern.chars() as c) {
+        if (plain) {
+            out += c;
+            plain = false;
+            continue;
+        }
+        if (c == "\\") {
+            plain = true;
+        } elseif (c == "Y") {
+            out += pad4(year);
+        } elseif (c == "m") {
+            out += pad2(month);
+        } elseif (c == "d") {
+            out += pad2(day);
+        } elseif (c == "H") {
+            out += pad2(hour);
+        } elseif (c == "i") {
+            out += pad2(minute);
+        } elseif (c == "s") {
+            out += pad2(second);
+        } elseif (c == "v") {
+            out += ("" + nanosecond / 1000000).pad_start(3, "0");
+        } elseif (c == "D" || c == "l") {
+            // 1970-01-01 was a Thursday. The place is from 0 to 6 for days before it too.
+            string n = DAY_NAMES[((day_number(year, month, day) + 3) % 7 + 7) % 7];
+            out += c == "D" ? n.slice(0, 3) : n;
+        } elseif (c == "M" || c == "F") {
+            string n = MONTH_NAMES[month - 1];
+            out += c == "M" ? n.slice(0, 3) : n;
+        } else {
+            out += c;
+        }
+    }
+    return out;
+}
+
+// A reader over text being parsed.
+class scan {
+    public string text;
+    public int at = 0;
+    public ?parse_error failed = null;
+
+    construct(string text) {
+        this.text = text;
+    }
+
+    fn fail(string what) {
+        if (this.failed is null) {
+            string text = this.text;
+            int at = this.at;
+            this.failed = parse_error(
+                text: text,
+                position: at,
+                message: "cannot read \"{text}\" as a date or time: expected {what} at position {at}",
+            );
+        }
+    }
+
+    fn done(): bool {
+        return this.at >= this.text.length;
+    }
+
+    fn peek(): string {
+        return this.text.slice(this.at, this.at + 1);
+    }
+
+    // Exactly `n` digits.
+    fn number(int n): int {
+        string part = this.text.slice(this.at, this.at + n);
+        bool ok = part.length == n;
+        foreach (part.chars() as c) {
+            if (c < "0" || c > "9") {
+                ok = false;
+            }
+        }
+        if (!ok) {
+            this.fail("{n} digits");
+            return 0;
+        }
+        this.at += n;
+        int|error v = int.parse(part);
+        if (v is int) {
+            return v;
+        }
+        return 0;
+    }
+
+    fn literal(string s) {
+        if (this.text.slice(this.at, this.at + s.length) == s) {
+            this.at += s.length;
+        } else {
+            this.fail("\"{s}\"");
+        }
+    }
+
+    // A fraction of a second after `.`: up to nine digits, as nanoseconds.
+    fn fraction(): int {
+        if (this.peek() != ".") {
+            return 0;
+        }
+        this.at += 1;
+        string digits = "";
+        while (!this.done() && digits.length < 9) {
+            string c = this.peek();
+            if (c < "0" || c > "9") {
+                break;
+            }
+            digits += c;
+            this.at += 1;
+        }
+        if (digits.is_empty()) {
+            this.fail("a digit");
+            return 0;
+        }
+        int|error v = int.parse(digits.pad_end(9, "0"));
+        if (v is int) {
+            return v;
+        }
+        return 0;
+    }
+
+    // One of `names`, whole or by its first three letters.
+    fn name(array<string> names, bool short): int {
+        int i = 0;
+        foreach (names as n) {
+            string want = short ? n.slice(0, 3) : n;
+            if (this.text.slice(this.at, this.at + want.length).lower() == want.lower()) {
+                this.at += want.length;
+                return i;
+            }
+            i += 1;
+        }
+        this.fail(short ? "a short name" : "a name");
+        return 0;
+    }
+
+    fn end() {
+        if (!this.done()) {
+            this.fail("the end");
+        }
+    }
+}
+
+// What was read of a date and a time of day, before it is known that there
+// is such a day and such a time.
+record parts {
+    int year = 1970;
+    int month = 1;
+    int day = 1;
+    int hour = 0;
+    int minute = 0;
+    int second = 0;
+    int nanosecond = 0;
+}
+
+fn read_date(scan s): parts {
+    int y = s.number(4);
+    s.literal("-");
+    int m = s.number(2);
+    s.literal("-");
+    int d = s.number(2);
+    return parts(year: y, month: m, day: d);
+}
+
+fn read_clock(scan s, parts day): parts {
+    int h = s.number(2);
+    s.literal(":");
+    int mi = s.number(2);
+    int sec = 0;
+    if (s.peek() == ":") {
+        s.at += 1;
+        sec = s.number(2);
+    }
+    int ns = s.fraction();
+    return day with { hour: h, minute: mi, second: sec, nanosecond: ns };
+}
+
+fn read_datetime(scan s): parts {
+    parts d = read_date(s);
+    if (s.peek() == "T" || s.peek() == " ") {
+        s.at += 1;
+    } else {
+        s.fail("\"T\"");
+    }
+    return read_clock(s, d);
+}
+
+fn checked_date(parts p, string text): !date {
+    if (!date_ok(p.year, p.month, p.day)) {
+        return bad_date(text);
+    }
+    return date_with(p.year, p.month, p.day);
+}
+
+fn checked_clock(parts p, string text): !clock_time {
+    if (!clock_ok(p.hour, p.minute, p.second, p.nanosecond)) {
+        return bad_date(text);
+    }
+    return clock_with(p.hour, p.minute, p.second, p.nanosecond);
+}
+
+fn checked_datetime(parts p, string text): !datetime {
+    date d = try checked_date(p, text);
+    return d.at(try checked_clock(p, text));
+}
+
+// YYYY-MM-DD.
+public fn parse_date(string text): !date {
+    scan s = new scan(text);
+    parts d = read_date(s);
+    s.end();
+    ?parse_error e = s.failed;
+    if (e is parse_error) {
+        return e;
+    }
+    return checked_date(d, text);
+}
+
+// HH:MM, HH:MM:SS or HH:MM:SS.fraction.
+public fn parse_clock(string text): !clock_time {
+    scan s = new scan(text);
+    parts t = read_clock(s, parts());
+    s.end();
+    ?parse_error e = s.failed;
+    if (e is parse_error) {
+        return e;
+    }
+    return checked_clock(t, text);
+}
+
+// A date and a clock time with `T` or a space between them.
+public fn parse_datetime(string text): !datetime {
+    scan s = new scan(text);
+    parts read = read_datetime(s);
+    s.end();
+    ?parse_error e = s.failed;
+    if (e is parse_error) {
+        return e;
+    }
+    return checked_datetime(read, text);
+}
+
+// A date and time with `Z` or an offset such as +03:00 after it.
+public fn parse_instant(string text): !instant {
+    scan s = new scan(text);
+    parts read = read_datetime(s);
+    int off = 0;
+    bool offset_ok = true;
+    string sign = s.peek();
+    if (sign == "Z" || sign == "z") {
+        s.at += 1;
+    } elseif (sign == "+" || sign == "-") {
+        s.at += 1;
+        int h = s.number(2);
+        if (s.peek() == ":") {
+            s.at += 1;
+        }
+        int m = s.number(2);
+        offset_ok = h <= 23 && m <= 59;
+        off = (h * 60 + m) * 60;
+        if (sign == "-") {
+            off = 0 - off;
+        }
+    } else {
+        s.fail("\"Z\" or an offset");
+    }
+    s.end();
+    ?parse_error e = s.failed;
+    if (e is parse_error) {
+        return e;
+    }
+    datetime dt = try checked_datetime(read, text);
+    if (!offset_ok) {
+        return invalid_date(message: "{text} has an offset from UTC that does not exist");
+    }
+    ?int nanos = nanos_at(dt.wall_seconds() - off, dt.nanosecond);
+    if (nanos is null) {
+        return invalid_date(message: "{text} is out of reach: an instant goes from the year 1677 to 2262");
+    }
+    return instant(nanos: nanos);
+}
+
+// Reads `text` with the letters `format` writes. Parts the pattern leaves
+// out are 1970-01-01 00:00:00.
+public fn parse_format(string text, string pattern): !datetime {
+    scan s = new scan(text);
+    int y = 1970;
+    int m = 1;
+    int d = 1;
+    int h = 0;
+    int mi = 0;
+    int sec = 0;
+    int ns = 0;
+    bool plain = false;
+    foreach (pattern.chars() as c) {
+        if (plain) {
+            s.literal(c);
+            plain = false;
+        } elseif (c == "\\") {
+            plain = true;
+        } elseif (c == "Y") {
+            y = s.number(4);
+        } elseif (c == "m") {
+            m = s.number(2);
+        } elseif (c == "d") {
+            d = s.number(2);
+        } elseif (c == "H") {
+            h = s.number(2);
+        } elseif (c == "i") {
+            mi = s.number(2);
+        } elseif (c == "s") {
+            sec = s.number(2);
+        } elseif (c == "v") {
+            ns = s.number(3) * 1000000;
+        } elseif (c == "D" || c == "l") {
+            discard s.name(DAY_NAMES, c == "D");
+        } elseif (c == "M" || c == "F") {
+            m = s.name(MONTH_NAMES, c == "M") + 1;
+        } else {
+            s.literal(c);
+        }
+        if (s.failed is parse_error) {
+            break;
+        }
+    }
+    s.end();
+    ?parse_error e = s.failed;
+    if (e is parse_error) {
+        return e;
+    }
+    if (!date_ok(y, m, d) || !clock_ok(h, mi, sec, ns)) {
+        return bad_date(text);
+    }
+    return date_with(y, m, d).at(clock_with(h, mi, sec, ns));
+}

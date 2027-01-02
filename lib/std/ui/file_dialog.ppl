@@ -1,0 +1,553 @@
+// std.ui.file_dialog: the dialog that asks for files, for a name to save under or for a
+// folder, which `window.open_file` and the others show. It is the same in every program,
+// also in a terminal, where it has no pictures and no list of places.
+import std.data;
+import std.encoding;
+import std.env;
+import std.fs;
+import std.path;
+import std.ui.css;
+import std.ui.dom.{change_event, element, events, key_event, mouse_event};
+import std.ui.picture.{picture};
+import std.ui.platform;
+import std.ui.widget;
+import std.ui.widget.{button, checkbox, dialog, dropdown, input, label, tree, tree_node};
+
+public enum asks_for {
+    file;
+    // A name for a file, new or not.
+    save;
+    folder;
+}
+
+// Files that it offers: `pattern` is extensions joined with `;`, or "*".
+public record kind_of_file {
+    string name;
+    string pattern;
+}
+
+public class file_dialog extends dialog {
+    asks_for what;
+    array<kind_of_file> kinds;
+    fn(array<string>): void chosen;
+    // The folder whose files show.
+    private(set) string folder = "";
+    label where = new label("");
+    // In a window, instead of it: the path, which can be typed, and the places at the left.
+    input at = new input();
+    tree places = new tree();
+    readonly bool plain = platform.in_cells();
+    ?picture folder_icon = null;
+    ?picture file_icon = null;
+    tree list = new tree();
+    input name = new input();
+    dropdown kind = new dropdown([]);
+    checkbox hidden_too = new checkbox(__("Hidden files too"));
+    label wrong = new label("");
+    // The name of a new folder, while the user gives one.
+    button makes = new button(__("New folder…"));
+    element new_row = widget.div("ui-row");
+    input new_name = new input();
+    // The file that would be replaced, once the user was told.
+    string told = "";
+
+    // `start` is a folder, or a file in it; `rows` is how many lines show, and `room` how
+    // wide the window is. What the user chose goes to `chosen`, as full paths; none after
+    // Cancel.
+    construct(asks_for what, array<kind_of_file> kinds, bool many, string start, int rows, fn(array<string>): void chosen, float room = 0.0) {
+        parent.construct(what == asks_for.file ? __("Open") : (what == asks_for.save ? __("Save as") : __("Open a folder")));
+        this.what = what;
+        this.kinds = kinds;
+        this.chosen = chosen;
+        this.list.multiple = many && what == asks_for.file;
+        float high = 16.0 * float(rows);
+        // The places take 150 of a window that is wide enough for them.
+        bool wide = !this.plain && room >= 560.0;
+        this.list.style = sized(this.plain ? 416.0 : (room - (wide ? 260.0 : 90.0)).max(200.0).min(460.0), high);
+        this.places.style = sized(150.0, high);
+        if (wide) {
+            // The themes hold a dialog to the width of a question.
+            this.style = css.sheet(own: [css.declaration(property: css.property.max_width, value: css.px(room))]);
+        }
+        element row = widget.div("ui-row");
+        discard row.append(new label(__("Name:")));
+        this.name.style = css.sheet(own: [css.declaration(property: css.property.flex_grow, value: css.number(1.0))]);
+        discard row.append(this.name);
+        if (!kinds.is_empty() && what != asks_for.folder) {
+            this.kind.options = kinds.map(fn(kind_of_file k) => k.name);
+            this.kind.set_selected(0);
+            discard row.append(this.kind);
+        }
+        this.new_name.style = this.name.style;
+        discard this.new_row.append(new label(__("New folder:")));
+        discard this.new_row.append(this.new_name);
+        button make = new button(__("Make it"));
+        discard make.on(events.click, fn(mouse_event e) => this.make_folder());
+        discard this.new_row.append(make);
+        this.new_row.hidden = true;
+        element below = widget.div("ui-row");
+        this.hidden_too.style = this.name.style;
+        discard below.append(this.hidden_too);
+        if (what != asks_for.file) {
+            discard below.append(this.makes);
+        }
+        discard this.makes.on(events.click, fn(mouse_event e) => this.ask_new());
+        discard this.new_name.on(events.keydown, fn(key_event e) {
+            if (e.key == "Enter") {
+                e.prevent_default();
+                this.make_folder();
+            } elseif (e.key == "Escape") {
+                e.prevent_default();
+                this.new_row.hidden = true;
+                this.first_field().focus();
+            }
+        });
+        array<element> top = [this.where, this.list];
+        if (!this.plain) {
+            this.folder_icon = new picture([folder_picture(1), folder_picture(2)]);
+            this.file_icon = new picture([file_picture(1), file_picture(2)]);
+            top = [this.path_row(), this.list];
+            if (wide) {
+                element beside = widget.div("ui-row");
+                beside.style = css.sheet(own: [css.declaration(property: css.property.align_items, value: css.word("stretch"))]);
+                discard beside.append(this.places);
+                discard beside.append(this.list);
+                top = [top.first() ?? this.where, beside];
+                this.fill_places();
+            }
+        }
+        array<element> parts = [row, this.new_row, below, this.wrong];
+        foreach ([top, parts] as some) {
+            foreach (some as e) {
+                discard this.body.append(e);
+            }
+        }
+        fn(): void none = fn() {
+            chosen([]);
+        } using (chosen);
+        discard this.add_button(__("Cancel"), none);
+        this.on_cancel(none);
+        discard this.add_button(what == asks_for.save ? __("Save") : __("Open"), fn() => this.accept(), is_default: true, closes: false);
+        discard this.list.on(events.change, fn(change_event e) => this.picked());
+        discard this.list.on(events.activate, fn(change_event e) {
+            e.prevent_default();
+            this.enter();
+        });
+        discard this.list.on(events.keydown, fn(key_event e) {
+            if (e.key == "Backspace") {
+                e.prevent_default();
+                this.up();
+            }
+        });
+        discard this.kind.on(events.change, fn(change_event e) => this.fill());
+        discard this.hidden_too.on(events.change, fn(change_event e) => this.fill());
+        string from = full(start == "" ? "." : start, path.absolute("."));
+        if (is_folder(from)) {
+            this.folder = from;
+        } else {
+            this.folder = path.normalize(from + "/..");
+            this.name.value = from.split("/").last() ?? "";
+        }
+        // One that is gone: the nearest around it that is there.
+        while (!is_folder(this.folder) && this.folder != "/") {
+            this.folder = path.normalize(this.folder + "/..");
+        }
+        this.fill();
+    }
+
+    // ---- where it is, in a window ----
+
+    fn path_row(): element {
+        element line = widget.div("ui-row");
+        button up = new button(__("Up"));
+        discard up.on(events.click, fn(mouse_event e) => this.up());
+        discard line.append(up);
+        this.at.style = this.name.style;
+        discard this.at.on(events.keydown, fn(key_event e) {
+            if (e.key == "Enter") {
+                e.prevent_default();
+                this.typed_path();
+            }
+        });
+        discard line.append(this.at);
+        return line;
+    }
+
+    // Goes to the folder that was typed; a file is one to take.
+    fn typed_path() {
+        string p = full(this.at.value.trim(), this.folder);
+        if (is_folder(p)) {
+            this.go_to(p);
+            this.list.focus();
+        } elseif (this.what != asks_for.folder && is_folder(path.normalize(p + "/.."))) {
+            this.go_to(path.normalize(p + "/.."));
+            this.name.value = p.split("/").last() ?? "";
+            this.accept();
+        } else {
+            this.wrong.text = __("There is no such folder.");
+        }
+    }
+
+    fn fill_places() {
+        foreach (known_places() as p) {
+            discard this.places.add(p.name, this.folder_icon, p.folder);
+        }
+        discard this.places.on(events.change, fn(change_event e) {
+            data.value v = this.places.selected?.value;
+            if (v is string && v != this.folder) {
+                this.name.value = this.what == asks_for.save ? this.name.value : "";
+                this.go_to(v);
+            }
+        });
+    }
+
+    // Where the keys go first: to the list, or to the name to save under.
+    fn first_field(): element {
+        return this.what == asks_for.save ? this.name : this.list;
+    }
+
+    // Shows another folder; when it cannot be read, says so and stays.
+    fn go_to(string to) {
+        string before = this.folder;
+        this.folder = to;
+        if (!this.fill()) {
+            string said = this.wrong.text;
+            this.folder = before;
+            discard this.fill();
+            this.wrong.text = said;
+        }
+    }
+
+    fn ask_new() {
+        this.new_row.hidden = !this.new_row.hidden;
+        this.new_name.value = "";
+        this.wrong.text = "";
+        (this.new_row.hidden ? this.first_field() : this.new_name).focus();
+    }
+
+    // Makes a folder in the one that shows, and goes into it: `Open` takes it then.
+    fn make_folder() {
+        string named = this.new_name.value.trim();
+        if (named == "") {
+            this.wrong.text = __("The folder needs a name.");
+            return;
+        }
+        string p = full(named, this.folder);
+        if (fs.exists(p)) {
+            this.wrong.text = __("It is there already.");
+            return;
+        }
+        if (e = fs.make_dir(p) is) {
+            error: this.wrong.text = e.message;
+            default: {
+                this.new_row.hidden = true;
+                if (this.what == asks_for.folder) {
+                    this.name.value = "";
+                }
+                this.go_to(p);
+                this.first_field().focus();
+            }
+        }
+    }
+
+    fn up() {
+        if (this.folder == "/") {
+            return;
+        }
+        string from = this.folder.split("/").last() ?? "";
+        this.go_to(path.normalize(this.folder + "/.."));
+        // On the folder that it came from.
+        this.list.select(this.list.nodes().find(fn(tree_node n) => named(n) == from + "/"));
+    }
+
+    fn fill(): bool {
+        this.wrong.text = "";
+        this.told = "";
+        this.where.text = this.folder;
+        this.at.value = this.folder;
+        this.at.caret = this.folder.length;
+        this.at.anchor = this.folder.length;
+        this.places.select(this.places.nodes().find(fn(tree_node n) => is_text(n.value, this.folder)));
+        if (names = fs.list(this.folder) is) {
+            error: {
+                this.wrong.text = names.message;
+                return false;
+            }
+            default: {
+                array<string> folders = [];
+                array<string> files = [];
+                foreach (names as n) {
+                    if (n.starts_with(".") && !this.hidden_too.checked) {
+                        continue;
+                    }
+                    if (is_folder(path.join(this.folder, n))) {
+                        folders.push(n + "/");
+                    } elseif (this.what != asks_for.folder && this.takes(n)) {
+                        files.push(n);
+                    }
+                }
+                this.list.clear_nodes();
+                if (this.plain && this.folder != "/") {
+                    discard this.list.add("../");
+                }
+                foreach ([folders, files] as some) {
+                    some.sort(fn(string a, string b) => a.lower() <=> b.lower());
+                    foreach (some as n) {
+                        if (this.plain) {
+                            discard this.list.add(n);
+                        } else {
+                            // The value says that it is a folder, as the `/` does in a terminal.
+                            bool is_dir = n.ends_with("/");
+                            discard this.list.add(is_dir ? n.slice(0, n.length - 1) : n, is_dir ? this.folder_icon : this.file_icon, is_dir ? "/" : "");
+                        }
+                    }
+                }
+                this.list.scroll_y = 0.0;
+                this.list.select(this.list.nodes().first());
+                return true;
+            }
+        }
+    }
+
+    fn takes(string file): bool {
+        string pattern = (this.kinds.get(this.kind.selected) ?? kind_of_file(name: "", pattern: "*")).pattern;
+        return pattern.split(";").any(fn(string p) => p == "" || p == "*" || file.lower().ends_with("." + p.lower()));
+    }
+
+    fn picked() {
+        string n = named(this.list.selected);
+        this.wrong.text = "";
+        this.told = "";
+        bool is_dir = n.ends_with("/");
+        if (n != "../" && (is_dir ? this.what == asks_for.folder : true)) {
+            this.name.value = is_dir ? n.slice(0, n.length - 1) : n;
+        }
+    }
+
+    // Two clicks or Enter on a line.
+    fn enter() {
+        string n = named(this.list.selected);
+        if (n == "../") {
+            this.up();
+        } elseif (n.ends_with("/")) {
+            if (this.what != asks_for.save) {
+                this.name.value = "";
+            }
+            this.go_to(path.join(this.folder, n.slice(0, n.length - 1)));
+        } elseif (n != "") {
+            this.accept();
+        }
+    }
+
+    fn accept() {
+        array<tree_node> several = this.list.picked_nodes().filter(fn(tree_node n) => !named(n).ends_with("/"));
+        if (this.list.multiple && several.length > 1) {
+            this.give(several.map(fn(tree_node n) => path.join(this.folder, n.label)));
+            return;
+        }
+        string typed = this.name.value.trim();
+        if (typed == "") {
+            if (this.what == asks_for.folder) {
+                this.give([this.folder]);
+            } else {
+                this.wrong.text = this.what == asks_for.save ? __("The file needs a name.") : __("Pick a file, or write its name.");
+            }
+            return;
+        }
+        string p = full(typed, this.folder);
+        bool folder = is_folder(p);
+        bool there = folder || fs.exists(p);
+        if (folder && this.what != asks_for.folder) {
+            // A folder that was typed is a way to go.
+            this.name.value = "";
+            this.go_to(p);
+        } elseif (this.what == asks_for.save) {
+            if (!is_folder(path.normalize(p + "/.."))) {
+                this.wrong.text = __("There is no folder for it.");
+            } elseif (there && this.told != p) {
+                this.wrong.text = __("It is there already. Save again to replace it.");
+                this.told = p;
+            } else {
+                this.give([p]);
+            }
+        } elseif (!there) {
+            this.wrong.text = __("There is nothing with that name.");
+        } elseif (this.what == asks_for.folder && !folder) {
+            this.wrong.text = __("That is a file.");
+        } else {
+            this.give([p]);
+        }
+    }
+
+    fn give(array<string> all) {
+        this.close();
+        fn(array<string>): void call = this.chosen;
+        call(all);
+    }
+}
+
+fn is_text(data.value v, string s): bool {
+    return v is string && v == s;
+}
+
+// The name of a line, with a `/` behind that of a folder.
+fn named(?tree_node n): string {
+    return n is tree_node ? n.label + (is_text(n.value, "/") ? "/" : "") : "";
+}
+
+// It keeps its size also where the program styles its own trees.
+fn sized(float w, float h): css.sheet {
+    return css.sheet(own: [
+        css.declaration(property: css.property.height, value: css.px(h)),
+        css.declaration(property: css.property.width, value: css.px(w)),
+        css.declaration(property: css.property.min_width, value: css.px(w)),
+        css.declaration(property: css.property.flex_grow, value: css.number(0.0)),
+        css.declaration(property: css.property.flex_shrink, value: css.number(0.0)),
+        css.declaration(property: css.property.flex_basis, value: css.automatic()),
+    ]);
+}
+
+// ---- places ----
+
+public record place_to_go {
+    string name;
+    string folder;
+}
+
+// Where users often go: their own folders, the bookmarks of the desktop, what was plugged
+// in, and all of the system. Only those that are there.
+public fn known_places(): array<place_to_go> {
+    string home = env.home_dir();
+    array<place_to_go> all = [place_to_go(name: __("Home"), folder: home)];
+    string config = env.get("XDG_CONFIG_HOME") ?? "";
+    config = config == "" ? home + "/.config" : config;
+    foreach (lines_of(config + "/user-dirs.dirs") as l) {
+        array<string> two = l.split("=");
+        if (two.length == 2 && ["XDG_DESKTOP_DIR", "XDG_DOCUMENTS_DIR", "XDG_DOWNLOAD_DIR", "XDG_PICTURES_DIR"].contains(two.get(0) ?? "")) {
+            all.push(place(two.get(1)?.trim().replace("\"", "").replace("$HOME", home) ?? ""));
+        }
+    }
+    foreach (lines_of(config + "/gtk-3.0/bookmarks") as l) {
+        if (l.starts_with("file://")) {
+            int cut = l.find(" ") ?? l.length;
+            place_to_go p = place(without_percent(l.slice(7, cut)));
+            string given = l.slice(cut).trim();
+            all.push(given == "" ? p : p with { name: given });
+        }
+    }
+    string user = home.split("/").last() ?? "";
+    foreach (["/run/media/" + user, "/media/" + user] as dir) {
+        if (names = fs.list(dir) is) {
+            error: {}
+            default: {
+                foreach (names as n) {
+                    all.push(place(dir + "/" + n));
+                }
+            }
+        }
+    }
+    all.push(place_to_go(name: __("File system"), folder: "/"));
+    array<place_to_go> out = [];
+    foreach (all as p) {
+        if (p.folder != "" && is_folder(p.folder) && !out.any(fn(place_to_go o) => o.folder == p.folder)) {
+            out.push(p);
+        }
+    }
+    return out;
+}
+
+fn place(string folder): place_to_go {
+    string p = folder == "" ? "" : path.normalize(folder);
+    return place_to_go(name: p.split("/").last() ?? "", folder: p);
+}
+
+fn lines_of(string file): array<string> {
+    if (s = fs.read_text(file) is) {
+        string: return s.split("\n").map(fn(string l) => l.trim());
+        error: return [];
+    }
+}
+
+// `%20` as it is written in an address.
+fn without_percent(string s): string {
+    array<string> parts = s.split("%");
+    bytes out = (parts.first() ?? "").bytes();
+    foreach (parts.slice(1) as p) {
+        if (b = encoding.from_hex(p.slice(0, 2)) is) {
+            bytes: out = out + b + p.slice(2).bytes();
+            error: out = out + ("%" + p).bytes();
+        }
+    }
+    if (t = string.from_utf8(out) is) {
+        string: return t;
+        error: return s;
+    }
+}
+
+// ---- pictures ----
+
+// Draws on squares of 16 by 16, each `scale` pixels wide.
+class sketch {
+    array<byte> data = [];
+    int scale;
+
+    construct(int scale) {
+        this.scale = scale;
+        for (int i = 0; i < 1024 * scale * scale; i++) {
+            this.data.push(0);
+        }
+    }
+
+    fn fill(int x, int y, int w, int h, int color) {
+        int across = 16 * this.scale;
+        for (int j = y * this.scale; j < (y + h) * this.scale; j++) {
+            for (int i = x * this.scale; i < (x + w) * this.scale; i++) {
+                for (int k = 0; k < 4; k++) {
+                    // Red, green, blue, and how much shows.
+                    int shift = k == 3 ? 24 : 16 - 8 * k;
+                    discard this.data[(j * across + i) * 4 + k] = byte(color >> shift & 255);
+                }
+            }
+        }
+    }
+
+    fn pixels(): platform.pixels {
+        return platform.pixels(width: 16 * this.scale, height: 16 * this.scale, data: bytes.of(this.data));
+    }
+}
+
+fn folder_picture(int scale): platform.pixels {
+    sketch s = new sketch(scale);
+    s.fill(1, 3, 6, 2, 0xFFD89A1E);
+    s.fill(1, 4, 14, 9, 0xFFD89A1E);
+    s.fill(2, 6, 12, 6, 0xFFFFCB4D);
+    s.fill(2, 4, 4, 1, 0xFFFFCB4D);
+    return s.pixels();
+}
+
+fn file_picture(int scale): platform.pixels {
+    sketch s = new sketch(scale);
+    s.fill(3, 1, 10, 14, 0xFF9AA0A6);
+    s.fill(4, 2, 8, 12, 0xFFFFFFFF);
+    s.fill(10, 1, 3, 3, 0x00000000);
+    s.fill(9, 1, 1, 4, 0xFF9AA0A6);
+    s.fill(9, 4, 4, 1, 0xFF9AA0A6);
+    foreach ([7, 9, 11] as y) {
+        s.fill(5, y, 6, 1, 0xFFC4C8CC);
+    }
+    return s.pixels();
+}
+
+fn is_folder(string p): bool {
+    if (i = fs.info(p) is) {
+        error: return false;
+        default: return i.is_dir;
+    }
+}
+
+// A path as it was typed, from the root: `~/` is the home folder, and the
+// others start at `folder`.
+fn full(string typed, string folder): string {
+    string p = typed == "~" ? env.home_dir() : (typed.starts_with("~/") ? env.home_dir() + typed.slice(1) : typed);
+    return path.normalize(p.starts_with("/") ? p : path.join(folder, p));
+}

@@ -1,0 +1,361 @@
+// The panel of the UI designer with the properties of one component: its
+// name, what it can be given where it stands, and its events. The panel
+// changes nothing itself: `on_set` and `on_name` say what the user wants.
+import std.ui;
+import std.ui.dom.{element};
+import std.ui.markup;
+import std.ui.markup.{gives, part, prop, setting, sort, value};
+import std.ui.widget;
+import std.ui.widget.{autocomplete, button, checkbox, input, label, textarea};
+
+// What the text of a field means for the block: the value as it is written
+// there, null to take the property out, or what is wrong with it.
+record meaning {
+    ?string written = null;
+    string wrong = "";
+}
+
+// `$title` or `$user.name`.
+fn is_variable(string s): bool {
+    return s.starts_with("$") && is_path(s.slice(1));
+}
+
+// Names with dots between them.
+fn is_path(string s): bool {
+    return s.split(".").all(fn(string part) => is_word(part));
+}
+
+fn is_word(string s): bool {
+    array<string> cs = s.chars();
+    return markup.starts_name(cs.first() ?? "") && cs.all(fn(string c) => markup.in_name(c));
+}
+
+// A text of the block as a field of one line shows it: ends of lines as
+// `\n`, and quotes around one that would read as a variable.
+fn shown_text(string s): string {
+    string out = s.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t");
+    return is_variable(out) || out.length > 1 && out.starts_with("\"") && out.ends_with("\"") ? "\"" + out + "\"" : out;
+}
+
+// The same the other way.
+fn read_text(string s): string {
+    string inner = s.length > 1 && s.starts_with("\"") && s.ends_with("\"") ? s.slice(1, s.length - 1) : s;
+    array<string> out = [];
+    array<string> cs = inner.chars();
+    int i = 0;
+    while (i < cs.length) {
+        string c = cs.get(i) ?? "";
+        string next = cs.get(i + 1) ?? "";
+        if (c == "\\" && (next == "n" || next == "t" || next == "\\")) {
+            out.push(next == "n" ? "\n" : (next == "t" ? "\t" : "\\"));
+            i += 2;
+            continue;
+        }
+        out.push(c);
+        i++;
+    }
+    return out.join("");
+}
+
+// What a field shows for a property.
+fn shown(gives takes, ?prop p): string {
+    if (p is null) {
+        return "";
+    }
+    value v = p.value;
+    if (v.sort ==) {
+        sort.variable: return "$" + v.text;
+        sort.text: return takes == gives.text ? shown_text(v.text) : v.text;
+        sort.list: return v.items.map(fn(value x) => x.sort == sort.text ? shown_text(x.text) : (x.sort == sort.variable ? "$" + x.text : x.text)).join("\n");
+        sort.plain, sort.word: return v.text;
+    }
+}
+
+// Whether a value is written for the translators, as `__("Save")`, and its
+// `context:`: then a new text in its place is so too (section 19.26).
+record marking {
+    bool marked = false;
+    string context = "";
+
+    fn quote(string s): string {
+        return this.marked ? markup.quote_marked(s, this.context) : markup.quote(s);
+    }
+}
+
+fn marking_of(?prop p): marking {
+    if (p is null) {
+        return marking();
+    }
+    value v = p.value;
+    if (v.sort == sort.list) {
+        array<value> texts = v.items.filter(fn(value x) => x.sort == sort.text);
+        return marking(marked: !texts.is_empty() && texts.all(fn(value x) => x.marked));
+    }
+    return marking(marked: v.marked, context: v.context);
+}
+
+// What the user means with a text in the field of a property.
+fn meant(gives takes, string typed, marking was = marking()): meaning {
+    string s = takes == gives.text || takes == gives.texts ? typed : typed.trim();
+    if (s.trim() == "" && (takes != gives.text || s == "")) {
+        return meaning();
+    }
+    if (takes != gives.handler && is_variable(s)) {
+        return meaning(written: s);
+    }
+    if (takes ==) {
+        gives.text: return meaning(written: was.quote(read_text(s)));
+        gives.texts: {
+            array<string> lines = s.split("\n");
+            while (lines.length > 1 && (lines.last() ?? "") == "") {
+                discard lines.pop();
+            }
+            return meaning(written: "[" + lines.map(fn(string l) => is_variable(l) ? l : was.quote(read_text(l))).join(", ") + "]");
+        }
+        gives.number: {
+            bool fits = (s.starts_with("-") ? s.slice(1) : s).chars().all(fn(string c) => markup.is_digit(c) || c == ".") && s.split(".").length <= 2 && !s.starts_with(".") && !s.ends_with(".") && s != "-";
+            return fits ? meaning(written: s) : meaning(wrong: "A number goes here, or a `$variable`.");
+        }
+        gives.yes_no: return s == "true" || s == "false" ? meaning(written: s) : meaning(wrong: "`true` or `false` goes here, or a `$variable`.");
+        gives.handler: return is_path(s) ? meaning(written: s) : meaning(wrong: "The name of a method goes here; its code goes outside the block.");
+        gives.other: return is_path(s) ? meaning(written: s) : meaning(wrong: "A `$variable` goes here, or the name of a component.");
+    }
+}
+
+// A line of the panel.
+class field_line {
+    construct(public setting set, public element field, public element line) {}
+}
+
+class properties extends element {
+    readonly element rows = widget.div("prop-rows");
+    array<field_line> fields = [];
+    // What the panel is for now; with the same it only gets new values.
+    string shows = "";
+    part of = new part("", 0);
+    bool filling = false;
+    bool all_events = false;
+    // A property with its new value, or null to take it out. `live` while
+    // the user is still typing in the field.
+    fn(string, ?string, bool): void on_set = fn(string name, ?string written, bool live) {};
+    fn(string): void on_name = fn(string name) {};
+    fn(): void on_more = fn() {};
+    // To go to the method that handles an event, or to make it.
+    fn(string): void on_handler = fn(string event) {};
+
+    construct() {
+        parent.construct("properties");
+        this.append(this.rows);
+    }
+
+    fn empty() {
+        this.shows = "";
+        this.fields = [];
+        this.rows.clear();
+    }
+
+    // Shows a component. `way` tells it from others, `methods` can handle
+    // its events, and `names` are the components of the block. After a
+    // change that was made here, with `own`, the field with the focus stays
+    // as the user typed it.
+    fn show(string way, part p, array<setting> sets, array<string> methods, array<string> names, bool own) {
+        this.of = p;
+        string now = way + " " + p.kind + " " + sets.map(fn(setting s) => s.name + (this.as_check(s, p) ? "?" : "")).join(" ");
+        this.filling = true;
+        if (now != this.shows) {
+            this.shows = now;
+            this.build(p, sets, methods, names);
+        }
+        foreach (this.fields as l) {
+            this.fill(l, p, own);
+        }
+        this.filling = false;
+    }
+
+    // Whether a property has a box to tick; one with a variable has a field.
+    fn as_check(setting s, part p): bool {
+        ?prop x = p.find(s.name);
+        return s.takes == gives.yes_no && (x is null || x.value.sort == sort.plain);
+    }
+
+    fn build(part p, array<setting> sets, array<string> methods, array<string> names) {
+        this.empty_rows();
+        label head = new label(p.kind);
+        head.add_class("prop-head");
+        this.rows.append(head);
+        if (p.kind != "separator") {
+            this.add(setting(name: "", takes: gives.other), this.plain_field(p.kind == "column" ? "the value that it shows" : "none"));
+        }
+        foreach (sets as s) {
+            if (s.takes != gives.handler) {
+                this.add(s, this.field_for(s, p, names));
+            }
+        }
+        array<setting> handlers = sets.filter(fn(setting s) => s.takes == gives.handler);
+        if (handlers.is_empty()) {
+            return;
+        }
+        label events = new label("Events");
+        events.add_class("prop-head");
+        this.rows.append(events);
+        foreach (handlers as s) {
+            this.add(s, this.field_for(s, p, methods));
+        }
+        if (p.known()?.element ?? true) {
+            button more = new button(this.all_events ? "Usual events" : "All events");
+            more.add_class("prop-more");
+            more.on(ui.event.click, fn(ui.mouse_event e) {
+                this.all_events = !this.all_events;
+                fn(): void call = this.on_more;
+                call();
+            });
+            this.rows.append(more);
+        }
+    }
+
+    fn empty_rows() {
+        this.fields = [];
+        this.rows.clear();
+    }
+
+    fn add(setting s, element field) {
+        element line = widget.div("prop-line");
+        label l = new label(s.name == "" ? "name" : s.name);
+        line.append(l);
+        line.append(field);
+        if (s.takes == gives.handler) {
+            button go = new button("→");
+            go.add_class("prop-go");
+            go.on(ui.event.click, fn(ui.mouse_event e) {
+                fn(string): void call = this.on_handler;
+                call(s.name);
+            } using (s));
+            line.append(go);
+        }
+        this.rows.append(line);
+        this.fields.push(new field_line(s, field, line));
+    }
+
+    fn plain_field(string placeholder): input {
+        input i = new input("", placeholder);
+        i.on(ui.event.change, fn(ui.change_event e) => this.sent(i, false));
+        return i;
+    }
+
+    fn field_for(setting s, part p, array<string> offers): element {
+        if (this.as_check(s, p)) {
+            checkbox c = new checkbox("");
+            c.on(ui.event.change, fn(ui.change_event e) => this.sent(c, false));
+            return c;
+        }
+        if (s.takes == gives.texts) {
+            textarea t = new textarea("", "One on each line");
+            t.on(ui.event.input, fn(ui.change_event e) => this.sent(t, true));
+            return t;
+        }
+        if (s.takes == gives.handler || s.takes == gives.other) {
+            autocomplete a = new autocomplete(offers);
+            a.on(ui.event.change, fn(ui.change_event e) => this.sent(a, false));
+            return a;
+        }
+        input i = this.plain_field(s.otherwise);
+        if (s.takes == gives.text) {
+            i.on(ui.event.input, fn(ui.change_event e) => this.sent(i, true));
+        }
+        return i;
+    }
+
+    fn fill(field_line l, part p, bool own) {
+        element f = l.field;
+        ?prop x = p.find(l.set.name);
+        if (own && f.focused) {
+            return;
+        }
+        string text = l.set.name == "" ? p.name : shown(l.set.takes, x);
+        if (f is checkbox) {
+            f.checked = text == "" ? l.set.otherwise == "true" : text == "true";
+        } elseif (f is input) {
+            if (f.value != text) {
+                f.value = text;
+                f.caret = text.length;
+                f.anchor = text.length;
+            }
+            f.committed = text;
+        } elseif (f is textarea) {
+            if (f.value() != text) {
+                f.set_value(text);
+            }
+        }
+        l.line.toggle_class("prop-given", l.set.name != "" && x is prop);
+        this.say_wrong(l, "");
+    }
+
+    fn say_wrong(field_line l, string why) {
+        l.field.toggle_class("invalid", why != "");
+        l.field.problem = why;
+    }
+
+    // The user changed a field.
+    fn sent(element f, bool live) {
+        ?field_line l = this.fields.find(fn(field_line x) => x.field == f);
+        if (this.filling || l is null) {
+            return;
+        }
+        if (l.set.name == "") {
+            this.name_sent(l);
+            return;
+        }
+        meaning m = meaning();
+        ?prop old = this.of.find(l.set.name);
+        if (f is checkbox) {
+            string now = f.checked ? "true" : "false";
+            // What it is anyway needs no word.
+            m = now == l.set.otherwise ? meaning() : meaning(written: now);
+        } elseif (f is input) {
+            m = meant(l.set.takes, f.value, marking_of(old));
+        } elseif (f is textarea) {
+            m = meant(l.set.takes, f.value(), marking_of(old));
+        }
+        this.say_wrong(l, m.wrong);
+        if (m.wrong != "") {
+            return;
+        }
+        // Leaving a field that was not changed changes nothing.
+        if (!live && f is input && f.value == shown(l.set.takes, old)) {
+            return;
+        }
+        fn(string, ?string, bool): void call = this.on_set;
+        call(l.set.name, m.written, live);
+    }
+
+    fn name_sent(field_line l) {
+        element f = l.field;
+        string name = f is input ? f.value.trim() : "";
+        if (name == this.of.name) {
+            return;
+        }
+        bool fits = name == "" ? this.of.kind != "column" : is_word(name);
+        this.say_wrong(l, fits ? "" : (name == "" ? "A column needs a name." : "A name has letters, digits and `_`."));
+        if (fits) {
+            fn(string): void call = this.on_name;
+            call(name);
+        }
+    }
+
+    // The name cannot be the one in the field.
+    fn refuse_name(string why) {
+        ?field_line l = this.fields.first();
+        if (l is field_line && l.set.name == "") {
+            this.say_wrong(l, why);
+        }
+    }
+
+    fn edit_name() {
+        ?field_line l = this.fields.first();
+        element|null f = l is field_line && l.set.name == "" ? l.field : null;
+        if (f is input) {
+            f.focus();
+            f.select_all();
+        }
+    }
+}

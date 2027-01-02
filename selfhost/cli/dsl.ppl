@@ -1,0 +1,1350 @@
+// DSL plugins (sections 14.4 and 14.7 to 14.11): which ones a program
+// uses, the sessions with them, and the code they return for its blocks,
+// as the Rust compiler's `dsl.rs`.
+//
+// A plugin is a program of its own. The compiler writes one JSON object on
+// a line to it and reads one back. This compiler asks for blocks in value
+// position and after `use`; a plugin that makes files cannot do that here
+// yet.
+import std.fs;
+import std.process;
+import std.time;
+import cli.generate;
+import cli.host;
+import cli.installed;
+import cli.paths;
+import cli.trust;
+import cli.version.{VERSION};
+import lsp.json;
+import lsp.json.{jv};
+import syntax.made.{blk, answer, place_in, own_member};
+import syntax.token.{dsl_block, block_token, fixup};
+import sema.embed;
+import syntax.token.{diag};
+
+// The protocol version this compiler speaks.
+const int PROTOCOL = 1;
+
+// The longest answer taken. A line that goes on after it can only be a
+// broken plugin.
+const int MAX_LINE = 67108864;
+
+// How long a plugin may take to end after `bye`, in milliseconds.
+const int BYE = 5000;
+
+// How often a plugin may fail in one build.
+const int MAX_FAILURES = 2;
+
+// How many answers the language server keeps; every change inside a block
+// makes a new one.
+const int MAX_KEPT = 1000;
+
+// What the command line and `project.ini` say about plugins.
+record config {
+    // The program of each DSL.
+    map<string, string> programs = [];
+    // The settings of each DSL, for its plugin.
+    map<string, map<string, string>> settings = [];
+    // `--generate:<name>:<parameter>`: how a plugin makes files (section
+    // 14.12).
+    map<string, string> generate = [];
+    // `--dsl-time`: how many seconds one answer may take.
+    float seconds = 30.0;
+    // `--verbose`: show what plugins write to their standard error.
+    bool verbose = false;
+    // The project's name, or "".
+    string project = "";
+    // Whether the command line gave any of this.
+    bool given = false;
+    // Whether a plugin that is installed and not named may run; not in a
+    // restricted build (section 15.11).
+    bool installed = true;
+    // The DSLs whose plugins the project's own project.ini names, and
+    // whether those run only when the user trusts them (section 14.11).
+    array<string> brought = [];
+    bool ask = false;
+}
+
+// The command line without the options for plugins, and what they say.
+record command_line {
+    config dsl;
+    array<string> rest;
+}
+
+// What is wrong with the name of a DSL, or "". A name has lowercase
+// letters, digits and `_`, with a letter first (section 14.1).
+fn name_trouble(string name): string {
+    if (name == "txt") {
+        return "the `txt` DSL is part of the compiler and takes no plugin";
+    }
+    if (SECTIONS.contains(name)) {
+        return "`{name}` cannot be the name of a DSL, because `[{name}]` in project.ini is for the compiler";
+    }
+    bool fine = name != "";
+    foreach (name.chars() as i => c) {
+        bool letter = c >= "a" && c <= "z";
+        fine = fine && (letter || (i > 0 && (c == "_" || (c >= "0" && c <= "9"))));
+    }
+    return fine ? "" : "`{name}` cannot be the name of a DSL; a name has lowercase letters, digits and `_`, and starts with a letter";
+}
+
+// The sections of `project.ini` that are the compiler's own; each other one
+// has the settings of the plugin with its name.
+const array<string> SECTIONS = ["project", "build", "dsl", "dependencies"];
+
+// Adds a line of the section `[name]`, a setting for the plugin `name`.
+fn setting_line(config c, string name, string key, string value): !config {
+    string trouble = name_trouble(name);
+    if (trouble != "") {
+        return error(trouble);
+    }
+    return key == "" ? error("a setting needs a name before its `=`") : with_setting(c, name, key, value);
+}
+
+fn with_setting(config c, string name, string key, string value): config {
+    config out = c;
+    map<string, string> all = out.settings.get(name, []);
+    all[key] = value;
+    out.settings[name] = all;
+    return out;
+}
+
+// Takes the plugin options out of the command line. After the file of
+// `pplc run` they are the program's own.
+fn take(array<string> args): !command_line {
+    config c = config();
+    array<string> rest = [];
+    int i = 0;
+    while (i < args.length) {
+        if (rest.length >= 2 && (rest.get(0) ?? "") == "run") {
+            foreach (args.slice(i) as own) {
+                rest.push(own);
+            }
+            break;
+        }
+        string a = args.get(i) ?? "";
+        ?string value = args.get(i + 1);
+        i++;
+        if (a.starts_with("-dsl:")) {
+            string name = a.slice(5);
+            string trouble = name_trouble(name);
+            if (trouble != "") {
+                return error(trouble);
+            }
+            if (value is null || value == "") {
+                return error("`{a}` needs the path of the plugin");
+            }
+            c.programs[name] = paths.program(value);
+            i++;
+        } elseif (a == "--dsl-set") {
+            if (value is null) {
+                return error("`{a}` needs a setting, as in `sql.dialect=mysql`");
+            }
+            int eq = value.find("=") ?? -1;
+            string key = eq < 0 ? "" : value.slice(0, eq);
+            int dot = key.find(".") ?? -1;
+            if (dot < 0 || dot + 1 == key.length) {
+                return error("`{a}` needs a setting, as in `sql.dialect=mysql`, not `{value}`");
+            }
+            string name = key.slice(0, dot);
+            string trouble = name_trouble(name);
+            if (trouble != "") {
+                return error(trouble);
+            }
+            c = with_setting(c, name, key.slice(dot + 1), value.slice(eq + 1));
+            i++;
+        } elseif (a == "--dsl-time") {
+            if (value is null) {
+                return error("`{a}` needs a number of seconds");
+            }
+            float s = -1.0;
+            if (x = float.parse(value) is) {
+                float: s = x;
+                default: s = -1.0;
+            }
+            if (!(s > 0.0 && s < 18446744073709551616.0)) {
+                return error("`{a}` needs a number of seconds, not `{value}`");
+            }
+            c.seconds = s;
+            i++;
+        } elseif (a.starts_with("--generate:")) {
+            array<string> parts = a.slice(11).split(":");
+            string name = parts.get(0) ?? "";
+            string trouble = name_trouble(name);
+            if (trouble != "") {
+                return error(trouble);
+            }
+            string way = parts.get(1) ?? "";
+            if (parts.length != 2 || way == "") {
+                return error("`{a}` needs a plugin and a way to make files, as in `--generate:sql:from-source`");
+            }
+            c.generate[name] = way;
+        } elseif (a == "--verbose") {
+            c.verbose = true;
+        } elseif (a == "--trusted-only") {
+            c.ask = true;
+        } else {
+            rest.push(a);
+            continue;
+        }
+        c.given = true;
+    }
+    return command_line(dsl: c, rest: rest);
+}
+
+// Adds a line of `[dsl]` in the `project.ini` of the project in `root`.
+fn ini_line(config c, string root, string key, string value): !config {
+    string trouble = name_trouble(key);
+    if (trouble != "") {
+        return error(trouble);
+    }
+    if (value == "") {
+        return error("`{key}` needs the path of the plugin");
+    }
+    config out = c;
+    out.programs[key] = paths.program(paths.joined(root, paths.typed(value)));
+    return out;
+}
+
+// The configuration `c` over the one of a project: what the command line
+// says wins.
+fn over(config c, config ini): config {
+    config out = c;
+    out.project = ini.project;
+    foreach (ini.programs as name => path) {
+        if (!out.programs.has(name)) {
+            out.programs[name] = path;
+            out.brought.push(name);
+        }
+    }
+    foreach (ini.settings as name => settings) {
+        foreach (settings as k => v) {
+            if (!out.settings.get(name, []).has(k)) {
+                out = with_setting(out, name, k, v);
+            }
+        }
+    }
+    return out;
+}
+
+record mode {
+    string name;
+    ?string ty;
+    bool combine;
+    // A variable that holds a block of it is worked out where it is used.
+    bool live;
+}
+
+// A part of its own that a plugin has for an editor, to show beside a block
+// (section 14.20): a program that stands beside the plugin. `kind` is `panel` or `preview`.
+record view {
+    string kind = "panel";
+    string name;
+    string title;
+    array<string> modes = [];
+    bool file = false;
+    bool files = false;
+    string program;
+}
+
+// A block that an editor can put into the text (section 14.21): the plugin's DSL, with this
+// mode or none.
+record insert {
+    string mode = "";
+    string title = "";
+    string shortcut = "";
+}
+
+record ready_insert {
+    string of;
+    insert what;
+}
+
+// What a plugin's file said of that the last time it was asked.
+record asked {
+    string path = "";
+    stamp at = stamp(modified: -1, size: -1);
+    array<insert> all = [];
+    array<view> views = [];
+}
+
+// One that an editor can start: `program` is the full path here, and
+// `there` whether there is such a file. With `ask` the project brings it
+// and the user does not trust it yet; an editor asks when it is opened.
+record ready_view {
+    string of;
+    view v;
+    bool there;
+    ?trust.seen ask = null;
+}
+
+// What a plugin said it supports.
+class hello {
+    array<mode> modes = [];
+    array<string> positions = [];
+    // The files that it reads, as patterns; with any, an answer is not kept
+    // for the next time.
+    array<string> inputs = [];
+    // Whether it makes files, and the ways that it can, the usual one first.
+    bool generate = false;
+    array<string> ways = [];
+    // It can say what the parts of a block are, for an editor.
+    bool tokens = false;
+    // It says what fits at a place in a block, and what is there.
+    bool help = false;
+    array<view> views = [];
+    array<insert> inserts = [];
+    construct() {}
+}
+
+// The plugin cannot be used at all. Any other error means it stopped, hung
+// or answered wrongly, and a new session may do better.
+error record never {}
+
+fn now_ms(): int {
+    return time.monotonic().to_millis();
+}
+
+// What hears of the plugins, for the language server: when one is asked
+// something, now and then while it works, and when it is done. For the whole
+// program, as in sema/pulse.ppl.
+class watcher {
+    public static ?fn(string): void begins = null;
+    public static ?fn(): void waits = null;
+    public static ?fn(string): void ends = null;
+}
+
+// How often `waits` runs, in milliseconds.
+const int WAIT = 100;
+
+// A running plugin. What is written to it waits in `unsent` while it does
+// not read, so it cannot hold up the compiler.
+class session {
+    array<bytes> unsent = [];
+    // What was read of the next line, and what was read after that.
+    array<bytes> line = [];
+    int size = 0;
+    bytes rest = b"";
+    bool ended = false;
+    int next_id = 1;
+    construct(host.piped p) {
+        this.p = p;
+    }
+
+    host.piped p;
+    bool input_open = true;
+    // The name of its DSL.
+    string name = "";
+
+    fn send(jv request) {
+        this.unsent.push((request.write() + "\n").bytes());
+        this.pass_on();
+    }
+
+    // Writes what the plugin takes now.
+    fn pass_on() {
+        while (this.input_open && !this.unsent.is_empty() && host.can_write(this.p.input)) {
+            bytes b = this.unsent.first() ?? b"";
+            int n = host.write_now(this.p.input, b);
+            if (n < 0) {
+                // It reads no more; what it wrote is still there.
+                this.close_input();
+            } elseif (n >= b.length) {
+                discard this.unsent.remove(0);
+            } else {
+                discard this.unsent[0] = b.slice(n);
+            }
+        }
+    }
+
+    fn close_input() {
+        if (this.input_open) {
+            host.close_file(this.p.input);
+            this.input_open = false;
+        }
+        this.unsent = [];
+    }
+
+    // Waits until the plugin writes or ends, `ms` milliseconds at the
+    // longest, and reads what there is.
+    fn read(int ms) {
+        if (host.can_read(this.p.output, ms)) {
+            this.rest = host.read_now(this.p.output);
+            this.ended = this.rest.is_empty();
+        }
+    }
+
+    // The next line; an error says why there is none, as a sentence that
+    // starts after the plugin's name.
+    fn next_line(float seconds): !string {
+        int limit = now_ms() + int((seconds * 1000.0).min(1000000000000.0));
+        while (true) {
+            int at = this.rest.find(b"\n") ?? -1;
+            if (at >= 0) {
+                this.line.push(this.rest.slice(0, at + 1));
+                this.size += at + 1;
+                this.rest = this.rest.slice(at + 1);
+            } elseif (!this.rest.is_empty()) {
+                this.size += this.rest.length;
+                this.line.push(this.rest);
+                this.rest = b"";
+            }
+            if (this.size > MAX_LINE || (at < 0 && this.size == MAX_LINE)) {
+                return error("sent an answer that is too long");
+            }
+            if (at >= 0 || (this.ended && this.size > 0)) {
+                bytes b = host.joined(this.line);
+                this.line = [];
+                this.size = 0;
+                if (s = string.from_utf8(b) is) {
+                    error: return error("sent a line that is not UTF-8");
+                    string: return s;
+                }
+            }
+            if (this.ended) {
+                return error("stopped without an answer");
+            }
+            this.pass_on();
+            int left = limit - now_ms();
+            if (left <= 0) {
+                return error("gave no answer in " + shown_seconds(seconds) + " seconds");
+            }
+            ?fn(): void waits = watcher.waits;
+            this.read(!this.unsent.is_empty() ? left.min(5) : (waits is null ? left : left.min(WAIT)));
+            if (waits is fn(): void) {
+                waits();
+            }
+        }
+    }
+
+    // Sends a request and reads the answer to it.
+    fn ask(string what, jv request, float seconds): !jv {
+        int id = this.next_id;
+        this.next_id++;
+        ?fn(string): void begins = watcher.begins;
+        if (begins is fn(string): void) {
+            begins(this.name);
+        }
+        this.send(request.set("id", json.num(id)).set("type", json.text(what)));
+        !string got = this.next_line(seconds);
+        ?fn(string): void ends = watcher.ends;
+        if (ends is fn(string): void) {
+            ends(this.name);
+        }
+        string line = try got;
+        jv a = json.nothing;
+        if (v = json.parse(line.trim()) is) {
+            error: a = json.nothing;
+            jv: a = v;
+        }
+        if (a.k != json.J_OBJ) {
+            return error("sent a line that is not a JSON object");
+        }
+        if ((a.get("id").int_of() ?? -1) != id) {
+            return error("sent an answer without the `id` {id}");
+        }
+        return a;
+    }
+
+    // Asks the plugin to end.
+    fn bye() {
+        this.send(json.obj().set("id", json.num(this.next_id)).set("type", json.text("bye")));
+    }
+
+    // Whether the plugin still runs after `bye`.
+    fn runs(): bool {
+        this.pass_on();
+        if (this.unsent.is_empty()) {
+            this.close_input();
+        }
+        if (!this.ended) {
+            // What it writes now is for nobody.
+            this.read(0);
+            this.rest = b"";
+        }
+        if (host.ended(this.p.pid) == host.RUNNING) {
+            return true;
+        }
+        host.close_file(this.p.output);
+        return false;
+    }
+
+    fn stop() {
+        host.stop_program(this.p.pid);
+        this.close_input();
+        host.close_file(this.p.output);
+    }
+}
+
+// `30` or `0.5`.
+fn shown_seconds(float s): string {
+    string t = string(s);
+    return t.ends_with(".0") ? t.slice(0, t.length - 2) : t;
+}
+
+// Ends sessions, and stops the plugins that do not end in time.
+fn end_all(array<session> sessions) {
+    foreach (sessions as s) {
+        s.bye();
+    }
+    int limit = now_ms() + BYE;
+    array<session> left = sessions;
+    while (true) {
+        array<session> running = [];
+        foreach (left as s) {
+            if (s.runs()) {
+                running.push(s);
+            }
+        }
+        left = running;
+        if (left.is_empty()) {
+            return;
+        }
+        if (now_ms() >= limit) {
+            break;
+        }
+        time.sleep(1ms);
+    }
+    foreach (left as s) {
+        s.stop();
+    }
+}
+
+// When a file was changed last, and its size; -1 for one that is not there.
+record stamp {
+    int modified = -1;
+    int size = -1;
+}
+
+fn stamp_of(string path): stamp {
+    if (i = fs.info(path) is) {
+        error: return stamp();
+        default: return stamp(modified: i.modified, size: i.size);
+    }
+}
+
+// A plugin in this build.
+class state {
+    ?session running = null;
+    ?hello said = null;
+    int failures = 0;
+    // It will not be asked again in this build.
+    bool over = false;
+    stamp at = stamp();
+    // The file it was started from.
+    string path = "";
+    // What to say once in each build about its age, or "".
+    string age = "";
+    bool age_said = false;
+    construct() {}
+}
+
+record remark {
+    diag d;
+    bool warning;
+}
+
+// What came of a block: the code, if there is any, and the messages.
+class outcome {
+    ?answer code = null;
+    array<block_token> tokens = [];
+    array<remark> said = [];
+    // Whether it is the plugin's answer to the block.
+    bool answered = false;
+    construct() {}
+}
+
+fn wrong(blk b, string message): outcome {
+    outcome out = new outcome();
+    out.said.push(remark(d: diag(lo: b.lo, hi: b.hi, message: message), warning: false));
+    return out;
+}
+
+// The outcome with its messages `by` bytes further on.
+fn moved(outcome o, int by): outcome {
+    outcome out = new outcome();
+    out.code = o.code;
+    out.tokens = o.tokens.map(fn(block_token t) => t with { lo: t.lo + by, hi: t.hi + by });
+    foreach (o.said as r) {
+        out.said.push(remark(d: diag(lo: r.d.lo + by, hi: r.d.hi + by, message: r.d.message, fixes: r.d.fixes.map(fn(fixup x) => x with { lo: x.lo + by, hi: x.hi + by })), warning: r.warning));
+    }
+    return out;
+}
+
+// The plugins of a project while it is built or open in an editor.
+class plugins {
+    map<string, state> states = [];
+    // The outcome for each block, by its DSL, modes and text, for the
+    // language server; the messages count from the start of the block.
+    map<string, outcome> kept = [];
+    // The full path of the project folder.
+    string root;
+    construct(public config c, string root, public bool editor) {
+        this.root = host.real_path(root) ?? root;
+    }
+
+    // The installed plugins found in this build, "" for one that is not.
+    map<string, string> found = [];
+    // Whether one was not started since the user does not trust it.
+    bool distrusted = false;
+    // What the files of plugins were made from the last time, for the
+    // language server, and what was wrong then.
+    string made_from = "";
+    array<generate.trouble> troubles = [];
+    // Those of the libraries that the project uses, by their folders.
+    map<string, plugins> libraries = [];
+
+    // The plugins for the blocks of a library: those that its own project.ini
+    // names, and the installed ones.
+    fn of_library(string folder, config own): plugins {
+        string key = paths.file_key(folder);
+        if (!this.libraries.has(key)) {
+            // In a restricted build there are only those that the host names, so they are
+            // for its libraries too.
+            map<string, string> programs = [];
+            if (!this.c.installed) {
+                programs = this.c.programs;
+            }
+            config base = config(programs: programs, seconds: this.c.seconds, verbose: this.c.verbose, installed: this.c.installed, ask: this.c.ask);
+            this.libraries[key] = new plugins(over(base, own), folder, this.editor);
+        }
+        return this.libraries.get(key, this);
+    }
+
+    // Whether there is a plugin for the DSL.
+    fn knows(string name): bool {
+        return this.path_of(name) != "";
+    }
+
+    // The program of a DSL: the one that is named, or else the installed
+    // one; "" when there is neither.
+    fn path_of(string name): string {
+        string own = host.built_in(name);
+        if (own != "") {
+            return own;
+        }
+        if (this.c.programs.has(name) || !this.c.installed) {
+            return this.c.programs.get(name, "");
+        }
+        if (!this.found.has(name)) {
+            this.found[name] = installed.find(name);
+        }
+        return this.found.get(name, "");
+    }
+
+    // Starts a build: a plugin that failed in the last one gets another
+    // chance, and one whose file changed is started anew.
+    fn begin() {
+        if (this.kept.length > MAX_KEPT) {
+            this.kept = [];
+        }
+        this.found = [];
+        this.distrusted = false;
+        foreach (this.libraries as p) {
+            p.begin();
+        }
+        foreach (this.states as name => s) {
+            s.failures = 0;
+            s.over = false;
+            s.age_said = false;
+            string path = this.path_of(name);
+            if (s.path != path || s.at != stamp_of(path)) {
+                ?session x = s.running;
+                if (x is session) {
+                    end_all([x]);
+                }
+                s.running = null;
+                s.said = null;
+                this.kept = this.kept.filter(fn(string k, outcome o) => !k.starts_with(name + "\n"));
+            }
+        }
+    }
+
+    // Ends every session.
+    fn finish() {
+        foreach (this.libraries as p) {
+            p.finish();
+        }
+        array<session> all = [];
+        foreach (this.states as s) {
+            ?session x = s.running;
+            if (x is session) {
+                all.push(x);
+            }
+            s.running = null;
+        }
+        if (!all.is_empty()) {
+            end_all(all);
+        }
+    }
+
+    // Asks the plugin for the code of a block, whose text starts at this
+    // line and column of the file.
+    fn expand(blk b, string file, int line, int column): outcome {
+        outcome out = this.expanded(b, file, line, column);
+        state s = this.states.get(b.d.name, new state());
+        if (s.age != "" && !s.age_said) {
+            s.age_said = true;
+            out.said.push(remark(d: diag(lo: b.lo, hi: (b.lo + b.d.name.length + 2).min(b.hi), message: s.age), warning: true));
+        }
+        return out;
+    }
+
+    fn expanded(blk b, string file, int line, int column): outcome {
+        if (b.d.modes.contains("src")) {
+            // The text is a file's, so a message has its place there, and in
+            // the program at the block as a whole (section 14.10).
+            if (made = this.from_src(b, file) is) {
+                error: return wrong(b, made.message);
+                blk: {
+                    outcome o = this.expanded(made, file, line, column);
+                    outcome out = new outcome();
+                    out.code = o.code;
+                    out.answered = o.answered;
+                    foreach (o.said as r) {
+                        diag d = diag(lo: b.lo, hi: b.hi, message: r.d.message);
+                        int at = r.d.lo - made.d.text_lo;
+                        if (made.path != "" && at >= 0 && at <= made.d.text.bytes().length) {
+                            d.in_file = made.path;
+                            d.in_lo = at;
+                            d.in_hi = (r.d.hi - made.d.text_lo).max(at);
+                        }
+                        out.said.push(remark(d: d, warning: r.warning));
+                    }
+                    return out;
+                }
+            }
+        }
+        string modes = b.d.modes.join(":");
+        string has = b.has.map(fn(own_member m) => m.name + " " + m.ty).join(",");
+        string key = "{b.d.name}\n{modes}\n{b.members_of}\n{has}\n{b.d.text}";
+        if (this.kept.has(key)) {
+            // The text is the same, but perhaps somewhere else.
+            return moved(this.kept.get(key, new outcome()), b.lo);
+        }
+        state s = this.states.get(b.d.name, new state());
+        this.states[b.d.name] = s;
+        outcome out = this.expand_with(s, b, modes, file, line, column);
+        ?hello h = s.said;
+        if (this.editor && out.answered && h is hello && h.inputs.is_empty()) {
+            this.kept[key] = moved(out, -b.lo);
+        }
+        return out;
+    }
+
+    // A block with `src` as the plugin sees it: the file's text in place of
+    // the path, and its other modes (section 14.1).
+    fn from_src(blk b, string file): !blk {
+        string p = b.d.text.trim();
+        if (p == "" || p.contains(" ") || p.contains("\t") || p.contains("\n") || p.contains("\r")) {
+            return error("a block with `src` holds only the path of a file, with no other text (section 14.1)");
+        }
+        embed.project_file got = try embed.read_in_project(file, p, embed.EMBED_LIMIT, "`src`", false, this.root);
+        int at = embed.bad_utf8(got.data);
+        if (at >= 0) {
+            return error("`{p}` is not UTF-8 text: the byte at offset {at} is not valid (section 14.1)");
+        }
+        dsl_block d = new dsl_block(b.d.name);
+        d.bare = b.d.bare;
+        d.modes = b.d.modes.filter(fn(string m) => m != "src");
+        d.sep = b.d.sep;
+        d.text = embed.text_of(got.data);
+        d.form = b.d.form;
+        d.text_lo = b.d.text_lo;
+        d.text_hi = b.d.text_hi;
+        blk out = new blk(d, b.lo, b.hi);
+        out.members_of = b.members_of;
+        out.has = b.has;
+        out.path = got.path;
+        return out;
+    }
+
+    fn expand_with(state s, blk b, string modes, string file, int line, int column): outcome {
+        string name = b.d.name;
+        if (s.over) {
+            // Said at the block where it failed for the last time.
+            return new outcome();
+        }
+        if (e = this.greet(s, name) is) {
+            error: return wrong(b, this.failed(s, name, e));
+            default: {}
+        }
+        ?hello h = s.said;
+        ?session x = s.running;
+        if (h is null || x is null) {
+            return new outcome();
+        }
+        string ty = "";
+        if (t = mode_type(h, b) is) {
+            error: return wrong(b, t.message);
+            string: ty = t;
+        }
+        string shown = paths.file_key(file);
+        shown = shown.starts_with(this.root + "/") ? shown.slice(this.root.length + 1) : file;
+        jv request = json.obj().set("file", json.text(shown)).set("line", json.num(line)).set("column", json.num(column)).set("mode", json.text(modes)).set("position", json.text(b.members_of == "" ? "value" : "members")).set("target", json.null_value()).set("class", b.members_of == "" ? json.null_value() : json.text(b.members_of)).set("tokens", json.flag(this.editor && h.tokens)).set("text", json.text(b.d.text));
+        if (has_po(file)) {
+            request = request.set("translate", json.flag(true));
+        }
+        if (b.members_of != "") {
+            request = request.set("has", json.list(b.has.map(fn(own_member m) => json.obj().set("name", json.text(m.name)).set("type", json.text(m.ty)))));
+        }
+        if (a = x.ask("expand", request, this.c.seconds) is) {
+            error: return wrong(b, this.failed(s, name, a));
+            jv: {
+                if (o = read_answer(name, b, ty, a) is) {
+                    error: return wrong(b, this.failed(s, name, o));
+                    outcome: {
+                        ?answer code = o.code;
+                        if (code is answer) {
+                            code.live = h.modes.any(fn(mode m) => m.live && b.d.modes.contains(m.name));
+                        }
+                        return o;
+                    }
+                }
+            }
+        }
+    }
+
+    // The files that a plugin reads, as the patterns that it answers `hello`
+    // with; null for one that makes no files.
+    fn reads(string name): !?array<string> {
+        state s = this.states.get(name, new state());
+        this.states[name] = s;
+        if (e = this.greet(s, name) is) {
+            error: return error(this.failed(s, name, e));
+            default: {}
+        }
+        ?hello h = s.said;
+        return h is hello && h.generate ? h.inputs : null;
+    }
+
+    // What `reads` said the last time.
+    fn read_last(string name): array<string> {
+        return this.states.get(name, new state()).said?.inputs ?? [];
+    }
+
+    // Asks a plugin for the files that it makes of `inputs`: its answer, or
+    // null when it makes none. `way` is the parameter, "" for its usual one.
+    fn generate(string name, string way, array<string> inputs): !?jv {
+        state s = this.states.get(name, new state());
+        this.states[name] = s;
+        if (e = this.greet(s, name) is) {
+            error: return error(this.failed(s, name, e));
+            default: {}
+        }
+        ?hello h = s.said;
+        ?session x = s.running;
+        if (h is null || x is null || !h.generate && way == "") {
+            return null;
+        }
+        if (!h.generate || way != "" && !h.ways.contains(way)) {
+            return error("the plugin `{name}` cannot make files `{way}`" + (h.ways.is_empty() ? "" : "; it can " + h.ways.join(", ")));
+        }
+        jv request = json.obj();
+        if (!h.ways.is_empty()) {
+            request = request.set("parameter", json.text(way == "" ? h.ways.first() ?? "" : way));
+        }
+        request = request.set("inputs", json.list(inputs.map(fn(string p) => json.text(p))));
+        if (a = x.ask("generate", request, this.c.seconds) is) {
+            error: return error(this.failed(s, name, a));
+            jv: return a;
+        }
+    }
+
+    // Asks the plugin of a block about a place in its text, a line and a
+    // column from 1: `offer` for what fits there, `tip` for what is there.
+    // Null when it does not say.
+    fn help(blk b, string what, int line, int column, string typed): ?jv {
+        state s = this.states.get(b.d.name, new state());
+        this.states[b.d.name] = s;
+        if (s.over) {
+            return null;
+        }
+        if (e = this.greet(s, b.d.name) is) {
+            error: {
+                discard this.failed(s, b.d.name, e);
+                return null;
+            }
+            default: {}
+        }
+        ?hello h = s.said;
+        ?session x = s.running;
+        if (h is null || x is null || !h.help) {
+            return null;
+        }
+        jv request = json.obj().set("mode", json.text(b.d.modes.join(":"))).set("class", b.members_of == "" ? json.null_value() : json.text(b.members_of)).set("line", json.num(line)).set("column", json.num(column)).set("typed", json.text(typed)).set("text", json.text(b.d.text));
+        if (a = x.ask(what, request, this.c.seconds) is) {
+            error: {
+                discard this.failed(s, b.d.name, a);
+                return null;
+            }
+            jv: return a;
+        }
+    }
+
+    // Notes a failure; the message about it.
+    fn failed(state s, string name, error e): string {
+        ?session x = s.running;
+        if (x is session) {
+            x.stop();
+        }
+        s.running = null;
+        s.failures++;
+        if (e is never) {
+            s.over = true;
+            return e.message;
+        }
+        string text = "the plugin `{name}` " + e.message;
+        if (s.failures >= MAX_FAILURES) {
+            s.over = true;
+            text += "; this was its second failure, so it gets no more blocks";
+        }
+        return text;
+    }
+
+    fn may_run(string name, string path): bool {
+        return !this.c.ask || !this.c.brought.contains(name) || host.built_in(name) != "" || trust.is_trusted(path);
+    }
+
+    // The programs of panels that the user trusts, as they were then.
+    map<string, stamp> trusted = [];
+
+    // What the plugins have for an editor: those that ran, and those that
+    // `inserts` asked. A panel that the project brings needs an answer of its
+    // own, since it is another file.
+    fn views(): array<ready_view> {
+        array<ready_view> out = [];
+        map<string, asked> all = [];
+        foreach (this.states as name => s) {
+            ?hello h = s.said;
+            if (h is hello) {
+                all[name] = asked(path: s.path, views: h.views);
+            }
+        }
+        foreach (this.offers as name => a) {
+            if (!all.has(name)) {
+                all[name] = a;
+            }
+        }
+        foreach (all as name => a) {
+            foreach (a.views as v) {
+                string path = this.panel_path(a.path, v);
+                if (!paths.is_file(path)) {
+                    out.push(ready_view(of: name, v: v with { program: path }, there: false));
+                } else {
+                    ?trust.seen ask = this.may_show(name, path) ? null : trust.look(name + ", " + v.title, path, this.root);
+                    out.push(ready_view(of: name, v: v with { program: path }, there: true, ask: ask));
+                }
+            }
+        }
+        return out;
+    }
+
+    // Every DSL that has a plugin here, whether or not a block of it is there.
+    fn all_names(): array<string> {
+        array<string> out = this.c.programs.keys();
+        foreach (installed.STANDARD as n) {
+            if (host.built_in(n) != "") {
+                out.push(n);
+            }
+        }
+        if (this.c.installed) {
+            foreach (installed.folders() as dir) {
+                foreach (installed.names_in(dir) as n) {
+                    out.push(n);
+                }
+            }
+        }
+        array<string> once = [];
+        foreach (out.sorted() as n) {
+            if (!once.contains(n) && name_trouble(n) == "") {
+                once.push(n);
+            }
+        }
+        return once;
+    }
+
+    // By DSL: what its plugin said that an editor can put into a text.
+    map<string, asked> offers = [];
+
+    // What an editor can put into a text for the plugins. Each is asked once, until its
+    // file changes, and one that ran only for that ends again. One that the user does not
+    // trust is not asked, and one that fails has nothing to say here: a block says why.
+    fn inserts(): array<ready_insert> {
+        array<ready_insert> out = [];
+        foreach (this.all_names() as name) {
+            string path = this.path_of(name);
+            if (path == "" || !this.may_run(name, path)) {
+                continue;
+            }
+            asked known = this.offers.get(name, asked());
+            stamp now = stamp_of(path);
+            if (known.path != path || known.at != now) {
+                ?hello said = this.ask(name);
+                known = asked(path: path, at: now, all: said?.inserts ?? [], views: said?.views ?? []);
+                this.offers[name] = known;
+            }
+            foreach (known.all as x) {
+                out.push(ready_insert(of: name, what: x));
+            }
+        }
+        return out;
+    }
+
+    // What a plugin says of itself, also when no block of it is there.
+    private fn ask(string name): ?hello {
+        ?hello before = this.states.get(name, new state()).said;
+        if (before is hello) {
+            return before;
+        }
+        state s = new state();
+        // Nobody waits for this, so a plugin that hangs is not waited for long.
+        float seconds = this.c.seconds;
+        this.c.seconds = seconds.min(2.0);
+        !void met = this.greet(s, name);
+        this.c.seconds = seconds;
+        ?session x = s.running;
+        if (x is session) {
+            end_all([x]);
+        }
+        return met is error ? null : s.said;
+    }
+
+    // Beside the plugin's own file, with links followed.
+    fn panel_path(string of, view v): string {
+        string file = host.real_path(of) ?? paths.joined(process.current_dir(), of);
+        return paths.program(paths.joined(paths.folder_of(file), v.program));
+    }
+
+    fn may_show(string name, string path): bool {
+        if (!this.c.ask || !this.c.brought.contains(name) || host.built_in(name) != "") {
+            return true;
+        }
+        stamp now = stamp_of(path);
+        if (this.trusted.get(path, stamp()) == now) {
+            return true;
+        }
+        if (trust.is_trusted(path)) {
+            this.trusted[path] = now;
+            return true;
+        }
+        return false;
+    }
+
+    // The plugins that the project brings and the user does not trust.
+    fn untrusted(): array<trust.seen> {
+        array<trust.seen> out = [];
+        foreach (this.c.brought.sorted() as name) {
+            string path = this.path_of(name);
+            ?trust.seen s = this.may_run(name, path) ? null : trust.look(name, path, this.root);
+            if (s is trust.seen) {
+                out.push(s);
+            }
+        }
+        foreach (this.libraries as p) {
+            foreach (p.untrusted() as s) {
+                out.push(s);
+            }
+        }
+        return out;
+    }
+
+    // Whether one was not started since the user does not trust it.
+    fn any_distrusted(): bool {
+        return this.distrusted || this.libraries.values().any(fn(plugins p) => p.distrusted);
+    }
+
+    // Starts a session unless there is one, and says hello.
+    fn greet(state s, string name): !void {
+        if (s.running is session && s.said is hello) {
+            return;
+        }
+        string path = this.path_of(name);
+        if (!this.may_run(name, path)) {
+            this.distrusted = true;
+            return never(message: "the plugin `{name}`, {path}, did not run: the project brings it, and you have not said that you trust it. `pplc trust` shows it and asks (section 14.11)");
+        }
+        s.at = stamp_of(path);
+        s.path = path;
+        s.age = installed.age_trouble(name, path);
+        string trouble = "there is no such file";
+        if (paths.is_file(path)) {
+            host.piped p = host.start_piped(paths.joined(process.current_dir(), path), this.c.verbose);
+            trouble = p.trouble;
+            if (trouble == "") {
+                session x = new session(p);
+                x.name = name;
+                s.running = x;
+            }
+        }
+        ?session x = s.running;
+        if (trouble != "" || x is null) {
+            return never(message: "cannot start the plugin `{name}`, {path}: {trouble}");
+        }
+        jv settings = json.obj();
+        foreach (this.c.settings.get(name, []) as k => v) {
+            // This is for the compiler (section 14.12).
+            if (k != "generate") {
+                settings = settings.set(k, json.text(v));
+            }
+        }
+        jv request = json.obj().set("protocol", json.num(PROTOCOL)).set("compiler", json.text(VERSION)).set("project_dir", json.text(this.root)).set("name", json.text(name)).set("project", json.text(this.c.project)).set("purpose", json.text(this.editor ? "editor" : "build")).set("settings", settings);
+        jv a = try x.ask("hello", request, this.c.seconds);
+        s.said = try read_hello(name, a);
+    }
+}
+
+// The plugins of every project open in an editor, by the project folder.
+class open_plugins {
+    map<string, plugins> by_root = [];
+    // `c` is what the command line said.
+    construct(public config c) {}
+
+    // The plugins of a project whose `project.ini` says `ini`. The
+    // sessions stay for the next time.
+    fn of(string root, config ini): plugins {
+        config all = over(this.c, ini);
+        plugins p = new plugins(all, root, true);
+        plugins have = this.by_root.get(root, p);
+        if (have.c == all) {
+            p = have;
+        } else {
+            have.finish();
+        }
+        this.by_root[root] = p;
+        return p;
+    }
+
+    // Ends every session.
+    fn finish() {
+        foreach (this.by_root as p) {
+            p.finish();
+        }
+        this.by_root = [];
+    }
+}
+
+// The time and the size of a file, as text.
+fn shown_stamp(string path): string {
+    stamp s = stamp_of(path);
+    return "{s.modified} {s.size}";
+}
+
+fn no_field(string message, string field): error {
+    return error("answered `{message}` without a correct `{field}`");
+}
+
+// Whether a text can only name a file in the same folder.
+fn is_file_name(string s): bool {
+    return s != "" && !s.starts_with(".") && s.chars().all(fn(string c) => c >= "a" && c <= "z" || c >= "A" && c <= "Z" || c >= "0" && c <= "9" || c == "-" || c == "_" || c == ".");
+}
+
+fn read_hello(string name, jv a): !hello {
+    ?int version = a.get("protocol").int_of();
+    if (version is null) {
+        return no_field("hello", "protocol");
+    }
+    if (version != PROTOCOL) {
+        return never(message: "the plugin `{name}` speaks version {version} of the plugin protocol, and this compiler speaks version {PROTOCOL}");
+    }
+    hello h = new hello();
+    foreach (a.get("modes").items as m) {
+        ?string n = m.get("mode").str();
+        if (n is null) {
+            return no_field("hello", "mode");
+        }
+        if (n == "src") {
+            return never(message: "the plugin `{name}` lists a mode `src`, which the compiler keeps for itself: it reads a block's text from a file (section 14.8)");
+        }
+        jv combine = m.get("combine");
+        h.modes.push(mode(name: n, ty: m.get("type").str(), combine: combine.k == json.J_BOOL && combine.flag, live: m.get("live").k == json.J_BOOL && m.get("live").flag));
+    }
+    foreach (a.get("positions").items as p) {
+        h.positions.push(p.str() ?? "");
+    }
+    h.inputs = a.get("inputs").items.map(fn(jv p) => p.str() ?? "");
+    jv tokens = a.get("tokens");
+    h.tokens = tokens.k == json.J_BOOL && tokens.flag;
+    jv makes = a.get("generate");
+    h.generate = makes.k == json.J_BOOL && makes.flag || !makes.items.is_empty();
+    h.ways = makes.items.map(fn(jv w) => w.str() ?? "");
+    jv help = a.get("help");
+    h.help = help.k == json.J_BOOL && help.flag;
+    foreach (a.get("views").items as v) {
+        // Another kind is for editors that came later.
+        string kind = v.get("kind").str() ?? "";
+        if (kind != "panel" && kind != "preview") {
+            continue;
+        }
+        string program = v.get("program").str() ?? "";
+        ?string view_name = v.get("name").str();
+        if (view_name is null || !is_file_name(program)) {
+            return no_field("hello", "views");
+        }
+        jv file = v.get("file");
+        jv files = v.get("files");
+        h.views.push(view(kind: kind, name: view_name, title: v.get("title").str() ?? view_name, modes: v.get("modes").items.map(fn(jv m) => m.str() ?? ""), file: file.k == json.J_BOOL && file.flag, files: files.k == json.J_BOOL && files.flag, program: program));
+    }
+    foreach (a.get("inserts").items as x) {
+        string of_mode = x.get("mode").str() ?? "";
+        if (h.modes.any(fn(mode m) => m.name == of_mode)) {
+            h.inserts.push(insert(mode: of_mode, title: x.get("title").str() ?? name, shortcut: x.get("shortcut").str() ?? ""));
+        }
+    }
+    return h;
+}
+
+// The type that the modes of a block give it (section 14.9), or what is
+// wrong with them.
+fn mode_type(hello h, blk b): !string {
+    string name = b.d.name;
+    bool members = b.members_of != "";
+    if (!h.positions.contains(members ? "members" : "value")) {
+        return error(members ? "a `{name}` block cannot come after `use`; it is only a value (section 14.5)" : "a `{name}` block cannot be used as a value (section 14.5)");
+    }
+    ?mode typed = null;
+    foreach (b.d.modes as m) {
+        ?mode x = m == "" ? null : h.modes.find(fn(mode y) => y.name == m);
+        if (x is null) {
+            array<string> all = h.modes.filter(fn(mode y) => y.name != "").map(fn(mode y) => "`" + y.name + "`");
+            return error("the `{name}` DSL has no mode `{m}`; " + (all.is_empty() ? "it has none" : "it has " + all.join(", ")));
+        }
+        if (x.combine) {
+            continue;
+        }
+        if (typed is mode) {
+            return error("the modes `{typed.name}` and `{x.name}` cannot be used together on one block (section 14.9)");
+        }
+        typed = x;
+    }
+    if (typed is null) {
+        typed = h.modes.find(fn(mode y) => y.name == "");
+    }
+    if (members) {
+        // Members have types of their own.
+        return "";
+    }
+    if (typed is null) {
+        return error("a `{name}` block needs a mode that gives it a type (section 14.9)");
+    }
+    ?string ty = typed.ty;
+    if (ty is null) {
+        return error("a `{name}` block with this mode is only for use after `use` (section 14.5)");
+    }
+    string words = "";
+    foreach (ty.chars() as c) {
+        words += c.is_letter() || c == "_" || (c >= "0" && c <= "9") ? c : " ";
+    }
+    if (words.split(" ").contains("record")) {
+        return error("this `{name}` block has the type `{ty}`, with a record that the plugin declares; this compiler does not support such blocks yet (section 14.9)");
+    }
+    return ty;
+}
+
+// Reads the answer to `expand`; what is wrong with it, as a sentence that
+// starts after the plugin's name.
+fn read_answer(string name, blk b, string ty, jv a): !outcome {
+    outcome out = new outcome();
+    out.answered = true;
+    out.tokens = read_tokens(b, a.get("tokens").items);
+    bool failed = false;
+    foreach (a.get("errors").items as e) {
+        ?string message = e.get("message").str();
+        if (message is null) {
+            return error("sent an error without a `message`");
+        }
+        bool warning = (e.get("severity").str() ?? "") == "warning";
+        failed = failed || !warning;
+        diag d = place(b, e);
+        d.message = message.trim().replace("\n", " ");
+        ?string text = e.get("fix").str();
+        if (text is string) {
+            d.fixes = [fixup(title: e.get("title").str() ?? "Change to `{text}`", lo: d.lo, hi: d.hi, text: text)];
+        }
+        out.said.push(remark(d: d, warning: warning));
+    }
+    if (failed) {
+        return out;
+    }
+    ?string code = a.get("code").str();
+    if (code is null) {
+        return error("answered without `code` or an error");
+    }
+    answer x = new answer(name, code, ty);
+    x.own_type = a.get("type").str();
+    x.declares = a.get("declares").str() ?? "";
+    out.code = x;
+    return out;
+}
+
+// The tokens of a block by their bytes in the file, in order. One without a
+// place in the block, or over one before it, is left out.
+fn read_tokens(blk b, array<jv> all): array<block_token> {
+    array<block_token> out = [];
+    array<string> lines = all.is_empty() ? [] : b.d.text.split("\n");
+    array<int> starts = [];
+    int at = b.d.text_lo;
+    foreach (lines as l) {
+        starts.push(at);
+        at += l.bytes().length + 1;
+    }
+    foreach (all as t) {
+        int row = (t.get("line").int_of() ?? 0) - 1;
+        int col = (t.get("column").int_of() ?? 0) - 1;
+        int length = t.get("length").int_of() ?? 0;
+        ?string l = row < 0 ? null : lines.get(row);
+        if (l is null || col < 0 || length < 1 || col + length > l.length) {
+            continue;
+        }
+        int lo = (starts.get(row) ?? 0) + l.slice(0, col).bytes().length;
+        out.push(block_token(lo: lo, hi: lo + l.slice(col, col + length).bytes().length, kind: t.get("kind").str() ?? ""));
+    }
+    out.sort(fn(block_token x, block_token y) => x.lo <=> y.lo);
+    int end = 0;
+    array<block_token> kept = [];
+    foreach (out as t) {
+        if (t.lo >= end) {
+            kept.push(t);
+            end = t.hi;
+        }
+    }
+    return kept;
+}
+
+// The place in the file of an error inside the block; the whole block when
+// the error has no place in it.
+fn place(blk b, jv e): diag {
+    int at = place_in(b, e.get("line").int_of() ?? -1, e.get("column").int_of() ?? -1);
+    if (at < 0) {
+        return diag(lo: b.lo, hi: b.hi, message: "");
+    }
+    int length = e.get("length").int_of() ?? 1;
+    int hi = at;
+    foreach (host.text_of(b.d.text.bytes().slice(at - b.d.text_lo)).chars() as i => c) {
+        if (i > 0 && i >= length) {
+            break;
+        }
+        hi += c.bytes().length;
+    }
+    // An error at the end of the text stands on what comes after it.
+    return diag(lo: at, hi: hi.max(at + 1), message: "");
+}
+
+// Whether the texts of a file are for translators: its project, or its library, has a folder
+// `po`; without a project that folder is beside the file.
+fn has_po(string file): bool {
+    string first = paths.folder_of(file);
+    string dir = first;
+    while (!paths.is_file(paths.joined(dir, "project.ini"))) {
+        string over = paths.folder_of(dir);
+        if (over == dir || over == "" || dir == ".") {
+            dir = first;
+            break;
+        }
+        dir = over;
+    }
+    if (i = fs.info(paths.joined(dir, "po")) is) {
+        error: return false;
+        default: return i.is_dir;
+    }
+}

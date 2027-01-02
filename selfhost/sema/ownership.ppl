@@ -1,0 +1,2012 @@
+// Who owns each resource (section 9.6), as the Rust checker's
+// `ownership.rs`.
+//
+// A resource has one owner: a local, a `move` parameter, a resource's
+// field or a static property. Handing it to another owner needs `move`,
+// after which the old variable is empty. Passing it to an ordinary
+// parameter, calling its methods or reading its fields lends it. The pass
+// follows each function's paths and reports a use of a variable whose
+// resource was moved away or closed on some path to that use, including an
+// earlier pass of the same loop.
+//
+// It also checks `@holds`: a value returned by a function marked
+// `@holds(x, names ...)` holds the argument for `x` until the value is
+// closed, moved into a call that closes it, or its scope ends. Until then,
+// using what it holds is an error.
+//
+// What a call is lent must stay where it is until the call returns. While
+// the later arguments and the call itself run, the variable it is in is
+// not moved or closed, and no field or static on the way to it gets a new
+// resource, also not by a function called from there (see `effects`).
+import sema.ends;
+import sema.items;
+import sema.types;
+import sema.types.{ty};
+import sema.checker.{checker, clsinfo, fld, isig, ifaceinfo, minfo, psig, fnsig, VIS_PRIVATE};
+import syntax.ast.{node};
+import sema.body.{bodyck, by_ref, hold};
+import sema.hir.{hx, plc, sx, armx, fnbody, fparam, lcl, X_LOCAL, X_OBJFIELD, X_FIELD, X_STATIC, X_NULL, X_UNDEF, X_INTERP, X_UNARY, X_IS, X_FILL, X_BINARY, X_CONCAT, X_BUILTIN, X_RECORD, X_ARRAY, X_SET, X_COLL, X_MAP, X_INDEX, X_COLLMUT, X_INCDEC, X_PLACEADDR, X_WITH, X_COERCE, X_NARROW, X_TERNARY, X_COALESCE, X_TRY, X_MATCH, X_CHECK, X_CALL, X_NEW, X_VIRTUAL, X_IFACECALL, X_CALLVALUE, X_FNREF, X_CLOSURE, X_MOVE, X_SPAWN, X_WAIT, X_DEREF, X_LOCKTRY, X_SYNC, selx, P_DEREF, S_LOCK, S_SELECT, P_LOCAL, P_FIELD, OPENED, P_INDEX, P_OBJFIELD, P_STATIC, S_LET, S_ASSIGN, S_ASSIGNOP, S_EXPR, S_BLOCK, S_IF, S_LOOP, S_FORRANGE, S_FORSTRING, S_FORCOLL, S_BREAK, S_CONTINUE, S_RETURN, S_CLOSE, S_ECHO, S_MATCH, S_CHECK};
+import sema.effects.{effects, calls_of, destructs};
+import sema.loans.{lent, lent_by, lent_by_place, lent_name, path_text, replaced_by, same_start, slot_key, key_class, key_index};
+import sema.setup.{span_at, static_name};
+import sema.notes.{notes, note};
+import sema.walk.{parts, place_parts};
+
+// A local whose resource is gone: moved away or closed, and where.
+record gone {
+    bool closed;
+    int f;
+    int lo;
+    // Gone on some paths to here, not all.
+    bool maybe = false;
+}
+
+// What a value holds: the resource at `root` and then `path` (a chain of
+// resource fields), as a whole or only the methods in `blocked`.
+record held {
+    int root;
+    array<int> path;
+    // The methods named in `@holds`; empty when the whole value is held.
+    array<int> names;
+    // The methods that cannot be called while the hold lasts: the named
+    // ones and every method that reaches them.
+    set<int> blocked;
+    // The function whose result holds it, and where it was called.
+    int by;
+    int f;
+    int lo;
+    int hi;
+}
+
+// The place of a local in a state's `holds` for the items that the statement
+// was lent, and the key of the items in a list or map.
+const int ITEMS = 1 << 40;
+
+// How a value is used: any use of the value itself, such as passing,
+// moving or closing it; reading or writing one of its fields, or anything
+// inside it; or calling one of its methods, whose number this then is.
+const int PLAIN = -1;
+const int FIELD = -2;
+// Passing it on, which gives it to no other owner.
+const int LEND = -3;
+
+class state {
+    map<int, gone> gones = [];
+    // The values each local holds.
+    map<int, array<held>> holds = [];
+    bool reachable = false;
+    construct() {}
+
+    fn copy(): state {
+        state s = new state();
+        s.take(this);
+        return s;
+    }
+
+    fn take(state o) {
+        this.gones = o.gones;
+        this.holds = o.holds;
+        this.reachable = o.reachable;
+    }
+
+    fn end() {
+        this.take(new state());
+    }
+
+    // Where paths meet: a local gone on one path and not the other may be
+    // gone, and a hold on either path may still be there.
+    fn join(state o) {
+        if (!o.reachable) {
+            return;
+        }
+        if (!this.reachable) {
+            this.take(o);
+            return;
+        }
+        foreach (o.holds as k => hs) {
+            this.holds[k] = merged(this.holds.get(k, []), hs);
+        }
+        foreach (this.gones as k => g) {
+            gone y = o.gones.get(k, gone(closed: false, f: 0, lo: 0, maybe: true));
+            gone x = g;
+            x.maybe = g.maybe || y.maybe;
+            this.gones[k] = x;
+        }
+        foreach (o.gones as k => g) {
+            if (!this.gones.has(k)) {
+                gone x = g;
+                x.maybe = true;
+                this.gones[k] = x;
+            }
+        }
+    }
+
+    // What `l` holds, which it then holds no more.
+    fn take_holds(int l): array<held> {
+        array<held> hs = this.holds.get(l, []);
+        discard this.holds.remove(l);
+        return hs;
+    }
+
+    // The locals that hold something, in order.
+    fn holders(): array<int> {
+        array<int> xs = this.holds.keys();
+        xs.sort();
+        return xs;
+    }
+}
+
+fn merged(array<held> a, array<held> b): array<held> {
+    if (b.is_empty()) {
+        return a;
+    }
+    array<held> out = a;
+    foreach (b as h) {
+        if (!out.contains(h)) {
+            out.push(h);
+        }
+    }
+    return out;
+}
+
+class around {
+    state breaks = new state();
+    state continues = new state();
+    construct() {}
+}
+
+// Where a function ends its setup: nothing found for a path.
+record path_at {
+    int root;
+    array<int> path = [];
+}
+
+// What one function does with the resources it is given, for those that call
+// it: the `move` parameters it moves on, the methods it calls on `this`, and
+// whether it passes `this` on.
+class owned_here {
+    set<int> escapes = set();
+    set<int> calls = set();
+    bool opaque = false;
+    construct() {}
+}
+
+class owners {
+    checker c;
+    types.types t;
+    fnbody cur;
+    // Parameters lent to this function: `this` and those without `move`.
+    set<int> lent_params = set();
+    // Those of a closure that are resources it captured, which it refers to as
+    // an object does.
+    set<int> refs = set();
+    // The classes of the resources that objects and closures refer to, and of
+    // those inside these. What holds one of them is tested at such a use.
+    set<int> referred = set();
+    array<around> loops = [];
+    // Spans already reported, so a loop's second walk adds nothing new.
+    set<string> seen = set();
+    // The first walk only gathers facts for the second and reports
+    // nothing.
+    bool quiet = true;
+    // The function being walked; -1 for the start file.
+    int fid = -1;
+    // The locals declared in each enclosing block.
+    array<array<int>> scopes = [];
+    // `move` parameters a function moves on or returns, as a function and
+    // a parameter in one number. Moving a value that holds something into
+    // any other `move` parameter ends the hold, since the callee closes
+    // it.
+    set<int> escapes = set();
+    // The methods each resource method calls on `this`, and those that
+    // pass `this` on, so what they reach cannot be followed.
+    map<int, set<int>> calls = [];
+    set<int> opaque = set();
+    // After the first walk: the methods each method may reach, itself
+    // included; none when that cannot be followed.
+    map<int, set<int>> reach = [];
+    map<int, array<int>> class_methods = [];
+    // By the method that has a slot of an abstract resource first: those that
+    // take its place in the resources that extend it.
+    map<int, set<int>> replaces = [];
+    // Set while the arguments of `spawn` are walked.
+    bool spawning = false;
+    // What the calls and assignments being made now are lent.
+    array<lent> active = [];
+
+    construct(public bodyck b, public effects eff, public notes all) {
+        this.c = b.c;
+        this.t = b.c.t;
+        this.cur = b.main;
+        foreach (b.c.classes as k => x) {
+            array<int> xs = [];
+            foreach (x.methods as m) {
+                if (b.methods_of.has(m.fid)) {
+                    xs.push(m.fid);
+                }
+            }
+            xs.sort();
+            this.class_methods[k] = xs;
+            foreach (x.vtable as slot => f) {
+                int decl = x.slot_decl.get(slot) ?? -1;
+                if (x.is_res && f >= 0 && decl >= 0 && f != decl) {
+                    set<int> fs = this.replaces.get(decl, set());
+                    discard fs.add(f);
+                    this.replaces[decl] = fs;
+                }
+            }
+        }
+    }
+
+    // Checks the ownership rules for every function, the start file and
+    // the types the program declares. The first walk learns which `move`
+    // parameters escape and what each method calls on `this`; the second
+    // reports.
+    fn run() {
+        this.learn();
+        this.find_reach();
+        this.find_iters();
+        this.quiet = false;
+        this.seen = set();
+        this.find_referred();
+        this.declarations();
+        this.walk_all();
+    }
+
+    // The first walk, which depends on nothing but each body itself.
+    fn learn() {
+        for (int i = 0; i < this.c.sigs.length; i++) {
+            note n = this.all.get(i);
+            fnbody f = this.b.fun(i);
+            if (f.no_body || !n.resources) {
+                continue;
+            }
+            ?owned_here had = n.owned;
+            if (had is null) {
+                this.here = new owned_here();
+                this.fid = i;
+                this.body(f);
+                n.owned = this.here;
+            }
+            owned_here o = n.owned ?? this.here;
+            foreach (o.escapes as j) {
+                discard this.escapes.add((i << 20) | j);
+            }
+            if (!o.calls.is_empty()) {
+                this.calls[i] = o.calls;
+            }
+            if (o.opaque) {
+                discard this.opaque.add(i);
+            }
+        }
+    }
+
+    owned_here here = new owned_here();
+
+    fn walk_all() {
+        for (int i = 0; i < this.c.sigs.length; i++) {
+            fnbody f = this.b.fun(i);
+            if (!f.no_body && this.all.get(i).resources) {
+                this.fid = i;
+                this.body(f);
+            }
+        }
+        this.fid = -1;
+        this.body(this.b.main);
+    }
+
+    // What each resource method may reach through calls on `this`.
+    fn find_reach() {
+        foreach (this.b.methods_of as f => k) {
+            set<int> found = set();
+            array<int> todo = [f];
+            bool open = false;
+            while (!todo.is_empty()) {
+                int g = todo.pop() ?? 0;
+                if (!found.add(g)) {
+                    continue;
+                }
+                if (this.opaque.has(g)) {
+                    open = true;
+                    break;
+                }
+                foreach (this.calls.get(g, set()) as x) {
+                    todo.push(x);
+                    foreach (this.replaces.get(x, set()) as y) {
+                        todo.push(y);
+                    }
+                }
+            }
+            if (!open) {
+                this.reach[f] = found;
+            }
+        }
+    }
+
+    // Which resources something refers to, and the holds that matter for them.
+    fn find_referred() {
+        this.b.held_uses = [];
+        this.b.held_ids = [];
+        if (this.b.holds.is_empty()) {
+            return;
+        }
+        array<int> todo = [];
+        foreach (this.c.classes as k) {
+            foreach (k.fields as f) {
+                if (f.lent) {
+                    foreach (this.resource_classes(f.ty) as x) {
+                        todo.push(x);
+                    }
+                }
+            }
+        }
+        if (this.b.refers) {
+            for (int i = 0; i < this.c.sigs.length; i++) {
+                foreach (this.b.fun(i).params as p) {
+                    if (p.refers) {
+                        foreach (this.resource_classes(p.ty) as x) {
+                            todo.push(x);
+                        }
+                    }
+                }
+            }
+        }
+        this.referred = this.with_inner(todo);
+        array<int> fs = this.b.holds.keys();
+        fs.sort();
+        foreach (fs as f) {
+            foreach (this.b.holds.get(f, []) as i => d) {
+                ?fparam p = this.b.fun(f).params.get(d.param);
+                if (p is fparam && this.resource_classes(p.ty).any(fn(int k) => this.referred.has(k))) {
+                    this.b.held_ids.push((f << 8) | i);
+                }
+            }
+        }
+        this.find_own_code();
+    }
+
+    // By hold: the resources whose code may use what is held. Those are the
+    // result and what is inside it, and in the same way what holds one of
+    // these: the rows of a cursor on a transaction use the connection that the
+    // transaction holds.
+    map<int, set<int>> own_code = [];
+
+    fn find_own_code() {
+        map<int, set<int>> all = [];
+        foreach (this.b.held_ids as id) {
+            all[id] = this.with_inner(this.resource_classes(this.b.fun(id >> 8).ret));
+        }
+        bool grew = true;
+        while (grew) {
+            grew = false;
+            foreach (this.b.held_ids as id) {
+                foreach (this.b.held_ids as other) {
+                    set<int> mine = all.get(id, set());
+                    set<int> theirs = all.get(other, set());
+                    if (theirs.difference(mine).is_empty()) {
+                        continue;
+                    }
+                    int p = (this.b.fun(other >> 8).params.get(this.hold_of(other).param) ?? fparam(name: "", ty: 0, local: -1)).ty;
+                    if (this.resource_classes(p).any(fn(int k) => mine.has(k))) {
+                        all[id] = mine.union(theirs);
+                        grew = true;
+                    }
+                }
+            }
+        }
+        this.own_code = all;
+    }
+
+    // The classes `start` and those of the resources inside them.
+    fn with_inner(array<int> start): set<int> {
+        set<int> found = set();
+        array<int> todo = start;
+        while (!todo.is_empty()) {
+            int x = todo.pop() ?? 0;
+            if (!found.add(x)) {
+                continue;
+            }
+            clsinfo k = this.c.cls(x);
+            foreach (k.fields as f) {
+                foreach (this.resource_classes(f.ty) as y) {
+                    todo.push(y);
+                }
+            }
+            if (k.parent >= 0) {
+                todo.push(k.parent);
+            }
+            if (items.held_by(this.c, x) >= 0) {
+                foreach (this.resource_classes(items.held_by(this.c, x)) as y) {
+                    todo.push(y);
+                }
+            }
+        }
+        return found;
+    }
+
+    // The methods of class `k` blocked by holding `names` of it.
+    fn blocked(int k, array<int> names): set<int> {
+        set<int> out = set();
+        foreach (names as n) {
+            discard out.add(n);
+            // What stands in its place in `k`, and in those that extend it.
+            int here = this.c.cls(k).methods.get(this.method_name(n), minfo(fid: -1, owner_k: 0, owner: 0)).fid;
+            if (here >= 0) {
+                discard out.add(here);
+            }
+            foreach (this.replaces as decl => fs) {
+                if (decl == n || decl == here || fs.has(n) || fs.has(here)) {
+                    discard out.add(decl);
+                    out = out.union(fs);
+                }
+            }
+        }
+        set<int> stops = out;
+        foreach (this.class_methods.get(k, []) as m) {
+            array<int> runs = this.replaces.get(m, set()).to_array();
+            runs.push(m);
+            foreach (runs as x) {
+                set<int> r = this.reach.get(x, set());
+                if (r.is_empty() || !r.intersect(stops).is_empty()) {
+                    discard out.add(m);
+                }
+            }
+        }
+        return out;
+    }
+
+    fn error(int f, int lo, int hi, string msg) {
+        if (!this.quiet && this.seen.add(span_at(f, lo, hi))) {
+            this.c.error(f, lo, hi, msg);
+        }
+    }
+
+    fn err(hx e, string msg) {
+        this.error(e.f, e.lo, e.hi, msg);
+    }
+
+    fn name(int l): string {
+        return (this.cur.locals.get(l) ?? lcl(name: "", ty: 0)).name;
+    }
+
+    fn local_ty(int l): int {
+        return (this.cur.locals.get(l) ?? lcl(name: "", ty: 0)).ty;
+    }
+
+    fn resource(int t): bool {
+        return this.t.holds_resource(t);
+    }
+
+    fn field(int k): fld {
+        return this.c.cls(key_class(k)).fields.get(key_index(k)) ?? fld(name: "", ty: 0);
+    }
+
+    // The expression inside implicit conversions.
+    fn core(int x): int {
+        int y = x;
+        hx e = this.b.h(y);
+        while (e.k == X_COERCE || e.k == X_NARROW) {
+            y = e.a;
+            e = this.b.h(y);
+        }
+        return y;
+    }
+
+    // ------------------------------------------------------ declarations
+
+    // Where a resource may be kept (section 9.7).
+    fn declarations() {
+        checker c = this.c;
+        map<int, array<hold>> holds = this.b.holds;
+        foreach (c.classes as k) {
+            // A call through an interface or a parent class sees only the
+            // method declared there, so what the result holds would be
+            // lost.
+            array<int> through = [];
+            foreach (k.itab_f as at => fs) {
+                if (k.is_res && c.is_iter(k.itab_i.get(at) ?? -1)) {
+                    // A resource is never used through these.
+                    continue;
+                }
+                foreach (fs as f) {
+                    through.push(f);
+                }
+            }
+            foreach (k.vtable as slot => f) {
+                int decl = k.slot_decl.get(slot) ?? -1;
+                if (f >= 0 && f != decl && !this.covered(holds.get(f, []), holds.get(decl, []))) {
+                    through.push(f);
+                }
+            }
+            foreach (through as f) {
+                if (holds.has(f)) {
+                    fnbody x = this.b.fun(f);
+                    this.error(x.f, x.lo, x.hi, "`{x.name}` is marked `@holds`, so it cannot implement a method of an interface or replace a method of a parent class: a call through those could not follow the hold (section 9.6)");
+                }
+            }
+        }
+        // Record fields cannot hold objects at all, so the checker already
+        // reports a resource there (section 9.1).
+        foreach (c.classes as k) {
+            foreach (k.fields as f) {
+                if (!f.lent) {
+                    this.no_owner(f.ty, k.file, f.lo, f.hi);
+                }
+                if (this.t.resource_inside(f.ty)) {
+                    this.inside(k.file, f.lo, f.hi);
+                } elseif (!k.is_res && !f.lent && this.resource(f.ty)) {
+                    this.error(k.file, f.lo, f.hi, "class field `{f.name}` cannot hold a resource; a class refers to one only through a `readonly` parameter of its `construct`, of any visibility (section 9.2)");
+                }
+            }
+            foreach (k.statics as f) {
+                this.no_owner(f.ty, k.file, f.lo, f.hi);
+                if (this.t.resource_inside(f.ty)) {
+                    this.inside(k.file, f.lo, f.hi);
+                }
+            }
+        }
+        this.handles();
+        foreach (this.c.classes as k) {
+            string wrong = ends.missing(this.c, k);
+            if (wrong != "") {
+                node at = this.c.nd(k.file, this.c.nd(k.file, k.decl).a);
+                this.error(k.file, at.lo, at.hi, wrong);
+            }
+        }
+    }
+
+    // A type marked `@rule.resource_only` stays inside resources (section 9.6): it
+    // may be a field of a resource, and stand in the private methods of
+    // one; an `unsafe` module may also pass it between functions.
+    fn handles() {
+        checker c = this.c;
+        if (c.rule_ann.is_empty()) {
+            return;
+        }
+        foreach (c.classes as k) {
+            bool unsafe_mod = k.file >= 0 && (c.md(k.file).unsafe_mod || c.md(k.file).name.starts_with("std."));
+            foreach (k.fields as f) {
+                if (!k.is_res && this.t.has_handle(f.ty)) {
+                    this.error(k.file, f.lo, f.hi, "class field `{f.name}` cannot hold `" + this.t.show(f.ty) + "`: only a resource may hold a type marked `@rule.resource_only` (section 9.6)");
+                }
+            }
+            foreach (k.statics as f) {
+                if (!k.is_res && this.t.has_handle(f.ty)) {
+                    this.error(k.file, f.lo, f.hi, "`{f.name}` cannot hold `" + this.t.show(f.ty) + "`: only a resource may hold a type marked `@rule.resource_only` (section 9.6)");
+                }
+            }
+            foreach (k.methods as name => m) {
+                fnsig s = c.sig(m.fid);
+                if (s.owner_k != 0 || s.file < 0 || s.decl < 0 || !this.sig_has_handle(s)) {
+                    continue;
+                }
+                if (s.owner >= 0 && c.cls(s.owner).name != k.name) {
+                    // Said at the class that declares it.
+                    continue;
+                }
+                node d = c.nd(s.file, s.decl);
+                if (!k.is_res) {
+                    this.error(s.file, d.lo, d.hi, "method `{name}` takes or gives a type marked `@rule.resource_only`, which only the methods of a resource may (section 9.6)");
+                } elseif (m.vis != VIS_PRIVATE && !unsafe_mod) {
+                    this.error(s.file, d.lo, d.hi, "method `{name}` takes or gives a type marked `@rule.resource_only`, so it must be `private`: code outside the resource never gets such a value (section 9.6)");
+                }
+            }
+        }
+        foreach (c.records as r) {
+            foreach (r.fields as f) {
+                if (r.file >= 0 && r.decl >= 0 && this.t.has_handle(f.ty)) {
+                    node d = c.nd(r.file, r.decl);
+                    this.error(r.file, f.hi > 0 ? f.lo : d.lo, f.hi > 0 ? f.hi : d.hi, "record field `{f.name}` cannot hold `" + this.t.show(f.ty) + "`: only a resource may hold a type marked `@rule.resource_only` (section 9.6)");
+                }
+            }
+        }
+        foreach (c.sigs as s) {
+            if (s.owner >= 0 || s.file < 0 || s.decl < 0 || c.md(s.file).unsafe_mod || c.md(s.file).name.starts_with("std.") || !this.sig_has_handle(s)) {
+                continue;
+            }
+            node d = c.nd(s.file, s.decl);
+            this.error(s.file, d.lo, d.hi, "`{s.name}` takes or gives a type marked `@rule.resource_only`, which only the private methods of a resource may; a module marked `unsafe;` may pass it between its functions (section 9.6)");
+        }
+    }
+
+    fn sig_has_handle(fnsig s): bool {
+        foreach (s.params as p) {
+            if (this.t.has_handle(p.ty)) {
+                return true;
+            }
+        }
+        return this.t.has_handle(s.ret);
+    }
+
+    // Whether the holds `all` say at least what `some` do, by the names of the
+    // methods: a call finds only those of the method declared first.
+    fn covered(array<hold> some, array<hold> all): bool {
+        foreach (some as x) {
+            bool found = false;
+            foreach (all as y) {
+                array<string> names = y.names.map(fn(int n) => this.method_name(n));
+                found = found || (x.param == y.param && (y.names.is_empty() || (!x.names.is_empty() && x.names.all(fn(int n) => names.contains(this.method_name(n))))));
+            }
+            if (!found) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // An abstract resource that a value of type `t` would own, or -1: only
+    // those that extend it are made and owned.
+    fn owns_abstract(int t): int {
+        ty x = this.t.get(t);
+        if (x.k == types.K_HANDLE) {
+            return this.owns_abstract(x.b);
+        }
+        foreach (this.t.resource_members(t) as m) {
+            ty y = this.t.get(m);
+            if (y.k == types.K_CLASS && this.c.cls(y.a).is_abstract) {
+                return y.a;
+            }
+        }
+        return -1;
+    }
+
+    fn no_owner(int t, int f, int lo, int hi) {
+        int k = this.owns_abstract(t);
+        if (k >= 0) {
+            this.error(f, lo, hi, "`" + this.c.cls(k).name + "` is an abstract resource, so nothing owns one; only a parameter without `move` may be lent it (section 9.6)");
+        }
+    }
+
+    // The classes of the resources a value of type `t` may be.
+    fn resource_classes(int t): array<int> {
+        array<int> out = [];
+        foreach (this.t.resource_members(t) as m) {
+            ty x = this.t.get(m);
+            if (x.k == types.K_CLASS) {
+                out.push(x.a);
+                foreach (this.c.classes as i => k) {
+                    if (k.is_res && i != x.a && this.t.is_subclass(i, x.a)) {
+                        out.push(i);
+                    }
+                }
+                continue;
+            }
+            foreach (this.c.classes as i => k) {
+                if (k.itab_i.contains(x.a)) {
+                    out.push(i);
+                }
+            }
+        }
+        return out;
+    }
+
+    // A use of `x`, a resource reached through an object or a closure that
+    // refers to it: what holds it is only known while the program runs, so
+    // that is when it is tested (section 9.2).
+    fn lent_use(int x, int how) {
+        if (this.quiet || this.b.held_ids.is_empty()) {
+            return;
+        }
+        int at = this.core(x);
+        hx e = this.b.h(at);
+        if (e.k == X_TERNARY) {
+            this.lent_use(e.b, how);
+            this.lent_use(e.c, how);
+            return;
+        }
+        string name = this.refers_to(at);
+        if (name == "") {
+            return;
+        }
+        array<int> cs = this.resource_classes(e.ty);
+        set<int> all = this.with_inner(cs);
+        fnsig here = this.c.sig(this.fid);
+        int me = this.fid >= 0 && here.owner_k == 0 ? here.owner : -1;
+        array<int> fine = [];
+        bool any = false;
+        bool own = false;
+        foreach (this.b.held_ids as id) {
+            hold d = this.hold_of(id);
+            array<int> of = this.resource_classes((this.b.fun(id >> 8).params.get(d.param) ?? fparam(name: "", ty: 0, local: -1)).ty);
+            any = any || of.any(fn(int k) => all.has(k));
+            if (me >= 0 && this.own_code.get(id, set()).has(me)) {
+                // The code of what holds it, which is there to use it.
+                fine.push(id);
+                own = true;
+            } elseif (!d.names.is_empty() && (how == FIELD || (how >= 0 && cs.all(fn(int k) => !of.contains(k) || !this.blocked(k, d.names).has(how))))) {
+                fine.push(id);
+            }
+        }
+        if (any) {
+            this.b.held_uses[at] = by_ref(name: name, fine: fine, inside: how != FIELD && !own);
+        }
+    }
+
+    fn hold_of(int id): hold {
+        return this.b.holds.get(id >> 8, []).get(id & 255) ?? hold(param: 0, names: [], f: 0, lo: 0, hi: 0);
+    }
+
+    // The field or variable through which `x` is reached when an object or a
+    // closure only refers to it; "" when it is not.
+    fn refers_to(int x): string {
+        hx e = this.b.h(this.core(x));
+        if (e.k == X_LOCAL) {
+            return this.refs.has(e.iv) ? this.name(e.iv) : "";
+        } elseif (e.k != X_OBJFIELD) {
+            return "";
+        }
+        fld f = this.field(slot_key(e.b, e.iv));
+        return f.lent || (this.resource(e.ty) && this.refers_to(e.a) != "") ? f.name : "";
+    }
+
+    // A call lent the same resource twice could begin a hold through one and
+    // use it through the other, when one of them comes from an object or a
+    // closure: which resource that is, is not known here.
+    fn same_twice(hx e, array<int> fs) {
+        if (this.b.held_ids.is_empty() || !e.xs.any(fn(int a) => this.refers_to(a) != "")) {
+            return;
+        }
+        foreach (e.xs as i => a) {
+            if (this.refers_to(a) == "") {
+                continue;
+            }
+            set<int> mine = this.with_inner(this.resource_classes(this.b.h(a).ty));
+            string n = this.refers_to(a);
+            foreach (e.xs as j => other) {
+                if (i == j || !this.resource(this.b.h(other).ty) || this.with_inner(this.resource_classes(this.b.h(other).ty)).intersect(mine).is_empty()) {
+                    continue;
+                }
+                this.err(e, "this call is lent `{n}` and another resource, which may be the same one, and it uses `@holds`, which could not be followed through both; pass only one (section 9.6)");
+                return;
+            }
+            foreach (this.c.classes as ci => k) {
+                foreach (k.statics as si => s) {
+                    if (this.resource(s.ty) && !this.with_inner(this.resource_classes(s.ty)).intersect(mine).is_empty() && fs.any(fn(int f) => this.eff.reads_static(f, ci, si))) {
+                        string sn = static_name(this.c, ci, si);
+                        this.err(e, "this call is lent `{n}`, which may be `{sn}`, and also uses `{sn}` itself, and it uses `@holds`, which could not be followed through both (section 9.6)");
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn inside(int f, int lo, int hi) {
+        this.error(f, lo, hi, "an array, a map, a set or a function type cannot have a resource in it; `resource_list<T>` and `resource_map<K, T>` hold resources (section 9.8)");
+    }
+
+    // ------------------------------------------------------------ bodies
+
+    fn body(fnbody f) {
+        this.cur = f;
+        this.scopes = [];
+        this.loops = [];
+        set<int> ls = set();
+        set<int> rs = set();
+        foreach (f.locals as i => l) {
+            if (l.lent) {
+                discard ls.add(i);
+            }
+        }
+        foreach (f.params as p) {
+            if (!p.moved) {
+                discard ls.add(p.local);
+            }
+            if (p.refers) {
+                discard rs.add(p.local);
+            }
+        }
+        this.lent_params = ls;
+        this.refs = rs;
+        if (!this.quiet) {
+            foreach (f.locals as i => l) {
+                if (this.t.resource_inside(l.ty)) {
+                    this.inside(l.f, l.lo, l.hi);
+                }
+                // `this` is never owned, also in a closure, which has it as a local.
+                if (!this.lent_params.has(i) && l.name != "this") {
+                    this.no_owner(l.ty, l.f, l.lo, l.hi);
+                }
+            }
+            this.no_owner(f.ret, f.f, f.lo, f.hi);
+            if (this.t.resource_inside(f.ret)) {
+                this.inside(f.f, f.lo, f.hi);
+            }
+        }
+        state st = new state();
+        st.reachable = true;
+        this.block(f.block, st);
+    }
+
+    fn block(int bl, state st) {
+        if (bl < 0) {
+            return;
+        }
+        this.scopes.push([]);
+        foreach (this.b.blk(bl) as s) {
+            this.stmt(this.b.st(s), st);
+        }
+        // The block's locals close here, and what they held is free.
+        discard this.scopes.pop();
+        this.prune(st);
+    }
+
+    fn declare(int l) {
+        ?array<int> s = this.scopes.pop();
+        if (s is array<int>) {
+            array<int> xs = s;
+            xs.push(l);
+            this.scopes.push(xs);
+        }
+    }
+
+    // Drops the holds of locals whose block has ended.
+    fn prune(state st) {
+        foreach (st.holds.keys() as l) {
+            if (!this.scopes.any(fn(array<int> s) => s.contains(l))) {
+                discard st.holds.remove(l);
+            }
+        }
+    }
+
+    // Any operand of a statement or expression that takes no ownership.
+    fn plain(int x, state st) {
+        discard this.value(x, false, false, st);
+    }
+
+    fn stmt(sx s, state st) {
+        int k = s.k;
+        if (k == S_LET && this.local_lent(s.a)) {
+            this.declare(s.a);
+            this.let_lent(s, st);
+        } elseif (k == S_LET) {
+            this.declare(s.a);
+            this.for_loop = (this.cur.locals.get(s.a) ?? lcl(name: "", ty: 0)).iter;
+            array<held> hs = s.b >= 0 ? this.value(s.b, true, false, st) : [];
+            discard st.gones.remove(s.a);
+            this.keep_holds(s.a, hs, s.f, s.lo, s.hi, st);
+        } elseif (k == S_ASSIGN) {
+            this.assign(s, st);
+        } elseif (k == S_ASSIGNOP) {
+            this.place(s.a, st);
+            int mark = this.lend(lent_by_place(this.b, s.a));
+            this.plain(s.b, st);
+            this.active.truncate(mark);
+        } elseif (k == S_EXPR) {
+            // `new c();` alone is already reported as an unused value.
+            hx e = this.b.h(s.a);
+            discard this.value(s.a, e.k == X_NEW, false, st);
+            if (e.ty == types.NEVER) {
+                st.end();
+            }
+        } elseif (k == S_BLOCK) {
+            this.block(s.a, st);
+        } elseif (k == S_IF) {
+            this.plain(s.a, st);
+            this.free_items(st);
+            state a = st.copy();
+            this.block(s.b, a);
+            this.block(s.c, st);
+            a.join(st);
+            st.take(a);
+        } elseif (k == S_LOOP) {
+            this.looped(s, st);
+        } elseif (k == S_FORRANGE) {
+            this.plain(s.b, st);
+            this.plain(s.c, st);
+            this.free_items(st);
+            this.looped(s, st);
+        } elseif (k == S_FORSTRING || k == S_FORCOLL) {
+            this.plain(s.c, st);
+            this.free_items(st);
+            this.looped(s, st);
+        } elseif (k == S_BREAK || k == S_CONTINUE) {
+            ?around l = this.loops.get(this.loops.length - s.a);
+            if (s.a > 0 && l is around) {
+                (k == S_BREAK ? l.breaks : l.continues).join(st);
+            }
+            st.end();
+        } elseif (k == S_RETURN) {
+            if (s.a >= 0) {
+                array<held> hs = this.value(s.a, true, true, st);
+                if (st.reachable) {
+                    this.returned(hs, this.b.h(s.a));
+                }
+            }
+            st.end();
+        } elseif (k == S_CLOSE) {
+            this.close(s, st);
+        } elseif (k == S_ECHO) {
+            foreach (s.xs as x) {
+                this.plain(x, st);
+            }
+        } elseif (k == S_MATCH) {
+            discard this.match_(this.b.h(s.a), false, st);
+        } elseif (k == S_CHECK) {
+            discard this.check_(this.b.h(s.a), false, st);
+        } elseif (k == S_LOCK) {
+            this.block(s.a, st);
+        } elseif (k == S_SELECT) {
+            foreach (s.xs as i) {
+                selx a = this.b.sel(i);
+                this.plain(a.guard, st);
+                this.plain(a.chan, st);
+                this.plain(a.value, st);
+            }
+            state out = new state();
+            foreach (s.xs as i) {
+                state one = st.copy();
+                this.block(this.b.sel(i).b, one);
+                out.join(one);
+            }
+            st.take(out);
+        }
+        this.free_items(st);
+    }
+
+    // The statement that lent items out ends, or the part of it that did.
+    fn free_items(state st) {
+        discard st.holds.remove(ITEMS);
+    }
+
+    fn local_lent(int l): bool {
+        return (this.cur.locals.get(l) ?? lcl(name: "", ty: 0)).lent;
+    }
+
+    // A list or map that a `foreach` goes over, or the item of one pass.
+    fn let_lent(sx s, state st) {
+        discard st.gones.remove(s.a);
+        if (this.b.h(s.b).k == X_BUILTIN) {
+            this.plain(s.b, st);
+            return;
+        }
+        if (!items.is_items(this.c, this.local_ty(s.a))) {
+            // An iterator, which the loop may use and nothing may close.
+            this.lent_use(s.b, LEND);
+            path_at it = this.path_of(s.b);
+            this.plain(s.b, st);
+            if (it.root >= 0) {
+                hx o = this.b.h(s.b);
+                this.keep_holds(s.a, [held(root: it.root, path: it.path, names: [], blocked: set(), by: -1, f: o.f, lo: o.lo, hi: o.hi)], s.f, s.lo, s.hi, st);
+            }
+            return;
+        }
+        // Its items are read, which another loop over it allows.
+        hx o = this.b.h(s.b);
+        this.lent_use(s.b, FIELD);
+        path_at at = this.path_of(s.b);
+        if (at.root < 0) {
+            this.plain(s.b, st);
+            return;
+        }
+        this.use_local(at.root, o.f, o.lo, o.hi, st);
+        array<int> inner = at.path;
+        inner.push(slot_key(this.t.get(o.ty).a, 0));
+        this.held_use(at.root, inner, FIELD, o.f, o.lo, o.hi, st);
+        this.keep_holds(s.a, [this.items_held(at, o)], s.f, s.lo, s.hi, st);
+    }
+
+    // While an item is lent, its list or map stays as it is.
+    fn items_held(path_at at, hx o): held {
+        int k = this.t.get(o.ty).a;
+        array<int> names = [];
+        foreach (items.changers as n) {
+            int f = this.c.cls(k).methods.get(n, minfo(fid: -1, owner_k: 0, owner: 0)).fid;
+            if (f >= 0) {
+                names.push(f);
+            }
+        }
+        return held(root: at.root, path: at.path, names: names, blocked: this.blocked(k, names), by: -1, f: o.f, lo: o.lo, hi: o.hi);
+    }
+
+    // `l[i]`: the item is lent until the statement ends.
+    fn item(hx e, int x, bool own, state st) {
+        this.plain(e.xs.first() ?? -1, st);
+        if (own) {
+            this.err(e, "this item is lent by its list or map, so it cannot be kept; take it out with `take`, or use it in this statement or a `foreach` (section 9.8)");
+        }
+        int from = items.lent_from(this.b, x);
+        if (from < 0) {
+            return;
+        }
+        if (this.spawning) {
+            this.err(e, "an item of a list or map is lent only until the statement ends, so a thread cannot use it; take it out with `take` (section 9.8)");
+        }
+        path_at at = this.path_of(from);
+        if (at.root >= 0 && st.reachable) {
+            st.holds[ITEMS] = merged(st.holds.get(ITEMS, []), [this.items_held(at, this.b.h(from))]);
+        }
+    }
+
+    fn assign(sx s, state st) {
+        int pt = this.place_ty(s.a);
+        plc p = this.b.pl(s.a);
+        if (p.k == P_STATIC && this.t.handle_kind(pt) == types.H_SHARED) {
+            // Its box gets the first value.
+            pt = this.t.handle_inner(pt);
+        }
+        hx v = this.b.h(s.b);
+        // An object only refers to the resource it is given.
+        bool refers = false;
+        if (p.k == P_OBJFIELD && !this.c.cls(p.cls).is_res) {
+            refers = this.field(slot_key(p.cls, p.b)).lent || v.k == X_LOCAL;
+        }
+        bool owning = this.resource(pt) && !refers;
+        this.place(s.a, st);
+        int mark = this.lend(lent_by_place(this.b, s.a));
+        array<held> hs = this.value(s.b, owning, false, st);
+        this.active.truncate(mark);
+        if (owning) {
+            this.replaced(p, pt, s, st);
+        }
+        if (p.k == P_LOCAL && owning) {
+            // The old value is closed, so it must not be held.
+            this.held_use(p.a, [], PLAIN, s.f, s.lo, s.hi, st);
+            this.keep_holds(p.a, hs, s.f, s.lo, s.hi, st);
+        } else {
+            this.no_store(hs, v);
+        }
+        if (p.k == P_LOCAL) {
+            if (owning && this.lent_params.has(p.a)) {
+                string n = this.name(p.a);
+                this.error(s.f, s.lo, s.hi, "`{n}` is lent to this function, so it cannot be given a new resource; declare the parameter `move {n}` to own it (section 9.6)");
+            }
+            discard st.gones.remove(p.a);
+        }
+    }
+
+    fn close(sx s, state st) {
+        int l = s.a;
+        this.use_local(l, s.f, s.lo, s.hi, st);
+        this.held_use(l, [], PLAIN, s.f, s.lo, s.hi, st);
+        this.lent_gone(l, "closed", s.f, s.lo, s.hi, st);
+        this.runs(destructs(this.c, this.local_ty(l)), s.f, s.lo, s.hi, st);
+        // Closing a value ends what it holds.
+        discard st.holds.remove(l);
+        if (this.lent_params.has(l)) {
+            string n = this.name(l);
+            this.error(s.f, s.lo, s.hi, this.refs.has(l) ? "this closure only refers to `{n}`, so it cannot close it; its owner does (section 10.4)" : "`{n}` is lent to this function, so it cannot be closed here; its owner closes it (section 9.6)");
+        } else {
+            st.gones[l] = gone(closed: true, f: s.f, lo: s.lo);
+        }
+    }
+
+    // Adds the paths that reached the loop's next pass with `continue`.
+    fn next(state st) {
+        ?around l = this.loops.last();
+        if (l is around) {
+            state cont = l.continues;
+            l.continues = new state();
+            this.prune(cont);
+            st.join(cont);
+        }
+    }
+
+    // One pass through a loop's body; the state when the loop ends
+    // normally.
+    fn once(sx s, state st): state {
+        bool is_loop = s.k == S_LOOP;
+        if (is_loop && s.d == 1 && s.a >= 0) {
+            this.plain(s.a, st);
+            this.free_items(st);
+        }
+        state head = st.copy();
+        this.block(is_loop ? s.b : s.d, st);
+        this.next(st);
+        if (is_loop) {
+            this.block(s.c, st);
+            if (s.d != 1 && s.a >= 0) {
+                this.plain(s.a, st);
+            }
+            if (s.a < 0) {
+                return new state();
+            }
+        }
+        // Leaving: when the condition fails, at the top or after the body.
+        head.join(st);
+        return head;
+    }
+
+    // Walks a loop twice: the second time from the state at the end of the
+    // first, so a resource moved in one pass and used in the next is
+    // found.
+    fn looped(sx s, state st) {
+        state cur = st.copy();
+        state out = new state();
+        for (int round = 0; round < 2; round++) {
+            around l = new around();
+            this.loops.push(l);
+            state x = cur.copy();
+            out = this.once(s, x);
+            discard this.loops.pop();
+            this.prune(l.breaks);
+            out.join(l.breaks);
+            cur = st.copy();
+            cur.join(x);
+        }
+        st.take(out);
+    }
+
+    fn match_(hx m, bool own, state st): array<held> {
+        this.plain(m.a, st);
+        state out = new state();
+        bool has_default = false;
+        array<held> hs = [];
+        foreach (m.xs as i) {
+            armx a = this.b.ar(i);
+            foreach (a.values as v) {
+                this.plain(v, st);
+            }
+            has_default = has_default || a.values.is_empty();
+            state s = st.copy();
+            hs = merged(hs, this.arm(a, own, s));
+            out.join(s);
+        }
+        if (!has_default) {
+            out.join(st);
+        }
+        st.take(out);
+        return hs;
+    }
+
+    fn check_(hx c, bool own, state st): array<held> {
+        int l = c.b;
+        if (c.a >= 0) {
+            hx first = this.b.h(c.a);
+            this.declare(l);
+            bool lent = this.local_lent(l);
+            array<held> got = this.value(c.a, !lent, false, st);
+            if (lent) {
+                got = st.take_holds(ITEMS);
+            }
+            discard st.gones.remove(l);
+            this.keep_holds(l, got, first.f, first.lo, first.hi, st);
+        } else {
+            this.use_local(l, 0, 0, 0, st);
+            this.held_use(l, [], PLAIN, 0, 0, 0, st);
+        }
+        state out = new state();
+        array<held> hs = [];
+        foreach (c.xs as i) {
+            armx a = this.b.ar(i);
+            state s = st.copy();
+            if (!this.resource(a.ty)) {
+                // In an `error:` or `null:` arm there is no result, so it
+                // holds nothing.
+                discard s.holds.remove(l);
+            }
+            hs = merged(hs, this.arm(a, own, s));
+            if (a.x >= 0 && c.a >= 0 && !own && lent_by(this.b, a.x).any(fn(lent x) => x.root == l)) {
+                string n = this.name(l);
+                this.err(this.b.h(a.x), "`{n}` is closed when this `if` ends, so it cannot be lent to what is outside it; store it in a variable first (section 9.6)");
+            }
+            out.join(s);
+        }
+        st.take(out);
+        if (c.a >= 0) {
+            // The binding exists only inside the `if`, which closes it.
+            discard st.holds.remove(l);
+        }
+        return hs;
+    }
+
+    fn arm(armx a, bool own, state st): array<held> {
+        if (a.x < 0) {
+            this.block(a.b, st);
+            return [];
+        }
+        array<held> hs = this.value(a.x, own, false, st);
+        if (this.b.h(a.x).ty == types.NEVER) {
+            st.end();
+        }
+        return hs;
+    }
+
+    // ------------------------------------------------------------ places
+
+    fn place_ty(int p): int {
+        plc x = this.b.pl(p);
+        if (x.k == P_LOCAL) {
+            return this.local_ty(x.a);
+        } elseif (x.k == P_FIELD && x.cls == OPENED) {
+            return x.elem;
+        } elseif (x.k == P_FIELD) {
+            ty r = this.t.get(this.place_ty(x.a));
+            return r.k == types.K_RECORD ? (this.c.rec(r.a).fields.get(x.b) ?? fld(name: "", ty: 0)).ty : types.UNKNOWN;
+        } elseif (x.k == P_OBJFIELD) {
+            return this.field(slot_key(x.cls, x.b)).ty;
+        } elseif (x.k == P_STATIC) {
+            return (this.c.cls(x.a).statics.get(x.b) ?? fld(name: "", ty: 0)).ty;
+        } elseif (x.k == P_DEREF) {
+            return this.t.handle_inner(this.local_ty(x.a));
+        }
+        return types.UNKNOWN;
+    }
+
+    fn place(int p, state st) {
+        plc x = this.b.pl(p);
+        if (x.k == P_FIELD) {
+            this.place(x.a, st);
+        } elseif (x.k == P_INDEX) {
+            this.place(x.a, st);
+            this.plain(x.b, st);
+        } elseif (x.k == P_OBJFIELD) {
+            hx o = this.b.h(x.a);
+            int key = slot_key(x.cls, x.b);
+            this.lent_use(x.a, FIELD);
+            path_at at = this.path_of(x.a);
+            if (at.root >= 0) {
+                this.use_local(at.root, o.f, o.lo, o.hi, st);
+                array<int> path = at.path;
+                path.push(key);
+                this.held_use(at.root, path, FIELD, o.f, o.lo, o.hi, st);
+            } else {
+                this.plain(x.a, st);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ values
+
+    // A read of a local: it must still hold its resource.
+    fn use_local(int l, int f, int lo, int hi, state st) {
+        if (!st.reachable || !st.gones.has(l)) {
+            return;
+        }
+        gone g = st.gones.get(l, gone(closed: false, f: 0, lo: 0));
+        if (!this.quiet) {
+            string n = this.name(l);
+            string what = g.closed ? "closed" : "moved away";
+            int at = this.c.line_of(g.f, g.lo);
+            this.error(f, lo, hi, g.maybe ? "`{n}` may have been {what} on line {at}, so it may be empty here (section 9.6)" : "`{n}` was {what} on line {at}, so it is empty here (section 9.6)");
+        }
+        // Report it once.
+        discard st.gones.remove(l);
+    }
+
+    // Local `l` is moved away by `e`; gives what it holds, which goes with
+    // it.
+    fn moves(int l, hx e, state st): array<held> {
+        st.gones[l] = gone(closed: false, f: e.f, lo: e.lo);
+        return st.take_holds(l);
+    }
+
+    // Checks an expression. `own` is true where the value gets a new
+    // owner: a variable's initializer, an assignment to a resource place,
+    // a `move` parameter or a `return` (`ret`).
+    fn value(int x, bool own, bool ret, state st): array<held> {
+        if (x < 0) {
+            return [];
+        }
+        // Conversions and narrowing keep the value.
+        hx e = this.b.h(this.core(x));
+        bool res = this.resource(e.ty);
+        int k = e.k;
+        ty into = this.t.get(this.b.h(x).ty);
+        if (res && into.k == types.K_IFACE && this.c.is_iter(into.a)) {
+            this.as_iter(e, this.b.h(x).ty, ret);
+        } elseif (this.iter_runs(e)) {
+            // The loop closes it, or who calls this function.
+            if (ret) {
+                this.gives_iter(e);
+            } elseif (!this.for_loop) {
+                this.err(e, "this may be an iterator that is a resource, which only a `foreach` closes; go over it with `foreach`, or return it (section 6.3)");
+            }
+        }
+        this.for_loop = false;
+        if (k == X_BUILTIN && e.s == "res_item") {
+            this.item(e, this.core(x), own, st);
+        } elseif (k == X_BUILTIN && e.s == "res_keep") {
+            return this.value(e.xs.first() ?? -1, true, false, st);
+        } elseif (k == X_LOCAL) {
+            return this.local(e, own, ret, res, st);
+        } elseif (k == X_MOVE) {
+            return this.move_(e, own, res, st);
+        } elseif (k == X_OBJFIELD) {
+            this.lent_use(e.a, FIELD);
+            path_at at = this.path_of(e.a);
+            if (at.root >= 0) {
+                hx o = this.b.h(e.a);
+                array<int> path = at.path;
+                path.push(slot_key(e.b, e.iv));
+                this.use_local(at.root, o.f, o.lo, o.hi, st);
+                this.held_use(at.root, path, FIELD, e.f, e.lo, e.hi, st);
+            } else {
+                this.plain(e.a, st);
+            }
+            this.stays(e, own && res, "field");
+        } elseif (k == X_FIELD) {
+            this.plain(e.a, st);
+            this.stays(e, own && res, "field");
+        } elseif (k == X_STATIC) {
+            this.stays(e, own && res, "static property");
+        } elseif (k == X_DEREF) {
+            // A `shared` resource, inside a `lock` that names it.
+            if (res && own) {
+                string n = this.name(e.iv);
+                this.err(e, "`{n}` is shared, so its resource cannot be copied or moved out; it stays with its owner (section 11.4)");
+            }
+        } elseif (k == X_SPAWN) {
+            this.spawning = true;
+            int mark = this.active.length;
+            this.args(e.xs, this.moved_of(e.iv), e.iv, 0, st);
+            this.spawning = false;
+            this.called(e, mark, st);
+            // The thread holds it, and then the result of `wait` does.
+            return this.result_holds(e.iv, e);
+        } elseif (k == X_WAIT) {
+            return st.take_holds(e.iv);
+        } elseif (k == X_LOCKTRY) {
+            this.plain(e.a, st);
+            // The body runs only when the lock was taken.
+            state s = st.copy();
+            this.block(e.b, s);
+            st.join(s);
+        } elseif (k == X_TERNARY) {
+            this.plain(e.a, st);
+            // Only `return x` moves a variable without `move`.
+            state a = st.copy();
+            array<held> hs = this.value(e.b, own && res, false, a);
+            hs = merged(hs, this.value(e.c, own && res, false, st));
+            a.join(st);
+            st.take(a);
+            return hs;
+        } elseif (k == X_COALESCE) {
+            array<held> hs = this.value(e.a, own && res, false, st);
+            state s = st.copy();
+            hs = merged(hs, this.value(e.b, own && res, false, s));
+            st.join(s);
+            return hs;
+        } elseif (k == X_BINARY && (e.s == "&&" || e.s == "||")) {
+            this.plain(e.a, st);
+            state s = st.copy();
+            this.plain(e.b, s);
+            st.join(s);
+        } elseif (k == X_TRY) {
+            return this.value(e.a, own, ret, st);
+        } elseif (k == X_MATCH) {
+            return this.match_(e, own && res, st);
+        } elseif (k == X_CHECK) {
+            return this.check_(e, own && res, st);
+        } elseif (k == X_CALL || k == X_VIRTUAL) {
+            int f = e.iv;
+            if (k == X_VIRTUAL) {
+                // Only an abstract resource is extended, so the slot of
+                // any other has one method.
+                clsinfo c = this.c.cls(e.b);
+                int g = c.vtable.get(e.iv) ?? -1;
+                f = c.is_res && !c.is_abstract && g >= 0 ? g : (c.slot_decl.get(e.iv) ?? 0);
+            }
+            array<held> hs = this.call(f, e, st);
+            this.fresh(e, own, res);
+            return hs;
+        } elseif (k == X_NEW || k == X_IFACECALL || k == X_CALLVALUE) {
+            array<bool> moved = [];
+            int callee = -1;
+            if (k == X_NEW) {
+                callee = this.c.cls(e.iv).ctor;
+                moved = this.moved_of(callee).slice(1);
+            } elseif (k == X_IFACECALL) {
+                ifaceinfo i = this.c.ifaces.get(e.b) ?? this.c.no_iface;
+                moved.push(false);
+                foreach ((i.sigs.get(e.iv) ?? isig(name: "", params: [], ret: 0)).params as p) {
+                    moved.push(p.moved);
+                }
+            } else {
+                this.plain(e.a, st);
+            }
+            int mark = this.active.length;
+            this.args(e.xs, moved, callee, k == X_NEW ? 1 : 0, st);
+            this.called(e, mark, st);
+            this.fresh(e, own, res);
+        } elseif (k == X_FNREF && this.b.holds.has(e.iv)) {
+            string n = this.c.sig(e.iv).name;
+            this.err(e, "the result of `{n}` holds an argument (`@holds`), which can only be followed when it is called by name, so it cannot be used as a value (section 9.6)");
+        } elseif (k == X_CLOSURE) {
+            foreach (e.xs as c) {
+                hx y = this.b.h(this.core(c));
+                if (y.k == X_LOCAL && this.resource(y.ty)) {
+                    // The closure only refers to it, which a hold allows: each
+                    // use is tested when it runs.
+                    this.use_local(y.iv, y.f, y.lo, y.hi, st);
+                    if (this.quiet) {
+                        this.note_this(y.iv, [], PLAIN);
+                    }
+                } else {
+                    this.plain(c, st);
+                }
+            }
+        } else {
+            int mark = this.active.length;
+            if (k == X_COLLMUT) {
+                discard this.lend(lent_by_place(this.b, e.a));
+            }
+            foreach (this.kids(e) as y) {
+                hx z = this.b.h(y);
+                array<held> hs = this.value(y, false, false, st);
+                if (this.t.joins(z.ty)) {
+                    this.no_store(hs, z);
+                }
+            }
+            this.called(e, mark, st);
+            this.fresh(e, own, res);
+        }
+        return [];
+    }
+
+    // Set while the iterator of a `foreach` is made.
+    bool for_loop = false;
+    // The functions whose result, an iterator, may be a resource.
+    set<int> iter_makers = set();
+
+    // The resource `e` as a value of interface `to`: only as the iterator that
+    // a function returns, which the `foreach` that asked for it closes.
+    fn as_iter(hx e, int to, bool ret) {
+        int i = this.t.get(to).a;
+        string cn = this.t.show(e.ty);
+        if (!ret || !this.c.ifc(i).name.starts_with("iterator<")) {
+            this.err(e, "a `{cn}` is a resource, and `" + this.t.show(to) + "` counts who uses it, so it cannot be one here; use the `{cn}` itself (section 6.3)");
+            return;
+        }
+        this.gives_iter(e);
+    }
+
+    fn gives_iter(hx e) {
+        if (this.fid >= 0 && this.c.sig(this.fid).name.starts_with("closure@")) {
+            this.err(e, "a closure cannot give an iterator that is a resource, since what calls it could not know that; write a function (section 6.3)");
+        } elseif (this.fid >= 0) {
+            discard this.iter_makers.add(this.fid);
+        }
+    }
+
+    // Whether what `e` calls gives an iterator that may be a resource, while
+    // its own type does not say so.
+    fn iter_runs(hx e): bool {
+        if (this.quiet && !this.finding || !this.closing_iters || (e.k != X_CALL && e.k != X_VIRTUAL && e.k != X_IFACECALL) || this.t.kind(e.ty) != types.K_IFACE || this.resource(e.ty)) {
+            return false;
+        }
+        return calls_of(this.b, e).any(fn(int f) => this.iter_makers.has(f) || this.resource(this.b.fun(f).ret));
+    }
+
+    // Whether the program has iterators that are resources, and the walks that
+    // find the functions that give one.
+    bool closing_iters = false;
+    bool finding = false;
+
+    fn find_iters() {
+        this.closing_iters = this.c.iters_close();
+        this.finding = true;
+        while (this.closing_iters) {
+            int had = this.iter_makers.length;
+            for (int i = 0; i < this.c.sigs.length; i++) {
+                fnbody f = this.b.fun(i);
+                if (!f.no_body && this.t.kind(f.ret) == types.K_IFACE && this.c.is_iter(this.t.get(f.ret).a)) {
+                    this.here = new owned_here();
+                    this.fid = i;
+                    this.body(f);
+                }
+            }
+            if (this.iter_makers.length == had) {
+                break;
+            }
+        }
+        this.finding = false;
+    }
+
+    // A resource in a field or static property gets no second owner.
+    fn stays(hx e, bool taken, string what) {
+        if (taken) {
+            this.err(e, "a resource in a {what} cannot be copied or moved out; it stays with its owner (section 9.6)");
+        }
+    }
+
+    fn move_(hx e, bool own, bool res, state st): array<held> {
+        int y = this.core(e.a);
+        hx inner = this.b.h(y);
+        if (!own) {
+            this.err(e, "nothing takes ownership here, so there is nothing to `move` to; a resource passed to an ordinary parameter is lent (section 9.6)");
+        }
+        if (inner.k == X_LOCAL && res) {
+            int l = inner.iv;
+            this.use_local(l, inner.f, inner.lo, inner.hi, st);
+            this.held_use(l, [], PLAIN, inner.f, inner.lo, inner.hi, st);
+            this.escape(l);
+            if (this.lent_params.has(l)) {
+                string n = this.name(l);
+                this.err(inner, this.refs.has(l) ? "this closure only refers to `{n}`, so it cannot be moved; it stays with its owner (section 10.4)" : "`{n}` is lent to this function, so it cannot be moved; declare the parameter `move {n}` to own it (section 9.6)");
+            } elseif (own && st.reachable) {
+                this.lent_gone(l, "moved", inner.f, inner.lo, inner.hi, st);
+                return this.moves(l, e, st);
+            }
+            return [];
+        }
+        if (!res) {
+            this.err(e, "`move` hands over a resource, but this is `" + this.t.show(e.ty) + "` (section 9.6)");
+        } else {
+            this.err(e, "only a variable can be moved; a resource in a field stays with its owner (section 9.6)");
+        }
+        this.plain(y, st);
+        return [];
+    }
+
+    fn local(hx e, bool own, bool ret, bool res, state st): array<held> {
+        int l = e.iv;
+        this.use_local(l, e.f, e.lo, e.hi, st);
+        this.held_use(l, [], own ? PLAIN : LEND, e.f, e.lo, e.hi, st);
+        if (own && this.t.joins(e.ty)) {
+            // The thread is used once, so this hands it over.
+            return st.take_holds(l);
+        }
+        if (!res || !own) {
+            return [];
+        }
+        string n = this.name(l);
+        if (this.lent_params.has(l)) {
+            string what = ret ? "returned" : "stored";
+            this.err(e, this.refs.has(l) ? "this closure only refers to `{n}`, so it cannot be {what}; it stays with its owner (section 10.4)" : "`{n}` is lent to this function, so it cannot be {what}; declare the parameter `move {n}` to own it (section 9.6)");
+        } elseif (ret) {
+            // Returning a local moves it to the caller.
+            this.escape(l);
+            if (st.reachable) {
+                return this.moves(l, e, st);
+            }
+        } else {
+            this.err(e, "a resource has one owner: write `move {n}` to hand it over (section 9.6)");
+        }
+        return [];
+    }
+
+    // The expressions directly inside `e` that `value` does not handle
+    // itself.
+    fn kids(hx e): array<int> {
+        int k = e.k;
+        if (k == X_COLLMUT || k == X_INCDEC || k == X_PLACEADDR) {
+            array<int> out = place_parts(this.b, e.a);
+            foreach (e.xs as x) {
+                out.push(x);
+            }
+            return out;
+        } elseif (k == X_INTERP || k == X_UNARY || k == X_IS || k == X_FILL || k == X_BINARY || k == X_CONCAT || k == X_BUILTIN || k == X_RECORD || k == X_ARRAY || k == X_SET || k == X_COLL || k == X_MAP || k == X_INDEX || k == X_WITH || k == X_SYNC) {
+            return parts(e);
+        }
+        return [];
+    }
+
+    // Which parameters of `f` take ownership.
+    fn moved_of(int f): array<bool> {
+        array<fparam> ps = this.b.fun(f).params;
+        if (ps.is_empty()) {
+            return this.c.sig(f).params.map(fn(psig p) => p.moved);
+        }
+        return ps.map(fn(fparam p) => p.moved);
+    }
+
+    // Arguments: lent, or owned by the callee where it says `move`.
+    // `callee` is the function, or -1 when it is not known, and `at` the
+    // parameter the first argument goes to.
+    fn args(array<int> xs, array<bool> moved, int callee, int at, state st) {
+        bool method = callee >= 0 && at == 0 && this.b.methods_of.has(callee);
+        foreach (xs as i => a) {
+            hx e = this.b.h(a);
+            if (i > 0 || !method) {
+                this.lent_use(a, PLAIN);
+            }
+            bool m = moved.get(i) ?? false;
+            if (m && this.resource(e.ty)) {
+                // A new resource made for the call is handed over as is.
+                hx x = this.b.h(this.core(a));
+                if (x.k == X_LOCAL) {
+                    string n = this.name(x.iv);
+                    this.err(e, "this parameter takes ownership: write `move {n}` (section 9.6)");
+                    this.use_local(x.iv, x.f, x.lo, x.hi, st);
+                    continue;
+                }
+            }
+            array<held> hs = this.value(a, m, false, st);
+            if (!hs.is_empty() && st.reachable) {
+                this.moved_holder(hs, callee, at + i, e);
+            }
+            if (!m) {
+                discard this.lend(lent_by(this.b, a));
+            }
+        }
+    }
+
+    // ------------------------------------------------------------- loans
+
+    // Notes that `ls` are lent from here on; gives how many were before.
+    fn lend(array<lent> ls): int {
+        int mark = this.active.length;
+        foreach (ls as l) {
+            this.active.push(l);
+        }
+        return mark;
+    }
+
+    fn lent_text(lent l): string {
+        return lent_name(this.c, this.cur, l);
+    }
+
+    // The call `e` runs, with what was lent since `mark`; its loans end.
+    fn called(hx e, int mark, state st) {
+        if (this.quiet) {
+            this.active.truncate(mark);
+            return;
+        }
+        array<int> fs = calls_of(this.b, e);
+        foreach (this.eff.value_calls(e) as f) {
+            fs.push(f);
+        }
+        this.runs(fs, e.f, e.lo, e.hi, st);
+        // Holds, and what a thread is lent, are followed for each
+        // parameter by itself, so two of them must not be the same
+        // resource.
+        array<lent> mine = this.active.slice(mark);
+        this.active.truncate(mark);
+        foreach (mine as i => a) {
+            if (a.root < 0) {
+                continue;
+            }
+            ty h = this.t.get(this.local_ty(a.root));
+            if (st.reachable && h.k == types.K_HANDLE && h.a == types.H_SHARED && this.resource(h.b) && mine.slice(0, i).contains(a)) {
+                string n = this.name(a.root);
+                this.err(e, "this call is lent the `shared` resource `{n}` twice, and it could close it through one parameter while it uses the other; pass it only once (section 11.4)");
+            }
+        }
+        if (!st.reachable || !fs.any(fn(int f) => this.eff.keeps(f))) {
+            return;
+        }
+        this.same_twice(e, fs);
+        foreach (mine as i => a) {
+            string an = this.lent_text(a);
+            for (int j = 0; j < i; j++) {
+                lent b = mine.get(j) ?? a;
+                if (a.root == b.root && same_start(a.path, b.path)) {
+                    string bn = this.lent_text(b);
+                    this.err(e, "this call is lent `{bn}` and `{an}`, which are or contain the same resource, and it uses `@holds` or lends a resource to a thread, which could not be followed through both; pass only one (section 9.6)");
+                    break;
+                }
+            }
+            if (a.root < 0) {
+                int s = -1 - a.root;
+                if (fs.any(fn(int f) => this.eff.reads_static(f, key_class(s), key_index(s)))) {
+                    string sn = static_name(this.c, key_class(s), key_index(s));
+                    this.err(e, "this call is lent `{an}` and also uses `{sn}` itself, and it uses `@holds` or lends a resource to a thread, which could not be followed through both (section 9.6)");
+                }
+            }
+        }
+    }
+
+    // Running `fs` here must not close what is lent or held.
+    fn runs(array<int> fs, int f, int lo, int hi, state st) {
+        if (!st.reachable || this.quiet) {
+            return;
+        }
+        foreach (fs as g) {
+            foreach (this.active as l) {
+                if (replaced_by(this.eff, l, g)) {
+                    this.error(f, lo, hi, this.running(g) + " may give `" + this.lent_text(l) + "`, or what it is in, a new resource, which would close the one in use here (section 9.6)");
+                    return;
+                }
+            }
+            // What a lent parameter contains may be reached another way.
+            foreach (st.holders() as x) {
+                foreach (st.holds.get(x, []) as h) {
+                    if (this.lent_params.has(h.root) && h.path.any(fn(int k) => this.eff.drops_field(g, key_class(k), key_index(k)))) {
+                        this.error(f, lo, hi, this.running(g) + " may give `" + this.path_name(h.root, h.path) + "` a new resource, which would close the one `" + this.name(x) + "` holds (section 9.6)");
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn running(int f): string {
+        return this.eff.name(f) ?? "the function called here";
+    }
+
+    // Local `l` is moved or closed: it must not be lent at the time.
+    fn lent_gone(int l, string what, int f, int lo, int hi, state st) {
+        if (st.reachable && this.active.any(fn(lent x) => x.root == l)) {
+            string n = this.name(l);
+            this.error(f, lo, hi, "`{n}` is lent to this call by another argument, so it cannot be {what} here (section 9.6)");
+        }
+    }
+
+    // Place `p`, of type `t`, gets a new resource: its old one closes.
+    fn replaced(plc p, int t, sx s, state st) {
+        if (!st.reachable) {
+            return;
+        }
+        int field = p.k == P_OBJFIELD ? slot_key(p.cls, p.b) : -1;
+        foreach (this.active as l) {
+            bool hit = field >= 0 && l.path.contains(field);
+            hit = hit || ((p.k == P_LOCAL || p.k == P_DEREF) && l.root == p.a) || (p.k == P_STATIC && l.root == -1 - slot_key(p.a, p.b));
+            if (hit) {
+                this.error(s.f, s.lo, s.hi, "`" + this.lent_text(l) + "` is lent to this call by another argument, so it cannot be given a new resource here (section 9.6)");
+                break;
+            }
+        }
+        this.runs(destructs(this.c, t), s.f, s.lo, s.hi, st);
+    }
+
+    // ------------------------------------------------------------- holds
+
+    // A call `e` of `f`: a method's receiver is checked as a method call
+    // on it, then the other arguments; gives what the result holds.
+    fn call(int f, hx e, state st): array<held> {
+        int mark = this.active.length;
+        array<bool> moved = this.moved_of(f);
+        int first = 0;
+        if (this.b.methods_of.has(f) && !e.xs.is_empty()) {
+            int recv = e.xs.first() ?? -1;
+            hx r = this.b.h(recv);
+            this.lent_use(recv, f);
+            path_at at = this.path_of(recv);
+            if (at.root >= 0) {
+                this.use_local(at.root, r.f, r.lo, r.hi, st);
+                this.held_use(at.root, at.path, f, r.f, r.lo, r.hi, st);
+                discard this.lend(lent_by(this.b, recv));
+                first = 1;
+            }
+        }
+        if (first == 0) {
+            this.args(e.xs, moved, f, 0, st);
+        } else {
+            this.args(e.xs.slice(1), moved.slice(1), f, 1, st);
+        }
+        this.called(e, mark, st);
+        return this.result_holds(f, e);
+    }
+
+    // What the result of `f` holds when `e` calls it.
+    fn result_holds(int f, hx e): array<held> {
+        array<held> out = [];
+        foreach (this.b.holds.get(f, []) as d) {
+            int a = e.xs.get(d.param) ?? -1;
+            if (a < 0) {
+                continue;
+            }
+            path_at at = this.path_of(a);
+            if (at.root < 0 || this.refs.has(at.root) || at.path.any(fn(int k) => this.field(k).lent)) {
+                string n = this.c.sig(f).name;
+                this.err(this.b.h(a), "the result of `{n}` holds this argument, so it must be a variable or a field of one, where the hold can be followed (section 9.6)");
+                continue;
+            }
+            ty x = this.t.get(this.b.h(this.core(a)).ty);
+            set<int> blocked = set();
+            if (x.k == types.K_CLASS && !d.names.is_empty()) {
+                blocked = this.blocked(x.a, d.names);
+            }
+            out.push(held(root: at.root, path: at.path, names: d.names, blocked: blocked, by: f, f: e.f, lo: e.lo, hi: e.hi));
+        }
+        return out;
+    }
+
+    // `x`, or `x.f.g` through resource fields: the local and the fields;
+    // root -1 for any other expression.
+    fn path_of(int x): path_at {
+        hx e = this.b.h(this.core(x));
+        if (e.k == X_LOCAL) {
+            return path_at(root: e.iv);
+        } elseif (e.k == X_OBJFIELD) {
+            path_at p = this.path_of(e.a);
+            p.path.push(slot_key(e.b, e.iv));
+            return p;
+        }
+        return path_at(root: -1);
+    }
+
+    fn path_name(int root, array<int> path): string {
+        return path_text(this.c, this.name(root), path);
+    }
+
+    fn method_name(int f): string {
+        return this.c.sig(f).name.split(".").last() ?? "";
+    }
+
+    // In a resource method, notes what the method does with `this`.
+    fn note_this(int root, array<int> path, int how) {
+        int k = this.b.methods_of.get(this.fid, -1);
+        ?fparam self = this.cur.params.first();
+        if (k < 0 || how == FIELD || !path.is_empty() || !this.c.cls(k).is_res || !(self is fparam)) {
+            return;
+        }
+        if (self.local != root) {
+            return;
+        }
+        if (how >= 0 && this.b.methods_of.get(how, -1) == k) {
+            discard this.here.calls.add(how);
+        } else {
+            this.here.opaque = true;
+        }
+    }
+
+    // Whether using `path` is fine while `h` holds its path, and one is
+    // the start of the other.
+    fn allowed(held h, array<int> path, int how): bool {
+        if (h.by < 0 && how != PLAIN) {
+            // A list or map that lends its items: what is called may only
+            // read it. When it changes it after all, that is a panic.
+            return path.length != h.path.length || how < 0 || !h.blocked.has(how);
+        }
+        if (path.length > h.path.length) {
+            // A field of what is held, or something inside it.
+            return !h.names.is_empty();
+        }
+        // Not the value that contains what is held.
+        return path.length == h.path.length && how >= 0 && !h.names.is_empty() && !h.blocked.has(how);
+    }
+
+    // A use of `root.path`: an error while something holds it.
+    fn held_use(int root, array<int> path, int how, int f, int lo, int hi, state st) {
+        if (this.quiet) {
+            this.note_this(root, path, how);
+            return;
+        }
+        if (!st.reachable || st.holds.is_empty()) {
+            return;
+        }
+        foreach (st.holders() as holder) {
+            foreach (st.holds.get(holder, []) as h) {
+                if (h.root == root && same_start(h.path, path) && !this.allowed(h, path, how)) {
+                    this.error(f, lo, hi, this.held_text(holder, h, root, path, how));
+                    return;
+                }
+            }
+        }
+    }
+
+    // Why `root.path` cannot be used while local `holder` holds `h`.
+    fn held_text(int holder, held h, int root, array<int> path, int how): string {
+        string at = this.path_name(h.root, h.path);
+        if (h.by < 0) {
+            string who = holder == ITEMS ? "an item of `{at}` is lent to this statement" : (this.name(holder) == "_items" ? "a `foreach` goes over `{at}`" : "`" + this.name(holder) + "` is an item of `{at}`");
+            return how >= 0 ? "`{at}." + this.method_name(how) + "` cannot be called here: {who}, so it stays as it is (section 9.8)" : "`" + this.path_name(root, path) + "` cannot be used as a whole here: {who}, so it stays as it is (section 9.8)";
+        }
+        string hn = this.name(holder);
+        if (hn.starts_with("_tmp")) {
+            return "`{at}" + (how >= 0 ? "." + this.method_name(how) : "") + "` is held: the `foreach` on line " + this.c.line_of(h.f, h.lo) + " goes over what `" + this.method_name(h.by) + "` gave, until it ends (section 9.6)";
+        }
+        string until = "`{hn}` holds it from line " + this.c.line_of(h.f, h.lo) + " (`" + this.method_name(h.by) + "`) until ";
+        until += this.t.joins(this.local_ty(holder)) ? "that thread is waited for and its result is closed" : "`{hn}` is closed or its block ends";
+        until += " (section 9.6)";
+        string g = how >= 0 ? this.method_name(how) : "";
+        if (!h.names.is_empty() && how >= 0 && path.length == h.path.length) {
+            if (h.names.contains(how)) {
+                return "`{at}.{g}` is held: {until}";
+            }
+            set<int> r = this.reach.get(how, set());
+            foreach (h.names as n) {
+                if (r.has(n)) {
+                    return "`{at}.{g}` calls `{at}." + this.method_name(n) + "`, which is held: {until}";
+                }
+            }
+            return "`{at}.{g}` passes `this` on, so it may reach what is held, and `{at}." + this.method_name(h.names.first() ?? 0) + "` is held: {until}";
+        } elseif (!h.names.is_empty() && path.length < h.path.length) {
+            return "`" + this.path_name(root, path) + "` contains `{at}`, which is held, and this use may reach it: {until}";
+        } elseif (!h.names.is_empty()) {
+            string names = h.names.map(fn(int n) => this.method_name(n)).join("`, `");
+            return "`{at}` cannot be used as a whole while `{hn}` holds its `{names}`; its fields, and methods that do not reach `{names}`, can still be used: {until}";
+        } elseif (path.length > h.path.length) {
+            return "`" + this.path_name(root, path) + "` is part of `{at}`, which is held: {until}";
+        } elseif (how >= 0) {
+            return "`{at}` is held, so `{at}.{g}` cannot be called: {until}";
+        }
+        return "`{at}` is held, so it cannot be used: {until}";
+    }
+
+    // Local `l` now holds `hs`, in place of what it held before.
+    fn keep_holds(int l, array<held> hs, int f, int lo, int hi, state st) {
+        if (!st.reachable) {
+            return;
+        }
+        discard st.holds.remove(l);
+        if (hs.is_empty()) {
+            return;
+        }
+        foreach (hs as h) {
+            // A local declared first closes last, so it would hold a value
+            // that is already closed.
+            if (h.root > l) {
+                string ln = this.name(l);
+                string rn = this.name(h.root);
+                this.error(f, lo, hi, "`{ln}` is declared before `{rn}`, so it would still hold `{rn}` after `{rn}` is closed; declare `{ln}` after `{rn}` (section 9.6)");
+            }
+        }
+        st.holds[l] = hs;
+    }
+
+    // A value that holds something, stored where it cannot be followed.
+    fn no_store(array<held> hs, hx at) {
+        ?held h = hs.first();
+        if (h is held) {
+            this.err(at, "this value holds `" + this.path_name(h.root, h.path) + "`, so it can be kept only in a local variable, where the hold can be followed (section 9.6)");
+        }
+    }
+
+    // A value that holds something, returned: the function must say so.
+    fn returned(array<held> hs, hx at) {
+        if (this.fid < 0) {
+            return;
+        }
+        string fname = this.c.sig(this.fid).name;
+        foreach (hs as h) {
+            string hn = this.path_name(h.root, h.path);
+            int k = -1;
+            string pn = "";
+            foreach (this.cur.params as i => p) {
+                if (p.local == h.root) {
+                    k = i;
+                    pn = p.name;
+                    break;
+                }
+            }
+            if (k < 0) {
+                this.err(at, "this value holds `{hn}`, which is closed when `{fname}` ends, so it cannot be returned (section 9.6)");
+                continue;
+            }
+            array<hold> ds = this.b.holds.get(this.fid, []).filter(fn(hold d) => d.param == k);
+            ?hold decl = ds.first();
+            bool ok = false;
+            if (decl is hold) {
+                ok = decl.names.is_empty();
+                ty x = this.t.get(this.local_ty(h.root));
+                if (!ok && !h.names.is_empty() && h.path.is_empty() && x.k == types.K_CLASS) {
+                    ok = h.blocked.difference(this.blocked(x.a, decl.names)).is_empty();
+                }
+            }
+            if (ok) {
+                continue;
+            }
+            string want = pn;
+            if (!h.names.is_empty() && h.path.is_empty()) {
+                want += ", " + h.names.map(fn(int n) => this.method_name(n)).join(", ");
+            }
+            if (decl is hold) {
+                this.err(at, "this value holds more of `{pn}` than the `@holds` of `{fname}` says; write `@holds({want})` (section 9.6)");
+            } else {
+                this.err(at, "this value holds `{hn}`, so `{fname}` must say so with `@holds({want})` (section 9.6)");
+            }
+        }
+    }
+
+    // A value that holds something, moved into parameter `j` of `f`: the
+    // hold ends there when the callee closes it.
+    fn moved_holder(array<held> hs, int f, int j, hx at) {
+        ?held h = hs.first();
+        if (!(h is held)) {
+            return;
+        }
+        string hn = this.path_name(h.root, h.path);
+        if (this.spawning) {
+            this.err(at, "this value holds `{hn}`, so it cannot be moved to another thread (section 9.6)");
+        } elseif (f < 0) {
+            this.err(at, "this value holds `{hn}`, and the function called here is not known before the program runs, so the hold could not be followed (section 9.6)");
+        } elseif (this.escapes.has((f << 20) | j)) {
+            string n = this.c.sig(f).name;
+            this.err(at, "this value holds `{hn}`, and `{n}` keeps what this parameter gets, so the hold could not be followed; close it with `close` instead (section 9.6)");
+        }
+    }
+
+    // Notes a `move` parameter of the current function that is moved on or
+    // returned.
+    fn escape(int l) {
+        if (this.fid < 0) {
+            return;
+        }
+        foreach (this.cur.params as j => p) {
+            if (p.local == l && p.moved) {
+                discard this.here.escapes.add(j);
+                return;
+            }
+        }
+    }
+
+    // A value made here, such as a call's result: it needs an owner.
+    fn fresh(hx e, bool own, bool res) {
+        if (res && !own && e.k != X_NULL && e.k != X_UNDEF) {
+            this.err(e, "this makes a resource that nothing owns; store it in a variable first, so it is closed when the variable's scope ends (section 9.6)");
+        }
+    }
+}

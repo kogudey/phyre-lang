@@ -1,0 +1,351 @@
+@hosting_safe;
+
+// std.http.client (spec/ocak.md, The client): `client.fetch`, an HTTP/1.1
+// client for the services a site calls, over TLS for `https` addresses.
+// It is a module of its own, beside std.http, because TLS comes from
+// OpenSSL (std.tls): only a program that imports it links OpenSSL.
+//
+// A call always has a time limit, 15 seconds when none is given, for each
+// wait: connecting, the TLS handshake, and each read and write. The
+// certificate of an `https` address is always checked. Redirects are not
+// followed; a 3xx answer comes back as it is.
+
+import std.http;
+import std.io;
+import std.json;
+import std.net;
+import std.rule;
+import std.time;
+import std.tls;
+
+// The answer of a server.
+public class reply {
+    public int status = 0;
+    public string reason = "";
+    public array<http.field> headers = [];
+    public bytes body = b"";
+
+    // The first header of that name, in any case.
+    public fn header(string name): ?string {
+        string want = name.lower();
+        foreach (this.headers as h) {
+            if (h.name == want) {
+                return h.value;
+            }
+        }
+        return null;
+    }
+
+    // The body as UTF-8 text.
+    public fn text(): !string {
+        return string.from_utf8(this.body);
+    }
+
+    // The body decoded as JSON into `T`, as `json.decode` does.
+    public fn json<T>(type<T> target): !T {
+        return json.decode(try this.text(), target);
+    }
+}
+
+record target {
+    bool secure;
+    string host;
+    net.port port;
+    string path;
+}
+
+fn target_of(string url): !target {
+    bool secure = false;
+    string rest = url;
+    if (url.starts_with("https://")) {
+        secure = true;
+        rest = url.slice(8);
+    } elseif (url.starts_with("http://")) {
+        rest = url.slice(7);
+    } else {
+        return error("`" + url + "` is not an http or https address");
+    }
+    ?int slash = rest.find("/");
+    string authority = slash is int ? rest.slice(0, slash) : rest;
+    string path = slash is int ? rest.slice(slash) : "/";
+    ?int hash = path.find("#");
+    if (hash is int) {
+        path = path.slice(0, hash);
+    }
+    if (authority.contains("@")) {
+        return error("`" + url + "` has a user name in it; send it in a header instead");
+    }
+    string host = authority;
+    int port = secure ? 443 : 80;
+    ?int colon = authority.find_last(":");
+    if (authority.starts_with("[")) {
+        ?int close = authority.find("]");
+        if (close is null) {
+            return error("`" + url + "` is not a valid address");
+        }
+        host = authority.slice(1, close);
+        colon = authority.slice(close).find(":") is int ? close + 1 : null;
+    }
+    if (colon is int) {
+        if (!authority.starts_with("[")) {
+            host = authority.slice(0, colon);
+        }
+        if (p = int.parse(authority.slice(colon + 1)) is) {
+            error: return error("`" + url + "` has a port that is not a number");
+            default: port = p;
+        }
+    }
+    auto at = net.port.checked(port);
+    if (host == "" || !(at is net.port) || at == 0) {
+        return error("`" + url + "` is not a valid address");
+    }
+    return target(secure: secure, host: host, port: at, path: path);
+}
+
+// Asks `url` with `method`, `headers` and `body`; the answer, whatever its
+// status. An error only when no answer came: the address is wrong, the
+// server cannot be reached, its certificate cannot be trusted, the time
+// ran out, or the answer is broken or larger than `max_body`.
+public fn fetch(string url, http.method method = http.method.get, map<string, string> headers = [], bytes body = b"", ?duration timeout = null, int max_body = 67108864): !reply {
+    return ask(url, method, headers, body, timeout, max_body);
+}
+
+// Each wait, when the program gives no `timeout`.
+const duration DEFAULT_LIMIT = 15s;
+
+// How often a wait for the answer looks whether it is still wanted.
+const duration LOOK = 100ms;
+
+// The same for std.ui.fetch: `unwanted` says that nobody wants the answer any
+// more, and then it gives an error soon.
+fn ask(string url, http.method method, map<string, string> headers, bytes body, ?duration timeout, int max_body, ?fn(): bool unwanted = null): !reply {
+    target t = try target_of(url);
+    duration limit = timeout ?? DEFAULT_LIMIT;
+    string host = t.host.contains(":") ? "[" + t.host + "]" : t.host;
+    bool default_port = t.port == (t.secure ? 443 : 80);
+    array<string> lines = [method.value + " " + t.path + " HTTP/1.1", "host: " + host + (default_port ? "" : ":" + t.port), "connection: close"];
+    bool has_type = false;
+    bool has_agent = false;
+    foreach (headers.keys() as name) {
+        string value = headers.get(name, "");
+        if (rule.token(name) is string) {
+            return error("cannot ask " + url + ": `" + name.replace("\r", " ").replace("\n", " ") + "` is no name of a header");
+        }
+        if (rule.no_line_break(value) is string) {
+            return error("cannot ask " + url + ": the header `" + name + "` breaks a line");
+        }
+        string low = name.lower();
+        if (low == "host" || low == "content-length" || low == "connection" || low == "transfer-encoding") {
+            continue;
+        }
+        has_type = has_type || low == "content-type";
+        has_agent = has_agent || low == "user-agent";
+        lines.push(name + ": " + value);
+    }
+    if (!has_agent) {
+        lines.push("user-agent: ppl-http");
+    }
+    if (!body.is_empty() || method == http.method.post || method == http.method.put || method == http.method.patch) {
+        lines.push("content-length: " + body.length);
+        if (!has_type && !body.is_empty()) {
+            lines.push("content-type: application/octet-stream");
+        }
+    }
+    bytes request = (lines.join("\r\n") + "\r\n\r\n").bytes() + body;
+    if (t.secure) {
+        tls.connection c = try tls.connect_limited(t.host, t.port, limit);
+        try c.write_bytes(request);
+        if (unwanted is fn(): bool) {
+            c.limit_ms = LOOK.to_millis();
+        }
+        return try read_reply(new taker(c, limit, unwanted), method == http.method.head, max_body, url);
+    }
+    net.connection c = try net.connect_tcp(t.host, t.port, limit);
+    c.set_timeout(limit);
+    try c.write_bytes(request);
+    if (unwanted is fn(): bool) {
+        c.set_timeout(LOOK);
+    }
+    return try read_reply(new taker(c, limit, unwanted), method == http.method.head, max_body, url);
+}
+
+// Reads bytes as they come, for the head and the body.
+class taker {
+    bytes held = b"";
+    bool ended = false;
+    // For each wait, when `from` waits for a shorter time.
+    duration limit;
+    ?fn(): bool unwanted;
+
+    construct(public readonly io.reader from, duration limit, ?fn(): bool unwanted) {
+        this.limit = limit;
+        this.unwanted = unwanted;
+    }
+
+    fn more(): !bool {
+        if (this.ended) {
+            return false;
+        }
+        bytes b = try this.next();
+        if (b.is_empty()) {
+            this.ended = true;
+            return false;
+        }
+        this.held = this.held + b;
+        return true;
+    }
+
+    fn next(): !bytes {
+        ?fn(): bool stop = this.unwanted;
+        if (stop is null) {
+            return try this.from.read(65536);
+        }
+        int until = time.monotonic().to_nanos() + this.limit.to_nanos();
+        while (true) {
+            bytes|error got = this.from.read(65536);
+            if (stop()) {
+                return error("the answer is not wanted any more");
+            }
+            if (!(got is net.timed_out) || time.monotonic().to_nanos() >= until) {
+                return got;
+            }
+        }
+    }
+
+    // Bytes up to `end`, which is dropped; null at the end of input.
+    fn until(bytes end, int limit): !?bytes {
+        while (true) {
+            ?int at = this.held.find(end);
+            if (at is int) {
+                bytes got = this.held.slice(0, at);
+                this.held = this.held.slice(at + end.length);
+                return got;
+            }
+            if (this.held.length > limit) {
+                return error("a line of the answer is longer than " + limit + " bytes");
+            }
+            if (!try this.more()) {
+                return null;
+            }
+        }
+    }
+
+    fn exactly(int n): !bytes {
+        while (this.held.length < n) {
+            if (!try this.more()) {
+                return error("the answer ended inside its body");
+            }
+        }
+        bytes got = this.held.slice(0, n);
+        this.held = this.held.slice(n);
+        return got;
+    }
+}
+
+fn read_reply(taker t, bool head_only, int max_body, string url): !reply {
+    ?bytes head = try t.until(b"\r\n\r\n", 65536);
+    if (head is null) {
+        return error("cannot ask " + url + ": the server closed the connection without an answer");
+    }
+    array<string> lines = (try string.from_utf8(head)).split("\r\n");
+    string first = lines.get(0) ?? "";
+    reply r = new reply();
+    array<string> parts = first.split(" ");
+    if (!first.starts_with("HTTP/1.") || parts.length < 2) {
+        return error("cannot ask " + url + ": the answer does not start as HTTP does");
+    }
+    if (n = int.parse(parts.get(1) ?? "") is) {
+        error: return error("cannot ask " + url + ": the answer's status is not a number");
+        default: r.status = n;
+    }
+    r.reason = parts.slice(2).join(" ");
+    foreach (lines.slice(1) as line) {
+        ?int colon = line.find(":");
+        if (colon is int) {
+            r.headers.push(http.field(name: line.slice(0, colon).trim().lower(), value: line.slice(colon + 1).trim()));
+        }
+    }
+    if (head_only || r.status < 200 || r.status == 204 || r.status == 304) {
+        return r;
+    }
+    string coding = (r.header("transfer-encoding") ?? "").lower();
+    if (coding.contains("chunked")) {
+        bytes out = b"";
+        while (true) {
+            ?bytes size_line = try t.until(b"\r\n", 4096);
+            if (size_line is null) {
+                return error("cannot ask " + url + ": the answer ended inside its body");
+            }
+            string size_text = (try string.from_utf8(size_line)).trim();
+            ?int semi = size_text.find(";");
+            if (semi is int) {
+                size_text = size_text.slice(0, semi);
+            }
+            ?int got_size = hex_of(size_text);
+            if (got_size is null) {
+                return error("cannot ask " + url + ": a chunk's size is not a number");
+            }
+            int size = got_size;
+            if (size == 0) {
+                // The trailer, up to its empty line.
+                while (true) {
+                    ?bytes l = try t.until(b"\r\n", 8192);
+                    if (l is null || l.is_empty()) {
+                        break;
+                    }
+                }
+                break;
+            }
+            if (out.length + size > max_body) {
+                return error("cannot ask " + url + ": the answer is larger than " + max_body + " bytes");
+            }
+            out = out + try t.exactly(size);
+            discard try t.exactly(2);
+        }
+        r.body = out;
+        return r;
+    }
+    ?string length = r.header("content-length");
+    if (length is string) {
+        int n = 0;
+        if (v = int.parse(length) is) {
+            error: return error("cannot ask " + url + ": its content-length is not a number");
+            default: n = v;
+        }
+        if (n < 0 || n > max_body) {
+            return error("cannot ask " + url + ": the answer is larger than " + max_body + " bytes");
+        }
+        r.body = try t.exactly(n);
+        return r;
+    }
+    while (try t.more()) {
+        if (t.held.length > max_body) {
+            return error("cannot ask " + url + ": the answer is larger than " + max_body + " bytes");
+        }
+    }
+    r.body = t.held;
+    return r;
+}
+
+// A number in hexadecimal, as chunk sizes are written; null when it is not
+// one or is too large.
+fn hex_of(string text): ?int {
+    if (text == "" || text.length > 15) {
+        return null;
+    }
+    int n = 0;
+    bytes all = text.bytes();
+    for (int i = 0; i < all.length; i++) {
+        int d = int(all[i]);
+        if (d >= 48 && d <= 57) {
+            n = n * 16 + d - 48;
+        } elseif (d >= 97 && d <= 102) {
+            n = n * 16 + d - 87;
+        } elseif (d >= 65 && d <= 70) {
+            n = n * 16 + d - 55;
+        } else {
+            return null;
+        }
+    }
+    return n;
+}

@@ -1,0 +1,799 @@
+// The plugin of the `shell` DSL (section 14.14): a command line for a POSIX
+// shell in which every variable stands for one quoted word.
+//
+// The quotes around a value protect it only where words stand. Between
+// other quotes, after a `\`, in a comment and in a few more places the
+// shell would read them, or the value, as something else, so a variable
+// there is an error; `shell_place` keeps track of that.
+//
+//   pplc build plugins/shell.ppl -o shell
+//   pplc run -dsl:shell shell program.ppl
+import std.env;
+import std.fs;
+import protocol;
+import protocol.{insert, inserted, answer, colored, dsl, helpful, names, offered, tip, word, literal, marks, mode, place, position, problem, serve, token};
+
+class shell_dsl implements dsl, colored, helpful, inserted {
+    fn inserts(): array<insert> {
+        return [insert(title: "Shell command", shortcut: "Shift+Alt+L")];
+    }
+
+    // The programs in PATH, by their names, with their folders; read once.
+    ?map<string, string> programs = null;
+
+    fn modes(): array<mode> {
+        return [mode(name: "", gives: "string")];
+    }
+
+    fn tokens(string mode, string text): array<token> {
+        reader r = new reader(text.chars());
+        r.read();
+        return r.colors.tokens();
+    }
+
+    fn expand(string mode, string text): answer {
+        reader r = new reader(text.chars());
+        r.read();
+        return answer(code: r.code.join("\n"), problems: r.problems);
+    }
+
+    // ---- for editors ----
+
+    fn known(): map<string, string> {
+        ?map<string, string> have = this.programs;
+        if (have is map<string, string>) {
+            return have;
+        }
+        map<string, string> all = [];
+        foreach ((env.get("PATH") ?? "").split(":") as dir) {
+            if (found = fs.list(dir) is) {
+                error: {}
+                default: {
+                    foreach (found as name) {
+                        if (!all.has(name)) {
+                            all[name] = dir;
+                        }
+                    }
+                }
+            }
+        }
+        this.programs = all;
+        return all;
+    }
+
+    fn offer(protocol.spot p): offered {
+        command_place c = new command_place(p.text.chars(), p.at);
+        if (c.variable && !c.open) {
+            // Between quotes a value is a mistake.
+            return offered();
+        }
+        if (c.variable) {
+            if (c.now.contains(".")) {
+                return offered(names: [names(what: "members")]);
+            }
+            return offered(names: [names(what: "fields", takes: ["string", "int", "float", "bool", "array<string>"])]);
+        }
+        // A sign begins an option or the next part of a path.
+        if (!c.open || p.typed != "" && !(p.typed == "-" && c.now == "-" || p.typed == "-" && c.now == "--" || p.typed == "/")) {
+            return offered();
+        }
+        array<word> out = [];
+        if (c.now.contains("/")) {
+            return paths(c.now, p.folder);
+        }
+        if (c.at_command()) {
+            foreach (BUILTINS as name => about) {
+                if (name.starts_with(c.now)) {
+                    out.push(word(label: name, detail: "of the shell", kind: "value"));
+                }
+            }
+            map<string, string> all = this.known();
+            foreach (all.keys().sorted() as name) {
+                if (name.starts_with(c.now) && !BUILTINS.has(name) && out.length < MOST && runs(all.get(name, "") + "/" + name)) {
+                    out.push(word(label: name, detail: all.get(name, ""), kind: "component"));
+                }
+            }
+            return offered(words: out, back: c.now.length);
+        }
+        string command = c.command();
+        if (c.now.starts_with("-")) {
+            foreach (options_of(command) as o) {
+                out.push(word(label: o.name, detail: o.about));
+            }
+            return offered(words: out, back: c.now.length);
+        }
+        if (c.words.length == 1) {
+            foreach (PARTS.get(command, "").split(" ") as part) {
+                if (part != "") {
+                    out.push(word(label: part, detail: command, kind: "value"));
+                }
+            }
+        }
+        offered files = paths(c.now, p.folder);
+        out.push(...files.words);
+        return offered(words: out, back: c.now.length);
+    }
+
+    fn tip(protocol.spot p): ?tip {
+        array<string> chars = p.text.chars();
+        int to = p.at;
+        while (!ENDS.contains(chars.get(to) ?? " ")) {
+            to++;
+        }
+        command_place c = new command_place(chars, to);
+        if (!c.open || c.now == "" || c.variable || c.now.contains("$")) {
+            return null;
+        }
+        int from = to - c.now.length;
+        if (c.at_command()) {
+            string about = ABOUT.get(c.now, BUILTINS.get(c.now, ""));
+            string dir = this.known().get(c.now, "");
+            if (about == "" && dir == "") {
+                return c.now.contains("/") ? null : tip(head: c.now, about: "This computer has no such program in its PATH; the one where the program runs may have it.", from: from, to: to);
+            }
+            return tip(head: c.now, about: about + (dir == "" ? "\nOf the shell." : "\n`" + dir + "/" + c.now + "`"), from: from, to: to);
+        }
+        foreach (options_of(c.command()) as o) {
+            if (o.name == c.now) {
+                return tip(head: c.command() + " " + c.now, about: o.about, from: from, to: to);
+            }
+        }
+        return null;
+    }
+}
+
+// ---------------------------------------------------------- for editors
+
+// How many programs a list has at most.
+const int MOST = 400;
+
+const string ENDS = " \t\n;&|<>()`\"'";
+
+fn runs(string path): bool {
+    if (i = fs.info(path) is) {
+        error: return false;
+        default: return i.is_file && i.mode & 73 != 0;
+    }
+}
+
+// The files that a path can go on to. One that does not start with a `/` is
+// looked for in the folder of the project.
+fn paths(string now, string folder): offered {
+    int cut = (now.find_last("/") ?? -1) + 1;
+    string dir = now.slice(0, cut);
+    string start = now.slice(cut);
+    string where = dir.starts_with("/") ? dir : (dir.starts_with("~/") ? (env.get("HOME") ?? "") + dir.slice(1) : folder + "/" + dir);
+    array<word> out = [];
+    if (all = fs.list(where) is) {
+        error: return offered();
+        default: {
+            foreach (all.sorted() as name) {
+                if (out.length < MOST && name.starts_with(start) && (start != "" || !name.starts_with("."))) {
+                    bool inner = false;
+                    if (i = fs.info(where + "/" + name) is) {
+                        error: inner = false;
+                        default: inner = i.is_dir;
+                    }
+                    // A name with a space or a sign goes between quotes,
+                    // which is left to who writes it.
+                    if (!name.chars().any(fn(string c) => (ENDS + "$*?[]#~=%\\!\{}").contains(c))) {
+                        out.push(word(label: name + (inner ? "/" : ""), detail: inner ? "folder" : "file", kind: "name"));
+                    }
+                }
+            }
+        }
+    }
+    return offered(words: out, back: start.length);
+}
+
+// The words of the command around a place.
+class command_place {
+    // Whether words stand there, and not a text, a comment or the like.
+    bool open = false;
+    // After a `$`.
+    bool variable = false;
+    // The words before the place, and the start of the one at it.
+    array<string> words = [];
+    string now = "";
+
+    construct(array<string> chars, int at) {
+        shell_place where = new shell_place();
+        // The words of the commands around, for each `$(` or `(` inside
+        // another.
+        array<array<string>> outer = [];
+        array<int> depths = [];
+        int i = 0;
+        while (i < at && i < chars.length) {
+            string c = chars.get(i) ?? "";
+            string next = chars.get(i + 1) ?? "";
+            i++;
+            if (c == "$" && next != "$" && (i >= at || starts_name(next) || next == "\{")) {
+                // A value: a part of the word.
+                this.now += c;
+                while (i < at && (starts_name(chars.get(i) ?? "") || is_digit(chars.get(i) ?? "") || "\{}.".contains(chars.get(i) ?? "x"))) {
+                    this.now += chars.get(i) ?? "";
+                    i++;
+                }
+                where.after_word();
+                this.variable = i >= at && !this.now.ends_with("}");
+                if (this.variable) {
+                    this.open = where.trouble() == "";
+                    return;
+                }
+                continue;
+            }
+            if (c == "$" && next == "$") {
+                i++;
+            }
+            bool words = where.top().kind == around.words && !where.escaped;
+            int level = where.levels.length * 100 + where.top().depth;
+            where.step(c, chars, i);
+            int after = where.levels.length * 100 + where.top().depth;
+            bool still = where.top().kind == around.words;
+            if (still && after > level) {
+                outer.push(this.words);
+                depths.push(level);
+                this.words = [];
+                this.now = "";
+            } elseif (still && after < level && depths.last() is int && (depths.last() ?? 0) >= after) {
+                this.words = outer.pop() ?? [];
+                discard depths.pop();
+                this.now = "x";
+            } elseif (words && still && "|&;\n".contains(c)) {
+                this.words = [];
+                this.now = "";
+            } elseif (words && still && " \t<>".contains(c)) {
+                if (this.now != "") {
+                    this.words.push(this.now);
+                    this.now = "";
+                }
+                if (c == "<" || c == ">") {
+                    // What comes next is a file.
+                    this.words.push(c);
+                }
+            } else {
+                this.now += c;
+            }
+        }
+        this.open = where.top().kind == around.words && where.naming == 0;
+    }
+
+    // Whether the word at the place is the name of a program.
+    fn at_command(): bool {
+        foreach (this.words as i => w) {
+            if (!BEFORE.contains(w) && !(w.contains("=") && !w.starts_with("=") && !w.starts_with("-"))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    fn command(): string {
+        string name = this.words.find(fn(string w) => !BEFORE.contains(w) && !w.contains("=")) ?? "";
+        return name.split("/").last() ?? name;
+    }
+}
+
+// A command goes on after these.
+const array<string> BEFORE = ["if", "then", "else", "elif", "do", "while", "until", "!", "\{", "time", "exec", "sudo", "env", "nohup", "command", "xargs", "eval"];
+
+record option {
+    string name;
+    string about;
+}
+
+fn options_of(string command): array<option> {
+    array<option> out = [];
+    foreach (OPTIONS.get(command, "").split("|") as one) {
+        ?int at = one.find(" ");
+        if (at is int) {
+            out.push(option(name: one.slice(0, at), about: one.slice(at + 1)));
+        }
+    }
+    return out;
+}
+
+const map<string, string> BUILTINS = [
+    "cd" => "Goes to another folder.",
+    "echo" => "Writes its words.",
+    "printf" => "Writes its words by a format, as `%s\\n`.",
+    "test" => "Whether something holds, as `test -f file`.",
+    "export" => "Gives a variable to the programs that are started.",
+    "read" => "Reads a line into variables.",
+    "set" => "Options of the shell; `set -e` ends it at the first error.",
+    "exit" => "Ends the shell with a status.",
+    "return" => "Ends a function with a status.",
+    "shift" => "Takes the first parameter away.",
+    "trap" => "Runs a command at a signal, or at the end.",
+    "wait" => "Waits for programs in the background.",
+    "umask" => "Which rights new files do not get.",
+    "eval" => "Runs its words as a command.",
+    "exec" => "Runs a program in place of the shell.",
+    "if" => "`if command; then …; else …; fi`",
+    "then" => "What runs when the command after `if` succeeds.",
+    "else" => "What runs when it does not.",
+    "elif" => "Another `if` in place of `else`.",
+    "fi" => "The end of `if`.",
+    "for" => "`for x in …; do …; done`",
+    "while" => "`while command; do …; done`",
+    "until" => "`until command; do …; done`",
+    "do" => "The start of what a loop repeats.",
+    "done" => "The end of a loop.",
+    "case" => "`case word in pattern) …;; esac`",
+    "esac" => "The end of `case`.",
+    "true" => "Does nothing and succeeds.",
+    "false" => "Does nothing and fails.",
+];
+
+const map<string, string> ABOUT = [
+    "awk" => "Works on the fields of each line.",
+    "basename" => "The last part of a path.",
+    "cat" => "Writes files one after another.",
+    "chmod" => "Changes the rights of files.",
+    "chown" => "Changes the owner of files.",
+    "cp" => "Copies files.",
+    "curl" => "Fetches or sends over HTTP and other protocols.",
+    "cut" => "Takes columns or fields out of each line.",
+    "date" => "Writes the time by a format.",
+    "df" => "How full the file systems are.",
+    "diff" => "What differs between two files.",
+    "dirname" => "The folder of a path.",
+    "docker" => "Runs programs in containers.",
+    "du" => "How much room files and folders take.",
+    "find" => "Finds files in folders by name, age, size and more.",
+    "git" => "Keeps the versions of files.",
+    "grep" => "Finds the lines with a pattern.",
+    "gzip" => "Packs files.",
+    "head" => "The first lines.",
+    "kill" => "Sends a signal to a program.",
+    "ln" => "Makes links.",
+    "ls" => "The files of a folder.",
+    "mkdir" => "Makes folders.",
+    "mktemp" => "Makes a temporary file or folder.",
+    "mv" => "Moves or renames files.",
+    "mysql" => "Talks to a MySQL server.",
+    "mysqldump" => "Writes a MySQL database as SQL.",
+    "openssl" => "Keys, certificates and digests.",
+    "pg_dump" => "Writes a PostgreSQL database as SQL.",
+    "ps" => "The programs that run.",
+    "psql" => "Talks to a PostgreSQL server.",
+    "rm" => "Deletes files.",
+    "rmdir" => "Deletes empty folders.",
+    "rsync" => "Copies what is different, also to other computers.",
+    "scp" => "Copies files over SSH.",
+    "sed" => "Changes each line by commands, as `s/a/b/`.",
+    "sleep" => "Waits.",
+    "sort" => "Sorts lines.",
+    "ssh" => "Runs commands on another computer.",
+    "stat" => "What the system knows of a file.",
+    "sudo" => "Runs a command as root or another user.",
+    "systemctl" => "Starts, stops and shows services.",
+    "tail" => "The last lines.",
+    "tar" => "Packs folders into one file and unpacks them.",
+    "tee" => "Writes its input into files and passes it on.",
+    "touch" => "Makes a file, or gives it the time of now.",
+    "tr" => "Changes or deletes characters.",
+    "uniq" => "Takes repeated lines away.",
+    "unzip" => "Unpacks a zip file.",
+    "wc" => "Counts lines, words and bytes.",
+    "wget" => "Downloads files.",
+    "xargs" => "Runs a command with its input as words.",
+    "zip" => "Packs files into a zip file.",
+];
+
+// The second word of some programs.
+const map<string, string> PARTS = [
+    "git" => "add branch checkout clone commit diff fetch init log merge pull push rebase remote reset restore show stash status switch tag",
+    "docker" => "build compose exec images inspect logs network ps pull push restart rm rmi run start stop volume",
+    "systemctl" => "daemon-reload disable enable is-active is-enabled restart reload start status stop",
+    "apt" => "autoremove install list purge remove search show update upgrade",
+    "apt-get" => "autoremove clean install purge remove update upgrade",
+    "npm" => "ci exec init install run start test uninstall update",
+    "cargo" => "add bench build check clean clippy doc fmt new run test update",
+    "openssl" => "dgst enc genpkey pkey rand req s_client x509",
+];
+
+// What the common options mean: those of GNU and the usual versions.
+const map<string, string> OPTIONS = [
+    "ls" => "-a also names that start with a dot|-A also those, without . and ..|-l one on each line, with rights, owner, size and time|-h sizes for people, with -l|-t the newest first|-S the largest first|-r the other way round|-R the folders in it too|-d a folder itself, not what is in it|-1 one name on each line",
+    "grep" => "-i capital and small letters are the same|-v the lines without the pattern|-r in all files of a folder|-n with the numbers of the lines|-l only the names of the files|-c only how many lines|-o only the part that fits|-w only whole words|-E extended patterns|-F the pattern is a plain text|-q writes nothing, only the status|-A lines after each|-B lines before each|-C lines around each|--include= only files with such names|--exclude= not the files with such names|--color marks what fits",
+    "find" => "-name files with a name, as '*.log'|-iname the same, in capital or small letters|-type f for files, d for folders, l for links|-size larger or smaller, as +10M|-mtime changed so many days ago, as -7|-newer changed after another file|-maxdepth how deep to go|-mindepth where to begin|-delete deletes what it finds|-exec runs a command for each|-print0 for xargs -0|-empty files and folders with nothing in them|-user of a user|-perm with these rights",
+    "tar" => "-c makes one|-x unpacks|-t shows what is in it|-f the name of the file|-z with gzip|-j with bzip2|-J with xz|-v shows the names|-C goes to a folder first|--exclude= leaves files out|--strip-components= takes folders off the names",
+    "curl" => "-s says nothing about its progress|-S but says errors, with -s|-f fails at a status of 400 or more|-L follows redirects|-o writes to a file|-O to a file with its own name|-H a header|-d a body to send|-X the method|-u user and password|-I only the head|-k takes any certificate|-F a field of a form, or a file with @|--max-time how many seconds it may take|--retry how often to try again|--data-binary a body as it is|-w writes a format at the end",
+    "cp" => "-r folders with all in them|-a the same, with rights and times|-p keeps rights and times|-n does not write over files|-u only newer files|-v says what it does|-i asks before it writes over a file",
+    "mv" => "-n does not write over files|-f does not ask|-i asks before it writes over a file|-v says what it does",
+    "rm" => "-r folders with all in them|-f does not ask, and says nothing of files that are not there|-i asks for each|-v says what it does",
+    "mkdir" => "-p the folders above it too, and no error when it is there|-m with these rights|-v says what it does",
+    "head" => "-n how many lines|-c how many bytes",
+    "tail" => "-n how many lines; +5 from the fifth on|-c how many bytes|-f waits for more|-F the same, also when the file is replaced",
+    "sort" => "-n by number|-r the other way round|-u each line once|-k by a field|-t what is between fields|-h by sizes such as 2K|-f capital and small letters are the same|-o writes to a file",
+    "wc" => "-l lines|-w words|-c bytes|-m characters|-L the length of the longest line",
+    "cut" => "-d what is between fields|-f which fields|-c which characters|-b which bytes",
+    "uniq" => "-c with how often|-d only those that are repeated|-u only those that are not|-i capital and small letters are the same",
+    "sed" => "-n writes only what is asked for|-e a command|-E extended patterns|-i changes the file itself|-f commands from a file",
+    "xargs" => "-0 its input has names with zeros between them|-n how many words for each run|-I where a word goes, as \{}|-P how many at once|-r runs nothing without input",
+    "rsync" => "-a folders, with rights, times and links|-v says what it does|-z packs what it sends|-n only says what it would do|-P shows the progress and keeps parts|-e the shell to use, as ssh|--delete deletes what the other side does not have|--exclude= leaves files out",
+    "ssh" => "-p the port|-i the key|-o an option, as BatchMode=yes|-N runs no command|-L a port here that leads there|-R a port there that leads here|-t with a terminal|-q says nothing|-v says what it does",
+    "scp" => "-r folders with all in them|-P the port|-i the key|-p keeps times and rights|-q says nothing",
+    "mysql" => "-u the user|-p the password, right after it|-h the server|-P the port|-e runs this SQL|-N without the names of the columns|-B with tabs between fields|--default-character-set= the charset",
+    "mysqldump" => "-u the user|-p the password, right after it|-h the server|-P the port|--single-transaction one state of all tables, without locks|--routines stored programs too|--no-data only the tables|--databases these databases|--all-databases every one",
+    "psql" => "-U the user|-h the server|-p the port|-d the database|-c runs this SQL|-f runs a file|-t only the rows|-A without columns in line|-v sets a variable",
+    "pg_dump" => "-U the user|-h the server|-p the port|-d the database|-F the format: p, c, d or t|-f writes to a file|--schema-only without the rows|--data-only without the tables",
+    "date" => "-u in UTC|-d another time than now, as '1 day ago'|-I as 2026-12-23|-r the time of a file",
+    "du" => "-s only the sum|-h sizes for people|-a files too|-d how deep to go|-c a sum of all",
+    "df" => "-h sizes for people|-i the numbers of files|-T with the kinds of the file systems",
+    "gzip" => "-d unpacks|-k keeps the file|-c writes to the output|-9 as small as it can|-1 as fast as it can",
+    "chmod" => "-R all in the folder too|-v says what it does|--reference= the rights of another file",
+    "chown" => "-R all in the folder too|-h the link itself|-v says what it does",
+    "ln" => "-s a symbolic link|-f replaces one that is there|-n a link to a folder is taken as a file|-r from where the link is",
+    "diff" => "-u with lines around|-r folders|-q only whether they differ|-i capital and small letters are the same|-w spaces do not count|-N a file that is not there is empty",
+    "ps" => "-e every program|-f with more of each|-p by their numbers|-u of a user|-o which columns",
+    "docker" => "-f the file, or follow|-t the name|--rm deletes the container at its end",
+];
+
+// Goes through a block and writes the code for it.
+class reader {
+    array<string> code = [];
+    array<problem> problems = [];
+    array<string> plain = [];
+    int i = 0;
+    shell_place where = new shell_place();
+    marks colors;
+    construct(public readonly array<string> chars) {
+        this.colors = new marks(chars);
+    }
+
+    fn read() {
+        while (this.i < this.chars.length) {
+            string c = this.peek(0);
+            if (c == "$" && this.peek(1) != "$") {
+                this.variable();
+                continue;
+            }
+            this.i += c == "$" ? 2 : 1;
+            this.plain.push(c);
+            string before = kind_in(this.where.top().kind);
+            int from = this.i - (c == "$" ? 2 : 1);
+            this.where.step(c, this.chars, this.i);
+            string now = kind_in(this.where.top().kind);
+            this.colors.add(from, this.i, before != "" ? before : (now != "" ? now : ("|&;<>".contains(c) ? "operator" : "")));
+        }
+        // A block of one variable is a string too, and so is an empty one.
+        if (!this.plain.is_empty() || this.code.is_empty()) {
+            this.text();
+        }
+    }
+
+    fn peek(int n): string {
+        return this.chars.get(this.i + n) ?? "";
+    }
+
+    fn plus(): string {
+        return this.code.is_empty() ? "" : "+ ";
+    }
+
+    // Writes the text before a variable or the end.
+    fn text() {
+        this.code.push(this.plus() + literal(this.plain.join("")));
+        this.plain = [];
+    }
+
+    // `$name`, `$a.b.c` or `${a.b}`.
+    fn variable() {
+        int start = this.i;
+        this.i++;
+        bool braces = this.peek(0) == "\{";
+        if (braces) {
+            this.i++;
+        }
+        int from = this.i;
+        if (!this.name()) {
+            this.wrong(start, braces ? "a name goes between `$\{` and `}`" : "`$` starts a variable; write `$$` for the character itself");
+            return;
+        }
+        while (this.peek(0) == "." && starts_name(this.peek(1))) {
+            this.i++;
+            discard this.name();
+        }
+        string path = this.chars.slice(from, this.i).join("");
+        if (braces) {
+            if (this.peek(0) != "}") {
+                this.wrong(start, "this `$\{` has no `}` after the name");
+                return;
+            }
+            this.i++;
+        }
+        string trouble = this.where.trouble();
+        this.where.after_word();
+        this.colors.add(start, this.i, "variable");
+        if (trouble != "") {
+            this.wrong(start, trouble);
+            return;
+        }
+        if (!this.plain.is_empty()) {
+            this.text();
+        }
+        // The line with the name is a copy of the block, so the compiler can
+        // say exactly where a mistake is.
+        position p = place(this.chars, from);
+        string plus = this.plus();
+        this.code.push("#line {p.line}");
+        this.code.push(plus + "std.shell.quote(");
+        this.code.push("#line {p.line} {p.column}");
+        this.code.push(path);
+        this.code.push(")");
+    }
+
+    fn name(): bool {
+        if (!starts_name(this.peek(0))) {
+            return false;
+        }
+        while (starts_name(this.peek(0)) || is_digit(this.peek(0))) {
+            this.i++;
+        }
+        return true;
+    }
+
+    fn wrong(int from, string message) {
+        position p = place(this.chars, from);
+        this.problems.push(problem(line: p.line, column: p.column, length: (this.i - from).max(1), message: message));
+    }
+}
+
+// Between which signs the shell reads a part of a command line.
+enum around {
+    // None, `(…)` or `$(…)`: a place for words.
+    words;
+    // `$((…))`
+    sum;
+    // `"…"`, where `$(…)` starts a place for words again.
+    double_quotes;
+    // `'…'`, `$'…'` and the backquotes, up to the sign that ends them.
+    quotes;
+    c_quotes;
+    backquotes;
+    // After a `#`, up to the end of the line.
+    comment;
+    // The lines after `<<end`, up to the line `end`.
+    here_document;
+}
+
+// What the text there is, for its color; "" for words.
+fn kind_in(around k): string {
+    if (k ==) {
+        around.words, around.sum: return "";
+        around.comment: return "comment";
+        default: return "string";
+    }
+}
+
+record level {
+    around kind;
+    // How many `(` are open in it.
+    int depth = 0;
+}
+
+record document {
+    string end;
+    // Written `<<-`: tabs at the start of a line do not count.
+    bool tabs;
+    // Written with quotes: a `\` at the end of a line joins nothing.
+    bool plain;
+}
+
+// Follows a command line character by character, as a POSIX shell reads it.
+class shell_place {
+    // The innermost last; the first one stays.
+    array<level> levels = [level(kind: around.words)];
+    // What came before: a character, `$(`, `<<`, `x` for a part of a word
+    // that means nothing more, or "" at the start.
+    string before = "";
+    // After a `\`, which takes the next character.
+    bool escaped = false;
+    // The here-documents that start on the next line, and what was read of
+    // a line in one.
+    array<document> documents = [];
+    string line = "";
+    // Reading what comes after `<<`: 1 before the word, 2 in it.
+    int naming = 0;
+    construct() {}
+
+    fn top(): level {
+        return this.levels.last() ?? level(kind: around.words);
+    }
+
+    fn enter(around kind, int depth = 0) {
+        this.levels.push(level(kind: kind, depth: depth));
+    }
+
+    fn leave() {
+        if (this.levels.length > 1) {
+            discard this.levels.pop();
+        }
+    }
+
+    // Opens or closes a `(` in the innermost place.
+    fn deeper(int by) {
+        level l = this.levels.pop() ?? level(kind: around.words);
+        this.enter(l.kind, l.depth + by);
+    }
+
+    fn after_word() {
+        this.before = "x";
+        this.escaped = false;
+        this.naming = this.naming > 0 ? 2 : 0;
+    }
+
+    // Why a variable cannot stand here, or "".
+    fn trouble(): string {
+        if (this.escaped) {
+            return "the `\\` before this variable would take away the quote that its value starts with; take the `\\` away, or write `\\\\`";
+        }
+        if (this.naming > 0) {
+            return "a here-document's end is a plain word, not a value";
+        }
+        if (this.top().kind ==) {
+            around.words: return this.before == "$" ? "the `$` before this variable would change what the quotes around its value mean; put a `\\` before the `$`" : "";
+            around.double_quotes, around.quotes, around.c_quotes: return "this variable is between quotes, where the shell would read its value as a part of the command; take it out of the quotes, since every value is quoted already";
+            around.backquotes: return "a value between backquotes is not safe; write `$$(…)` for them";
+            around.sum: return "a value in `$$((…))` is not safe; work the number out in the program";
+            around.comment: return "a value in a comment is not safe, since a new line in it would end the comment";
+            around.here_document: return "a value in a here-document is not quoted; give the text to the command as its input";
+        }
+    }
+
+    // Goes on after the character `c`; `next` is the place in `chars` of
+    // the one after it.
+    fn step(string c, array<string> chars, int next) {
+        string was = this.before;
+        around kind = this.top().kind;
+        this.before = c;
+        if (this.escaped) {
+            // A `\` at the end of a line joins it with the next one.
+            this.after_word();
+            this.before = c == "\n" ? was : "x";
+        } elseif (kind == around.quotes || kind == around.c_quotes || kind == around.backquotes) {
+            if (c == (kind == around.backquotes ? "`" : "'")) {
+                this.leave();
+                this.before = "x";
+            } elseif (c == "\\" && kind != around.quotes) {
+                this.escaped = true;
+            }
+        } elseif (kind == around.comment) {
+            if (c == "\n") {
+                this.leave();
+                this.new_line();
+            }
+        } elseif (kind == around.here_document) {
+            this.document_character(c);
+        } elseif (c == "$" && was == "$") {
+            // `$$` is the number of the shell's process.
+            this.before = "x";
+        } elseif (c == "\\") {
+            this.escaped = true;
+            this.before = was;
+        } elseif (c == "`") {
+            this.enter(around.backquotes);
+        } elseif (c == "(" && was == "$") {
+            this.enter(around.words);
+            this.before = "$(";
+        } elseif (kind == around.double_quotes) {
+            if (c == "\"") {
+                this.leave();
+                this.before = "x";
+            }
+        } else {
+            this.step_in_words(c, was, chars, next);
+        }
+    }
+
+    // The same where words stand.
+    fn step_in_words(string c, string was, array<string> chars, int next) {
+        level here = this.top();
+        bool words = here.kind == around.words;
+        if (this.naming == 2 && " \t\n;&|<>()".contains(c)) {
+            this.naming = 0;
+        } elseif (this.naming == 1 && !" \t-".contains(c)) {
+            this.naming = 2;
+        }
+        if (c == "'") {
+            this.enter(was == "$" ? around.c_quotes : around.quotes);
+        } elseif (c == "\"") {
+            this.enter(around.double_quotes);
+        } elseif (c == "(" && was == "$(") {
+            this.leave();
+            this.enter(around.sum, 1);
+        } elseif (c == "(") {
+            this.deeper(1);
+        } elseif (c == ")" && here.depth > 0) {
+            this.deeper(-1);
+        } elseif (c == ")") {
+            this.leave();
+        } elseif (c == "#" && words && (was == "$(" || " \t\n;&|()".contains(was))) {
+            // `contains("")` is true: the start of the command line.
+            this.enter(around.comment);
+        } elseif (c == "<" && was == "<<") {
+            // `<<<` gives a word as the input.
+            discard this.documents.pop();
+            this.before = "x";
+            this.naming = 0;
+        } elseif (c == "<" && was == "<" && words) {
+            this.before = "<<";
+            this.naming = 1;
+            this.documents.push(document_at(chars, next));
+        } elseif (c == "\n") {
+            this.new_line();
+        }
+    }
+
+    fn new_line() {
+        if (!this.documents.is_empty()) {
+            this.line = "";
+            this.enter(around.here_document);
+        }
+    }
+
+    // Whether the line ends in a `\` that takes the newline.
+    fn escaped_end(): bool {
+        int n = 0;
+        while (this.line.slice(0, this.line.length - n).ends_with("\\")) {
+            n++;
+        }
+        return n % 2 == 1;
+    }
+
+    fn document_character(string c) {
+        if (c != "\n") {
+            this.line += c;
+            return;
+        }
+        document d = this.documents.first() ?? document(end: "", tabs: false, plain: true);
+        if (!d.plain && this.escaped_end()) {
+            this.line = this.line.slice(0, this.line.length - 1);
+            return;
+        }
+        string line = this.line;
+        while (d.tabs && line.starts_with("\t")) {
+            line = line.slice(1);
+        }
+        this.line = "";
+        if (line == d.end) {
+            discard this.documents.remove(0);
+            if (this.documents.is_empty()) {
+                this.leave();
+            }
+        }
+    }
+}
+
+// The here-document whose `<<` ends before the character `next`.
+fn document_at(array<string> chars, int next): document {
+    int i = next;
+    bool tabs = (chars.get(i) ?? "") == "-";
+    if (tabs) {
+        i++;
+    }
+    while (" \t".contains(chars.get(i) ?? "x")) {
+        i++;
+    }
+    string end = "";
+    bool plain = false;
+    while (!" \t\n;&|<>()".contains(chars.get(i) ?? " ")) {
+        string c = chars.get(i) ?? "";
+        bool quote = "'\"\\".contains(c);
+        plain = plain || quote;
+        end += quote ? "" : c;
+        i++;
+    }
+    return document(end: end, tabs: tabs, plain: plain);
+}
+
+fn starts_name(string c): bool {
+    return (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || c == "_";
+}
+
+fn is_digit(string c): bool {
+    return c >= "0" && c <= "9";
+}
+
+try serve(new shell_dsl());

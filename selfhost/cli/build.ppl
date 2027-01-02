@@ -1,0 +1,1399 @@
+// From source files to a program or C library: the steps of section 15.11,
+// as the Rust compiler's `build.rs`. The C compiler runs on several files
+// at once, one C file per module.
+import std.env;
+import std.fs;
+import std.io;
+import std.process;
+import std.time;
+import embed;
+import cli.dsl;
+import cli.generate;
+import cli.host;
+import cli.installed;
+import cli.cache;
+import cli.jobs;
+import cli.libraries;
+import cli.messages;
+import cli.messages.{say};
+import cli.options;
+import cli.options.{options, lib_file};
+import cli.memory;
+import cli.paths;
+import cli.progress;
+import cli.project;
+import cli.text.{lossy};
+import sema.body;
+import sema.checker;
+import sema.load;
+import sema.passes;
+import sema.restricted;
+import sema.systems;
+import sema.translate;
+import sema.restricted.{rules};
+import cgen.gen;
+import cgen.gen.{cfile};
+import cgen.plan;
+import cgen.cinterop;
+
+// The list, kept in an `--emit-c` folder, of the files pplc wrote there.
+const string WRITTEN = ".pplc-files";
+
+// The one object a static library's PPL code is joined into. No module can
+// have this name, because of the `-`.
+const string LIB_OBJECT = "ppl-library.o";
+
+// What a build makes: the program `out`, or the files of a C library.
+record target {
+    string out = "";
+    array<lib_file> libs = [];
+}
+
+// Reads, parses and checks the program and prints the messages. Nothing,
+// with `failed` set to the exit code, when it cannot be compiled.
+class front {
+    ?body.bodyck program = null;
+    int failed = 1;
+    // The calls of `__()`.
+    array<translate.mark> marks = [];
+
+    // `tests` checks the `test` blocks too, for `pplc test`; `start` may
+    // then be "".
+    // `limits` is what the build may not do (section 15.11).
+    // With `quiet` only errors are told.
+    // `po` is the folder whose folder `po` has the translations, "" for none.
+    construct(string root, string start, bool whole, dsl.config plugins, bool tests = false, rules limits = rules(), string po = "", bool quiet = false) {
+        dsl.config allowed = plugins with { installed: !limits.restricted };
+        dsl.plugins sessions = new dsl.plugins(allowed, root, false);
+        if (whole && (!generate.step_of_libraries(sessions, root) || !generate.step(sessions, root))) {
+            sessions.finish();
+            return;
+        }
+        progress.step("reading files");
+        load.program p = load.load(root, start, whole, env.get("PPL_ALLOW_ELLIPSIS") is string, sessions, site: limits, po: translate.wishes(folder: po, strict: limits.restricted));
+        if (!p.errors.is_empty()) {
+            foreach (p.errors as e) {
+                say("pplc: {e}");
+            }
+            return;
+        }
+        progress.clear();
+        if (messages.report_parse(p.files)) {
+            return;
+        }
+        restricted.look(p, limits);
+        progress.step("checking " + p.files.length + (p.files.length == 1 ? " file" : " files"));
+        checker.checker c = new checker.checker(p.files);
+        c.test_mode = tests;
+        c.has_start = start != "";
+        c.std_first = true;
+        c.from_plugins(p.dsl);
+        c.texts = p.texts;
+        c.libraries = p.libs.all.map(fn(libraries.library l) => l.root);
+        c.run();
+        body.bodyck b = new body.bodyck(c);
+        b.reflect_allow = limits.reflect_allow;
+        if (c.skip == "") {
+            b.run();
+        }
+        if (c.skip != "") {
+            progress.clear();
+            echo "skipped: ", c.skip, "\n";
+            this.failed = 3;
+            return;
+        }
+        progress.step("analysing memory");
+        passes.finish(b);
+        systems.check(b, limits.windows || env.os() == env.os_kind.windows);
+        progress.clear();
+        bool wrong_po = messages.report_po(p.texts.files);
+        if (!messages.report(c, quiet) && !wrong_po) {
+            this.program = b;
+            this.failed = 0;
+            this.marks = p.marks;
+        }
+    }
+}
+
+// Writes the list of the program's texts for the translators, when the
+// project has a folder `po` and a text has changed (section 19.26); false
+// when it cannot.
+fn write_texts(array<translate.mark> marks, string folder, string name, string who): bool {
+    array<translate.mark> own = marks.filter(fn(translate.mark m) => !m.library && m.home == "");
+    if (said = translate.write_pot(paths.joined(folder, "po"), name, own) is) {
+        error: {
+            say("{who}: the list of texts for translators is not written: " + said.message);
+            return false;
+        }
+        string: {
+            if (said != "") {
+                say(said);
+            }
+        }
+    }
+    return true;
+}
+
+// Which C compiler `cc` is: "gcc", "clang" or "".
+fn cc_kind(string cc): string {
+    string text = cc_says(cc, "--version");
+    return text.contains("Free Software Foundation") ? "gcc" : text.contains("clang") ? "clang" : "";
+}
+
+fn cc_says(string cc, string option): string {
+    if (r = process.run([cc, option]) is) {
+        error: return "";
+        default: {
+            if (t = r.out_text() is) {
+                string: return t;
+                default: return "";
+            }
+        }
+    }
+}
+
+// Where the compiled files of the standard library are, beside pplc.
+const string COMPILED = "libexec/pplc/compiled";
+
+// About how much C of one module goes into one file. A larger module is
+// split, so its parts can be compiled at the same time. With `--release`
+// a module stays in one file, where the C compiler can build functions
+// into each other.
+const int PIECE = 400000;
+
+// The C file name for each module: its name with `__` for the dots.
+fn unit_names(array<load.file> files): array<string> {
+    array<string> out = [];
+    foreach (files as f) {
+        string base = f.module.replace(".", "__");
+        string name = base;
+        int n = 1;
+        while (out.contains(name)) {
+            n++;
+            name = "{base}_{n}";
+        }
+        out.push(name);
+    }
+    return out;
+}
+
+// The mingw-w64 for a pplc on Windows: what its installer put beside it, or
+// one that PATH finds; "" for none. A `gcc` may also be Cygwin's, or make
+// programs of 32 bits, so it is asked.
+fn mingw_here(): string {
+    string own = installed.own_mingw();
+    if (own != "") {
+        return own;
+    }
+    foreach (["x86_64-w64-mingw32-gcc", "gcc", "x86_64-w64-mingw32-clang", "clang"] as cc) {
+        string at = jobs.find_program(cc);
+        if (at == "") {
+            continue;
+        }
+        if (made = process.output([at, "-dumpmachine"]) is) {
+            string: {
+                if (made.contains("x86_64") && (made.contains("mingw32") || made.contains("windows-gnu"))) {
+                    return at;
+                }
+            }
+            error: {}
+        }
+    }
+    return "";
+}
+
+// The libraries of Windows that SDL3 uses.
+static readonly array<string> SDL_NEEDS = ["-luser32", "-lgdi32", "-lwinmm", "-limm32", "-lole32", "-loleaut32", "-lversion", "-luuid", "-lsetupapi", "-lshell32"];
+
+// Makes `dir` hold only what this build writes: removes the files an
+// earlier build wrote and lists `names`, the ones this build will write. A
+// folder that holds anything else is left alone, so a mistyped `--emit-c`
+// cannot delete someone's work.
+// The folder of lib/std that a standard library module is in, such as
+// "ui" for std.ui.platform and "" for std.tls; null for the program's own
+// files.
+fn std_folder(load.file f): ?string {
+    if (f.path != "" || !f.module.starts_with("std.")) {
+        return null;
+    }
+    array<string> parts = f.module.split(".");
+    return parts.slice(1, parts.length - 1).join("/");
+}
+
+fn fresh_dir(string dir, array<string> names): !void {
+    string list = paths.joined(dir, WRITTEN);
+    if (fs.exists(dir)) {
+        array<string> ours = [];
+        if (t = fs.read_text(list) is) {
+            string: ours = t.lines();
+            default: ours = [];
+        }
+        array<string> here = [];
+        if (es = fs.list(dir) is) {
+            error: return error("cannot read {dir}: " + paths.os_text(es));
+            default: here = es;
+        }
+        array<string> old = [];
+        foreach (here as name) {
+            if (name == WRITTEN) {
+                continue;
+            }
+            string p = paths.joined(dir, name);
+            if (!ours.contains(name) || !paths.is_file(p)) {
+                return error("{dir} holds files that pplc did not write ({p}); give --emit-c an empty folder or one it wrote before");
+            }
+            old.push(p);
+        }
+        foreach (old as p) {
+            if (e = fs.remove(p) is) {
+                error: return error("cannot remove {p}: " + paths.os_text(e));
+                default: continue;
+            }
+        }
+    }
+    if (e = fs.make_dir(dir) is) {
+        error: return error("cannot make {dir}: " + paths.os_text(e));
+        default: {}
+    }
+    try write(list, names.join("\n") + "\n");
+}
+
+fn write(string path, string text): !void {
+    if (e = fs.write_text(path, text) is) {
+        error: return error("cannot write {path}: " + paths.os_text(e));
+        default: {}
+    }
+}
+
+// Whether the build may write its result to `out`: not over a source
+// file, and only where a file can be made.
+fn check_out(array<load.file> files, string out): !void {
+    if (paths.is_dir(out)) {
+        return error("cannot write the result to {out}, which is a folder; give another name with `-o`");
+    }
+    if (paths.file_name(out) == "") {
+        return error("`-o` needs the name of the file to make");
+    }
+    string dir = paths.folder_of(out);
+    if (!paths.is_dir(dir)) {
+        return error("cannot write the result to {out}: there is no folder {dir}");
+    }
+    bool source = ["ppl", "c", "h"].contains(paths.extension(out));
+    if (!source && fs.exists(out)) {
+        string key = paths.file_key(out);
+        source = files.any(fn(load.file f) => f.path != "" && paths.file_key(f.path) == key);
+    }
+    if (source) {
+        return error("the result would be written over the source file {out}; give another name with `-o`");
+    }
+    // As a new file or, when that is not allowed, over the one there.
+    if (fs.exists(out)) {
+        if (f = io.file.open(out, io.open_mode.append) is) {
+            io.file: return;
+            error: {}
+        }
+    }
+    string probe = paths.joined(dir, ".pplc-" + process.id());
+    if (f = io.file.open(probe, io.open_mode.create_new) is) {
+        error: return error("cannot write the result to {out}: " + paths.os_text(f));
+        default: {}
+    }
+    discard fs.remove(probe);
+}
+
+// A new folder for a build, for this user only; the caller removes it.
+fn temp_dir(): !string {
+    string base = fs.temp_dir();
+    if (!paths.is_absolute(base)) {
+        base = paths.joined(process.current_dir(), base);
+    }
+    int nanos = time.now().unix_nanos();
+    for (int n = 0; n < 100; n++) {
+        string dir = paths.joined(base, "pplc-" + process.id() + "-" + (nanos + n));
+        if (host.make_private_dir(dir)) {
+            return dir;
+        } elseif (!fs.exists(dir)) {
+            break;
+        }
+    }
+    return error("cannot make a build directory in {base}");
+}
+
+// Data of this many bytes or more is linked in as a file (section 13.1),
+// by this C file. No module has its name, since a name starts with a letter.
+const int APART = 64 * 1024;
+const string BLOBS = "0_data.c";
+
+// One C file to compile.
+record source {
+    string src;
+    string obj;
+    // Written by pplc, not named in an `extern c` block.
+    bool own = true;
+    // The start module's file, with `ppl_program.h`.
+    bool main = false;
+    // The length of its text, where pplc wrote it.
+    int size = 0;
+    // A module's file that includes no header of a C library: it is
+    // compiled without the folders of the program's C libraries, and the
+    // cache keeps it for every program that has the same text (spec 15.9).
+    bool plain = false;
+    // A file of a module of the standard library: it sees the folders of
+    // that library's C files only.
+    bool of_std = false;
+    // For `pplc prepare` and `pplc build <library>`: one of those to keep.
+    bool wanted = false;
+}
+
+// One build: what the steps after C generation need.
+class builder {
+    string dir;
+    options opts;
+    array<source> sources = [];
+    array<string> includes = [];
+    array<string> libs = [];
+    string kind = "";
+    // What the C compiler says of itself.
+    string compiler = "";
+    // How many compiled files went into `opts.compiled`.
+    int brought = 0;
+    // What the first file that failed said, or "".
+    string failed = "";
+    // The C files of std modules (section 15.6) to write into the folder,
+    // by name.
+    map<string, string> std_c = [];
+    // What `ppl_program.h` and `ppl_exports.h` hold.
+    string program_text = "";
+    // For the cache: the names and texts of the standard library's C files,
+    // and the current folder when a folder of C headers is given from it.
+    array<string> c_around = [];
+    // The same for a file of the standard library's modules.
+    // Whether SDL3 goes into a program for Linux.
+    bool sdl_inside = false;
+    array<string> std_around = [];
+    // The folders of `includes` that the standard library's files gave.
+    array<string> std_includes = [];
+    string exports_text = "";
+
+    construct(public body.bodyck b, string dir, options opts, public target to) {
+        this.dir = dir;
+        this.opts = opts;
+    }
+
+    fn file(string name): string {
+        return paths.joined(this.dir, name);
+    }
+
+    // Writes the C files into the folder (all of them, every time),
+    // compiles them and links what the target says.
+    fn run(): !void {
+        checker.checker c = this.b.c;
+        gen.gen g = new gen.gen(this.b, true, load.runtime_text());
+        g.lib_mode = !this.to.libs.is_empty();
+        // A build for work on the program takes the compiled files of other
+        // programs; one with `--release` counts without atomics when it can.
+        g.threaded = !g.lib_mode && !this.opts.windows && !this.opts.opt.contains("-O2") && c.files.any(fn(load.file f) => f.lib != "" || f.module.starts_with("std."));
+        g.site = this.opts.limits.site != "";
+        if (this.opts.windows) {
+            try this.for_windows();
+        }
+        this.kind = cc_kind(this.opts.cc);
+        this.compiler = cc_says(this.opts.cc, "--version") + cc_says(this.opts.cc, "-dumpmachine");
+        // Another C compiler may not know `.incbin`.
+        g.apart = this.kind == "" ? 0 : APART;
+        g.cycle_pass = this.opts.cycle_pass;
+        g.profile = this.opts.profile;
+        if (this.opts.memory != plan.M_RC) {
+            g.plan = plan.make(this.b, this.opts.memory, g.uses);
+        }
+        if (g.lib_mode) {
+            // A site's names are fixed, so its host can find them
+            // (lib/runtime/ppl_site.h).
+            string stem = this.opts.limits.site != "" ? "ppl_site" : c_stem(this.lib_stem());
+            g.set_allocator = stem + "_set_allocator";
+            g.end_name = stem + "_end";
+            g.panic_hook = stem + "_set_panic_hook";
+            g.panicked = stem + "_panicked";
+            map<string, string> own = [g.set_allocator => "set its allocator", g.end_name => "end it", g.panic_hook => "set its panic hook", g.panicked => "tell whether a call panicked"];
+            foreach (own as name => what) {
+                if (c.c_exports.any(fn(int f) => c.sig(f).name == name)) {
+                    return error("the library already has a function `{name}` to {what} (section 15.6); give the `export c fn` another name, or the library with `-o`");
+                }
+            }
+        }
+        array<int> ids = [];
+        foreach (c.files as i => f) {
+            ids.push(i);
+        }
+        progress.step("generating C");
+        array<cfile> files = gen.generate_split(g, ids, unit_names(c.files), this.opts.opt.contains("-O2") ? 0 : PIECE);
+        // The exported functions' declarations, for the program's own C
+        // files (`#include "ppl_exports.h"`) and next to a library.
+        string header = cinterop.exports_header(g, "PPL_EXPORTS_H");
+        if (!g.blobs.is_empty()) {
+            files.push(cfile(name: BLOBS, text: gen.blob_file(g)));
+        }
+        array<string> names = ["ppl_exports.h"];
+        for (int i = 0; i < g.blobs.length; i++) {
+            names.push(gen.blob_name(i));
+        }
+        foreach (files as f) {
+            names.push(f.name);
+            if (f.name.ends_with(".c")) {
+                names.push(paths.without_extension(f.name) + ".o");
+            }
+        }
+        for (int i = 0; i < c.c_libraries.length; i++) {
+            names.push("ppl_clib{i}.o");
+        }
+        if (g.lib_mode) {
+            names.push(LIB_OBJECT);
+        }
+        map<string, string> windows = this.opts.windows ? load.windows_files() : [];
+        if (!this.has_net()) {
+            // Its functions need libraries that every program would load.
+            discard windows.remove("ppl_win_net.c");
+        }
+        foreach (windows as name => text) {
+            names.push(name);
+            if (name.ends_with(".c")) {
+                names.push(paths.without_extension(name) + ".o");
+            }
+        }
+        try this.plan_std_c(names);
+        foreach (this.std_c as name => text) {
+            names.push(name);
+        }
+        try fresh_dir(this.dir, names);
+        foreach (this.std_c as name => text) {
+            try write(this.file(name), text);
+        }
+        foreach (windows as name => text) {
+            string p = this.file(name);
+            try write(p, text);
+            if (name.ends_with(".c")) {
+                this.sources.push(source(src: p, obj: paths.without_extension(p) + ".o", size: text.length, own: false));
+            }
+        }
+        foreach (g.blobs as i => data) {
+            string p = this.file(gen.blob_name(i));
+            if (e = fs.write_bytes(p, data) is) {
+                error: return error("cannot write {p}: " + paths.os_text(e));
+                default: {}
+            }
+        }
+        foreach (files as f) {
+            string p = this.file(f.name);
+            try write(p, f.text);
+            if (f.name == "ppl_program.h") {
+                this.program_text = f.text;
+            }
+            if (f.name.ends_with(".c")) {
+                ?load.file module = this.b.c.files.get(f.module);
+                bool of_std = !f.main && module is load.file && std_folder(module) is string;
+                bool wanted = !f.main && module is load.file && (this.opts.compiled_of == "std" ? of_std : module.lib == this.opts.compiled_of && !f.headers);
+                this.sources.push(source(src: p, obj: paths.without_extension(p) + ".o", size: f.text.length, main: f.main, plain: !f.main && !f.headers, of_std: of_std, wanted: wanted));
+            }
+        }
+        this.exports_text = header;
+        if (header != "") {
+            try write(this.file("ppl_exports.h"), header);
+        }
+        ?fn(string): bool written = this.opts.written;
+        if (written is fn(string): bool && !written(this.dir)) {
+            return;
+        }
+        if (this.opts.fixed && !this.opts.windows) {
+            try this.windows_inside();
+        }
+        try this.find_libraries();
+        if (this.opts.compiled != "") {
+            this.sources = this.sources.filter(fn(source s) => s.wanted);
+        }
+        this.compile();
+        if (this.failed == "" && host.caught() != 0) {
+            this.failed = "stopped by signal " + host.caught();
+        }
+        if (this.failed != "") {
+            return error(this.failed);
+        }
+        if (this.opts.compiled != "") {
+            return;
+        }
+        if (g.lib_mode) {
+            // A site's host has its own header (lib/runtime/ppl_site.h).
+            try this.make_library(this.opts.limits.site != "" ? "" : header);
+        } else {
+            try this.link_program();
+        }
+    }
+
+    // The folder of the source file with number `i`. A std module's C
+    // files are in the build folder, or with `PPL_LIB_DIR` in the
+    // library's own folder.
+    fn folder(int i): string {
+        ?load.file f = this.b.c.files.get(i);
+        if (f is null) {
+            return ".";
+        }
+        ?string std = std_folder(f);
+        if (std is null) {
+            return paths.folder_of(f.path);
+        }
+        ?string lib = env.get("PPL_LIB_DIR");
+        if (lib is string) {
+            return std == "" ? paths.joined(lib, "std") : paths.joined(paths.joined(lib, "std"), std);
+        }
+        return this.dir;
+    }
+
+    // The C files of the std folders whose modules name C headers or
+    // libraries, which the build writes next to its own files; none with
+    // `PPL_LIB_DIR`, where they are read from the library.
+    fn plan_std_c(array<string> taken): !void {
+        foreach (own_c_files(this.b) as p) {
+            if (t = fs.read_text(p) is) {
+                string: {
+                    if (t.contains("#include \"ppl_site.h\"")) {
+                        this.std_c["ppl_site.h"] = load.site_header();
+                    }
+                }
+                error: {}
+            }
+        }
+        if (env.get("PPL_LIB_DIR") is string) {
+            return;
+        }
+        checker.checker c = this.b.c;
+        array<int> naming = [];
+        foreach (c.c_header_files as f) {
+            naming.push(f);
+        }
+        foreach (c.c_library_files as f) {
+            naming.push(f);
+        }
+        array<string> done = [];
+        foreach (naming as i) {
+            ?load.file f = c.files.get(i);
+            if (f is null) {
+                continue;
+            }
+            ?string std = std_folder(f);
+            if (std is null || done.contains(std)) {
+                continue;
+            }
+            done.push(std);
+            foreach (embed.std_c_files(std) as name => text) {
+                if (std == "" && !c.c_libraries.contains(name) && !c.c_headers.contains(name)) {
+                    // Those beside std.tls are for Windows only.
+                    continue;
+                }
+                if (taken.contains(name)) {
+                    return error("the C file {name} of std.{f.module} has the name of a file pplc writes");
+                }
+                this.std_c[name] = text;
+            }
+        }
+    }
+
+    // `by`: the source file that names what is in `dir`.
+    fn include(string dir, int by) {
+        if (!this.includes.contains(dir)) {
+            this.includes.push(dir);
+        }
+        ?load.file f = this.b.c.files.get(by);
+        if (f is load.file && std_folder(f) is string && !this.std_includes.contains(dir)) {
+            this.std_includes.push(dir);
+        }
+    }
+
+    // The C compiler for Windows, and what a program for it cannot have yet.
+    fn for_windows(): !void {
+        if (this.has_windows() && installed.windows_library("SDL3") == "") {
+            return error("this program has windows, which need SDL3 for Windows: `tools/windows_sdl.sh` of pplc's sources makes it (section 15.4)");
+        }
+        // Everything but the system's own libraries goes into the program.
+        this.opts.fixed = true;
+        if (this.opts.cc_given) {
+            return;
+        }
+        if (env.os() == env.os_kind.windows) {
+            string cc = mingw_here();
+            if (cc != "") {
+                this.opts.cc = cc;
+                return;
+            }
+            return error("the C compiler mingw-w64 is not here: run the installer of pplc again, which gets it, or name one with `--cc`");
+        }
+        foreach (["x86_64-w64-mingw32-gcc", "x86_64-w64-mingw32-clang"] as cc) {
+            if (jobs.find_program(cc) != "") {
+                this.opts.cc = cc;
+                return;
+            }
+        }
+        return error("a program for Windows needs the C compiler mingw-w64, which is not here: install `gcc-mingw-w64-x86-64` (Debian, Ubuntu) or `mingw64-gcc` (Fedora), or name one with `--cc`");
+    }
+
+    // The C compiler, as a command begins. The gcc of w64devkit looks for its
+    // assembler and its linker only in the PATH, where it need not be.
+    fn c_compiler(): array<string> {
+        string bin = paths.folder_of(this.opts.cc);
+        if (env.os() == env.os_kind.windows && paths.is_file(paths.joined(bin, "as.exe"))) {
+            return [this.opts.cc, "-B" + bin + "/"];
+        }
+        return [this.opts.cc];
+    }
+
+    fn has_net(): bool {
+        return this.b.c.files.any(fn(load.file f) => f.module == "std.net");
+    }
+
+    // Whether the program shows itself in windows, or can.
+    fn has_windows(): bool {
+        return this.opts.screen != 2 && this.b.c.files.any(fn(load.file f) => f.module == "std.ui");
+    }
+
+    // Windows need SDL3, which is opened while the program runs. A static
+    // program has one in it that was made for that (section 15.4); without
+    // windows it needs none.
+    fn windows_inside(): !void {
+        if (!this.has_windows()) {
+            this.opts.screen = 2;
+        } elseif (env.os() != env.os_kind.linux) {
+            return error("windows need the shared library SDL3 on this system, so `-static` is only for a program of std.ui in the terminal: set `screen = terminal` in the section [project] of project.ini");
+        } elseif (installed.static_sdl() == "") {
+            return error("this program has windows, and with `-static` they need an SDL3 that goes into it: `sh tools/linux_sdl.sh` of pplc's sources makes it once (section 15.4). A program for the terminal alone needs none: `screen = terminal` in the section [project] of project.ini");
+        } else {
+            this.sdl_inside = true;
+        }
+    }
+
+    // The headers and libraries of `extern c` blocks (section 15.6). A
+    // header is looked for next to the file that names it. A library's
+    // name links `-l<name>`; a path (with `/`, or ending in `.c`, `.a` or
+    // `.so`) is from the naming file's folder, and a `.c` file is compiled
+    // with the program.
+    fn find_libraries(): !void {
+        checker.checker c = this.b.c;
+        // Each file that names a header, also one that another named first.
+        foreach (c.c_headers_of as f => named) {
+            this.include(this.folder(f), f);
+        }
+        foreach (c.c_libraries as i => l) {
+            // The libraries for Windows that are installed beside pplc.
+            string there = this.opts.windows && !l.contains("/") ? installed.windows_library(l) : "";
+            if (there != "") {
+                this.include(there, c.c_library_files.get(i) ?? -1);
+                this.libs.push(paths.joined(there, "lib{l}.a"));
+                continue;
+            }
+            if (this.opts.windows && l == "dl") {
+                // What it has is in the system's own library there.
+                continue;
+            }
+            if (!l.contains("/") && !l.ends_with(".c") && !l.ends_with(".a") && !l.ends_with(".so") && !l.contains(".so.")) {
+                this.libs.push("-l{l}");
+                continue;
+            }
+            string p = paths.joined(this.folder(c.c_library_files.get(i) ?? 0), l);
+            if (this.opts.fixed && !l.ends_with(".c") && !l.ends_with(".a")) {
+                return error("`{l}` is a shared library, which cannot go into a program made with `-static`");
+            }
+            if (l.ends_with(".c")) {
+                int by = c.c_library_files.get(i) ?? -1;
+                this.include(paths.folder_of(p), by);
+                ?load.file named = c.files.get(by);
+                bool of_std = named is load.file && std_folder(named) is string;
+                this.sources.push(source(src: p, obj: this.file("ppl_clib{i}.o"), own: false, of_std: of_std, wanted: of_std && this.opts.compiled_of == "std"));
+            } else {
+                this.libs.push(p);
+            }
+        }
+    }
+
+    // The C compiler's command for one file.
+    fn command(source s): array<string> {
+        array<string> cmd = plus(plus(plus(this.c_compiler(), ["-std=gnu11", "-pthread", "-w", "-c"]), this.opts.opt), ["-I", this.dir]);
+        if (this.kind != "") {
+            // The build's own folder has another name each time; `assert`
+            // would put it into the program.
+            cmd.push("-ffile-prefix-map=" + this.dir + "/=");
+        }
+        if (this.kind == "clang") {
+            // Clang stops at 256 nested brackets unless told otherwise; an
+            // expression with many operators gives more.
+            cmd.push("-fbracket-depth=100000");
+        } elseif (this.kind == "gcc") {
+            // GCC may test the parts of `a && b` in either order when both
+            // are cheap and safe, which can put a test that rarely decides
+            // anything first, and one whose outcome is hard to guess, in a
+            // loop over many items. PPL keeps the order in which `&&` and
+            // `||` are written.
+            cmd = plus(cmd, ["--param", "logical-op-non-short-circuit=0"]);
+            if (this.opts.opt.contains("-O2")) {
+                // With -O2 alone, GCC uses the wide registers only for loops whose
+                // length it knows; arithmetic on arrays is 3 times as fast with this.
+                cmd.push("-fvect-cost-model=dynamic");
+            }
+        }
+        if (this.opts.windows) {
+            // The C library of Windows alone prints and counts in ways of
+            // its own.
+            cmd = plus(cmd, ["-D__USE_MINGW_ANSI_STDIO=1", "-D_FILE_OFFSET_BITS=64"]);
+            if (this.has_net()) {
+                cmd.push("-DPPL_W_NET=1");
+            }
+        } elseif (env.os() == env.os_kind.linux && this.kind != "") {
+            // A function with large locals touches its stack page by page,
+            // so it cannot step over the guard page at the stack's end
+            // into other memory (`ppl_stack_hit` in the runtime).
+            cmd.push("-fstack-clash-protection");
+        }
+        if (this.to.libs.any(fn(lib_file l) => l.kind == "shared")) {
+            cmd.push("-fPIC");
+        }
+        if (!this.to.libs.is_empty() && s.own) {
+            // Only the exported functions are seen outside the library:
+            // the runtime and its data are in every library, and two of
+            // them in one program must not share or clash.
+            cmd.push("-fvisibility=hidden");
+        }
+        if (paths.file_name(s.src) == BLOBS) {
+            // Where the assembler finds the files it takes in.
+            cmd = plus(cmd, ["-Xassembler", "-I", "-Xassembler", this.dir]);
+        }
+        if (this.opts.screen > 0 && (s.main || !s.own)) {
+            // For std.ui's C file, and for main, which takes `-terminal` and
+            // `-desktop` out of the arguments (section 19.15).
+            cmd.push("-DPPL_SCREEN=" + this.opts.screen);
+        }
+        if (this.sdl_inside && !s.own) {
+            cmd.push("-DUI_SDL_INSIDE=1");
+        }
+        if (!s.plain) {
+            array<string> folders = s.of_std ? this.std_includes : this.includes;
+            foreach (folders as d) {
+                cmd = plus(cmd, ["-I", d]);
+            }
+        }
+        return plus(cmd, ["-o", s.obj, s.src]);
+    }
+
+    // Compiles the sources, `opts.jobs` at the same time, the longest first,
+    // since the build takes at least as long as the last one to end.
+    fn compile() {
+        string cc = this.opts.cc;
+        string program = jobs.find_program(cc);
+        if (program == "") {
+            this.failed = "cannot run the C compiler `{cc}`: No such file or directory (os error 2)";
+            return;
+        }
+        array<int> order = [];
+        array<jobs.job> all = [];
+        ?cache.cache kept = this.open_cache(program);
+        // The entry of each source that is compiled now and can be kept.
+        array<string> entries = [];
+        array<string> anywhere = [];
+        bool making = this.opts.compiled != "";
+        foreach (this.sources as i => s) {
+            array<string> cmd = this.command(s);
+            string entry = "";
+            string far = "";
+            if (kept is cache.cache && paths.file_name(s.src) != BLOBS) {
+                // The names of the build's own folder and files are not the
+                // same in the next build.
+                string dir = this.dir;
+                array<string> same = cmd.slice(1, cmd.length - 3).filter(fn(string x) => x != dir && !x.starts_with("-ffile-prefix-map="));
+                if (s.main) {
+                    // The only file with all of the program's declarations.
+                    same.push(this.program_text);
+                }
+                if (!s.own) {
+                    same.push(s.src.starts_with(dir) ? paths.file_name(s.src) : s.src);
+                }
+                if (!s.plain) {
+                    // What it may include: the C files of the standard
+                    // library, which are written anew for each build, and
+                    // the folders of the program's own.
+                    array<string> around = s.of_std ? plus(this.std_around, this.read_by(s)) : this.c_around;
+                    foreach (around as x) {
+                        same.push(x);
+                    }
+                }
+                if (text = fs.read_bytes(s.src) is) {
+                    bytes: {
+                        auto two = kept.entry(same, text);
+                        entry = two.here;
+                        far = s.of_std || s.own && s.plain && !s.main ? two.anywhere : "";
+                    }
+                    default: {}
+                }
+                if (entry != "") {
+                    if (!making && (kept.use(entry, s.obj) || far != "" && kept.use_brought(far, s.obj))) {
+                        entry = "";
+                    } else {
+                        order.push(i);
+                        cmd = plus(plus(cmd.slice(0, cmd.length - 3), ["-MD", "-MF", s.obj + ".d"]), cmd.slice(cmd.length - 3));
+                    }
+                } else {
+                    order.push(i);
+                }
+            } else {
+                order.push(i);
+            }
+            entries.push(entry);
+            anywhere.push(far);
+            discard cmd[0] = program;
+            all.push(new jobs.job(cmd, s.obj));
+        }
+        array<int> sizes = this.sources.map(fn(source s) => s.size);
+        order.sort(fn(int x, int y) => (sizes.get(y) ?? 0) <=> (sizes.get(x) ?? 0));
+        array<jobs.job> by_size = [];
+        foreach (order as i) {
+            if (j = all.get(i) is) {
+                jobs.job: by_size.push(j);
+                default: {}
+            }
+        }
+        jobs.run_all(by_size, this.opts.jobs, !making, "compiling C");
+        if (making && kept is null) {
+            this.failed = "compiled files need GCC or Clang and the folder of the cache, and are not made with `--no-cache` or `--debug` (section 15.9)";
+            return;
+        }
+        if (making && kept is cache.cache) {
+            // What cannot be compiled here, for the headers of a C library
+            // that is missing, is compiled when a program needs it.
+            foreach (all as i => j) {
+                string name = anywhere.get(i) ?? "";
+                if (j.ok() && name != "" && this.failed == "") {
+                    if (e = kept.bring(this.opts.compiled, name, j.out, j.out + ".d", this.dir) is) {
+                        error: this.failed = "cannot write into {this.opts.compiled}: " + e.message;
+                        default: this.brought++;
+                    }
+                }
+            }
+            return;
+        }
+        // The message of the first source that failed.
+        foreach (this.sources as i => s) {
+            ?jobs.job j = all.get(i);
+            if (!(j is jobs.job) || this.failed != "" || host.caught() != 0) {
+                continue;
+            }
+            if (j.trouble != "") {
+                this.failed = "cannot run the C compiler `{cc}`: " + j.trouble;
+            } elseif (j.pid != 0 && !j.ok()) {
+                int sig = host.end_signal(j.status);
+                this.explain(s, sig != 0 ? -sig : host.end_code(j.status), lossy(j.written(".err")));
+            }
+        }
+        foreach (all as j) {
+            if (j.pid != 0) {
+                discard fs.remove(j.out + ".out");
+                discard fs.remove(j.out + ".err");
+            }
+        }
+        foreach (entries as i => entry) {
+            ?jobs.job j = all.get(i);
+            if (entry != "" && j is jobs.job && j.pid != 0) {
+                if (kept is cache.cache && j.ok()) {
+                    kept.keep(entry, j.out, j.out + ".d", this.dir);
+                }
+                discard fs.remove(j.out + ".d");
+            }
+        }
+        if (kept is cache.cache) {
+            kept.tidy();
+        }
+    }
+
+    // The compiled files of earlier builds, or nothing when this build does
+    // not use them: with `--no-cache`, with `--debug`, whose files name the
+    // folder of the build, for a C compiler that is not known, and for a
+    // host that builds the code of others (section 15.11), unless
+    // `PPLC_CACHE` names a folder.
+    fn open_cache(string program): ?cache.cache {
+        bool host_build = this.opts.limits.restricted || this.opts.limits.site != "";
+        if (this.opts.no_cache || this.opts.opt.contains("-g") || this.kind == "" || host_build && (env.get("PPLC_CACHE") ?? "") == "") {
+            return null;
+        }
+        string dir = cache.folder();
+        if (dir == "") {
+            return null;
+        }
+        array<string> common = [this.exports_text];
+        if (r = fs.read_text(this.file("ppl_runtime.h")) is) {
+            error: return null;
+            string: common.push(r);
+        }
+        this.c_around = [];
+        foreach (this.std_c as name => text) {
+            this.c_around.push(name);
+            this.c_around.push(text);
+        }
+        this.std_around = [];
+        if (this.includes.any(fn(string d) => !paths.is_absolute(d))) {
+            this.c_around.push(process.current_dir());
+        }
+        if (this.std_includes.any(fn(string d) => !paths.is_absolute(d))) {
+            this.std_around.push(process.current_dir());
+        }
+        if (this.opts.windows) {
+            foreach (load.windows_files() as name => text) {
+                if (name.ends_with(".h")) {
+                    common.push(text);
+                }
+            }
+        }
+        cache.cache out = new cache.cache(dir, program, common, this.compiler);
+        if (this.opts.compiled == "" && !this.opts.windows) {
+            foreach (installed.folders(COMPILED) as d) {
+                if (paths.is_dir(d)) {
+                    out.brought.push(d);
+                }
+            }
+            foreach (this.b.c.libraries as l) {
+                out.brought.push(paths.joined(l, "compiled"));
+            }
+        }
+        return out;
+    }
+
+    // The names and texts of the standard library's C files that one of its own
+    // sources reads, itself or through another.
+    fn read_by(source s): array<string> {
+        array<string> out = [];
+        array<string> look = [];
+        if (text = fs.read_text(s.src) is) {
+            string: look.push(text);
+            default: {}
+        }
+        while (!look.is_empty()) {
+            foreach ((look.pop() ?? "").split("#include \"").slice(1) as after) {
+                string name = after.slice(0, after.find("\"") ?? 0);
+                if (this.std_c.has(name) && !out.contains(name)) {
+                    string text = this.std_c.get(name, "");
+                    out.push(name);
+                    out.push(text);
+                    look.push(text);
+                }
+            }
+        }
+        return out;
+    }
+
+    fn fail(string text) {
+        this.failed = text;
+    }
+
+    fn explain(source s, int code, string text) {
+        string cc = this.opts.cc;
+        string src = s.src;
+        if (text.trim() == "") {
+            string why = this.kind == "clang" ? "Clang does this when a very long expression needs more stack: run `ulimit -s unlimited` first, split the expression, or use GCC" : "check that it can compile a C file";
+            string status = code < 0 ? "signal: " + -code : "exit status: {code}";
+            this.fail("the C compiler `{cc}` stopped on {src} without a message ({status}); {why}");
+        } elseif (this.opts.windows && text.contains("sqlite3.h: No such file")) {
+            this.fail("this program uses SQLite, which is not there for Windows: `tools/windows_sqlite.sh` of pplc's sources makes it (section 15.4)");
+        } elseif (!this.b.c.c_import_ids.is_empty()) {
+            this.fail("the C compiler `{cc}` failed on {src}; check the `extern c` declarations and that their headers can be found:\n{text}");
+        } else {
+            this.fail("the C compiler `{cc}` failed on {src}; this is a bug in pplc:\n{text}");
+        }
+    }
+
+    fn objects(): array<string> {
+        return this.sources.map(fn(source s) => s.obj);
+    }
+
+    fn link_program(): !void {
+        progress.step("linking");
+        string cc = this.opts.cc;
+        array<string> libs = this.libs;
+        if (this.opts.fixed) {
+            // The order of static libraries matters, and one may need another.
+            if (this.sdl_inside) {
+                libs = plus(libs, [installed.static_sdl()]);
+            }
+            libs = plus(plus(["-static", "-Wl,--start-group"], libs), ["-Wl,--end-group"]);
+        }
+        array<string> system = ["-pthread", "-lm"];
+        if (this.opts.windows) {
+            // A stack of 8 MB for each thread, as on Linux, and the library
+            // of the system that gives random numbers.
+            system = plus(system, ["-Wl,--stack,8388608", "-ladvapi32"]);
+            if (this.has_windows()) {
+                system = plus([paths.joined(installed.windows_library("SDL3"), "libSDL3.a")], plus(system, SDL_NEEDS));
+                if (this.opts.screen != 3) {
+                    // Without a console window of its own.
+                    system.push("-mwindows");
+                }
+            }
+            if (this.has_net()) {
+                system = plus(system, ["-lws2_32", "-liphlpapi"]);
+            }
+        }
+        array<string> cmd = plus(plus(plus(plus(this.c_compiler(), ["-o", this.to.out]), this.objects()), libs), system);
+        if (try shown_run(cmd, "cannot run the C compiler `{cc}`", this.opts.fixed)) {
+            return;
+        }
+        if (this.opts.fixed) {
+            return error("linking with `{cc}` failed; `-static` needs the static form of each library, its `.a` file, and of the C library itself" + (this.libs.is_empty() ? "" : ": " + this.libs.join(" ")));
+        }
+        if (!this.b.c.c_libraries.is_empty()) {
+            return error("linking with `{cc}` failed; check that the C libraries of the `extern c` blocks are installed");
+        }
+        return error("linking with `{cc}` failed for the reason above; a missing or repeated symbol there is a bug in pplc");
+    }
+
+    // The name of a library's files without their ending, for the header.
+    fn lib_stem(): string {
+        if (this.opts.limits.site != "") {
+            // Every site library has the same names, which its host looks
+            // for (lib/runtime/ppl_site.h).
+            return "ppl_site";
+        }
+        string first = (this.to.libs.first() ?? lib_file(kind: "", path: "ppl")).path;
+        return paths.file_name(first).split(".").first() ?? "ppl";
+    }
+
+    // Makes the C library's files from the compiled objects and writes the
+    // header next to them, named like them with `.h` (section 15.6).
+    fn make_library(string header): !void {
+        string cc = this.opts.cc;
+        string first = (this.to.libs.first() ?? lib_file(kind: "", path: "ppl")).path;
+        // The header goes next to the library: not over one someone wrote.
+        string stem = this.lib_stem();
+        string hp = paths.with_name(first, "{stem}.h");
+        if (header != "" && fs.exists(hp)) {
+            bool ours = false;
+            if (t = fs.read_text(hp) is) {
+                string: ours = t.starts_with("/* Generated by pplc");
+                default: ours = false;
+            }
+            if (!ours) {
+                return error("the library's header would be written over {hp}, which pplc did not make; give another name with `-o`");
+            }
+        }
+        foreach (this.to.libs as l) {
+            string out = l.path;
+            discard fs.remove(out);
+            bool made = false;
+            if (l.kind == "shared") {
+                made = try shown_run(plus(plus(plus(plus(this.c_compiler(), ["-shared", "-o", out]), this.objects()), this.libs), ["-pthread", "-lm"]), "cannot run the C compiler `{cc}`");
+            } else {
+                string one = try this.one_object();
+                string ar = env.get("AR") ?? "ar";
+                array<string> others = this.sources.filter(fn(source s) => !s.own).map(fn(source s) => s.obj);
+                made = try shown_run(plus([ar, "rcs", out, one], others), "cannot run `{ar}` to make the library");
+            }
+            if (!made) {
+                return error("making the library {out} failed");
+            }
+        }
+        if (header != "") {
+            string guard = "";
+            foreach (stem.chars() as ch) {
+                guard += ch.bytes().length == 1 && project.is_word(ch) ? ch.upper() : "_";
+            }
+            try write(hp, header.replace("PPL_EXPORTS_H", "{guard}_H"));
+        }
+    }
+
+    // PPL's objects as one, in which every name but those of the exported
+    // functions is local, so that two static libraries fit in one program.
+    fn one_object(): !string {
+        string cc = this.opts.cc;
+        string one = this.file(LIB_OBJECT);
+        array<string> own = this.sources.filter(fn(source s) => s.own).map(fn(source s) => s.obj);
+        if (!try shown_run(plus(plus(this.c_compiler(), ["-r", "-nostdlib", "-o", one]), own), "cannot run the C compiler `{cc}`")) {
+            return error("joining the library's objects with `{cc}` failed");
+        }
+        // On macOS the step above makes hidden names local by itself.
+        if (env.os() == env.os_kind.macos) {
+            return one;
+        }
+        string tool = env.get("OBJCOPY") ?? "objcopy";
+        if (!try shown_run([tool, "--localize-hidden", one], "cannot run `{tool}`, which a static library needs (it comes with `ar`; OBJCOPY names another)")) {
+            return error("`{tool}` failed on the library's objects");
+        }
+        return one;
+    }
+}
+
+// The start of the names of the C functions that the compiler adds to
+// library `stem`: `greet`, as in `greet_end`, for `libgreet`.
+fn c_stem(string stem): string {
+    string from = stem.starts_with("lib") && stem.length > 3 ? stem.slice(3) : stem;
+    string name = "";
+    foreach (from.chars() as ch) {
+        name += ch.bytes().length == 1 && project.is_word(ch) ? ch : "_";
+    }
+    int first = name.bytes().get(0) ?? 48;
+    // A C name does not start with a digit, and `ppl` is for the runtime.
+    bool plain = !(first >= 48 && first <= 57) && first != 95 && !name.starts_with("ppl");
+    return (plain ? "" : "lib") + name;
+}
+
+fn plus(array<string> a, array<string> b): array<string> {
+    array<string> out = a;
+    foreach (b as x) {
+        out.push(x);
+    }
+    return out;
+}
+
+// What the system said when a program could not be started.
+fn run_error(error e): string {
+    if (e is process.not_found) {
+        return "No such file or directory (os error 2)";
+    }
+    return paths.os_text(e);
+}
+
+// Runs a command and shows what it prints; whether it succeeded. `what`
+// starts the message when it cannot be run.
+fn shown_run(array<string> cmd, string what, bool fixed = false): !bool {
+    if (r = process.run(cmd) is) {
+        error: return error("{what}: " + run_error(r));
+        default: {
+            discard io.stdout.write_bytes(r.out);
+            discard io.stderr.write_bytes(fixed && r.exit_code == 0 ? without_static_warnings(r.err) : r.err);
+            return r.exit_code == 0;
+        }
+    }
+}
+
+// What a linker wrote without glibc's warnings that a static program needs
+// shared libraries, where that means nothing: for host names, whose files
+// and name servers are read by code that is in the program (glibc 2.34 and
+// later), for SQLite and OpenSSL, which load only extensions that a program
+// asks for, for the home folder, which HOME names, and for the SDL3 that goes
+// into a program, which goes on without what it cannot load. The line before a
+// warning says where it is.
+fn without_static_warnings(bytes err): bytes {
+    array<string> out = [];
+    foreach (lossy(err).split("\n") as l) {
+        string before = out.last() ?? "";
+        bool place = before.contains(": in function `");
+        bool names = ["getaddrinfo", "gethostbyname", "getservbyname"].any(fn(string n) => l.contains("Using '{n}' in statically linked"));
+        bool loads = l.contains("Using 'dlopen' in statically linked") && place && (before.contains("libsqlite3.a(") || before.contains("libcrypto.a("));
+        bool rest = l.contains("in statically linked") && place && (l.contains("Using 'getpwuid' ") && !before.contains("/ppl_clib") || before.contains("/pplc/linux/libSDL3.a("));
+        if (!names && !loads && !rest) {
+            out.push(l);
+        } elseif (place) {
+            discard out.pop();
+        }
+    }
+    return out.join("\n").bytes();
+}
+
+// Compiles the program, or the C library, to what `to` says; gives the
+// exit code.
+// `texts` is the name of the project, for a build that writes its texts into
+// `po/<name>.pot`, else "".
+fn build(string root, string start, bool whole, options opts, dsl.config plugins, target to, string texts = ""): int {
+    front f = new front(root, start, whole, plugins, limits: opts.limits, po: root, quiet: opts.compiled != "");
+    ?body.bodyck b = f.program;
+    if (b is null) {
+        return f.failed;
+    }
+    if (opts.report && opts.only_check) {
+        echo memory.report(b, opts.report_all, opts.report_json);
+    }
+    if (opts.only_check) {
+        return 0;
+    }
+    if (texts != "" && !opts.limits.restricted) {
+        discard write_texts(f.marks, root, texts, "pplc");
+    }
+    array<string> outs = to.libs.is_empty() ? [to.out] : to.libs.map(fn(lib_file l) => l.path);
+    foreach (outs as out) {
+        if (e = check_out(b.c.files, out) is) {
+            error: {
+                say("pplc: " + e.message);
+                return 1;
+            }
+            default: {}
+        }
+    }
+    host.watch_signals();
+    if (!to.libs.is_empty() && b.c.c_exports.is_empty()) {
+        say("pplc: a library needs at least one `export c fn` for C to call (section 15.6)");
+        return 1;
+    }
+    if (opts.report) {
+        echo memory.report(b, opts.report_all, opts.report_json);
+    }
+    string dir = opts.emit_c;
+    if (dir == "") {
+        if (d = temp_dir() is) {
+            error: {
+                say("pplc: " + d.message);
+                return 1;
+            }
+            string: dir = d;
+        }
+    }
+    int code = compile(b, dir, opts, to);
+    if (opts.emit_c == "") {
+        discard fs.remove_all(dir);
+    }
+    return code;
+}
+
+// Runs a build's steps in `dir` and prints what went wrong.
+fn compile(body.bodyck b, string dir, options opts, target to): int {
+    ?error failed = null;
+    if (e = (new builder(b, dir, opts, to)).run() is) {
+        error: failed = e;
+        default: {}
+    }
+    progress.clear();
+    if (e = failed is) {
+        error: {
+            say("pplc: " + e.message);
+            return 1;
+        }
+        default: return 0;
+    }
+}
+
+// The C files and headers that `extern c` blocks name. Those of the standard
+// library are not among them when they are written with the generated C, as
+// they are without `PPL_LIB_DIR`.
+fn own_c_files(body.bodyck b): array<string> {
+    checker.checker c = b.c;
+    array<string> out = [];
+    array<string> names = plus(c.c_libraries, c.c_headers);
+    foreach (names as i => name) {
+        int n = i - c.c_libraries.length;
+        ?load.file f = c.files.get(n < 0 ? c.c_library_files.get(i) ?? 0 : c.c_header_files.get(n) ?? 0);
+        if (f is load.file) {
+            string dir = paths.folder_of(f.path);
+            ?string std = std_folder(f);
+            if (std is string) {
+                string lib = env.get("PPL_LIB_DIR") ?? "";
+                if (lib == "") {
+                    continue;
+                }
+                dir = std == "" ? paths.joined(lib, "std") : paths.joined(paths.joined(lib, "std"), std);
+            }
+            string p = paths.joined(dir, name);
+            if (paths.is_file(p) && !out.contains(p)) {
+                out.push(p);
+            }
+        }
+    }
+    return with_included(out);
+}
+
+// These C files and headers, and the headers that they name with
+// `#include "…"`, and those that these name: a change in one of them changes
+// the program as one in the files themselves does. A header is looked for
+// beside the file that names it, then in the folders of the others, as the
+// C compiler is told to. Those of the system, in `<…>`, are not among them.
+fn with_included(array<string> files): array<string> {
+    array<string> out = files;
+    set<string> have = set();
+    array<string> dirs = [];
+    foreach (files as f) {
+        have.add(paths.file_key(f));
+        string d = paths.folder_of(f);
+        if (!dirs.contains(d)) {
+            dirs.push(d);
+        }
+    }
+    for (int i = 0; i < out.length; i++) {
+        string f = out.get(i) ?? "";
+        string text = "";
+        if (t = fs.read_text(f) is) {
+            string: text = t;
+            default: {}
+        }
+        foreach (text.lines() as l) {
+            string name = included(l);
+            if (name == "") {
+                continue;
+            }
+            foreach (plus([paths.folder_of(f)], dirs) as d) {
+                string p = paths.joined(d, name);
+                if (paths.is_file(p)) {
+                    if (!have.has(paths.file_key(p))) {
+                        have.add(paths.file_key(p));
+                        out.push(p);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// The file of `#include "file"` in a line of C, or "".
+fn included(string line): string {
+    string l = line.trim();
+    if (!l.starts_with("#")) {
+        return "";
+    }
+    l = l.slice(1).trim();
+    if (!l.starts_with("include")) {
+        return "";
+    }
+    l = l.slice(7).trim();
+    if (!l.starts_with("\"")) {
+        return "";
+    }
+    l = l.slice(1);
+    int end = l.find("\"") ?? -1;
+    return end < 0 ? "" : l.slice(0, end);
+}
+
+// Compiles the start file and runs it; runs nothing if compiling fails.
+fn run(string root, string start, array<string> args, dsl.config plugins): int {
+    front f = new front(root, start, false, plugins, po: root);
+    ?body.bodyck b = f.program;
+    if (b is null) {
+        return f.failed;
+    }
+    host.watch_signals();
+    string dir = "";
+    if (d = temp_dir() is) {
+        error: {
+            say("pplc: " + d.message);
+            return 1;
+        }
+        string: dir = d;
+    }
+    string exe = paths.joined(dir, "program" + paths.PROGRAM_END);
+    int code = compile(b, paths.joined(dir, "c"), new options(), target(out: exe));
+    if (code == 0) {
+        code = start_program(exe, args, dir);
+    }
+    discard fs.remove_all(dir);
+    return code;
+}
+
+// Turns the compiler into the program, so signals, the terminal and the
+// exit code are the program's own. Its folder is removed first, since
+// nothing is left to do that afterwards; the open file keeps the program
+// itself. Where that is not possible, runs it and gives its exit code.
+fn start_program(string exe, array<string> args, string dir): int {
+    array<string> all = plus([exe], args);
+    int held = host.hold_open(exe);
+    if (held >= 0) {
+        discard fs.remove_all(dir);
+        host.become(held, all);
+        say("pplc: cannot run the program");
+        return 1;
+    }
+    int code = host.run_program(all);
+    if (code < 0) {
+        say("pplc: cannot run the program");
+        return 1;
+    } elseif (code > 128) {
+        say("pplc: the program was stopped by signal " + (code - 128));
+    }
+    return code;
+}

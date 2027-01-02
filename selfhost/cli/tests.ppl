@@ -1,0 +1,606 @@
+// `pplc test` (sections 15.7 and 19.8): builds the program with its `test`
+// blocks, runs the tests of each file in their own process, and prints what
+// passed, failed and was skipped.
+//
+// The test program runs the tests whose numbers it is given and writes each
+// result to a report file. A failed check, a panic or a crash ends its
+// process, so the runner starts a new one for the file's remaining tests.
+import std.fs;
+import std.time;
+import cli.build;
+import cli.build.{front, target};
+import cli.dsl;
+import cli.host;
+import cli.messages.{say};
+import cli.options.{options, memory_mode};
+import cli.paths;
+import cli.project;
+import cli.text.{lossy};
+import sema.body;
+import sema.checker.{test_case};
+
+const string USAGE = "usage: pplc test [<project dir, project.ini or file.ppl>] [--filter <text>] [-j <n>] [--test-timeout <s>] [--memory=<rc|tiered|check>] [--emit-c <dir>] [--choose <program>] [--results <file>] [--cc <compiler>] [-dsl:<name> <path>]";
+
+// What the command line asks for.
+class request {
+    string place = "";
+    ?string filter = null;
+    int jobs = host.cores();
+    float seconds = 60.0;
+    // The folder that keeps the generated C, or "".
+    string emit_c = "";
+    // A program that chooses the tests to run (section 15.7), and the file for
+    // the results; "" for none.
+    string choose = "";
+    string results = "";
+    // The memory manager, or -1 for the project's.
+    int memory = -1;
+    // The C compiler, or "" for the usual one.
+    string cc = "";
+    construct() {}
+}
+
+fn parse_args(array<string> args): !request {
+    request r = new request();
+    bool placed = false;
+    int i = 0;
+    while (i < args.length) {
+        string a = args.get(i) ?? "";
+        ?string v = args.get(i + 1);
+        i++;
+        if (a == "--filter" || a == "-j" || a == "--test-timeout" || a == "--emit-c" || a == "--cc" || a == "--choose" || a == "--results") {
+            if (v is null) {
+                string what = a == "--filter" ? "a text" : a == "-j" ? "a number" : a == "--test-timeout" ? "a number of seconds" : a == "--emit-c" ? "a folder" : a == "--choose" ? "a program" : a == "--results" ? "a file" : "a compiler";
+                return error("{a} needs {what}");
+            }
+            i++;
+            if (a == "--filter") {
+                r.filter = v;
+            } elseif (a == "-j") {
+                int n = int_of(v);
+                if (n <= 0) {
+                    return error("-j needs a number above 0, not `{v}`");
+                }
+                r.jobs = n;
+            } elseif (a == "--test-timeout") {
+                float s = float_of(v);
+                if (!(s > 0.0 && s < 18446744073709551616.0)) {
+                    return error("--test-timeout needs a number of seconds, not `{v}`");
+                }
+                r.seconds = s;
+            } elseif (a == "--emit-c") {
+                r.emit_c = v;
+            } elseif (a == "--choose") {
+                r.choose = v;
+            } elseif (a == "--results") {
+                r.results = v;
+            } else {
+                r.cc = v;
+            }
+        } elseif (a.starts_with("--memory=")) {
+            r.memory = memory_mode(a.slice(9));
+            if (r.memory < 0) {
+                return error("--memory= needs `rc`, `tiered` or `check`, not `" + a.slice(9) + "`");
+            }
+        } elseif (a.starts_with("-")) {
+            return error("unknown option `{a}`");
+        } elseif (placed) {
+            return error("unexpected argument `{a}`");
+        } else {
+            r.place = a;
+            placed = true;
+        }
+    }
+    if (!placed) {
+        r.place = ".";
+    }
+    return r;
+}
+
+fn int_of(string s): int {
+    return host.number(s) ?? -1;
+}
+
+fn float_of(string s): float {
+    if (x = float.parse(s) is) {
+        float: return x;
+        default: return -1.0;
+    }
+}
+
+const int PASS = 0;
+const int FAIL = 1;
+const int SKIP = 2;
+
+// One test's result.
+record result {
+    int outcome;
+    // Where a check failed, or "".
+    string place = "";
+    string message = "";
+    // What the test printed, shown when it fails.
+    string output = "";
+}
+
+// One record of the report: `kind id length`, a newline, then the place, a
+// newline and the message, in `length` bytes.
+record entry {
+    string kind;
+    int id;
+    string place;
+    string message;
+}
+
+fn read_report(string path): array<entry> {
+    bytes b = b"";
+    if (r = fs.read_bytes(path) is) {
+        bytes: b = r;
+        default: return [];
+    }
+    array<entry> out = [];
+    int at = 0;
+    while (at < b.length) {
+        int nl = at;
+        while (nl < b.length && (b.get(nl) ?? 0) != 10) {
+            nl++;
+        }
+        if (nl == b.length) {
+            break;
+        }
+        array<string> head = lossy(b.slice(at, nl)).split(" ");
+        int size = int_of(head.get(2) ?? "");
+        int id = -1;
+        if (n = int.parse(head.get(1) ?? "") is) {
+            int: id = n;
+            default: break;
+        }
+        int from = nl + 1;
+        if (size < 0 || size > b.length - from) {
+            // Written only in part.
+            break;
+        }
+        string told = lossy(b.slice(from, from + size));
+        int cut = told.find("\n") ?? -1;
+        string place = cut < 0 ? "" : told.slice(0, cut);
+        out.push(entry(kind: head.get(0) ?? "", id: id, place: place, message: told.slice(cut + 1)));
+        at = from + size + 1;
+    }
+    return out;
+}
+
+// Splits the captured output at the marks the program prints before each
+// test. A mark can follow text on the same line, when the test before it
+// did not end its output with a line break.
+fn split_output(string text): map<int, string> {
+    map<int, string> out = [];
+    foreach (text.split("\u{1e}PPLTEST ").slice(1) as part) {
+        int cut = part.find("\n") ?? -1;
+        if (cut < 0) {
+            continue;
+        }
+        int id = int_of(part.slice(0, cut).trim());
+        if (id >= 0) {
+            out[id] = out.get(id, "") + part.slice(cut + 1);
+        }
+    }
+    return out;
+}
+
+// The tests of one file, run one process after another: each time a test
+// ends its process, a new one runs the file's remaining tests.
+class group {
+    map<int, result> done = [];
+    array<int> left = [];
+    int round = 0;
+    // The running process, or 0 when the group has ended.
+    int pid = 0;
+    string report = "";
+    string output = "";
+    // Getting to the first test, and ending after the last one, has the
+    // same time limit as a test.
+    int seen = 0;
+    duration since = time.monotonic();
+
+    construct(public array<int> ids, string exe, string root, string dir, public int number, float seconds, bool notes) {
+        this.left = ids;
+        this.exe = exe;
+        this.root = root;
+        this.dir = dir;
+        this.seconds = seconds;
+        this.notes = notes;
+    }
+
+    string exe;
+    string root;
+    string dir;
+    float seconds;
+    // Whether the tests say what they look at outside of the program, and
+    // what they said: `3 f /etc/hosts`.
+    bool notes;
+    array<string> noted = [];
+
+    // Starts the process for the tests that are left.
+    fn start() {
+        this.pid = 0;
+        if (this.left.is_empty()) {
+            return;
+        }
+        this.round++;
+        this.report = paths.joined(this.dir, "report-{this.number}-{this.round}");
+        this.output = paths.joined(this.dir, "output-{this.number}-{this.round}");
+        if (e = fs.write_text(this.output, "") is) {
+            error: {
+                this.fail_left("cannot capture the output: " + paths.os_text(e));
+                return;
+            }
+            default: {}
+        }
+        array<string> cmd = [this.exe, this.notes ? "--note" : "--run", this.report];
+        foreach (this.left as id) {
+            cmd.push(string(id));
+        }
+        int p = host.start_group(cmd, this.root, this.output, this.output);
+        if (p < 0) {
+            this.fail_left("cannot start the tests: " + (p == -1 ? "Permission denied (os error 13)" : "the system cannot start another program"));
+            return;
+        }
+        this.pid = p;
+        this.seen = 0;
+        this.since = time.monotonic();
+    }
+
+    fn fail_left(string message) {
+        foreach (this.left as id) {
+            if (!this.done.has(id)) {
+                this.done[id] = result(outcome: FAIL, message: message);
+            }
+        }
+        this.left = [];
+    }
+
+    // Looks at the process: reads its results when it has ended, and stops
+    // it when a test takes too long.
+    fn look() {
+        int status = host.ended(this.pid);
+        if (status != host.RUNNING) {
+            this.finish(false, status);
+            return;
+        }
+        int n = read_report(this.report).length;
+        if (n != this.seen) {
+            this.seen = n;
+            this.since = time.monotonic();
+        }
+        float gone = (time.monotonic() - this.since).to_seconds();
+        if (gone > this.seconds) {
+            host.stop_group(this.pid);
+            this.finish(true, host.LOST);
+        }
+    }
+
+    fn too_long(): string {
+        string unit = this.seconds == 1.0 ? "second" : "seconds";
+        return "took longer than " + shown_seconds(this.seconds) + " {unit}; it was stopped";
+    }
+
+    // Takes the results of the process that has ended, then starts the
+    // next one.
+    fn finish(bool timed_out, int status) {
+        this.pid = 0;
+        string text = "";
+        if (b = fs.read_bytes(this.output) is) {
+            bytes: text = lossy(b);
+            default: text = "";
+        }
+        map<int, string> outputs = split_output(text);
+        if (this.notes) {
+            if (said = fs.read_bytes(this.report + ".notes") is) {
+                bytes: this.noted = build.plus(this.noted, lossy(said).lines());
+                default: {}
+            }
+        }
+        bool started = false;
+        // The test that started and has no result yet.
+        int open = -1;
+        foreach (read_report(this.report) as r) {
+            if (r.id < 0) {
+                // The program stopped while setting up its constants and
+                // statics, before any test ran.
+                string sep = r.place == "" ? "" : ": ";
+                this.fail_left("the program failed before its tests ran: {r.place}{sep}{r.message}");
+                return;
+            }
+            if (r.kind == "start") {
+                started = true;
+                open = r.id;
+                continue;
+            }
+            int outcome = r.kind == "pass" ? PASS : r.kind == "skip" ? SKIP : FAIL;
+            if (open == r.id) {
+                open = -1;
+            }
+            this.done[r.id] = result(outcome: outcome, place: r.place, message: r.message, output: outputs.get(r.id, ""));
+        }
+        if (open >= 0) {
+            // Its process ended without a result.
+            string why = timed_out ? this.too_long() : describe_exit(status);
+            this.done[open] = result(outcome: FAIL, message: why, output: outputs.get(open, ""));
+        } elseif (!started) {
+            string why = timed_out ? "setting up its constants and statics " + this.too_long() : describe_exit(status);
+            string shown = text.trim_end();
+            this.fail_left("the tests did not start: {why}" + (shown == "" ? "" : "\n{shown}"));
+            return;
+        } elseif (timed_out) {
+            say("pplc test: the program did not end after a test had finished: it " + this.too_long());
+        }
+        map<int, result> got = this.done;
+        this.left = this.left.filter(fn(int id) => !got.has(id));
+        this.start();
+    }
+}
+
+// A whole number of seconds without a point.
+fn shown_seconds(float s): string {
+    string t = string(s);
+    return t.ends_with(".0") ? t.slice(0, t.length - 2) : t;
+}
+
+fn describe_exit(int status): string {
+    if (status == host.LOST) {
+        return "the test process could not be watched";
+    }
+    int sig = host.end_signal(status);
+    if (sig != 0) {
+        string name = "";
+        if (sig ==) {
+            4: name = " (illegal instruction)";
+            6: name = " (abort)";
+            7: name = " (bus error)";
+            8: name = " (arithmetic error)";
+            9: name = " (killed)";
+            11: name = " (segmentation fault)";
+            default: name = "";
+        }
+        return "the test process was stopped by signal {sig}{name}";
+    }
+    return "the test process ended with exit code " + host.end_code(status) + " and no result";
+}
+
+// Runs the groups, at most `jobs` at the same time. Nothing more is started
+// once the compiler has been asked to stop.
+fn run_groups(array<group> all, int jobs) {
+    array<group> running = [];
+    int next = 0;
+    while (next < all.length || !running.is_empty()) {
+        if (host.caught() != 0) {
+            foreach (running as g) {
+                host.stop_group(g.pid);
+            }
+            return;
+        }
+        while (running.length < jobs && next < all.length) {
+            if (g = all.get(next) is) {
+                group: {
+                    g.start();
+                    running.push(g);
+                }
+                default: {}
+            }
+            next++;
+        }
+        foreach (running as g) {
+            if (g.pid != 0) {
+                g.look();
+            }
+        }
+        running = running.filter(fn(group g) => g.pid != 0);
+        if (!running.is_empty()) {
+            time.sleep(10ms);
+        }
+    }
+}
+
+// `pplc test`; gives the exit code.
+fn command(array<string> args, dsl.config plugins): int {
+    if (r = parse_args(args) is) {
+        error: {
+            say("pplc test: " + r.message);
+            say(USAGE);
+            return 2;
+        }
+        request: return run(r, plugins);
+    }
+}
+
+// Where the tests are. A .ppl file: it and the modules it imports.
+// Otherwise every file of the project, with the start file if the project
+// has one.
+fn find_tests(string where): !project.place {
+    if (paths.extension(where) == "ppl") {
+        return project.place(root: paths.folder_of(where), start: where);
+    }
+    project.place p = try project.find_place(where);
+    string main = paths.joined(p.root, "main.ppl");
+    if (p.start == "" && paths.is_file(main)) {
+        p.start = main;
+    }
+    return p;
+}
+
+fn run(request r, dsl.config plugins): int {
+    project.place place = project.place(root: "");
+    if (p = find_tests(r.place) is) {
+        error: {
+            say("pplc test: " + p.message);
+            return 2;
+        }
+        default: place = p;
+    }
+    front f = new front(place.root, place.start, paths.extension(r.place) != "ppl", dsl.over(plugins, place.plugins), tests: true);
+    ?body.bodyck b = f.program;
+    if (b is null) {
+        return f.failed;
+    }
+    // The tests to run, grouped by file in the order files were found.
+    array<test_case> tests = b.c.tests;
+    map<int, array<int>> by_file = [];
+    foreach (tests as i => t) {
+        if (t.name.contains(r.filter ?? "")) {
+            array<int> ids = by_file.get(t.file, []);
+            ids.push(i);
+            by_file[t.file] = ids;
+        }
+    }
+    if (by_file.is_empty()) {
+        echo r.filter is string ? "no tests match the filter\n" : "no tests found\n";
+        return 0;
+    }
+    string dir = "";
+    if (d = build.temp_dir() is) {
+        error: {
+            say("pplc test: " + d.message);
+            return 1;
+        }
+        string: dir = d;
+    }
+    host.watch_signals();
+    options o = new options();
+    o.jobs = r.jobs;
+    if (r.memory >= 0) {
+        o.memory = r.memory;
+    } elseif (place.memory >= 0) {
+        o.memory = place.memory;
+    }
+    if (r.cc != "") {
+        o.cc = r.cc;
+    }
+    chosen picked = new chosen();
+    if (r.choose != "") {
+        o.written = fn(string at): bool => picked.ask(b, r.choose, at);
+    }
+    string exe = paths.joined(dir, "tests" + paths.PROGRAM_END);
+    string c_dir = r.emit_c == "" ? paths.joined(dir, "c") : r.emit_c;
+    if (build.compile(b, c_dir, o, target(out: exe)) != 0) {
+        discard fs.remove_all(dir);
+        return 1;
+    }
+    if (r.choose != "" && picked.ids.is_empty()) {
+        discard fs.remove_all(dir);
+        return picked.failed ? 1 : 0;
+    }
+    array<group> groups = [];
+    foreach (by_file.values() as all) {
+        array<int> ids = r.choose == "" ? all : all.filter(fn(int i) => picked.ids.has(i));
+        if (ids.is_empty()) {
+            continue;
+        }
+        groups.push(new group(ids, exe, place.root, dir, groups.length, r.seconds, r.results != ""));
+    }
+    run_groups(groups, r.jobs);
+    discard fs.remove_all(dir);
+    if (host.caught() != 0) {
+        say("pplc test: stopped by signal " + host.caught());
+        return 128 + host.caught();
+    }
+    if (r.results != "") {
+        if (e = fs.write_text(r.results, results_text(groups)) is) {
+            error: {
+                say("pplc test: cannot write {r.results}: " + paths.os_text(e));
+                return 1;
+            }
+            default: {}
+        }
+    }
+    return show(b, groups);
+}
+
+// What the program of `--choose` chose. It is started with the folder of the
+// generated C, where `tests.txt` has a line for each test: `test`, its number,
+// its file and its name, with tabs between them, and `c` with the path of each C
+// file of the program's own. It writes the numbers of the tests to run into
+// `run.txt` there, one on each line.
+class chosen {
+    set<int> ids = set();
+    bool failed = false;
+
+    construct() {}
+
+    fn ask(body.bodyck b, string program, string dir): bool {
+        array<string> out = [];
+        foreach (b.c.tests as i => t) {
+            out.push("test\t{i}\t" + b.shown_file(t.file) + "\t" + t.name.replace("\n", " ").replace("\t", " "));
+        }
+        foreach (build.own_c_files(b) as p) {
+            out.push("c\t" + p);
+        }
+        discard fs.write_text(paths.joined(dir, "tests.txt"), out.join("\n") + "\n");
+        int code = host.run_program([program, dir]);
+        if (text = fs.read_text(paths.joined(dir, "run.txt")) is) {
+            string: {
+                foreach (text.lines() as l) {
+                    this.ids.add(int_of(l.trim()));
+                }
+            }
+            error: code = code == 0 ? 1 : code;
+        }
+        if (code != 0) {
+            say("pplc test: `{program}` did not say which tests to run");
+            this.ids = set();
+            this.failed = true;
+        }
+        return !this.ids.is_empty();
+    }
+}
+
+// `pass 3`, `fail 4` or `skip 5` for each test, and `note` with what a test
+// looked at: `note 3 f /etc/hosts`.
+fn results_text(array<group> groups): string {
+    array<string> out = [];
+    foreach (groups as g) {
+        foreach (g.ids as i) {
+            int how = g.done.get(i, result(outcome: FAIL)).outcome;
+            out.push((how == PASS ? "pass" : how == SKIP ? "skip" : "fail") + " {i}");
+        }
+        foreach (g.noted as n) {
+            out.push("note " + n);
+        }
+    }
+    return out.join("\n") + "\n";
+}
+
+// Prints every test's result and how many there are of each kind.
+fn show(body.bodyck b, array<group> groups): int {
+    int passed = 0;
+    int failed = 0;
+    int skipped = 0;
+    foreach (groups as g) {
+        foreach (g.ids as i) {
+            test_case t = b.c.tests.get(i) ?? test_case(name: "", func: -1, file: 0, lo: 0, hi: 0);
+            string name = b.shown_file(t.file) + ": " + t.name + "\n";
+            result d = g.done.get(i, result(outcome: FAIL, message: "the test did not run"));
+            if (d.outcome == PASS) {
+                passed++;
+                echo "ok    ", name;
+            } elseif (d.outcome == SKIP) {
+                skipped++;
+                echo "skip  ", d.message == "" ? name : name.trim_end() + " ({d.message})\n";
+            } else {
+                failed++;
+                echo "FAIL  ", name;
+                array<string> lines = d.message.lines();
+                echo "      ", d.place == "" ? "" : d.place + ": ", lines.first() ?? "", "\n";
+                foreach (lines.slice(1) as l) {
+                    echo "      ", l, "\n";
+                }
+                if (d.output != "") {
+                    echo "      output:\n";
+                    foreach (d.output.lines() as l) {
+                        echo "        ", l, "\n";
+                    }
+                }
+            }
+        }
+    }
+    echo "\n", passed, " passed, ", failed, " failed, ", skipped, " skipped\n";
+    return failed > 0 ? 1 : 0;
+}

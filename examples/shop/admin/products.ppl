@@ -1,0 +1,157 @@
+// The products: looking for them, changing them and making new ones.
+namespace admin;
+
+import base.{admin_page};
+import forms;
+import parts.{form_errors, page_links};
+import pictures;
+import shop_data.money;
+import shop_data.products;
+import shop_data.products.{product, wanted};
+import std.http;
+import std.url;
+
+const int PER_PAGE = 20;
+
+resource all_products extends admin_page {
+    const string route = "/admin/products";
+
+    fn get(string q = "", int page = 1): !http.response {
+        products.found found = try products.search(this.db, wanted(text: q, hidden_too: true, page: page, per_page: PER_PAGE));
+        auto content = <:html
+            <h1>Products</h1>
+            <form class="filter"><label>Name or text <input name="q" value="{q}"></label> <button>Show</button> <a class="button main" href="/admin/products/new">New product</a></form>
+            <p class="empty" prop=!rows>There are no such products.</p>
+            <div class="list">
+                <a class="row" href="/admin/products/{id}" prop=*rows><b>{name}</b> <span>{category}</span> <span>{stock} there</span> <span class="state {state}">{state}</span> <span class="number">{price}</span></a>
+            </div>
+            <page_links prop=pages />
+        :>;
+        foreach (found.products as p) {
+            auto r = content.rows.add();
+            r.id = "{p.id}";
+            r.name = p.name;
+            r.category = p.category;
+            r.stock = "{p.stock}";
+            r.state = p.on_sale ? "on sale" : "hidden";
+            r.price = money.shown(p.price);
+        }
+        content.pages.show("/admin/products?q=" + url.encode(q) + "&page=", page, found.count, PER_PAGE);
+        return this.page("Products", content);
+    }
+}
+
+@rule.length(1, 100)
+type product_name = string;
+
+@rule.range(0, 1000000)
+type stock_count = int;
+
+record product_form {
+    product_name name;
+    int category;
+    string about = "";
+    // As people write it, "12.50".
+    string price;
+    stock_count stock;
+    bool on_sale = false;
+    ?http.upload picture = null;
+}
+
+const product EMPTY = product(category_id: 1, name: "", price: 0);
+
+const map<string, string> LABELS = ["product[name]" => "Name", "product[category]" => "Category", "product[price]" => "Price", "product[stock]" => "Stock", "product[picture]" => "Picture"];
+
+// The form for a product that is there and for a new one.
+abstract resource product_editor extends admin_page {
+    protected fn form(product p, string price, array<string> errors): !http.response {
+        string name = p.name;
+        string about = p.about;
+        string stock = "{p.stock}";
+        string title = p.id == 0 ? "New product" : p.name;
+        auto content = <:html
+            <h1>{title}</h1>
+            <form_errors prop=errors />
+            <form method="post" enctype="multipart/form-data" class="tall">
+                <label>Name <input name="product[name]" value="{name}" maxlength="100" required></label>
+                <label>Category <select name="product[category]" prop=category_field><option prop=*options value="{id}">{name}</option></select></label>
+                <label>Text <textarea name="product[about]" rows="4">{about}</textarea></label>
+                <label>Price in € <input name="product[price]" value="{price}" inputmode="decimal" required></label>
+                <label>Stock <input type="number" name="product[stock]" value="{stock}" min="0" required></label>
+                <label>Picture <input type="file" name="product[picture]" accept="image/jpeg,image/png,image/webp"></label>
+                <label class="check"><input type="checkbox" name="product[on_sale]" value="1" prop=on_sale_field> On sale</label>
+                <button class="main">Save</button>
+            </form>
+            <p><a href="/admin/products">All products</a></p>
+        :>;
+        content.errors.show(errors);
+        foreach (try products.categories(this.db) as c) {
+            auto o = content.category_field.options.add();
+            o.id = "{c.id}";
+            o.name = c.name;
+        }
+        content.category_field.set("{p.category_id}");
+        content.on_sale_field.attr("checked", p.on_sale ? "" : null);
+        return this.page(title, content, status: errors.is_empty() ? 200 : 422);
+    }
+
+    protected fn save(product old, product_form f): !http.response {
+        product p = old;
+        p.name = f.name;
+        p.category_id = f.category;
+        p.about = f.about;
+        p.stock = f.stock;
+        p.on_sale = f.on_sale;
+        ?http.upload picture = f.picture;
+        array<string> errors = [];
+        if (cents = money.read(f.price) is) {
+            error: errors.push("Price: " + cents.message);
+            default: p.price = cents;
+        }
+        if (!(try products.categories(this.db)).any(fn(products.category c) => c.id == f.category)) {
+            errors.push("Category: there is no such category");
+        }
+        if (picture is http.upload && errors.is_empty()) {
+            if (address = pictures.keep(picture) is) {
+                error: errors.push("Picture: " + address.message);
+                string: p.picture = address;
+            }
+        }
+        if (!errors.is_empty()) {
+            return this.form(p, f.price, errors);
+        }
+        int id = try products.save(this.db, p);
+        return this.go("/admin/products/{id}", "{p.name} is saved.");
+    }
+}
+
+resource new_product extends product_editor {
+    const string route = "/admin/products/new";
+
+    fn get(): !http.response {
+        return this.form(EMPTY, "", []);
+    }
+
+    fn post(product_form|http.invalid product): !http.response {
+        return product is http.invalid ? this.form(EMPTY, "", forms.told(product, LABELS)) : this.save(EMPTY, product);
+    }
+}
+
+resource one_product extends product_editor {
+    const string route = '/admin/products/{id}';
+
+    fn get(int id): !http.response {
+        product p = try this.found(id);
+        return this.form(p, money.shown(p.price).slice(2), []);
+    }
+
+    fn post(int id, product_form|http.invalid product): !http.response {
+        product p = try this.found(id);
+        return product is http.invalid ? this.form(p, product.sent.get("product[price]", ""), forms.told(product, LABELS)) : this.save(p, product);
+    }
+
+    private fn found(int id): !product {
+        ?product p = try products.by_id(this.db, id);
+        return p is null ? http.refusal(status: 404, message: "there is no product {id}") : p;
+    }
+}

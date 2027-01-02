@@ -1,0 +1,286 @@
+// std.ui.code_help: what a `code_editor` shows beside the text: marks under
+// parts of it, a tip about a word, and a list of words to choose from. A
+// program fills them, as from a language server or a compiler.
+import std.ui.css;
+import std.ui.draw.{painter};
+import std.ui.dom.{rect};
+import std.ui.platform;
+import std.ui.render;
+import std.ui.text;
+import std.ui.widget.{color_var, hot_box, lines_bar, popup_box};
+
+// How grave a mark is.
+public enum mark_kind {
+    error;
+    warning;
+    note;
+}
+
+// A part of the text with a line under it, by rows and columns from 0, and
+// what the tip over it says.
+public record code_mark {
+    int from_row;
+    int from_col;
+    int row;
+    int col;
+    mark_kind kind = mark_kind.error;
+    string message = "";
+}
+
+// The custom property with the color of a mark, and its color without one.
+fn mark_color(css.computed c, mark_kind k): int {
+    if (k ==) {
+        mark_kind.error: return color_var(c, "problem", 0xFFB3261E);
+        mark_kind.warning: return color_var(c, "unsaved", 0xFFD98200);
+        mark_kind.note: return color_var(c, "focus", 0xFF0000E5);
+    }
+}
+
+// A wave from `a` to `b`, below a line of text whose bottom is `y`.
+fn paint_wave(painter p, float a, float b, float y, int color) {
+    float x = a;
+    bool up = false;
+    while (x < b) {
+        float next = x + 2.5 > b ? b : x + 2.5;
+        p.line(x, up ? y - 3.0 : y - 1.0, next, up ? y - 1.0 : y - 3.0, 1.0, color);
+        x += 2.5;
+        up = !up;
+    }
+}
+
+// A word to choose while one is typed.
+public record suggestion {
+    // What the list shows, and beside it in grey.
+    string label;
+    string detail = "";
+    // What comes into the text; "" for the label.
+    string insert = "";
+    // What the letters that are typed are compared with; "" for the label.
+    string filter = "";
+}
+
+const int ROWS = 12;
+
+// The list of words while it is open.
+class suggestion_list {
+    array<suggestion> all;
+    // Those that fit what is typed.
+    array<suggestion> fits = [];
+    int row;
+    // Where the word starts that the choice replaces.
+    int col;
+    int hot = 0;
+    int first = 0;
+
+    construct(array<suggestion> all, int row, int col) {
+        this.all = all;
+        this.row = row;
+        this.col = col;
+    }
+
+    // Keeps the words that have `typed` in them: those that start with it
+    // first, with the same case before the others. With `only_start` just
+    // those.
+    fn narrow(string typed, bool only_start = false) {
+        array<suggestion> same = [];
+        array<suggestion> start = [];
+        array<suggestion> inside = [];
+        string low = typed.lower();
+        foreach (this.all as s) {
+            string word = s.filter == "" ? s.label : s.filter;
+            if (word.starts_with(typed)) {
+                same.push(s);
+            } elseif (word.lower().starts_with(low)) {
+                start.push(s);
+            } elseif (!only_start && word.lower().contains(low)) {
+                inside.push(s);
+            }
+        }
+        same.push(...start);
+        same.push(...inside);
+        this.fits = same;
+        this.hot = 0;
+        this.first = 0;
+    }
+
+    fn chosen(): ?suggestion {
+        return this.fits.get(this.hot);
+    }
+
+    fn move(int by) {
+        int n = this.fits.length;
+        if (n == 0) {
+            return;
+        }
+        int to = this.hot + by;
+        // One step past an end goes to the other one.
+        if (by == 1 || by == -1) {
+            to = (to + n) % n;
+        }
+        this.hot = to < 0 ? 0 : (to >= n ? n - 1 : to);
+        this.show(this.hot);
+    }
+
+    fn show(int i) {
+        if (i < this.first) {
+            this.first = i;
+        } elseif (i >= this.first + ROWS) {
+            this.first = i - ROWS + 1;
+        }
+    }
+
+    fn scroll(int by) {
+        int most = this.fits.length - ROWS;
+        int to = this.first + by;
+        this.first = to > most ? (most < 0 ? 0 : most) : (to < 0 ? 0 : to);
+    }
+
+    fn rows(): int {
+        return this.fits.length < ROWS ? this.fits.length : ROWS;
+    }
+
+    // Its place for a word that starts at `at`, a line of the text.
+    fn place(css.computed c, rect at, rect room): rect {
+        float w = 0.0;
+        for (int i = this.first; i < this.first + this.rows(); i++) {
+            ?suggestion s = this.fits.get(i);
+            if (s is suggestion) {
+                float sw = text.width(c, s.label) + (s.detail == "" ? 0.0 : text.width(c, s.detail) + 24.0);
+                w = sw > w ? sw : w;
+            }
+        }
+        w += 28.0;
+        w = w < 180.0 ? 180.0 : (w > 560.0 ? 560.0 : w);
+        w = w > room.w ? room.w : w;
+        return beside(at, float(int(w)), row_height(c) * float(this.rows()) + 3.0, room, false);
+    }
+
+    fn row_at(css.computed c, rect r, float y): int {
+        int i = this.first + int((y - r.y - 2.0) / row_height(c));
+        return i < this.fits.length ? i : this.fits.length - 1;
+    }
+
+    fn paint(painter p, css.computed c, rect r) {
+        popup_box(p, c, r);
+        render.bar b = lines_bar(rect(x: r.x + 1.0, y: r.y + 1.0, w: r.w - 2.0, h: r.h - 2.0), this.rows(), this.fits.length, this.first);
+        float h = row_height(c);
+        int f = text.face(c);
+        int ink = color_var(c, "text", 0xFF000000);
+        int grey = css.sign(c, "menu", 0x60);
+        float end = r.x + r.w - 2.0 - b.w;
+        for (int i = this.first; i < this.first + this.rows(); i++) {
+            ?suggestion s = this.fits.get(i);
+            if (s is null) {
+                break;
+            }
+            float y = r.y + 2.0 + h * float(i - this.first);
+            if (i == this.hot) {
+                hot_box(p, c, rect(x: r.x + 1.0, y: y, w: end - r.x - 1.0, h: h));
+            }
+            float base = y + text.baseline(c, h);
+            float x = r.x + 8.0;
+            p.clip(r.x + 1.0, y, end - r.x - 1.0, h);
+            p.text(f, c.font_size, x, base, s.label, ink);
+            if (s.detail != "") {
+                float at = x + text.width(c, s.label) + 24.0;
+                float right = end - 8.0 - text.width(c, s.detail);
+                p.text(f, c.font_size, right > at ? right : at, base, s.detail, i == this.hot ? ink : grey);
+            }
+            p.unclip();
+        }
+        if (b.shown) {
+            render.paint_bar(p, c, b);
+        }
+    }
+}
+
+fn row_height(css.computed c): float {
+    return float(int(text.line_height(c) + 3.5));
+}
+
+// A box beside a line of the text: below it, or above it with `above`, and
+// on the other side when it has no room there.
+fn beside(rect at, float w, float h, rect room, bool above): rect {
+    float x = at.x + w > room.x + room.w ? room.x + room.w - w : at.x;
+    x = x < room.x ? room.x : x;
+    float low = at.y + at.h;
+    float high = at.y - h;
+    bool fits_low = low + h <= room.y + room.h;
+    bool fits_high = high >= room.y;
+    float y = above ? (fits_high || !fits_low ? high : low) : (fits_low || !fits_high ? low : high);
+    return rect(x: x, y: y, w: w, h: h);
+}
+
+const float TIP_WIDTH = 560.0;
+const int TIP_LINES = 24;
+
+// A line of a tip, in the color of a mark when it is what a mark says.
+record tip_line {
+    string text;
+    ?mark_kind mark = null;
+}
+
+// What is said about a part of the text, on one row.
+class code_tip {
+    int row;
+    int col;
+    int end;
+    array<tip_line> says = [];
+
+    construct(int row, int col, int end) {
+        this.row = row;
+        this.col = col;
+        this.end = end;
+    }
+
+    fn add(string s, ?mark_kind mark) {
+        foreach (s.trim_end().split("\n") as l) {
+            this.says.push(tip_line(text: l, mark: mark));
+        }
+    }
+
+    // The lines as they are drawn; one that is too long is broken.
+    fn lines(css.computed c, float most): array<tip_line> {
+        array<tip_line> out = [];
+        css.computed normal = c;
+        normal.white_space = css.white_space.normal;
+        foreach (this.says as l) {
+            if (text.width(c, l.text) <= most) {
+                out.push(l);
+                continue;
+            }
+            foreach (text.lines(normal, l.text, most) as part) {
+                out.push(tip_line(text: part, mark: l.mark));
+            }
+        }
+        if (out.length > TIP_LINES) {
+            out = out.slice(0, TIP_LINES);
+            out.push(tip_line(text: "…"));
+        }
+        return out;
+    }
+
+    fn place(css.computed c, rect at, rect room): rect {
+        float most = room.w - 20.0 < TIP_WIDTH ? room.w - 20.0 : TIP_WIDTH;
+        float w = 0.0;
+        array<tip_line> all = this.lines(c, most);
+        foreach (all as l) {
+            float lw = text.width(c, l.text);
+            w = lw > w ? lw : w;
+        }
+        return beside(at, float(int(w + 0.99)) + 16.0, float(all.length) * text.line_height(c) + 10.0, room, true);
+    }
+
+    fn paint(painter p, css.computed c, rect r) {
+        p.fill(r.x, r.y, r.w, r.h, color_var(c, "control-edge", 0xFF8C8C8C));
+        p.fill(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0, css.tone(c, "panel", 0xE6));
+        float h = text.line_height(c);
+        p.clip(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0);
+        foreach (this.lines(c, r.w - 15.0) as i => l) {
+            ?mark_kind k = l.mark;
+            int color = k is mark_kind ? mark_color(c, k) : color_var(c, "text", 0xFF000000);
+            p.text(text.face(c), c.font_size, r.x + 8.0, r.y + 5.0 + float(i) * h + text.baseline(c, h), l.text, color);
+        }
+        p.unclip();
+    }
+}

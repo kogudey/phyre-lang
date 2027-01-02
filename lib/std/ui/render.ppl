@@ -1,0 +1,489 @@
+// std.ui.render: turns a laid-out tree into draw commands: each element's
+// shadow, background and border, then its content, then its children,
+// clipped to its padding box when its overflow is not visible.
+
+import std.ui.css;
+import std.ui.dom.{element, rect};
+import std.ui.draw;
+import std.ui.draw.{command, marked, op, painter};
+import std.ui.flat;
+import std.ui.layers;
+import std.ui.layout;
+import std.ui.platform;
+import std.ui.scrolling;
+
+public fn paint(element e, painter p) {
+    css.computed c = e.computed;
+    if (c.display == css.display.none || c.opacity <= 0.0) {
+        return;
+    }
+    if (e.css_box.flows || e.css_box.layered) {
+        layers.paint(e, p);
+        return;
+    }
+    int mark = p.begin_mark(e, marked.tree, c.opacity < 1.0);
+    paint_tree(e, p, c);
+    p.end_mark(mark);
+}
+
+fn paint_tree(element e, painter p, css.computed c) {
+    float saved = p.alpha;
+    p.alpha = saved * c.opacity;
+    p.enter(e);
+    // Most elements need no more than a box of one color.
+    bool more = e.css_box.own is css.own_style;
+    if (more || c.shadow.inset) {
+        layers.box(e, p);
+    } else {
+        box(e, p);
+    }
+    bool clips = c.overflow != css.overflow.visible;
+    bool round = clips && c.radius_tl + c.radius_tr + c.radius_br + c.radius_bl > 0.0;
+    if (round) {
+        layers.clip_to(e, p);
+    } elseif (clips) {
+        p.clip(e.frame.x + c.border_left, e.frame.y + c.border_top, e.frame.w - c.border_left - c.border_right, e.frame.h - c.border_top - c.border_bottom);
+    }
+    layers.content(e, p);
+    foreach (e.children as k) {
+        paint(k, p);
+    }
+    if (c.overflow == css.overflow.scroll) {
+        scrollbars(e, p);
+    }
+    if (more) {
+        paint_grip(e, p);
+    }
+    if (round) {
+        layers.end_clip(e, p);
+    } elseif (clips) {
+        p.unclip();
+    }
+    if (more) {
+        layers.own_outline(e, p);
+    }
+    p.leave();
+    p.alpha = saved;
+}
+
+public fn box(element e, painter p) {
+    css.computed c = e.computed;
+    bool border = c.border_top > 0.0 || c.border_right > 0.0 || c.border_bottom > 0.0 || c.border_left > 0.0;
+    bool shadow = (c.shadow.color >> 24) & 255 != 0;
+    bool fill = (c.background >> 24) & 255 != 0 || (c.background2 >> 24) & 255 != 0;
+    if (!border && !shadow && !fill && c.shadow.others.is_empty()) {
+        return;
+    }
+    // The first shadow is on top, so the others are painted before it.
+    for (int i = c.shadow.others.length - 1; i >= 0; i--) {
+        ?css.shade s = c.shadow.others.get(i);
+        if (s is css.shade && !s.inset) {
+            p.add(command(op: op.box, x: e.frame.x, y: e.frame.y, w: e.frame.w, h: e.frame.h, r1: c.radius_tl, r2: c.radius_tr, r3: c.radius_br, r4: c.radius_bl, shadow: s.color, sx: s.x, sy: s.y, blur: s.blur, spread: s.spread, alpha: p.alpha));
+        }
+    }
+    rect_cmd(e, p, c, shadow && !c.shadow.inset);
+    float x = e.frame.x + c.border_left;
+    float y = e.frame.y + c.border_top;
+    float w = e.frame.w - c.border_left - c.border_right;
+    float h = e.frame.h - c.border_top - c.border_bottom;
+    // With round corners a gradient goes from the first color to the last.
+    if (!c.background_stops.is_empty() && c.radius_tl + c.radius_tr + c.radius_br + c.radius_bl == 0.0) {
+        css.stop from = css.stop(at: 0.0, color: c.background);
+        foreach (c.background_stops as to) {
+            float a = y + (h * from.at + 0.5).trunc();
+            float b = y + (h * to.at + 0.5).trunc();
+            if (b > a) {
+                p.shade(x, a, w, b - a, from.color, to.color);
+            }
+            from = to;
+        }
+        float end = y + (h * from.at + 0.5).trunc();
+        if (end < y + h) {
+            p.shade(x, end, w, y + h - end, from.color, from.color);
+        }
+    }
+    for (int i = c.shadow.others.length - 1; i >= 0; i--) {
+        ?css.shade s = c.shadow.others.get(i);
+        if (s is css.shade && s.inset) {
+            inset(p, c, x, y, w, h, s);
+        }
+    }
+    if (shadow && c.shadow.inset) {
+        inset(p, c, x, y, w, h, css.shade(x: c.shadow.x, y: c.shadow.y, spread: c.shadow.spread, color: c.shadow.color));
+    }
+}
+
+// A shadow inside a box: what a hole of the same size, moved and made
+// smaller, leaves of it. One that is alike on all sides goes round the corners.
+fn inset(painter p, css.computed c, float x, float y, float w, float h, css.shade s) {
+    float dx = s.x;
+    float dy = s.y;
+    float spread = s.spread;
+    int color = s.color;
+    float line = c.border_top;
+    if (dx == 0.0 && dy == 0.0 && spread > 0.0 && 2.0 * spread < w.min(h) && c.radius_tl + c.radius_tr + c.radius_br + c.radius_bl > 0.0) {
+        fn(float): float in = fn(float r) => r > line ? r - line : 0.0;
+        p.add(command(op: op.box, x: x, y: y, w: w, h: h, r1: in(c.radius_tl), r2: in(c.radius_tr), r3: in(c.radius_br), r4: in(c.radius_bl), b1: spread, b2: spread, b3: spread, b4: spread, c1: color, c2: color, c3: color, c4: color, alpha: p.alpha));
+        return;
+    }
+    float left = positive(spread + dx, w);
+    float right = positive(spread - dx, w);
+    float top = positive(spread + dy, h);
+    float bottom = positive(spread - dy, h);
+    p.fill(x, y, w, top, color);
+    p.fill(x, y + h - bottom, w, bottom, color);
+    float inner = h - top - bottom;
+    if (inner > 0.0) {
+        p.fill(x, y + top, left, inner, color);
+        p.fill(x + w - right, y + top, right, inner, color);
+    }
+}
+
+fn positive(float v, float most): float {
+    return v < 0.0 ? 0.0 : (v > most ? most : v);
+}
+
+fn rect_cmd(element e, painter p, css.computed c, bool shadow) {
+    p.add(command(
+        op: op.box,
+        x: e.frame.x,
+        y: e.frame.y,
+        w: e.frame.w,
+        h: e.frame.h,
+        r1: c.radius_tl,
+        r2: c.radius_tr,
+        r3: c.radius_br,
+        r4: c.radius_bl,
+        b1: c.border_top,
+        b2: c.border_right,
+        b3: c.border_bottom,
+        b4: c.border_left,
+        c1: c.border_top_color,
+        c2: c.border_right_color,
+        c3: c.border_bottom_color,
+        c4: c.border_left_color,
+        top: c.background,
+        bottom: c.background2,
+        shadow: shadow ? c.shadow.color : 0,
+        sx: c.shadow.x,
+        sy: c.shadow.y,
+        blur: c.shadow.blur,
+        spread: c.shadow.spread,
+        alpha: p.alpha,
+    ));
+}
+
+// A scrollbar, as Haiku's: a button with an arrow at each end, and between
+// them the track with the thumb.
+public record bar {
+    bool shown = false;
+    bool vertical = true;
+    // All of it, with the line towards the content.
+    float x = 0.0;
+    float y = 0.0;
+    float w = 0.0;
+    float h = 0.0;
+    // Along the bar: how long a button is, where the track starts and how
+    // long it is, and where the thumb starts and how long it is.
+    float button = 0.0;
+    float track = 0.0;
+    float length = 0.0;
+    float at = 0.0;
+    float thumb = 0.0;
+}
+
+// What of a bar is at a place.
+public enum bar_part {
+    none;
+    back;
+    forward;
+    thumb;
+    track;
+}
+
+const float MIN_THUMB = 20.0;
+
+// The bar in (x, y, w, h) for content `full` long, of which `view` shows
+// from `from` on.
+public fn make_bar(float x, float y, float w, float h, bool vertical, float view, float full, float from): bar {
+    float all = vertical ? h : w;
+    // Too short for buttons, it is a track only.
+    float one = vertical ? layout.bar_high() : layout.bar_wide();
+    float button = all >= 3.0 * one ? one : 0.0;
+    float length = all - 2.0 * button;
+    float len = full > 0.0 ? length * view / full : length;
+    float least = platform.in_cells() ? one : MIN_THUMB;
+    len = len < least ? least : len;
+    len = (len > length ? length : len).trunc();
+    float over = full - view;
+    float start = (vertical ? y : x) + button;
+    float at = start + (over > 0.0 ? (length - len) * from / over : 0.0).trunc();
+    if (platform.in_cells()) {
+        len = float(int(len / one + 0.5)) * one;
+        at = start + float(int((at - start) / one + 0.5)) * one;
+        // At the ends only when nothing is beyond them.
+        at = from > 0.0 && at == start && length > len ? start + one : at;
+        at = from < over - 0.5 && at + len >= start + length && length > len + one ? at - one : at;
+    }
+    return bar(shown: true, vertical: vertical, x: x, y: y, w: w, h: h, button: button, track: start, length: length, at: at, thumb: len);
+}
+
+// The vertical scrollbar of `e`; not shown when its content fits.
+public fn vbar(element e): bar {
+    if (!e.bar_v) {
+        return bar();
+    }
+    css.computed c = e.computed;
+    float h = e.frame.h - c.border_top - c.border_bottom - (e.bar_h ? layout.bar_high() : 0.0);
+    return make_bar(e.frame.x + e.frame.w - c.border_right - layout.bar_wide(), e.frame.y + c.border_top, layout.bar_wide(), h, true, e.content.h, e.scroll_h, e.scroll_y);
+}
+
+// The horizontal scrollbar of `e`; not shown when its content fits.
+public fn hbar(element e): bar {
+    if (!e.bar_h) {
+        return bar();
+    }
+    css.computed c = e.computed;
+    float w = e.frame.w - c.border_left - c.border_right - (e.bar_v ? layout.bar_wide() : 0.0);
+    return make_bar(e.frame.x + c.border_left, e.frame.y + e.frame.h - c.border_bottom - layout.bar_high(), w, layout.bar_high(), false, e.content.w, e.scroll_w, e.scroll_x);
+}
+
+public fn part_at(bar b, float x, float y): bar_part {
+    if (!b.shown || x < b.x || x >= b.x + b.w || y < b.y || y >= b.y + b.h) {
+        return bar_part.none;
+    }
+    float at = b.vertical ? y : x;
+    if (at < b.track) {
+        return bar_part.back;
+    }
+    if (at >= b.track + b.length) {
+        return bar_part.forward;
+    }
+    return at >= b.at && at < b.at + b.thumb ? bar_part.thumb : bar_part.track;
+}
+
+// How far the content is scrolled when the thumb starts at `at`.
+public fn bar_scroll(bar b, float at, float over): float {
+    float room = b.length - b.thumb;
+    float to = room <= 0.0 ? 0.0 : (at - b.track) / room * over;
+    return to < 0.0 ? 0.0 : (to > over ? over : to);
+}
+
+// Paints a bar in the greys of `--panel`; `held` is the button that the
+// mouse holds down.
+public fn paint_bar(painter p, css.computed c, bar b, bar_part held = bar_part.none) {
+    if (platform.in_cells()) {
+        cell_bar(p, c, b, held);
+        return;
+    }
+    if (flat.is_flat(c)) {
+        flat_bar(p, c, b, held);
+        return;
+    }
+    int line = css.tone(c, "panel", 0x98);
+    // The track is darker at the side of the content.
+    shaded(p, b, b.vertical ? b.y : b.x, b.vertical ? b.h : b.w, css.tone(c, "panel", 0xC2), css.tone(c, "panel", 0xCD));
+    if (b.vertical) {
+        p.fill(b.x, b.y, 1.0, b.h, line);
+    } else {
+        p.fill(b.x, b.y, b.w, 1.0, line);
+    }
+    if (b.button > 0.0) {
+        knob(p, c, b, b.track - b.button - 1.0, b.button + 1.0, held == bar_part.back);
+        knob(p, c, b, b.track + b.length, b.button + 1.0, held == bar_part.forward);
+        arrow(p, c, b, b.track - b.button, true);
+        arrow(p, c, b, b.track + b.length, false);
+    }
+    if (b.thumb < b.length) {
+        knob(p, c, b, b.at, b.thumb, false);
+    }
+}
+
+// A thin thumb, and small arrows at the ends.
+fn flat_bar(painter p, css.computed c, bar b, bar_part held) {
+    int color = flat.color(c, "bar");
+    float s = 3.0;
+    if (b.button > 0.0) {
+        foreach ([true, false] as back) {
+            int ink = held == (back ? bar_part.back : bar_part.forward) ? c.color : color;
+            float at = (back ? b.track - b.button : b.track + b.length) + b.button / 2.0;
+            for (int i = 0; i < 4; i++) {
+                float wide = back ? float(1 + 2 * i) : float(7 - 2 * i);
+                float from = at - 2.0 + float(i);
+                if (b.vertical) {
+                    p.fill(b.x + (b.w - wide) / 2.0, from, wide, 1.0, ink);
+                } else {
+                    p.fill(from, b.y + (b.h - wide) / 2.0, 1.0, wide, ink);
+                }
+            }
+        }
+    }
+    if (b.thumb < b.length) {
+        if (b.vertical) {
+            p.fill(b.x + b.w / 2.0 - s, b.at, 2.0 * s, b.thumb, color, s);
+        } else {
+            p.fill(b.at, b.y + b.h / 2.0 - s, b.thumb, 2.0 * s, color, s);
+        }
+    }
+}
+
+// The same in a terminal.
+fn cell_bar(painter p, css.computed c, bar b, bar_part held) {
+    int track = css.tone(c, "panel", 0xC2);
+    int knob = css.tone(c, "panel", 0x80);
+    p.fill(b.x, b.y, b.w, b.h, track);
+    if (b.vertical) {
+        p.fill(b.x, b.at, b.w, b.thumb, knob);
+    } else {
+        p.fill(b.at, b.y, b.thumb, b.h, knob);
+    }
+    if (b.button > 0.0) {
+        int panel = css.tone(c, "panel", 0xD8);
+        int color = css.is_dark(panel) ? 0xFFE8E8E8 : 0xFF303030;
+        sign(p, b, b.track - b.button, b.vertical ? "▲" : "◀", held == bar_part.back ? knob : panel, color);
+        sign(p, b, b.track + b.length, b.vertical ? "▼" : "▶", held == bar_part.forward ? knob : panel, color);
+    }
+}
+
+fn sign(painter p, bar b, float at, string s, int behind, int color) {
+    float x = b.vertical ? b.x : at;
+    float y = b.vertical ? at : b.y;
+    p.fill(x, y, platform.CELL_W, platform.CELL_H, behind);
+    p.text(platform.REGULAR, 12.0, x, y + 12.0, s, color);
+}
+
+// Fills a part of the bar from `at` on, `len` long, from one color at its
+// left (or top) edge to another at its right.
+fn shaded(painter p, bar b, float at, float len, int from, int to) {
+    if (!b.vertical) {
+        p.shade(at, b.y, len, b.h, from, to);
+        return;
+    }
+    int n = int(b.w);
+    for (int i = 0; i < n; i++) {
+        p.fill(b.x + float(i), at, 1.0, len, css.mixed(from, to, float(i) / float(n - 1)));
+    }
+}
+
+// A raised part: the thumb or a button, with a dark line before and after.
+fn knob(painter p, css.computed c, bar b, float at, float len, bool down) {
+    float end = at + len - 1.0;
+    // Without the line at the side of the content.
+    bar in = b;
+    if (b.vertical) {
+        in.x += 1.0;
+        in.w -= 1.0;
+    } else {
+        in.y += 1.0;
+        in.h -= 1.0;
+    }
+    shaded(p, in, at + 1.0, len - 2.0, css.tone(c, "panel", down ? 0xBC : 0xE9), css.tone(c, "panel", down ? 0xC8 : 0xDA));
+    int light = css.tone(c, "panel", down ? 0xA8 : 0xF7);
+    int dark = css.tone(c, "panel", down ? 0xCC : 0xC6);
+    int before = css.tone(c, "panel", 0x98);
+    int after = css.tone(c, "panel", 0x80);
+    if (b.vertical) {
+        p.fill(in.x, at, in.w, 1.0, before);
+        p.fill(in.x, end, in.w, 1.0, after);
+        p.fill(in.x, at + 1.0, in.w, 1.0, light);
+        p.fill(in.x, at + 1.0, 1.0, len - 2.0, light);
+        p.fill(in.x + in.w - 1.0, at + 2.0, 1.0, len - 3.0, dark);
+        p.fill(in.x + 1.0, end - 1.0, in.w - 1.0, 1.0, dark);
+    } else {
+        p.fill(at, in.y, 1.0, in.h, before);
+        p.fill(end, in.y, 1.0, in.h, after);
+        p.fill(at + 1.0, in.y, 1.0, in.h, light);
+        p.fill(at + 1.0, in.y, len - 2.0, 1.0, light);
+        p.fill(at + 2.0, in.y + in.h - 1.0, len - 3.0, 1.0, dark);
+        p.fill(end - 1.0, in.y + 1.0, 1.0, in.h - 1.0, dark);
+    }
+}
+
+// The arrow of the button that starts at `at`.
+fn arrow(painter p, css.computed c, bar b, float at, bool back) {
+    int color = css.is_dark(css.tone(c, "panel", 0xD8)) ? c.color : 0xFF151515;
+    float s = 2.8;
+    float along = at + b.button / 2.0;
+    float d = back ? -s / 2.0 : s / 2.0;
+    if (b.vertical) {
+        float x = b.x + (b.w + 1.0) / 2.0;
+        p.line(x - s, along - d, x, along + d, 2.0, color);
+        p.line(x, along + d, x + s, along - d, 2.0, color);
+    } else {
+        float y = b.y + (b.h + 1.0) / 2.0;
+        p.line(along - d, y - s, along + d, y, 2.0, color);
+        p.line(along + d, y, along - d, y + s, 2.0, color);
+    }
+}
+
+// A bar in the two colors of `scrollbar-color`.
+fn colored_bar(painter p, bar b, int thumb, int track) {
+    p.fill(b.x, b.y, b.w, b.h, track);
+    if (b.button > 0.0) {
+        foreach ([true, false] as back) {
+            float at = (back ? b.track - b.button : b.track + b.length) + b.button / 2.0;
+            for (int i = 0; i < 4; i++) {
+                float wide = back ? float(1 + 2 * i) : float(7 - 2 * i);
+                if (b.vertical) {
+                    p.fill(b.x + (b.w - wide) / 2.0, at - 2.0 + float(i), wide, 1.0, thumb);
+                } else {
+                    p.fill(at - 2.0 + float(i), b.y + (b.h - wide) / 2.0, 1.0, wide, thumb);
+                }
+            }
+        }
+    }
+    if (b.thumb < b.length) {
+        if (b.vertical) {
+            p.fill(b.x + 2.0, b.at, b.w - 4.0, b.thumb, thumb, (b.w - 4.0) / 2.0);
+        } else {
+            p.fill(b.at, b.y + 2.0, b.thumb, b.h - 4.0, thumb, (b.h - 4.0) / 2.0);
+        }
+    }
+}
+
+// The lines in the corner that the mouse can drag (`resize`).
+public fn paint_grip(element e, painter p) {
+    if (scrolling.resizes(e) == 0 || platform.in_cells() || !layers.is_seen(e)) {
+        return;
+    }
+    rect r = scrolling.grip_of(e);
+    int color = css.is_dark(e.computed.background) && (e.computed.background >> 24) & 255 != 0 ? 0xB0FFFFFF : 0x90000000;
+    foreach ([4.0, 9.0] as far) {
+        p.line(r.x + r.w - far - 1.0, r.y + r.h - 2.0, r.x + r.w - 2.0, r.y + r.h - far - 1.0, 1.0, color);
+    }
+}
+
+// The bars of an element whose content does not fit, and the corner
+// between them.
+public fn scrollbars(element e, painter p) {
+    css.computed c = e.computed;
+    if (!layers.is_seen(e)) {
+        return;
+    }
+    bar v = vbar(e);
+    bar low = hbar(e);
+    ?css.passed_style style = e.css_box.passed;
+    ?css.value colors = style is css.passed_style ? style.value_of(css.property.scrollbar_color) : null;
+    if (colors is css.value && colors.word != "auto" && !platform.in_cells()) {
+        array<css.value> two = css.pieces(colors);
+        foreach ([v, low] as b) {
+            if (b.shown) {
+                colored_bar(p, b, (two.get(0) ?? colors).color, (two.get(1) ?? colors).color);
+            }
+        }
+        if (v.shown && low.shown) {
+            p.fill(v.x, low.y, v.w, low.h, (two.get(1) ?? colors).color);
+        }
+        return;
+    }
+    if (v.shown) {
+        paint_bar(p, c, v, e.scroll_held == 1 ? bar_part.back : (e.scroll_held == 2 ? bar_part.forward : bar_part.none));
+    }
+    bar h = hbar(e);
+    if (h.shown) {
+        paint_bar(p, c, h, e.scroll_held == 3 ? bar_part.back : (e.scroll_held == 4 ? bar_part.forward : bar_part.none));
+    }
+    if (v.shown && h.shown && !flat.is_flat(c)) {
+        p.fill(v.x, h.y, v.w, h.h, css.tone(c, "panel", 0xE6));
+    }
+}

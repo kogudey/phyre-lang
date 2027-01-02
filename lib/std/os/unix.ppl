@@ -1,0 +1,364 @@
+// std.os.unix (sections 19.10 and 19.27): what only Linux, macOS and BSD have.
+//
+// A `link` hands blocks of shared memory (std.shm), files, connections and
+// listeners from one process to another, and a `channel` whole messages with
+// any descriptors. Both are Unix sockets.
+
+import std.io;
+import std.net;
+import std.shm;
+
+// The other end of a link or channel was closed, so nothing more can come.
+public error record closed {}
+
+// One end of a two-way channel between processes that carries blocks,
+// connections and listeners: a Unix stream socket. A process receives
+// what was sent in the same order, and must receive each thing as what it
+// is; anything else is an error, and what came is closed.
+public resource link {
+    int handle;
+
+    construct(int handle) {
+        this.handle = handle;
+    }
+
+    // The socket's number, for C code. The link still owns it.
+    public fn fd(): int {
+        return this.handle;
+    }
+
+    // Sends `b`. The receiver gets the same memory, writable when `b` is
+    // writable and not sealed. This end keeps its own `b`.
+    public fn send(shm.block b): !void {
+        if (!send_c(this.handle, b.fd(), 66, b"")) {
+            return error(last_message());
+        }
+    }
+
+    // Waits for the next block. `unix.closed` when the other end was closed.
+    public fn receive(): !shm.block {
+        int fd = try this.next(66, "a block");
+        return shm.received(fd);
+    }
+
+    // Hands `c` to the other process, with any bytes this side has read
+    // from it but not used, so the receiver reads them first. This side's
+    // copy closes; the socket stays open in the receiver.
+    public fn send_connection(move net.connection c): !void {
+        bytes rest = net.take_buffer(c);
+        if (!send_c(this.handle, net.connection_fd(c), 67, rest)) {
+            return error(last_message());
+        }
+    }
+
+    public fn receive_connection(): !net.connection {
+        int fd = try this.next(67, "a connection");
+        return net.adopt(fd, extra_c());
+    }
+
+    // Sends a listening socket. This side keeps listening too, so a new
+    // process can take over while the old one finishes.
+    public fn send_listener(net.listener l): !void {
+        if (!send_c(this.handle, l.fd(), 76, b"")) {
+            return error(last_message());
+        }
+    }
+
+    // Sends an open file of any kind: a plain file, an unnamed file (std.io)
+    // or a pipe. What this side wrote is flushed first. Both sides then
+    // share the file and its position; this side keeps its own `f`.
+    public fn send_file(io.file f): !void {
+        try f.flush();
+        if (!send_c(this.handle, f.fd(), 70, b"")) {
+            return error(last_message());
+        }
+    }
+
+    // A file that came over the link. `name` is what errors about it call
+    // it, such as the path it had on the other side.
+    public fn receive_file(string name): !io.file {
+        int fd = try this.next(70, "a file");
+        return io.adopt_fd(fd, name);
+    }
+
+    // A listener that came over the link. Closing it never removes a Unix
+    // socket file, since this process did not make it.
+    public fn receive_listener(): !net.listener {
+        int fd = try this.next(76, "a listener");
+        return net.adopt_listener_fd(fd);
+    }
+
+    fn next(int tag, string want): !int {
+        int fd = receive_c(this.handle);
+        if (fd < 0) {
+            if (last_kind() == 1) {
+                return closed(message: last_message());
+            }
+            return error(last_message());
+        }
+        int got = tag_c();
+        if (got != tag) {
+            close_c(fd);
+            discard extra_c();
+            return error("expected {want} on the link, but " + kind_name(got) + " came");
+        }
+        return fd;
+    }
+
+    destruct {
+        close_c(this.handle);
+    }
+}
+
+fn kind_name(int tag): string {
+    if (tag == 66) {
+        return "a block";
+    }
+    if (tag == 67) {
+        return "a connection";
+    }
+    if (tag == 70) {
+        return "a file";
+    }
+    return "a listener";
+}
+
+// Both ends of a new link. Each end is taken once; an end that was not
+// taken is closed with the pair. After a fork, each process takes the end
+// it uses, and lets the pair close the other.
+public resource pair {
+    int first_end;
+    int second_end;
+
+    construct(int first_end, int second_end) {
+        this.first_end = first_end;
+        this.second_end = second_end;
+    }
+
+    public fn take_first(): link {
+        if (this.first_end < 0) {
+            panic("std.os.unix: the first end of the pair was already taken");
+        }
+        int h = this.first_end;
+        this.first_end = -1;
+        return new link(h);
+    }
+
+    public fn take_second(): link {
+        if (this.second_end < 0) {
+            panic("std.os.unix: the second end of the pair was already taken");
+        }
+        int h = this.second_end;
+        this.second_end = -1;
+        return new link(h);
+    }
+
+    destruct {
+        close_c(this.first_end);
+        close_c(this.second_end);
+    }
+}
+
+// A new link, as its two ends.
+public fn link_pair(): !pair {
+    if (!pair_c()) {
+        return error(last_message());
+    }
+    return new pair(pair_fd_c(0), pair_fd_c(1));
+}
+
+// Takes over a Unix socket that C code opened, such as one end of a
+// socket handed over by another process. The link closes it.
+public fn adopt_link(int fd): link {
+    return new link(fd);
+}
+
+// Turns a Unix socket connection from std.net into a link, so programs
+// that found each other by a socket path can send blocks. Fails when bytes
+// were read from it but not used, since a link has no place for them.
+public fn link_over(move net.connection c): !link {
+    if (net.buffered(c) > 0) {
+        return error("cannot make a link: bytes were read from the connection but not used");
+    }
+    return new link(net.detach(c));
+}
+
+// A message from a channel: its bytes, and the descriptors that came with
+// it. The receiver owns the descriptors: it takes them over (io.adopt_fd,
+// unix.adopt_channel, or C code) or closes them with unix.close_fd.
+public record message {
+    bytes data;
+    array<int> fds = [];
+}
+
+// One end of a channel: a Unix socket that carries messages, each one
+// whole, with up to 32 descriptors of any kind (files, sockets, pipes,
+// memory files). Unlike a link, a channel never mixes two messages, so
+// several threads may send on one end at once. A message of any size may
+// be sent; past 64 KB its bytes travel in a sealed memory file.
+public resource channel {
+    int handle;
+
+    construct(int handle) {
+        this.handle = handle;
+    }
+
+    // The socket's number, for C code and event loops. The channel still
+    // owns it.
+    public fn fd(): int {
+        return this.handle;
+    }
+
+    // Gives up the socket, which the caller now closes: for programs that
+    // keep their sockets as numbers, such as an event loop.
+    public fn detach(): int {
+        int h = this.handle;
+        this.handle = -1;
+        return h;
+    }
+
+    // Sends `data` and the descriptors `fds`, which stay open here too.
+    public fn send(bytes data, array<int> fds = []): !void {
+        try send_on(this.handle, data, fds);
+    }
+
+    // Waits for the next message. `unix.closed` once the other end is closed.
+    public fn receive(): !message {
+        ?message m = try receive_on(this.handle, -1);
+        if (m is message) {
+            return m;
+        }
+        return error("no message came");
+    }
+
+    // Waits at most `timeout_ms` milliseconds: null when nothing came.
+    public fn receive_within(int timeout_ms): !?message {
+        return try receive_on(this.handle, timeout_ms.max(0));
+    }
+
+    destruct {
+        close_c(this.handle);
+    }
+}
+
+// Both ends of a new channel. Each end is taken once; an end not taken
+// is closed with the pair.
+public resource channel_ends {
+    int first_end;
+    int second_end;
+
+    construct(int first_end, int second_end) {
+        this.first_end = first_end;
+        this.second_end = second_end;
+    }
+
+    public fn take_first(): channel {
+        if (this.first_end < 0) {
+            panic("std.os.unix: the first end of the pair was already taken");
+        }
+        int h = this.first_end;
+        this.first_end = -1;
+        return new channel(h);
+    }
+
+    public fn take_second(): channel {
+        if (this.second_end < 0) {
+            panic("std.os.unix: the second end of the pair was already taken");
+        }
+        int h = this.second_end;
+        this.second_end = -1;
+        return new channel(h);
+    }
+
+    destruct {
+        close_c(this.first_end);
+        close_c(this.second_end);
+    }
+}
+
+// A new channel, as its two ends.
+public fn channel_pair(): !channel_ends {
+    if (!channel_pair_c()) {
+        return error(last_message());
+    }
+    return new channel_ends(pair_fd_c(0), pair_fd_c(1));
+}
+
+// Takes over a channel's socket that came in a message or from C code.
+public fn adopt_channel(int fd): channel {
+    return new channel(fd);
+}
+
+// Sends a message on a channel's socket that the program keeps as a
+// number (see `channel.detach`). The descriptors stay open here.
+public fn send_on(int socket, bytes data, array<int> fds = []): !void {
+    if (!message_send_c(socket, data, fds)) {
+        if (last_kind() == 1) {
+            return closed(message: last_message());
+        }
+        return error(last_message());
+    }
+}
+
+// Waits for a message on a channel's socket kept as a number, at most
+// `timeout_ms` milliseconds (-1 for ever): null when the time ran out.
+public fn receive_on(int socket, int timeout_ms = -1): !?message {
+    bytes data = message_receive_c(socket, timeout_ms);
+    int kind = last_kind();
+    if (kind == 2) {
+        return null;
+    }
+    if (kind == 1) {
+        return closed(message: last_message());
+    }
+    if (kind != 0) {
+        return error(last_message());
+    }
+    array<int> fds = [];
+    int n = message_fds_c();
+    for (int i = 0; i < n; i++) {
+        fds.push(message_fd_c(i));
+    }
+    return message(data: data, fds: fds);
+}
+
+// Closes a descriptor that came in a message and is not used.
+public fn close_fd(int fd) {
+    close_c(fd);
+}
+
+// Takes over a descriptor that came in a message as an open file (any
+// kind: a plain file, a memory file or a pipe). `name` is what errors
+// about it call it.
+public fn adopt_file(int fd, string name): !io.file {
+    return try io.adopt_fd(fd, name);
+}
+
+// Takes over a descriptor that came in a message as a connected socket. For
+// a socket that C code opened, `net.adopt_connection` and `net.adopt_listener`
+// are there on every system, and say when it is none.
+public fn adopt_connection(int fd): net.connection {
+    return net.adopt(fd, b"");
+}
+
+// Takes over a descriptor that came in a message as a listening socket.
+public fn adopt_listener(int fd): net.listener {
+    return net.adopt_listener_fd(fd);
+}
+
+extern c {
+    fn last_kind(): int;
+    fn last_message(): string;
+    fn pair_c(): bool;
+    fn pair_fd_c(int which): int;
+    fn close_c(int fd);
+    fn send_c(int socket, int fd, int tag, bytes extra): bool;
+    fn receive_c(int socket): int;
+    fn tag_c(): int;
+    fn extra_c(): bytes;
+    fn channel_pair_c(): bool;
+    fn message_send_c(int socket, bytes data, array<int> fds): bool;
+    fn message_receive_c(int socket, int timeout_ms): bytes;
+    fn message_fds_c(): int;
+    fn message_fd_c(int i): int;
+}

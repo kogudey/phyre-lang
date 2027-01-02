@@ -1,0 +1,512 @@
+// std.net.ssh (section 19.11): a login on another computer, with tunnels,
+// commands and files over it.
+//
+//   ssh.session s = try ssh.connect(ssh.server(host: "example.com", user: "deploy"));
+//   ssh.tunnel db = try s.tunnel(ssh.tcp(host: "127.0.0.1", port: 3306));
+//   net.connection c = try db.connect();
+//
+// The work is done by the system's `ssh` and `sftp` (OpenSSH), so `~/.ssh/config`, the
+// agent and the known hosts count as they do in a terminal. One `ssh` keeps
+// the login and the others go through it (ControlMaster). What they need is
+// in a folder that only this user may enter, which goes with the session, and
+// so does `ssh`, also when the program crashes. C only.
+
+import std.env;
+import std.fs;
+import std.io;
+import std.net;
+import std.path;
+import std.process;
+import std.shell;
+import std.time;
+
+// Where to log in. `host` is a name, an address, or a `Host` of
+// `~/.ssh/config`; without `user` and `port`, what that says, or else the
+// user's own name and 22.
+public record server {
+    string host;
+    string user = "";
+    // 0 for the port that `~/.ssh/config` says, or else 22.
+    net.port port = 0;
+    // Another file in place of `~/.ssh/config`.
+    string config = "";
+}
+
+// How to log in. Without one, with the keys that `ssh` finds and the agent.
+public record password {
+    string text;
+}
+
+// A private key, and the passphrase that it is locked with, if any.
+public record key {
+    string file;
+    string passphrase = "";
+}
+
+// Where a tunnel leads, as the server sees it.
+public record tcp {
+    string host = "127.0.0.1";
+    net.port port;
+}
+
+// A socket of the other computer, by its path.
+public record unix {
+    string path;
+}
+
+// The server is not among the known hosts. `fingerprint` is that of its key,
+// as `ssh-keygen -lf` shows it: when the user agrees, `connect` takes it as
+// `trust` and remembers the server.
+public error record unknown_host {
+    string host;
+    string fingerprint;
+}
+
+// The server shows another key than the one that is known for it: another
+// computer may be answering in its place.
+public error record changed_host {
+    string host;
+}
+
+// The server did not accept the login.
+public error record denied {
+    string host;
+}
+
+// Any other trouble; `message` is what `ssh` said.
+public error record failed {
+    string host;
+}
+
+// The options of every `ssh` that goes through the login. Without it they
+// would log in by themselves; `false` is a way there that does not work.
+static readonly array<string> THROUGH = ["-F", "/dev/null", "-T", "-o", "ControlMaster=no", "-o", "ProxyCommand=false", "-o", "BatchMode=yes"];
+
+// Starts `ssh` and ends it, with its folder, when this program closes the
+// pipe or is gone. The shell gives its output away, so its end is that of
+// `ssh`.
+const string KEEPER = "dir=$1; shift; \"$@\" </dev/null & p=$!; exec >&- 2>&-; cat >/dev/null; kill $p; wait $p; rm -rf \"$dir\"";
+
+// Answers what `ssh` asks: whether to trust a new server, with the
+// fingerprint that was given for it or with no, and then the password or the
+// passphrase, once.
+const string ANSWERS = "#!/bin/sh\ncd \"$(dirname \"$0\")\" || exit 1\ncase $1 in\n*SHA256:*) printf '%s\\n' \"$1\" >host; cat trust 2>/dev/null || echo no ;;\n*fingerprint*) echo no ;;\n*) cat secret 2>/dev/null ;;\nesac\n";
+
+// Logs in. `timeout` is for all of it.
+//
+// A server that is not known is `unknown_host`, unless `trust` is its
+// fingerprint. There is no way to skip that check.
+public fn connect(server to, password|key|null login = null, string trust = "", duration timeout = 15s): !session {
+    if (to.host == "" || to.host.starts_with("-") || [to.host, to.user].any(fn(string s) => s.chars().any(fn(string c) => c <= " "))) {
+        return failed(host: to.host, message: "`" + to.host + "` is not the name of a server");
+    }
+    string base = env.get("XDG_RUNTIME_DIR") ?? "";
+    if (base == "" || !fs.exists(base)) {
+        base = fs.temp_dir();
+    }
+    // `mktemp` makes it for this user only. The path of a socket is short.
+    string dir = try process.output(["mktemp", "-d", path.join(base, "ppl-ssh.XXXXXXXX")], timeout: 10s);
+    if (c = start(to, dir, login, trust, timeout) is) {
+        error: {
+            discard fs.remove_all(dir);
+            return c;
+        }
+        default: {
+            string|error said = wait_ready(c, timeout);
+            discard fs.remove(path.join(dir, "secret"));
+            if (said is string && said == "") {
+                return new session(to, dir, move c);
+            }
+            error e = said is error ? said : trouble(to.host, dir, said);
+            // The end of its pipe ends it, and takes the folder away.
+            discard c.wait();
+            return e;
+        }
+    }
+}
+
+// A login on another computer, which ends when its owner does.
+public resource session {
+    server to;
+    string dir;
+    process.child keeper;
+    int tunnels = 0;
+
+    construct(server to, string dir, move process.child keeper) {
+        this.to = to;
+        this.dir = dir;
+        this.keeper = move keeper;
+    }
+
+    private fn control(): string {
+        return path.join(this.dir, "ctl");
+    }
+
+    // An `ssh` that goes through the login.
+    private fn through(array<string> more): array<string> {
+        array<string> out = ["ssh", "-S", this.control()];
+        out.push(...THROUGH);
+        out.push(...more);
+        return out;
+    }
+
+    private fn tell(array<string> more): !void {
+        array<string> command = this.through(more);
+        command.push(...["--", this.to.host]);
+        process.result r = try process.run(command, env: ["LC_ALL" => "C"], timeout: 15s);
+        if (r.exit_code != 0) {
+            return this.lost(text_of(r.err));
+        }
+    }
+
+    // The error of a call through the login that failed.
+    private fn lost(string said): error {
+        if (!this.is_open()) {
+            return net.closed(address: this.to.host, message: "the connection to " + this.to.host + " has ended");
+        }
+        return failed(host: this.to.host, message: said.trim());
+    }
+
+    // Whether the login is still there.
+    fn is_open(): bool {
+        array<string> command = this.through(["-O", "check", "--", this.to.host]);
+        if (r = process.run(command, timeout: 15s) is) {
+            error: return false;
+            default: return r.exit_code == 0;
+        }
+    }
+
+    // Opens a tunnel to `target`, for `connect`. With `local_port` it also
+    // listens on that port of 127.0.0.1, where every program and user of this
+    // computer can use it; 0 takes any that is free.
+    //
+    // The server looks for the target only when a connection comes: when
+    // nothing is there, the connection closes at once.
+    fn tunnel(tcp|unix target, ?net.port local_port = null): !tunnel {
+        string far = "";
+        if (target is) {
+            tcp: far = "[" + target.host + "]:" + target.port;
+            unix: far = target.path;
+        }
+        // `ssh` divides by `:` and has no way to write one in a path.
+        bool odd = target is unix && (!target.path.starts_with("/") || target.path.contains(":")) || target is tcp && (target.port == 0 || target.host == "");
+        if (odd || far.chars().any(fn(string c) => c < " ")) {
+            return failed(host: this.to.host, message: "a tunnel cannot lead to " + far);
+        }
+        this.tunnels++;
+        string near = path.join(this.dir, "t" + this.tunnels);
+        array<string> close = this.through(["-O", "cancel", "-L", near + ":" + far]);
+        try this.tell(["-O", "forward", "-L", near + ":" + far]);
+        tunnel t = new tunnel(near, far, this.to.host, close);
+        if (local_port is net.port) {
+            net.port port = local_port;
+            for (int i = 0; i < 5; i++) {
+                if (local_port == 0) {
+                    net.listener free = try net.listen_tcp("127.0.0.1", 0);
+                    port = free.port();
+                }
+                if (done = this.tell(["-O", "forward", "-L", "127.0.0.1:{port}:" + far]) is) {
+                    error: {
+                        // Another program may have taken it meanwhile.
+                        if (local_port != 0 || i == 4) {
+                            return done;
+                        }
+                    }
+                    default: break;
+                }
+            }
+            t.port = port;
+        }
+        return t;
+    }
+
+    // Runs a program on the server and waits for it, as `process.run` does.
+    // The words reach it as they are, whatever the shell there would make of
+    // them.
+    fn run(array<string> command, ?bytes input = null, ?duration timeout = null): !process.result {
+        return this.shell(shell.quote(command), input, timeout);
+    }
+
+    // The same for a line of the shell on the server.
+    fn shell(string line, ?bytes input = null, ?duration timeout = null): !process.result {
+        array<string> command = this.through(["--", this.to.host, line]);
+        process.result r = try process.run(command, input: input, timeout: timeout);
+        // 255 is the code of `ssh` for its own trouble, and a program may
+        // give it too.
+        if (r.exit_code == 255 && !this.is_open()) {
+            return this.lost("");
+        }
+        return r;
+    }
+
+    // Lines for `sftp`, which works too for an account that may only copy
+    // files. What it prints comes back, one line for each.
+    private fn files(array<string> lines, ?duration timeout): !array<string> {
+        array<string> command = ["sftp", "-q", "-b", "-", "-o", "ControlPath=" + this.control()];
+        command.push(...THROUGH.filter(fn(string s) => s != "-T"));
+        command.push(...["--", this.to.host.contains(":") ? "[" + this.to.host + "]" : this.to.host]);
+        process.result r = try process.run(command, env: ["LC_ALL" => "C.UTF-8"], input: (lines.join("\n") + "\n").bytes(), timeout: timeout);
+        if (r.exit_code != 0) {
+            return this.lost(text_of(r.err).split("\n").first() ?? "");
+        }
+        // It repeats what it was told.
+        return text_of(r.out).split("\n").filter(fn(string l) => l != "" && !l.starts_with("sftp> "));
+    }
+
+    // Copies a file to the server; a path there without `/` in front starts
+    // at the home folder of the login. It comes under a name of its own and
+    // takes the place of `remote` when it is whole. `mode` is who may read and
+    // write it there, such as 0o644; without it, as here.
+    fn upload(string local, string remote, ?int mode = null, ?duration timeout = null): !void {
+        if (!fs.exists(local)) {
+            return fs.not_found(path: local, message: "there is no file " + local);
+        }
+        string part = try name_for(this.to.host, remote + ".part");
+        array<string> lines = ["put " + try name_for(this.to.host, local) + " " + part];
+        if (mode is int) {
+            string digits = "";
+            foreach ([6, 3, 0] as shift) {
+                digits += string((mode >> shift) & 7);
+            }
+            lines.push("chmod " + digits + " " + part);
+        }
+        lines.push("rename " + part + " " + try name_for(this.to.host, remote));
+        if (done = this.files(lines, timeout) is) {
+            error: {
+                discard this.files(["-rm " + part], 15s);
+                return done;
+            }
+            default: {}
+        }
+    }
+
+    // Copies a file from the server, in the same way.
+    fn download(string remote, string local, ?duration timeout = null): !void {
+        string part = local + ".part";
+        if (done = this.files(["get " + try name_for(this.to.host, remote) + " " + try name_for(this.to.host, part)], timeout) is) {
+            error: {
+                discard fs.remove(part);
+                return done;
+            }
+            default: try fs.rename(part, local);
+        }
+    }
+
+    // Removes a file of the server.
+    fn remove(string remote, ?duration timeout = null): !void {
+        discard try this.files(["rm " + try name_for(this.to.host, remote)], timeout);
+    }
+
+    // The names in a folder of the server, as `fs.list` gives them.
+    fn list(string dir, ?duration timeout = null): !array<string> {
+        array<string> all = try this.files(["cd " + try name_for(this.to.host, dir), "ls -1a"], timeout);
+        return all.filter(fn(string name) => name != "." && name != "..");
+    }
+
+    destruct {
+        // Its end of the pipe closes, and the shell ends `ssh` and removes the
+        // folder.
+        discard this.keeper.wait();
+        // Unless that shell was killed.
+        if (fs.exists(this.dir)) {
+            discard fs.remove_all(this.dir);
+        }
+    }
+}
+
+// A way to a place that the server can reach. Closing it takes no connection
+// away that is open.
+public resource tunnel {
+    string near;
+    string far;
+    string host;
+    array<string> cancel;
+    // The port on 127.0.0.1, or 0 without one.
+    public net.port port = 0;
+
+    construct(string near, string far, string host, array<string> cancel) {
+        this.near = near;
+        this.far = far;
+        this.host = host;
+        this.cancel = cancel;
+    }
+
+    // A connection to the other end. Any number may be open.
+    fn connect(?duration timeout = null): !net.connection {
+        return net.connect_unix(this.near, timeout);
+    }
+
+    // The socket file at this end, for a program that takes one. Only this
+    // user can open it.
+    fn path(): string {
+        return this.near;
+    }
+
+    destruct {
+        array<string> command = this.cancel;
+        command.push(...["--", this.host]);
+        discard process.run(command, timeout: 15s);
+        if (this.port > 0) {
+            array<string> second = this.cancel;
+            discard second.pop();
+            second.push(...["127.0.0.1:" + this.port + ":" + this.far, "--", this.host]);
+            discard process.run(second, timeout: 15s);
+        }
+        discard fs.remove(this.near);
+    }
+}
+
+// Starts the `ssh` that keeps the login.
+fn start(server to, string dir, password|key|null login, string trust, duration timeout): !process.child {
+    string ask = path.join(dir, "ask");
+    try fs.write_text(ask, ANSWERS);
+    discard try process.run(["chmod", "700", ask], timeout: 10s);
+    array<string> command = ["ssh", "-M", "-N", "-T", "-S", path.join(dir, "ctl")];
+    if (to.config != "") {
+        command.push(...["-F", to.config]);
+    }
+    array<string> options = ["ControlMaster=yes", "ControlPersist=no", "ClearAllForwardings=yes", "ForwardX11=no", "ForwardAgent=no", "RequestTTY=no", "RemoteCommand=none", "StrictHostKeyChecking=ask", "NumberOfPasswordPrompts=1", "ServerAliveInterval=15", "ServerAliveCountMax=3", "ConnectTimeout=" + (timeout.to_millis() / 1000 + 1), "PermitLocalCommand=yes", "LocalCommand=echo ready"];
+    string secret = "";
+    if (login is) {
+        password: {
+            secret = login.text;
+            // The keys of an agent would use up the tries of the server.
+            options.push(...["PubkeyAuthentication=no", "PreferredAuthentications=password,keyboard-interactive"]);
+        }
+        key: {
+            secret = login.passphrase;
+            command.push(...["-i", home(login.file)]);
+            options.push(...["IdentitiesOnly=yes", "PreferredAuthentications=publickey"]);
+            if (!fs.exists(home(login.file))) {
+                return fs.not_found(path: login.file, message: "there is no key " + login.file);
+            }
+        }
+        null: options.push(...["PasswordAuthentication=no", "KbdInteractiveAuthentication=no"]);
+    }
+    foreach (options as o) {
+        command.push(...["-o", o]);
+    }
+    if (to.user != "") {
+        command.push(...["-l", to.user]);
+    }
+    if (to.port > 0) {
+        command.push(...["-p", string(to.port)]);
+    }
+    command.push(...["--", to.host]);
+    if (trust != "") {
+        try fs.write_text(path.join(dir, "trust"), trust + "\n");
+    }
+    if (secret != "") {
+        try fs.write_text(path.join(dir, "secret"), secret + "\n");
+    }
+    array<string> all = ["sh", "-c", KEEPER, "sh", dir];
+    all.push(...command);
+    // Without a terminal of its own, `ssh` asks the program; older ones
+    // only with DISPLAY.
+    map<string, string> vars = ["SSH_ASKPASS" => ask, "SSH_ASKPASS_REQUIRE" => "force", "DISPLAY" => env.get("DISPLAY") ?? ":0", "LC_ALL" => "C"];
+    return process.start(all, env: vars, session: true);
+}
+
+// What went wrong, from what `ssh` said.
+fn trouble(string host, string dir, string said): error {
+    array<string> lines = said.split("\n").map(fn(string l) => l.trim()).filter(fn(string l) => l != "");
+    string last = lines.last() ?? "ssh ended and said nothing";
+    if (said.contains("REMOTE HOST IDENTIFICATION HAS CHANGED")) {
+        return changed_host(host: host, message: "the key of {host} is not the one that is known for it; another computer may be answering in its place");
+    }
+    string|error asked = fs.read_text(path.join(dir, "host"));
+    if (asked is string && said.contains("Host key verification failed")) {
+        string print = fingerprint_in(asked);
+        return unknown_host(host: host, fingerprint: print, message: "{host} is not a known host; its key is {print}");
+    }
+    if (said.contains("Permission denied") || said.contains("Too many authentication failures")) {
+        return denied(host: host, message: "{host} did not accept the login: {last}");
+    }
+    if (said.contains("Could not resolve hostname")) {
+        return net.unknown_host(address: host, message: last);
+    }
+    if (said.contains("Connection refused")) {
+        return net.refused(address: host, message: last);
+    }
+    if (said.contains("Connection timed out") || said.contains("Operation timed out")) {
+        return net.timed_out(address: host, message: last);
+    }
+    return failed(host: host, message: last);
+}
+
+// Waits until `ssh` says `ready`: "" then, else what it said before it ended.
+fn wait_ready(process.child c, duration timeout): !string {
+    duration end = time.monotonic() + timeout;
+    bytes out = b"";
+    bytes err = b"";
+    bool out_open = true;
+    bool err_open = true;
+    while (out_open) {
+        duration left = end - time.monotonic();
+        array<int> fds = [c.stdout.fd()];
+        if (err_open) {
+            fds.push(c.stderr.fd());
+        }
+        array<io.ready> some = left > 0s ? try io.wait_any(fds, timeout: left) : [];
+        if (some.is_empty()) {
+            return net.timed_out(address: "", message: "the login took too long");
+        }
+        foreach (some as r) {
+            if (r.index == 0) {
+                bytes got = try c.stdout.read_some(4096);
+                out_open = !got.is_empty();
+                out += got;
+            } else {
+                bytes got = try c.stderr.read_some(4096);
+                err_open = !got.is_empty();
+                err += got;
+            }
+        }
+        if (out.find(b"ready") is int) {
+            return "";
+        }
+    }
+    // What it said last may still be on its way.
+    while (err_open) {
+        bytes got = try c.stderr.read_some(4096);
+        err_open = !got.is_empty();
+        err += got;
+    }
+    string said = text_of(err);
+    return said == "" ? "ssh ended and said nothing" : said;
+}
+
+// A path in a line for `sftp`: in quotes, where a pattern is only text.
+fn name_for(string host, string file): !string {
+    if (file == "" || file.chars().any(fn(string c) => c < " ")) {
+        return failed(host: host, message: "`" + file + "` is not the name of a file");
+    }
+    string out = file.starts_with("-") ? "./" : "";
+    foreach (file.chars() as c) {
+        out += (c == "\\" || c == "\"" ? "\\" : "") + c;
+    }
+    return "\"" + out + "\"";
+}
+
+fn text_of(bytes b): string {
+    if (s = string.from_utf8(b) is) {
+        string: return s;
+        error: return "a message that is not UTF-8";
+    }
+}
+
+// `SHA256:…` in the question of `ssh`.
+fn fingerprint_in(string asked): string {
+    ?int at = asked.find("SHA256:");
+    if (at is null) {
+        return "";
+    }
+    string rest = asked.slice(at).split("\n").first() ?? "";
+    string word = rest.split(" ").first() ?? "";
+    return word.ends_with(".") ? word.slice(0, word.length - 1) : word;
+}
+
+// `~/` is the home folder, as in a shell.
+fn home(string file): string {
+    return file.starts_with("~/") ? path.join(env.home_dir(), file.slice(2)) : file;
+}

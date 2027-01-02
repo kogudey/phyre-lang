@@ -1,0 +1,838 @@
+// std.ui.css_media: the questions of `@media`, `@container` and `@supports`,
+// and what is in the rules that are for no element, as `@font-face`.
+//
+// A question is a `css.value`: a call of `and`, `or` or `not` with others in
+// it, a call of `feature` with a name, a sign and a value, or the word `true`
+// or `false`.
+
+import std.ui.css;
+import std.ui.css.{declaration, kind, property, unit, value};
+import std.ui.css_grammar;
+import std.ui.css_math;
+import std.ui.css_read;
+import std.ui.css_table;
+
+// What each question of `@media` is about.
+const map<string, string> MEDIA = [
+    "width" => "length",
+    "height" => "length",
+    "device-width" => "length",
+    "device-height" => "length",
+    "aspect-ratio" => "ratio",
+    "device-aspect-ratio" => "ratio",
+    "orientation" => "portrait landscape",
+    "resolution" => "resolution",
+    "color" => "integer",
+    "color-index" => "integer",
+    "monochrome" => "integer",
+    "color-gamut" => "srgb p3 rec2020",
+    "dynamic-range" => "standard high",
+    "video-dynamic-range" => "standard high",
+    "grid" => "integer",
+    "scan" => "interlace progressive",
+    "update" => "none slow fast",
+    "overflow-block" => "none scroll paged",
+    "overflow-inline" => "none scroll",
+    "hover" => "none hover",
+    "any-hover" => "none hover",
+    "pointer" => "none coarse fine",
+    "any-pointer" => "none coarse fine",
+    "display-mode" => "fullscreen standalone minimal-ui browser picture-in-picture window-controls-overlay",
+    "prefers-color-scheme" => "light dark",
+    "prefers-contrast" => "no-preference more less custom",
+    "prefers-reduced-motion" => "no-preference reduce",
+    "prefers-reduced-transparency" => "no-preference reduce",
+    "prefers-reduced-data" => "no-preference reduce",
+    "forced-colors" => "none active",
+    "inverted-colors" => "none inverted",
+    "scripting" => "none initial-only enabled",
+];
+
+const map<string, string> CONTAINER = [
+    "width" => "length",
+    "height" => "length",
+    "inline-size" => "length",
+    "block-size" => "length",
+    "aspect-ratio" => "ratio",
+    "orientation" => "portrait landscape",
+];
+
+// What each rule without elements takes, by its name.
+public const map<string, map<string, string>> DESCRIPTORS = [
+    "font-face" => [
+        "font-family" => "",
+        "src" => "",
+        "font-weight" => "auto | [normal | bold | <number [1,1000]>]\{1,2}",
+        "font-style" => "auto | normal | italic | oblique <angle>\{0,2}",
+        "font-stretch" => "auto | [<'font-stretch'>]\{1,2}",
+        "font-display" => "auto | block | swap | fallback | optional",
+        "unicode-range" => "",
+        "ascent-override" => "normal | <percentage [0,INF]>",
+        "descent-override" => "normal | <percentage [0,INF]>",
+        "line-gap-override" => "normal | <percentage [0,INF]>",
+        "size-adjust" => "<percentage [0,INF]>",
+        "font-feature-settings" => "<'font-feature-settings'>",
+        "font-variation-settings" => "<'font-variation-settings'>",
+    ],
+    "counter-style" => [
+        "system" => "cyclic | numeric | alphabetic | symbolic | additive | fixed <integer>? | extends <custom-ident>",
+        "symbols" => "[<string> | <custom-ident>]+",
+        "additive-symbols" => "[<integer [0,INF]> && [<string> | <custom-ident>]]#",
+        "negative" => "[<string> | <custom-ident>]\{1,2}",
+        "prefix" => "<string> | <custom-ident>",
+        "suffix" => "<string> | <custom-ident>",
+        "range" => "auto | [[<integer> | infinite]\{2}]#",
+        "pad" => "<integer [0,INF]> && [<string> | <custom-ident>]",
+        "speak-as" => "",
+        "fallback" => "<custom-ident>",
+    ],
+    "property" => [
+        "syntax" => "<string>",
+        "inherits" => "true | false",
+        "initial-value" => "",
+    ],
+    "font-palette-values" => [
+        "font-family" => "",
+        "base-palette" => "light | dark | <integer [0,INF]>",
+        "override-colors" => "[<integer [0,INF]> <color>]#",
+    ],
+];
+
+public const map<string, array<string>> NEEDED = [
+    "font-face" => ["font-family", "src"],
+    "property" => ["syntax", "inherits"],
+];
+
+public fn without_comments(string s): string {
+    if (!s.contains("/*")) {
+        return s;
+    }
+    array<string> c = s.chars();
+    array<string> out = [];
+    int i = 0;
+    while (i < c.length) {
+        if ((c.get(i) ?? "") != "/" || (c.get(i + 1) ?? "") != "*") {
+            out.push(c.get(i) ?? "");
+            i++;
+            continue;
+        }
+        i += 2;
+        while (i < c.length && !((c.get(i) ?? "") == "*" && (c.get(i + 1) ?? "") == "/")) {
+            i++;
+        }
+        i += 2;
+        out.push(" ");
+    }
+    return out.join("");
+}
+
+fn is_word(?value v, string w): bool {
+    return v is value && v.kind == kind.word && v.word.lower() == w;
+}
+
+fn is_mark(?value v, string w): bool {
+    return v is value && v.kind == kind.mark && v.word == w;
+}
+
+// Reads the pieces of a question.
+public class condition_reader {
+    array<value> ps;
+    int i = 0;
+    bool boxes = false;
+
+    construct(array<value> pieces) {
+        this.ps = pieces;
+    }
+
+    fn now(): ?value {
+        return this.ps.get(this.i);
+    }
+
+    // `screen and (width > 600px), print`
+    fn media(): value|string {
+        array<value> each = [];
+        if (this.ps.is_empty()) {
+            return css.word("true");
+        }
+        while (true) {
+            if (one = this.query() is) {
+                string: return one;
+                value: each.push(one);
+            }
+            if (this.now() is null) {
+                break;
+            }
+            if (!is_mark(this.now(), ",")) {
+                return "expected `,` or `and` in a question of @media";
+            }
+            this.i++;
+        }
+        return each.length == 1 ? each.first() ?? css.word("true") : css.call("or", each);
+    }
+
+    fn query(): value|string {
+        value first = this.now() ?? css.word("");
+        if (first.kind != kind.word || is_word(first, "not") && (this.ps.get(this.i + 1) ?? first).kind != kind.word) {
+            return this.condition();
+        }
+        bool turned = false;
+        string w = first.word.lower();
+        if (w == "not" || w == "only") {
+            turned = w == "not";
+            this.i++;
+            w = (this.now() ?? css.word("")).word.lower();
+        }
+        if (w == "") {
+            return "@media takes a kind of screen, or a question in brackets, as `(width > 600px)`";
+        }
+        if (["and", "or", "not", "only", "layer"].contains(w) || !turned && !["all", "screen", "print", "speech", "tty", "tv", "projection", "handheld", "braille", "embossed", "aural"].contains(w)) {
+            return "`" + w + "` is not a kind of screen; there are all, screen and print";
+        }
+        this.i++;
+        value out = css.word(w == "all" || w == "screen" ? "true" : "false");
+        if (is_word(this.now(), "and")) {
+            this.i++;
+            if (rest = this.condition() is) {
+                string: return rest;
+                value: out = css.call("and", [out, rest]);
+            }
+        }
+        return turned ? css.call("not", [out]) : out;
+    }
+
+    // `card (width > 20em)`: the name of a container may come first. The
+    // question is a call of `box` with the name.
+    fn container(): value|string {
+        this.boxes = true;
+        array<value> each = [];
+        while (true) {
+            string name = "";
+            value first = this.now() ?? css.word("");
+            if (first.kind == kind.word && first.word != "" && first.word.lower() != "not") {
+                name = first.word;
+                this.i++;
+            }
+            if (this.now() is null || is_mark(this.now(), ",")) {
+                if (name == "") {
+                    return "@container takes a name, or a question in brackets, as `(width > 20em)`";
+                }
+                each.push(css.call("box", [css.word(name), css.word("true")]));
+            } else {
+                if (one = this.condition() is) {
+                    string: return one;
+                    value: each.push(css.call("box", [css.word(name), one]));
+                }
+            }
+            if (this.now() is null) {
+                break;
+            }
+            if (!is_mark(this.now(), ",")) {
+                return "expected `and` or `or` in a question of @container";
+            }
+            this.i++;
+        }
+        return each.length == 1 ? each.first() ?? css.word("true") : css.call("or", each);
+    }
+
+    // `(a) and (b)`, `(a) or (b)`, `not (a)`
+    fn condition(): value|string {
+        if (is_word(this.now(), "not")) {
+            this.i++;
+            if (one = this.group() is) {
+                string: return one;
+                value: return css.call("not", [one]);
+            }
+        }
+        array<value> all = [];
+        string how = "";
+        while (true) {
+            if (one = this.group() is) {
+                string: return one;
+                value: all.push(one);
+            }
+            value next = this.now() ?? css.word("");
+            string w = next.kind == kind.word ? next.word.lower() : "";
+            if (w != "and" && w != "or") {
+                break;
+            }
+            if (how != "" && how != w) {
+                return "`and` and `or` together need brackets";
+            }
+            how = w;
+            this.i++;
+        }
+        return all.length == 1 ? all.first() ?? css.word("true") : css.call(how, all);
+    }
+
+    fn group(): value|string {
+        value g = this.now() ?? css.word("");
+        this.i++;
+        if (this.boxes && g.kind == kind.call && g.word == "style") {
+            return this.style_of(g);
+        }
+        if (g.kind != kind.call || g.word != "") {
+            return "expected a question in brackets, as `(width > 600px)`";
+        }
+        value first = g.parts.first() ?? css.word("");
+        if (first.kind == kind.call && (first.word == "" || first.word == "style" && this.boxes) || is_word(first, "not")) {
+            condition_reader inner = new condition_reader(g.parts);
+            inner.boxes = this.boxes;
+            if (made = inner.condition() is) {
+                string: return made;
+                value: return inner.now() is null ? made : "expected `and` or `or` between two questions";
+            }
+        }
+        return this.feature(g.parts);
+    }
+
+    // `style(--dark: true)`
+    fn style_of(value g): value|string {
+        value first = g.parts.first() ?? css.word("");
+        if (first.kind == kind.call && first.word == "" || is_word(first, "not")) {
+            array<value> inside = [];
+            foreach (g.parts as p) {
+                inside.push(p.kind == kind.call && p.word == "" ? css.call("style", p.parts) : p);
+            }
+            condition_reader inner = new condition_reader(inside);
+            inner.boxes = true;
+            return inner.condition();
+        }
+        if (first.kind != kind.word || !first.word.starts_with("--")) {
+            return "style() asks for a custom property, as `style(--theme: dark)`";
+        }
+        if (g.parts.length == 1) {
+            return css.call("style", [first]);
+        }
+        if (!is_mark(g.parts.get(1), ":")) {
+            return "expected `:` after `" + first.word + "`";
+        }
+        return css.call("style", [first, css.whole(g.parts.slice(2))]);
+    }
+
+    fn feature(array<value> ps): value|string {
+        map<string, string> known = this.boxes ? CONTAINER : MEDIA;
+        value first = ps.first() ?? css.word("");
+        array<int> signs = [];
+        foreach (ps as i => p) {
+            if (p.kind == kind.mark && (p.word == ":" || p.word.starts_with("<") || p.word.starts_with(">") || p.word == "=")) {
+                signs.push(i);
+            }
+        }
+        if (signs.is_empty()) {
+            if (first.kind != kind.word || ps.length != 1) {
+                return "expected a question, as `(width > 600px)`";
+            }
+            string name = first.word.lower();
+            if (!known.has(name)) {
+                return this.unknown(name);
+            }
+            return css.call("feature", [css.word(name)]);
+        }
+        int at = signs.first() ?? 0;
+        value sign = ps.get(at) ?? css.mark(":");
+        if (sign.word == ":") {
+            string name = first.word.lower();
+            string how = "=";
+            if (name.starts_with("min-") || name.starts_with("max-")) {
+                how = name.starts_with("min-") ? ">=" : "<=";
+                name = name.slice(4);
+            }
+            if (at != 1 || first.kind != kind.word || !known.has(name) || how != "=" && known.get(name, "").contains(" ")) {
+                return this.unknown(first.word.lower());
+            }
+            return this.checked(name, how, ps.slice(at + 1), known);
+        }
+        // The name is before the sign, after it, or between two.
+        int second = signs.get(1) ?? ps.length;
+        value middle = ps.get(at + 1) ?? css.word("");
+        if (first.kind == kind.word && at == 1 && signs.length == 1 && known.has(first.word.lower())) {
+            return this.checked(first.word.lower(), sign.word, ps.slice(2), known);
+        }
+        if (middle.kind != kind.word || second != at + 2 || !known.has(middle.word.lower())) {
+            value name = middle.kind == kind.word ? middle : first;
+            return name.kind == kind.word && !known.has(name.word.lower()) ? this.unknown(name.word.lower()) : "expected a question, as `(width > 600px)` or `(400px < width < 800px)`";
+        }
+        string name = middle.word.lower();
+        if (one = this.checked(name, other_way(sign.word), ps.slice(0, at), known) is) {
+            string: return one;
+            value: {
+                if (signs.length == 1) {
+                    return one;
+                }
+                value then = ps.get(second) ?? css.mark("<");
+                if (then.word.slice(0, 1) != sign.word.slice(0, 1) || sign.word == "=") {
+                    return "both signs of a question go the same way, as `(400px < width < 800px)`";
+                }
+                if (two = this.checked(name, then.word, ps.slice(second + 1), known) is) {
+                    string: return two;
+                    value: return css.call("and", [one, two]);
+                }
+            }
+        }
+    }
+
+    fn unknown(string name): string {
+        return "`" + name + "` is nothing that " + (this.boxes ? "@container" : "@media") + " can ask; there are " + (this.boxes ? CONTAINER : MEDIA).keys().join(", ");
+    }
+
+    fn checked(string name, string how, array<value> ps, map<string, string> known): value|string {
+        string takes = known.get(name, "");
+        value v = css.whole(ps);
+        if (takes == "length") {
+            if (!css_grammar.holds("<length>", ps)) {
+                return "`" + name + "` takes a length, as `600px`";
+            }
+        } elseif (takes == "ratio") {
+            if (!css_grammar.holds("<number> [/ <number>]?", ps)) {
+                return "`" + name + "` takes a ratio, as `16 / 9`";
+            }
+        } elseif (takes == "integer") {
+            if (!css_grammar.holds("<integer>", ps)) {
+                return "`" + name + "` takes a whole number";
+            }
+        } elseif (takes == "resolution") {
+            if (is_word(v, "infinite")) {
+                v = css.length(1.0e9, unit.dppx);
+            } elseif (!css_grammar.holds("<resolution>", ps)) {
+                return "`" + name + "` takes a resolution, as `2dppx`";
+            }
+        } elseif (v.kind != kind.word || !takes.split(" ").contains(v.word.lower()) || how != "=") {
+            return "`" + name + "` takes " + takes.replace(" ", ", ");
+        } else {
+            v = css.word(v.word.lower());
+        }
+        return css.call("feature", [css.word(name), css.mark(how), v]);
+    }
+}
+
+fn other_way(string sign): string {
+    return sign.starts_with("<") ? ">" + sign.slice(1) : (sign.starts_with(">") ? "<" + sign.slice(1) : sign);
+}
+
+// ---- what is so ----
+
+// What the questions of `@media` are about.
+public record surroundings {
+    float width = 0.0;
+    float height = 0.0;
+    // Pixels of the screen for each one.
+    float scale = 1.0;
+    bool dark = false;
+    // A terminal.
+    bool cells = false;
+}
+
+// A container, below 0 for a size that it does not say.
+public record box {
+    float width = -1.0;
+    float height = -1.0;
+    bool vertical = false;
+    float font_size = 16.0;
+    map<string, value> vars = [];
+}
+
+// Whether a question of `@media` is so.
+public fn is_so(value q, surroundings at): bool {
+    if (q.kind == kind.word) {
+        return q.word == "true";
+    }
+    if (q.word ==) {
+        "and": return q.parts.all(fn(value p) => is_so(p, at));
+        "or": return q.parts.any(fn(value p) => is_so(p, at));
+        "not": return !is_so(q.parts.first() ?? css.word("true"), at);
+        "feature": {
+            string name = (q.parts.first() ?? css.word("")).word;
+            string how = (q.parts.get(1) ?? css.mark("")).word;
+            value v = q.parts.get(2) ?? css.word("");
+            css_math.measure m = new css_math.measure();
+            m.vw = at.width;
+            m.vh = at.height;
+            if (name ==) {
+                "width", "device-width": return compared(at.width, how, amount(v, m));
+                "height", "device-height": return compared(at.height, how, amount(v, m));
+                "aspect-ratio", "device-aspect-ratio": return compared(at.height > 0.0 ? at.width / at.height : 0.0, how, amount(v, m));
+                "orientation": return how == "" || v.word == (at.height >= at.width ? "portrait" : "landscape");
+                "resolution": return compared(at.scale, how, amount(v, m));
+                "color": return compared(8.0, how, amount(v, m));
+                "color-index", "monochrome": return compared(0.0, how, amount(v, m));
+                "grid": return compared(at.cells ? 1.0 : 0.0, how, amount(v, m));
+                "color-gamut": return how == "" || v.word == "srgb";
+                "dynamic-range", "video-dynamic-range": return how == "" || v.word == "standard";
+                "update": return how == "" || v.word == "fast";
+                "overflow-block", "overflow-inline": return how == "" || v.word == "scroll";
+                "hover", "any-hover": return how == "" || v.word == "hover";
+                "pointer", "any-pointer": return how == "" || v.word == (at.cells ? "coarse" : "fine");
+                "display-mode": return how == "" || v.word == "standalone";
+                "scan": return how == "" || v.word == "progressive";
+                "prefers-color-scheme": return how == "" || v.word == (at.dark ? "dark" : "light");
+                "prefers-contrast", "prefers-reduced-motion", "prefers-reduced-transparency", "prefers-reduced-data": return v.word == "no-preference";
+                "forced-colors", "inverted-colors": return v.word == "none";
+                "scripting": return how == "" || v.word == "enabled";
+                default: return false;
+            }
+        }
+        default: return false;
+    }
+}
+
+// Whether a question that is in a `box` is so for the container. One about a
+// size that the container does not say is not, nor is its opposite: null.
+public fn is_so_in(value q, box at): ?bool {
+    if (q.kind == kind.word) {
+        return q.word == "true";
+    }
+    if (q.word ==) {
+        "and": {
+            bool sure = true;
+            foreach (q.parts as p) {
+                ?bool one = is_so_in(p, at);
+                if (one is bool && !one) {
+                    return false;
+                }
+                sure = sure && !(one is null);
+            }
+            return sure ? true : null;
+        }
+        "or": {
+            bool sure = true;
+            foreach (q.parts as p) {
+                ?bool one = is_so_in(p, at);
+                if (one is bool && one) {
+                    return true;
+                }
+                sure = sure && !(one is null);
+            }
+            return sure ? false : null;
+        }
+        "not": {
+            ?bool one = is_so_in(q.parts.first() ?? css.word("true"), at);
+            return one is bool ? !one : null;
+        }
+        "style": {
+            string name = (q.parts.first() ?? css.word("--")).word.slice(2);
+            ?value v = q.parts.get(1);
+            if (!at.vars.has(name)) {
+                return v is value && is_word(v, "initial");
+            }
+            return v is null || at.vars.get(name, css.word("")) == css_read.one(css.pieces(v));
+        }
+        "feature": {
+            string name = (q.parts.first() ?? css.word("")).word;
+            string how = (q.parts.get(1) ?? css.mark("")).word;
+            value v = q.parts.get(2) ?? css.word("");
+            css_math.measure m = new css_math.measure();
+            m.em = at.font_size;
+            if (name == "inline-size" || name == "block-size") {
+                name = (name == "inline-size") != at.vertical ? "width" : "height";
+            }
+            if (at.width < 0.0 && name != "height" || at.height < 0.0 && name != "width") {
+                return null;
+            }
+            if (name ==) {
+                "width": return compared(at.width, how, amount(v, m));
+                "height": return compared(at.height, how, amount(v, m));
+                "aspect-ratio": return compared(at.height > 0.0 ? at.width / at.height : 0.0, how, amount(v, m));
+                "orientation": return how == "" || v.word == (at.height >= at.width ? "portrait" : "landscape");
+                default: return null;
+            }
+        }
+        default: return null;
+    }
+}
+
+// Which sizes a question of `@container` asks for: 1 for the width, 2 for the
+// height, 3 for both, 0 for none.
+public fn asks(value q, bool vertical): int {
+    if (q.kind != kind.call) {
+        return 0;
+    }
+    if (q.word == "feature") {
+        string name = (q.parts.first() ?? css.word("")).word;
+        if (name ==) {
+            "width": return 1;
+            "height": return 2;
+            "inline-size": return vertical ? 2 : 1;
+            "block-size": return vertical ? 1 : 2;
+            default: return 3;
+        }
+    }
+    int out = 0;
+    foreach (q.parts as p) {
+        out = out | asks(p, vertical);
+    }
+    return out;
+}
+
+fn amount(value v, css_math.measure m): float {
+    if (v.kind == kind.list) {
+        // A ratio.
+        float a = css_math.at(css_math.settled(v.parts.first() ?? css.number(1.0), m), 0.0);
+        float b = css_math.at(css_math.settled(v.parts.get(2) ?? css.number(1.0), m), 0.0);
+        return b == 0.0 ? 1.0e9 : a / b;
+    }
+    return css_math.at(css_math.settled(v, m), 0.0);
+}
+
+fn compared(float now, string how, float to): bool {
+    float far = now - to;
+    if (how ==) {
+        "": return now != 0.0;
+        "=": return far.abs() < 0.001;
+        "<": return far < -0.001;
+        "<=": return far < 0.001;
+        ">": return far > 0.001;
+        default: return far > -0.001;
+    }
+}
+
+// ---- @supports ----
+
+// How deep brackets are in each other in a question.
+const int DEEPEST = 100;
+
+// Whether std.ui has what `@supports` asks for; a text for what is wrong with
+// the question.
+public fn supported(string asked): bool|string {
+    string s = asked.replace("\n", " ").replace("\t", " ").trim();
+    if (s == "") {
+        return "@supports takes a question in brackets, as `(display: grid)`";
+    }
+    int open = 0;
+    foreach (s.chars() as x) {
+        open += x == "(" ? 1 : (x == ")" ? -1 : 0);
+        if (open > DEEPEST) {
+            return "more than " + DEEPEST + " brackets in each other";
+        }
+    }
+    supports_reader r = new supports_reader(s);
+    bool out = r.condition();
+    r.space();
+    return r.wrong != "" ? r.wrong : (r.i < r.c.length ? "expected `and` or `or` between two questions" : out);
+}
+
+class supports_reader {
+    public array<string> c;
+    public int i = 0;
+    public string wrong = "";
+
+    construct(string s) {
+        this.c = s.chars();
+    }
+
+    fn space() {
+        while ((this.c.get(this.i) ?? "") == " ") {
+            this.i++;
+        }
+    }
+
+    fn word(): string {
+        this.space();
+        int j = this.i;
+        while (j < this.c.length && ((this.c.get(j) ?? "") == "-" || (this.c.get(j) ?? "").lower() >= "a" && (this.c.get(j) ?? "").lower() <= "z")) {
+            j++;
+        }
+        return this.c.slice(this.i, j).join("").lower();
+    }
+
+    // What is in the brackets here.
+    fn inside(): string {
+        int depth = 0;
+        int from = this.i;
+        while (this.i < this.c.length) {
+            string x = this.c.get(this.i) ?? "";
+            this.i++;
+            if (x == "\"" || x == "'") {
+                while (this.i < this.c.length && (this.c.get(this.i) ?? "") != x) {
+                    this.i++;
+                }
+                this.i++;
+            }
+            depth += x == "(" ? 1 : (x == ")" ? -1 : 0);
+            if (depth == 0) {
+                break;
+            }
+        }
+        return this.c.slice(from + 1, this.i - 1).join("");
+    }
+
+    fn condition(): bool {
+        if (this.word() == "not") {
+            this.i += 3;
+            this.apart("not");
+            bool other = !this.group();
+            string more = this.word();
+            if (more == "and" || more == "or") {
+                this.wrong = "`not` together with `and` or `or` needs brackets";
+            }
+            return other;
+        }
+        bool out = this.group();
+        string how = "";
+        while (this.wrong == "") {
+            string w = this.word();
+            if (w != "and" && w != "or") {
+                break;
+            }
+            if (how != "" && how != w) {
+                this.wrong = "`and` and `or` together need brackets";
+            }
+            how = w;
+            this.i += w.length;
+            this.apart(w);
+            bool next = this.group();
+            out = w == "and" ? out && next : out || next;
+        }
+        return out;
+    }
+
+    // A bracket right after a word would be a function.
+    private fn apart(string w) {
+        if ((this.c.get(this.i) ?? "") == "(") {
+            this.wrong = "expected a space after `{w}`";
+        }
+    }
+
+    fn group(): bool {
+        string w = this.word();
+        this.i += w.length;
+        if ((this.c.get(this.i) ?? "") != "(") {
+            this.wrong = this.wrong == "" ? "@supports takes a question in brackets, as `(display: grid)`" : this.wrong;
+            return false;
+        }
+        string s = this.inside().trim();
+        if (w == "selector") {
+            if (css.parse_selectors(s) is) {
+                error: return false;
+                default: return true;
+            }
+        }
+        if (w == "font-format") {
+            return ["truetype", "opentype", "collection", "woff", "woff2"].contains(s.lower().replace("\"", ""));
+        }
+        if (w == "font-tech") {
+            return ["features-opentype", "variations", "color-colrv0", "palettes"].contains(s.lower()) && css.is_property("font-feature-settings");
+        }
+        if (w == "at-rule") {
+            return ["@media", "@container", "@supports", "@layer", "@scope", "@import", "@property", "@charset"].contains(s.lower()) || css.AT_READY.contains(s.lower().replace("@", ""));
+        }
+        if (w != "") {
+            return false;
+        }
+        if (s.starts_with("(") || s.starts_with("not ") || ["selector(", "font-tech(", "font-format(", "at-rule("].any(fn(string f) => s.starts_with(f))) {
+            supports_reader inner = new supports_reader(s);
+            bool out = inner.condition();
+            this.wrong = inner.wrong;
+            return out;
+        }
+        ?int cut = s.find(":");
+        if (cut is null) {
+            return false;
+        }
+        string name = s.slice(0, cut).trim();
+        if (name.starts_with("--")) {
+            return true;
+        }
+        string given = s.slice(cut + 1).trim();
+        given = given.lower().ends_with("!important") ? given.slice(0, given.length - 10).trim() : given;
+        if (!css.is_property(name.lower())) {
+            return false;
+        }
+        if (v = css.parse_value(given) is) {
+            error: return false;
+            value: return css_read.longhands(name.lower(), css.pieces(v)) is array<declaration>;
+        }
+    }
+}
+
+// ---- grid and grid-template ----
+
+fn set(string name, value v): declaration {
+    return declaration(property: css.property_of(name) ?? property.custom, value: v);
+}
+
+public fn grid(string name, array<value> ps): ?array<declaration> {
+    array<declaration> out = template(ps) ?? [];
+    if (!out.is_empty()) {
+        if (name == "grid") {
+            out.push(set("grid-auto-rows", css.word("auto")), set("grid-auto-columns", css.word("auto")), set("grid-auto-flow", css.word("row")));
+        }
+        return out;
+    }
+    if (name != "grid") {
+        return null;
+    }
+    // `auto-flow` on one side of the `/`.
+    int cut = ps.index_of(css.mark("/")) ?? -1;
+    if (cut < 0) {
+        return null;
+    }
+    array<value> rows = ps.slice(0, cut);
+    array<value> columns = ps.slice(cut + 1);
+    bool down = rows.any(fn(value p) => is_word(p, "auto-flow"));
+    array<value> of = (down ? rows : columns).filter(fn(value p) => !is_word(p, "auto-flow") && !is_word(p, "dense"));
+    bool dense = (down ? rows : columns).any(fn(value p) => is_word(p, "dense"));
+    value flow = dense ? css.list([css.word(down ? "row" : "column"), css.word("dense")]) : css.word(down ? "row" : "column");
+    value size = of.is_empty() ? css.word("auto") : css.whole(of);
+    return [
+        set("grid-template-rows", down ? css.word("none") : css.whole(rows)),
+        set("grid-template-columns", down ? css.whole(columns) : css.word("none")),
+        set("grid-template-areas", css.word("none")),
+        set("grid-auto-rows", down ? size : css.word("auto")),
+        set("grid-auto-columns", down ? css.word("auto") : size),
+        set("grid-auto-flow", flow),
+    ];
+}
+
+fn template(array<value> ps): ?array<declaration> {
+    if (ps.length == 1 && is_word(ps.first(), "none")) {
+        return ["grid-template-rows", "grid-template-columns", "grid-template-areas"].map(fn(string n) => set(n, css.word("none")));
+    }
+    int cut = ps.index_of(css.mark("/")) ?? -1;
+    array<value> rows = cut < 0 ? ps : ps.slice(0, cut);
+    array<value> columns = cut < 0 ? [css.word("none")] : ps.slice(cut + 1);
+    if (!css_grammar.accepts("grid-template-columns", columns)) {
+        return null;
+    }
+    if (!rows.any(fn(value p) => p.kind == kind.text)) {
+        if (cut < 0 || !css_grammar.accepts("grid-template-rows", rows)) {
+            return null;
+        }
+        return [set("grid-template-rows", css.whole(rows)), set("grid-template-columns", css.whole(columns)), set("grid-template-areas", css.word("none"))];
+    }
+    // Each text is a row, with its size after it.
+    array<value> areas = [];
+    array<value> sizes = [];
+    bool sized = true;
+    foreach (rows as p) {
+        if (p.kind == kind.text) {
+            if (!sized) {
+                sizes.push(css.word("auto"));
+            }
+            areas.push(p);
+            sized = false;
+        } elseif (p.kind == kind.names) {
+            if (!sized) {
+                sizes.push(css.word("auto"));
+                sized = true;
+            }
+            // Two groups of names for one line are one.
+            ?value last = sizes.last();
+            if (last is value && last.kind == kind.names) {
+                discard sizes.pop();
+                sizes.push(css.names(css_table.chain(last.parts, p.parts).map(fn(value x) => x.word)));
+            } else {
+                sizes.push(p);
+            }
+        } else {
+            sizes.push(p);
+            sized = true;
+        }
+    }
+    if (!sized) {
+        sizes.push(css.word("auto"));
+    }
+    if (!css_grammar.accepts("grid-template-rows", sizes)) {
+        return null;
+    }
+    return [set("grid-template-rows", css.whole(sizes)), set("grid-template-columns", css.whole(columns)), set("grid-template-areas", css.whole(areas))];
+}

@@ -1,0 +1,212 @@
+// Forms whose values have types with rules (sections 3.12 and 19.12): a
+// record filled by names with brackets, files among them, and `http.invalid` with every
+// mistake. The program starts itself a second time as the server and sends
+// it requests over TCP.
+
+import std.http;
+import std.io;
+import std.net;
+import std.process;
+
+fn email_problem(string s): ?string {
+    return s.contains("@") ? null : "is no e-mail address";
+}
+
+@rule.length(5, 240)
+@rule.check(email_problem)
+type email = string;
+
+@rule.range(18, 100)
+type adult_age = int;
+
+@rule.length(2, 20)
+type city_name = string;
+
+record address {
+    city_name city;
+    ?string street;
+}
+
+record register_form {
+    email mail;
+    string name;
+    ?adult_age age;
+    int children = 0;
+}
+
+resource register implements http.controller {
+    fn post(register_form|http.invalid f): http.response {
+        if (f is http.invalid) {
+            array<string> out = [];
+            foreach (f.errors as e) {
+                string kind = if (e.what ==) {
+                    http.fault.missing: "missing";
+                    http.fault.wrong_type: "type";
+                    http.fault.rule: "rule {e.type_name} {e.min}-{e.max}";
+                }
+                out.push("{e.field}: {e.message} [{kind}]");
+            }
+            string typed = f.sent.get("f[mail]", "?");
+            string first = f.of("f[age]").map(fn(http.field_error e) => e.message).join(",");
+            return http.response.text(out.join("\n") + "\nmail was {typed}; age: {first}\n", status: 422);
+        }
+        return http.response.text("welcome {f.name} {f.mail} " + (f.age ?? 0) + " {f.children}\n");
+    }
+
+    destruct {}
+}
+
+// Without `http.invalid` a mistake answers 400 by itself.
+resource plain implements http.controller {
+    fn post(register_form f, email other): http.response {
+        return http.response.text("ok {f.mail} {other}\n");
+    }
+
+    fn get(adult_age age, email|http.invalid mail): http.response {
+        string m = mail is email ? mail : "wrong: " + mail.message;
+        return http.response.text("{age} {m}\n");
+    }
+
+    destruct {}
+}
+
+// A record inside a record, sent under its own name.
+resource order implements http.controller {
+    fn post(address ship_to, address|http.invalid bill_to): http.response {
+        string b = bill_to is address ? bill_to.city : bill_to.errors.map(fn(http.field_error e) => e.field + " " + e.message).join("; ");
+        return http.response.text("{ship_to.city} | {b}\n");
+    }
+
+    destruct {}
+}
+
+// Files in a record: one that has to be there, one that may be missing, and a list.
+record album {
+    string title;
+    http.upload cover;
+    ?http.upload back = null;
+    array<http.upload> pages = [];
+}
+
+resource albums implements http.controller {
+    const string route = '/albums/{id}';
+
+    fn post(int id, album|http.invalid album, ?http.upload extra): !http.response {
+        if (album is http.invalid) {
+            return http.response.text("{id} " + album.errors.map(fn(http.field_error e) => e.field + ": " + e.message).join("; ") + " | title " + album.sent.get("album[title]", "?") + "\n", status: 422);
+        }
+        return http.response.text("{id} {album.title}: " + try told(album.cover) + ", back " + (album.back is http.upload ? try told(album.back) : "none") + ", pages " + album.pages.length + ", extra " + (extra is http.upload ? try told(extra) : "none") + "\n");
+    }
+
+    destruct {}
+}
+
+// What is in it, read from its file.
+fn told(http.upload u): !string {
+    io.file f = try u.open();
+    return u.name + " \"" + try string.from_utf8(try f.read(100)) + "\"";
+}
+
+fn ask(net.port port, string title, string text, bool raw = false): !void {
+    echo "--- ", title, "\n";
+    net.connection c = try net.connect_tcp("127.0.0.1", port, timeout: 5s);
+    c.set_timeout(10s);
+    try c.write(raw ? text : text.replace("\n", "\r\n"));
+    try c.close_write();
+    array<bytes> parts = [];
+    while (true) {
+        bytes got = try c.read(65536);
+        if (got.is_empty()) {
+            break;
+        }
+        parts.push(got);
+    }
+    string all = try string.from_utf8(parts.join(b""));
+    foreach (all.split("\r\n") as line) {
+        if (!line.starts_with("date: ") && !line.starts_with("content-type: ") && !line.starts_with("connection: ")) {
+            echo line, "\n";
+        }
+    }
+}
+
+// `body` as chunks of `size` bytes; `size` is below 10.
+fn in_chunks(string body, int size): string {
+    string out = "";
+    for (int at = 0; at < body.length; at += size) {
+        string piece = body.slice(at, at + size > body.length ? body.length : at + size);
+        out += "" + piece.length + "\r\n" + piece + "\r\n";
+    }
+    return out + "0\r\n\r\n";
+}
+
+// A request with a body, whose length is worked out here.
+fn send(net.port port, string title, string first, string kind, string body): !void {
+    string head = first + " HTTP/1.1\r\nHost: t\r\nConnection: close\r\n" + (kind == "" ? "" : "Content-Type: " + kind + "\r\n");
+    try ask(port, title, head + "Content-Length: " + body.bytes().length + "\r\n\r\n" + body, raw: true);
+}
+
+fn text_part(string name, string value): string {
+    return "--x\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n";
+}
+
+fn file_part(string name, string file, string value): string {
+    return "--x\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{file}\"\r\n\r\n{value}\r\n";
+}
+
+const string FORM = "application/x-www-form-urlencoded";
+const string JSON = "application/json";
+
+fn client(net.port port): !void {
+    try send(port, "a form that is right", "POST /register", FORM, "f[mail]=ada@example.net&f[name]=Ada&f[age]=36");
+    try send(port, "the same in JSON", "POST /register", JSON, "\{\"f\": \{\"mail\": \"ada@example.net\", \"name\": \"Ada\", \"children\": 2}}");
+    try send(port, "plain names are parameters, and not the record", "POST /register", FORM, "mail=ada@example.net&name=Ada");
+    try send(port, "every mistake at once", "POST /register", FORM, "f[mail]=not+an+address&f[age]=7&f[children]=many");
+    try send(port, "too short, and in JSON", "POST /register", JSON, "\{\"f\": \{\"mail\": \"a@b\", \"name\": 3, \"age\": null}}");
+    try send(port, "nothing", "POST /register", FORM, "");
+    try send(port, "two parameters: each under its name", "POST /plain", FORM, "f[mail]=ada@example.net&f[name]=Ada&other=b@example.net");
+    try send(port, "a rule is broken: 400", "POST /plain", FORM, "f[mail]=ada@example.net&f[name]=Ada&other=nobody");
+    try send(port, "a record is not sent", "POST /plain", FORM, "mail=ada@example.net&name=Ada&other=b@example.net");
+    string many = "multipart/form-data; boundary=x";
+    string title = text_part("album[title]", "Trees");
+    try send(port, "files by their names", "POST /albums/7", many, title + file_part("album[cover]", "c.png", "oak") + file_part("album[back]", "b.png", "elm") + file_part("album[pages][]", "1.png", "1") + file_part("album[pages][]", "2.png", "2") + file_part("extra", "e.txt", "more") + "--x--\r\n");
+    try send(port, "only what has to be there", "POST /albums/7", many, title + file_part("album[cover]", "c.png", "oak") + file_part("album[back]", "", "") + "--x--\r\n");
+    try send(port, "a file is missing", "POST /albums/7", many, title + file_part("album[cover]", "", "") + "--x--\r\n");
+    try send(port, "a text in the place of a file", "POST /albums/7", many, title + text_part("album[cover]", "c.png") + "--x--\r\n");
+    try send(port, "a file that is only claimed", "POST /albums/7", FORM, "album[title]=Trees&album[cover][name]=x&album[cover][content_type]=x&album[cover][size]=1&album[cover][path]=/etc/passwd");
+    try send(port, "and in JSON", "POST /albums/7", JSON, "\{\"album\": \{\"title\": \"Trees\", \"cover\": \{\"name\": \"x\", \"content_type\": \"x\", \"size\": 1, \"path\": \"/etc/passwd\"}}}");
+    try send(port, "a file in the place of a text", "POST /albums/7", many, file_part("album[title]", "t.txt", "Trees") + file_part("album[cover]", "c.png", "oak") + "--x--\r\n");
+    string get = " HTTP/1.1\nHost: t\nConnection: close\n\n";
+    try ask(port, "a number with a rule", "GET /plain?age=20&mail=a@bcd" + get);
+    try ask(port, "one that breaks it", "GET /plain?age=17&mail=a@bcd" + get);
+    try ask(port, "one value with http.invalid", "GET /plain?age=20&mail=nobody" + get);
+    try send(port, "records with names of their own", "POST /order", FORM, "ship_to[city]=Izmir&bill_to[city]=X");
+}
+
+fn talk(process.child server): !void {
+    net.port port = try net.port.checked(try int.parse((try server.stdout.read_line()) ?? ""));
+    try client(port);
+}
+
+fn run(): !void {
+    array<string> args = process.args();
+    if ((args.get(1) ?? "") == "serve") {
+        http.server s = try http.listen("127.0.0.1:0", threads: 2);
+        echo s.port(), "\n";
+        try io.stdout.flush();
+        try s.serve();
+        return;
+    }
+    process.child server = try process.start([args.get(0) ?? "", "serve"]);
+    if (r = talk(server) is) {
+        error: echo "error: ", r.message, "\n";
+        default: {}
+    }
+    try server.kill();
+    discard server.wait();
+    echo "--- what the server wrote to standard error\n", try server.stderr.read_all();
+}
+
+if (r = run() is) {
+    error: echo "error: ", r.message, "\n";
+    default: {}
+}

@@ -1,0 +1,115 @@
+// Compiled files that go with pplc and with libraries (sections 15.9 and
+// 15.13): `pplc prepare` makes those of the standard library, and `pplc
+// build <library>` those of a library, in its folder `compiled`. Both build a
+// program that imports every module and keep the object files.
+import std.env;
+import std.fs;
+import embed;
+import cli.build;
+import cli.dsl;
+import cli.edition.{NEWEST};
+import cli.installed;
+import cli.messages.{say};
+import cli.options;
+import cli.paths;
+import cli.project.{place};
+import sema.load.{finder, is_ident};
+import sema.systems;
+
+// `pplc prepare [<folder>]`: into the folder beside this pplc, or that one.
+fn prepare(string dir, options.options o, dsl.config plugins): int {
+    string to = dir;
+    if (to == "") {
+        to = installed.folders(build.COMPILED).first() ?? "";
+    }
+    array<string> modules = [];
+    foreach (embed.std_modules() as m) {
+        // Not those for one kind of program or system.
+        if (!m.ends_with("_windows") && !m.ends_with("table") && !m.ends_with("tables") && !m.starts_with("translate") && m != "http.calls" && m != "resources" && m != "matrix" && systems.has("std." + m, env.os() == env.os_kind.windows)) {
+            modules.push("std." + m);
+        }
+    }
+    return make(to, "std", "", modules, o, plugins);
+}
+
+// `pplc build <library>`.
+fn library(place of, options.options o, dsl.config plugins): int {
+    string name = of.name == "" ? paths.file_name(paths.file_key(of.root)) : of.name;
+    if (!is_ident(name)) {
+        say("pplc: `{name}` cannot be the name of a library, which begins the names of its modules: letters, digits and `_`");
+        return 1;
+    }
+    string root = paths.file_key(of.root);
+    finder all = new finder();
+    // Those inside of it have their own.
+    discard all.seen.add(paths.joined(root, "compiled"));
+    foreach (of.dependencies as d) {
+        discard all.seen.add(paths.file_key(paths.is_absolute(d.folder) ? d.folder : paths.joined(root, d.folder)));
+    }
+    all.look(root);
+    if (all.failed != "") {
+        say("pplc: " + all.failed);
+        return 1;
+    }
+    array<string> modules = [];
+    foreach (all.found as p) {
+        if (!p.ends_with("_test.ppl") && !p.ends_with("_windows.ppl")) {
+            modules.push(name + "." + p.slice(root.length + 1, p.length - 4).replace("/", "."));
+        }
+    }
+    return make(paths.joined(root, "compiled"), name, "[dependencies]\n{name} = {root}\n", modules, o, plugins);
+}
+
+fn make(string to, string of, string ini, array<string> modules, options.options o, dsl.config plugins): int {
+    if (r = made(to, of, ini, modules, o, plugins) is) {
+        error: {
+            say("pplc: " + r.message);
+            return 1;
+        }
+        int: return r;
+    }
+}
+
+fn made(string to, string of, string ini, array<string> modules, options.options o, dsl.config plugins): !int {
+    array<string> old = [];
+    if (paths.is_dir(to)) {
+        foreach (try fs.list(to) as n) {
+            if (!is_ours(n)) {
+                return error(paths.joined(to, n) + " is no compiled file, so {to} stays as it is");
+            }
+            old.push(n);
+        }
+    }
+    string work = try build.temp_dir();
+    string text = "";
+    foreach (modules as i => m) {
+        text += "import {m} as m{i};\n";
+    }
+    string start = paths.joined(work, "main.ppl");
+    string objects = paths.joined(work, "objects");
+    try fs.write_text(paths.joined(work, "project.ini"), "[project]\nname = all\nlanguage = {NEWEST}\n{ini}");
+    try fs.write_text(start, text);
+    try fs.make_dir(objects);
+    o.compiled = objects;
+    o.compiled_of = of;
+    int code = build.build(work, start, true, o, plugins, build.target(out: paths.joined(work, "all")));
+    if (code == 0) {
+        array<string> names = try fs.list(objects);
+        try fs.make_dir(to);
+        // The notes first: without one an object file is not used.
+        foreach (old.sorted() as n) {
+            try fs.remove(paths.joined(to, n));
+        }
+        foreach (names.sorted().reversed() as n) {
+            try fs.copy(paths.joined(objects, n), paths.joined(to, n));
+        }
+        echo names.length / 2, " compiled files of ", of == "std" ? "the standard library" : "`{of}`", " are in {to}\n";
+    }
+    discard fs.remove_all(work);
+    return code;
+}
+
+// Whether a file has the name of an entry: 24 digits, and `.o` or `.d`.
+fn is_ours(string name): bool {
+    return name.length == 26 && (name.ends_with(".o") || name.ends_with(".d")) && name.slice(0, 24).chars().all(fn(string c) => "0123456789abcdef".contains(c));
+}

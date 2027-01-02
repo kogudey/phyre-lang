@@ -1,0 +1,522 @@
+// Checking a program again after an edit, for the language server.
+//
+// Most edits change what is inside the bodies of functions. Then every
+// declaration is what it was, with the same number, and the bodies in the
+// other files too. So a `kept` holds the last check of a program, and when
+// only bodies changed, `take` goes through those in the changed files alone.
+// What that finds is what a check of the whole program would find:
+//
+// - The declarations of the program are gone through as always, which is
+//   quick; the new checker then gets from the old one what bodies added to it.
+// - Closures and uses of generic code are made for the code that needs them.
+//   Those that no code needs any more go away (`alive`).
+// - The passes over the whole program run again, from the notes about each
+//   function (`notes.ppl`). Only those of the changed functions are new.
+//
+// Where it is not certain that this gives the same, `take` says so, and
+// the program is checked as a whole.
+import sema.checker;
+import sema.checker.{checker, fnsig, cdiag, constinfo, enuminfo, is_decl};
+import sema.body;
+import sema.body.{bodyck, in_file};
+import sema.load.{file};
+import sema.notes.{notes};
+import sema.passes;
+import syntax.ast.{tree, node, nk};
+import syntax.made.{made_text};
+import syntax.token.{token, token_extra, str_part, path_name, dsl_block};
+
+// How much a check had made at some point.
+record sizes {
+    int sigs = 0;
+    int classes = 0;
+    int ifaces = 0;
+    int records = 0;
+    int generics = 0;
+    int made = 0;
+    int hs = 0;
+    int ps = 0;
+    int ss = 0;
+    int blocks = 0;
+    int arms = 0;
+    int sels = 0;
+}
+
+fn sizes_of(bodyck b): sizes {
+    checker c = b.c;
+    return sizes(sigs: c.sigs.length, classes: c.classes.length, ifaces: c.ifaces.length, records: c.records.length, generics: c.generics.length, made: c.made.length, hs: b.hs.length, ps: b.ps.length, ss: b.ss.length, blocks: b.blocks.length, arms: b.arms.length, sels: b.sels.length);
+}
+
+fn one(?made_text a, ?made_text b): bool {
+    return a is made_text && b is made_text ? a == b : a is null && b is null;
+}
+
+class kept {
+    bodyck b;
+    notes all;
+    // What the declarations alone made: functions, classes, types and so on.
+    sizes start;
+    int start_types;
+    // The messages about the declarations, and the setups of statics in the
+    // order of the declarations.
+    array<cdiag> first = [];
+    array<int> inits = [];
+    // The files that were gone through last, and how much there was before:
+    // when they change again, what they made goes away first.
+    set<int> last = set();
+    sizes before = sizes();
+    // Whether a check can go on from this one.
+    bool usable = false;
+    // Whether `take` changed something before it gave up.
+    bool touched = false;
+    // How much the whole check made.
+    int whole = 0;
+
+    // `c` has gone through the declarations, and no bodies yet.
+    construct(checker c) {
+        this.b = new bodyck(c);
+        this.all = new notes(this.b);
+        this.start = sizes_of(this.b);
+        this.start_types = c.t.list.length;
+        this.first = c.diags;
+    }
+
+    // Goes through all bodies.
+    fn run() {
+        this.b.run();
+        this.inits = this.b.c.static_inits;
+        this.whole = this.b.hs.length;
+        checker c = this.b.c;
+        this.usable = !this.b.stopped && this.b.only_file < 0 && c.skip == "" && c.kept_diags.is_empty();
+    }
+
+    // The passes, after `run` or `take`.
+    fn finish() {
+        passes.finish(this.b, this.all);
+    }
+
+    // Which of `files`, the files of the program now, are not as they were;
+    // nothing when this check cannot go on with them.
+    fn changed(array<file> files): ?set<int> {
+        array<file> had = this.b.c.files;
+        if (!this.usable || files.length != had.length || this.b.hs.length > this.whole * 2) {
+            return null;
+        }
+        set<int> out = set();
+        foreach (files as i => f) {
+            file old = had.get(i) ?? f;
+            if (old.module != f.module || old.path != f.path || old.shown != f.shown) {
+                return null;
+            }
+            if (old.src == f.src && one(old.code, f.code)) {
+                continue;
+            }
+            if (!(new shape(old, f, i == 0)).same()) {
+                return null;
+            }
+            discard out.add(i);
+        }
+        return out;
+    }
+
+    // Goes on with the program as `now` has it, which has gone through the
+    // declarations, where only bodies in the files `mine` are different. When
+    // it gives false, neither this nor `now` is of any use.
+    fn take(checker now, set<int> mine): bool {
+        this.usable = false;
+        bodyck b = this.b;
+        checker old = b.c;
+        if (this.start != sizes_of(new bodyck(now)) || this.start_types != now.t.list.length || !now.kept_diags.is_empty() || now.skip != "") {
+            return false;
+        }
+        for (int i = this.start.sigs; i < old.sigs.length; i++) {
+            // A use of generic code that stands in a changed file.
+            fnsig s = old.sig(i);
+            if (s.decl >= 0 && mine.has(s.file) && b.fns.has(i)) {
+                return false;
+            }
+        }
+        for (int i = this.start.classes; i < old.classes.length; i++) {
+            if (mine.has(old.cls(i).file)) {
+                return false;
+            }
+        }
+        foreach ([now.rule_ann.keys(), now.embed_ann.keys()] as ks) {
+            if (ks.any(fn(int k) => mine.has(k >> 32))) {
+                return false;
+            }
+        }
+        if (!(b.reflection is null) && now.attr_file.any(fn(int f) => mine.has(f))) {
+            // `std.reflect` has these attributes by their nodes.
+            return false;
+        }
+        this.touched = true;
+        this.forget(mine);
+        this.join(now, mine);
+        this.first = now.diags;
+        b.c = now;
+        b.go(mine);
+        if (!now.kept_diags.is_empty() || now.skip != "" || !this.sweep()) {
+            return false;
+        }
+        // A message of code in another file about a place in a changed one
+        // would be at the place it was.
+        foreach (b.said as part => ds) {
+            if (!this.is_mine(part, mine) && ds.any(fn(cdiag d) => mine.has(d.file))) {
+                return false;
+            }
+        }
+        array<int> parts = b.said.keys();
+        parts.sort();
+        now.diags = this.first;
+        foreach (parts as p) {
+            foreach (b.said.get(p, []) as d) {
+                now.diags.push(d);
+            }
+        }
+        this.inits = now.static_inits;
+        this.last = mine;
+        this.touched = false;
+        this.usable = true;
+        return true;
+    }
+
+    // Whether part `p` of the pass over the bodies is about one of the files.
+    fn is_mine(int p, set<int> mine): bool {
+        checker c = this.b.c;
+        int k = p >> 32;
+        int i = p & 0xffffffff;
+        int f = 0;
+        if (k == body.PART_RECORD) {
+            f = c.rec(i).file;
+        } elseif (k == body.PART_CONST || k == body.PART_EMBED) {
+            f = (c.consts.get(i) ?? new constinfo("", -1, -1)).file;
+        } elseif (k == body.PART_ENUM) {
+            f = (c.enums.get(i) ?? new enuminfo("", -1, -1)).file;
+        } elseif (k == body.PART_ATTRIBUTE) {
+            f = c.attr_file.get(i) ?? -1;
+        } elseif (k == body.PART_DEFAULTS || k == body.PART_BODY) {
+            f = this.b.file_of(i);
+        } elseif (k == body.PART_CYCLES) {
+            return true;
+        } elseif (k == body.PART_RULES) {
+            return false;
+        }
+        return mine.has(f);
+    }
+
+    // Forgets what came from the bodies in the files.
+    fn forget(set<int> mine) {
+        bodyck b = this.b;
+        checker c = b.c;
+        foreach (b.said.keys() as p) {
+            if (this.is_mine(p, mine)) {
+                discard b.said.remove(p);
+            }
+        }
+        sizes at = this.before;
+        bool back = this.last == mine && at.classes == c.classes.length && at.ifaces == c.ifaces.length && at.records == c.records.length && at.generics == c.generics.length && at.made == c.made.length;
+        if (back) {
+            // All that came after was made for these files, and is at the end.
+            foreach (b.insts.keys() as k) {
+                if (b.insts.get(k, 0) >= at.sigs) {
+                    discard b.insts.remove(k);
+                }
+            }
+            for (int i = at.sigs; i < c.sigs.length; i++) {
+                discard b.fns.remove(i);
+                discard b.inst_targs.remove(i);
+                discard b.param_defaults.remove(i);
+                discard this.all.of.remove(i);
+            }
+            c.sigs.truncate(at.sigs);
+            b.hs.truncate(at.hs);
+            b.ps.truncate(at.ps);
+            b.ss.truncate(at.ss);
+            b.blocks.truncate(at.blocks);
+            b.arms.truncate(at.arms);
+            b.sels.truncate(at.sels);
+            b.range_memo = [];
+            int kept = at.hs;
+            b.ranges = b.ranges.filter(fn(int x, body.ival v): bool => x < kept);
+            b.next_body = b.next_body.min(at.sigs);
+        } else {
+            this.before = sizes_of(b);
+        }
+        int limit = back ? at.sigs : c.sigs.length;
+        array<int> by = [];
+        array<int> what = [];
+        foreach (c.need_by as i => x) {
+            bool gone = x < 0 ? mine.has(body.BY_FILE - x) : x % 2 == 0 && (x / 2 >= limit || c.sig(x / 2).src != checker.S_DONE && mine.has(b.file_of(x / 2)));
+            if (!gone) {
+                by.push(x);
+                what.push(c.need_what.get(i) ?? 0);
+            }
+        }
+        c.need_by = by;
+        c.need_what = what;
+        for (int i = 0; i < c.sigs.length; i++) {
+            if (c.sig(i).src != checker.S_DONE && mine.has(b.file_of(i))) {
+                discard this.all.of.remove(i);
+                discard b.fns.remove(i);
+            }
+        }
+        foreach (c.records as r => x) {
+            if (mine.has(x.file)) {
+                discard b.field_defaults.remove(r);
+            }
+        }
+        foreach (b.attr_vals.keys() as k) {
+            if (mine.has(k >> 32)) {
+                discard b.attr_vals.remove(k);
+            }
+        }
+        foreach (mine as f) {
+            b.types_at.clear(f);
+            b.local_tys.clear(f);
+            discard b.refs[f] = new in_file();
+        }
+    }
+
+    // Gives `now` what the bodies added to the checker before it.
+    fn join(checker now, set<int> mine) {
+        checker old = this.b.c;
+        sizes s = this.start;
+        // The nodes that were added to the files that are as they were.
+        foreach (old.files as i => f) {
+            if (!mine.has(i)) {
+                discard now.files[i] = f;
+            }
+        }
+        now.last_f = -1;
+        now.t = old.t;
+        now.builtins = old.builtins;
+        foreach (old.sigs.slice(s.sigs) as x) {
+            now.sigs.push(x);
+        }
+        foreach (old.classes.slice(s.classes) as x) {
+            now.classes.push(x);
+        }
+        foreach (old.ifaces.slice(s.ifaces) as x) {
+            now.ifaces.push(x);
+        }
+        foreach (old.records.slice(s.records) as x) {
+            now.records.push(x);
+        }
+        foreach (old.generics.slice(s.generics) as x) {
+            now.generics.push(x);
+        }
+        foreach (this.inits as i) {
+            if (i >= s.sigs) {
+                now.static_inits.push(i);
+            }
+        }
+        now.generic_method = old.generic_method;
+        now.class_insts = old.class_insts;
+        now.record_insts = old.record_insts;
+        now.iface_insts = old.iface_insts;
+        now.extern_c = old.extern_c;
+        now.variadic = old.variadic;
+        now.overflow_rec = old.overflow_rec;
+        now.place_rec = old.place_rec;
+        now.range_rec = old.range_rec;
+        now.length_rec = old.length_rec;
+        now.check_rec = old.check_rec;
+        now.made = old.made;
+        now.made_globals = old.made_globals;
+        now.const_ints = old.const_ints;
+        now.need_by = old.need_by;
+        now.need_what = old.need_what;
+        now.rooted = old.rooted;
+        now.defaults_ready = true;
+        now.defaults_due = old.defaults_due;
+    }
+
+    // Takes away what nothing needs any more. False when that is a use of a
+    // generic class, which others may have looked at.
+    fn sweep(): bool {
+        bodyck b = this.b;
+        checker c = b.c;
+        map<int, array<int>> needs = [];
+        array<int> todo = c.rooted.to_array();
+        foreach (c.need_by as i => by) {
+            int what = c.need_what.get(i) ?? 0;
+            if (by < 0) {
+                todo.push(what);
+                continue;
+            }
+            if (!needs.has(by)) {
+                needs[by] = [];
+            }
+            needs[by].push(what);
+        }
+        for (int i = 0; i < this.start.sigs; i++) {
+            if (needs.has(i * 2)) {
+                todo.push(i * 2);
+            }
+        }
+        // The functions of a class go with it.
+        map<int, array<int>> of_class = [];
+        for (int i = this.start.sigs; i < c.sigs.length; i++) {
+            fnsig s = c.sig(i);
+            int k = s.src == checker.S_METHOD && s.owner_k == 1 ? checker.NEED_RECORD + s.owner : s.owner;
+            if (s.src != checker.S_DONE) {
+                if (!of_class.has(k)) {
+                    of_class[k] = [];
+                }
+                of_class[k].push(i * 2);
+            }
+        }
+        set<int> alive = set();
+        while (!todo.is_empty()) {
+            int x = todo.pop() ?? 0;
+            if (!alive.add(x)) {
+                continue;
+            }
+            foreach (needs.get(x, []) as y) {
+                todo.push(y);
+            }
+            if (x % 2 == 1) {
+                foreach (of_class.get(x / 2, []) as y) {
+                    todo.push(y);
+                }
+            }
+        }
+        for (int i = this.start.classes; i < c.classes.length; i++) {
+            if (!alive.has(i * 2 + 1)) {
+                return false;
+            }
+        }
+        for (int i = this.start.records; i < c.records.length; i++) {
+            if (c.rec(i).inst_g >= 0 && !alive.has((checker.NEED_RECORD + i) * 2 + 1)) {
+                return false;
+            }
+        }
+        set<int> gone = set();
+        for (int i = this.start.sigs; i < c.sigs.length; i++) {
+            if (!alive.has(i * 2) && b.fns.has(i)) {
+                discard gone.add(i);
+                discard b.fns.remove(i);
+                discard this.all.of.remove(i);
+            }
+        }
+        if (!gone.is_empty()) {
+            foreach (b.insts.keys() as k) {
+                if (gone.has(b.insts.get(k, 0))) {
+                    discard b.insts.remove(k);
+                }
+            }
+        }
+        if (this.all.classes != c.classes.length) {
+            // Calls through a class or an interface may run others now.
+            this.all = new notes(b);
+        }
+        this.all.c = c;
+        return true;
+    }
+}
+
+// Two texts of one file, to see whether they are the same outside the bodies
+// of functions.
+class shape {
+    construct(public file a, public file b, public bool is_start) {}
+
+    fn same(): bool {
+        node x = this.a.t.get(this.a.t.root);
+        node y = this.b.t.get(this.b.t.root);
+        if (!this.nodes(x.a, y.a) || (x.b >= 0) != (y.b >= 0) || !this.nodes(x.c, y.c) || !this.nodes(x.e, y.e)) {
+            return false;
+        }
+        array<int> p = this.items(this.a.t, x.d);
+        array<int> q = this.items(this.b.t, y.d);
+        if (p.length != q.length) {
+            return false;
+        }
+        foreach (p as i => n) {
+            if (!this.nodes(n, q.get(i) ?? -1)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // The items of a file, without the statements of the start file.
+    fn items(tree t, int l): array<int> {
+        array<int> out = [];
+        for (int i = 0; i < t.count(l); i++) {
+            int n = t.item(l, i);
+            if (!this.is_start || is_decl(t.get(t.get(n).c).k)) {
+                out.push(n);
+            }
+        }
+        return out;
+    }
+
+    fn nodes(int m, int n): bool {
+        if (m < 0 || n < 0) {
+            return m < 0 && n < 0;
+        }
+        node x = this.a.t.get(m);
+        node y = this.b.t.get(n);
+        nk k = x.k;
+        if (k != y.k || x.f != y.f) {
+            return false;
+        }
+        if (k == nk.list) {
+            if (x.b != y.b) {
+                return false;
+            }
+            for (int i = 0; i < x.b; i++) {
+                if (!this.nodes(this.a.t.item(m, i), this.b.t.item(n, i))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        // The text of these is a doc comment.
+        if (k != nk.item && k != nk.member && x.text != y.text) {
+            return false;
+        }
+        if (k == nk.use_m || k == nk.int_e || k == nk.float_e || k == nk.dur || k == nk.str_e || k == nk.raw || k == nk.bytes_e || k == nk.dsl_e) {
+            return this.tokens(x.a, y.a);
+        } elseif (k == nk.paren) {
+            // One with `b` holds code from a plugin.
+            return x.b < 0 && y.b < 0 && this.nodes(x.a, y.a);
+        } elseif (k == nk.fn_decl) {
+            return this.nodes(x.a, y.a) && this.nodes(x.b, y.b) && this.nodes(x.c, y.c) && this.nodes(x.d, y.d) && (x.e < 0) == (y.e < 0);
+        } elseif (k == nk.construct_m) {
+            return this.nodes(x.a, y.a);
+        } elseif (k == nk.init_m || k == nk.staticblock || k == nk.destruct_m || k == nk.test_decl) {
+            return true;
+        }
+        return this.nodes(x.a, y.a) && this.nodes(x.b, y.b) && this.nodes(x.c, y.c) && this.nodes(x.d, y.d) && this.nodes(x.e, y.e);
+    }
+
+    fn tokens(int m, int n): bool {
+        ?token x = this.a.lx.tokens.get(m);
+        ?token y = this.b.lx.tokens.get(n);
+        if (x is null || y is null || x.k != y.k || x.text != y.text || x.value != y.value || x.suffix() != y.suffix()) {
+            return false;
+        }
+        ?token_extra p = this.a.lx.extras.get(x.extra);
+        ?token_extra q = this.b.lx.extras.get(y.extra);
+        if (p is null || q is null) {
+            return p is null && q is null;
+        }
+        if (p.big != q.big || p.data != q.data || p.parts.length != q.parts.length) {
+            return false;
+        }
+        foreach (p.parts as i => s) {
+            ?str_part r = q.parts.get(i);
+            if (r is null || s.is_text != r.is_text || s.text != r.text || s.path.map(fn(path_name w) => w.name) != r.path.map(fn(path_name w) => w.name)) {
+                return false;
+            }
+        }
+        ?dsl_block v = p.block;
+        ?dsl_block w = q.block;
+        if (v is null || w is null) {
+            return v is null && w is null;
+        }
+        return v.name == w.name && v.text == w.text && v.modes == w.modes && v.sep == w.sep && v.form == w.form && v.bare == w.bare;
+    }
+}

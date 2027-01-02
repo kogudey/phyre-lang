@@ -1,0 +1,23 @@
+// A window that goes on while it asks a server, see loading/.
+import { spawn } from "node:child_process";
+import { dir, done, ok, page } from "./browser.mjs";
+const server = spawn("node", [new URL("../fetch/server.mjs", import.meta.url).pathname]);
+const base = await new Promise((r) => server.stdout.once("data", (d) => r(String(d).trim())));
+const p = await page(dir + "loading.js", { w: 500, h: 400 });
+const text = (id) => p.doc.getElementById(id).textContent;
+const field = p.q("input.ppl-field"), load = p.by("button", "Load"), cancel = p.by("button", "Cancel"), count = p.by("button", "Count");
+const until = async (f) => { for (let i = 0; i < 150 && !f(); i++) await p.wait(20); };
+const ask = async (url) => { p.click(field); p.win.HTMLInputElement.prototype.select.call(field); p.doc.dispatchEvent(new p.win.Event("selectionchange")); p.insert(url); p.click(load); await p.wait(20); };
+await ask(base + "/slow"); ok(text("said") === "Loading…", "shows that it asks: " + text("said"));
+for (let i = 0; i < 3; i++) p.click(count);
+await p.wait(40);
+ok(text("counted") === "3" && text("said") === "Loading…", "another button works meanwhile: " + text("counted"));
+p.click(field); p.type("!"); await p.wait(20); ok(field.value.endsWith("/slow!") && text("said") === "Loading…", "so does the field");
+await until(() => text("said") !== "Loading…"); ok(text("said") === "200, 4 bytes", "then the answer: " + text("said"));
+await ask(base + "/slow"); p.click(cancel); await p.wait(1300);
+ok(text("said") === "cancelled", "a cancelled one says nothing: " + text("said"));
+await ask(base + "/json"); await until(() => text("said") !== "Loading…"); ok(text("said").startsWith("200, "), "and the next one works: " + text("said"));
+await ask("http://127.0.0.1:1/"); await until(() => text("said") !== "Loading…"); ok(text("said").length > 5 && !text("said").startsWith("200"), "an error: " + text("said"));
+ok(p.log.length === 0, "no errors: " + p.log.join("\n"));
+server.kill();
+done();

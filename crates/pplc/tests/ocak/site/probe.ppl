@@ -1,0 +1,449 @@
+// The site that tests/ocak.rs serves through ocak: one route for each way
+// a request can go through the router and the worker.
+import std.fs;
+import std.http;
+import std.io;
+import std.log;
+import std.mail;
+import std.process;
+import std.time;
+
+class probe implements http.site {
+    static fn init(): !void {
+        log.info("probe starts");
+    }
+}
+
+// Early hints: ocak's router sends them in a 103 before the worker answers.
+resource hinted implements http.controller {
+    const string route = "/hinted";
+    const array<string> early_hints = ["</style.css>; rel=preload; as=style"];
+
+    fn get(): http.response {
+        return http.response.text("hinted\n");
+    }
+
+    destruct {}
+}
+
+resource hello implements http.controller {
+    const string route = "/hello";
+
+    fn get(http.request req): http.response {
+        return http.response.text("hello {req.query_text}\n");
+    }
+
+    destruct {}
+}
+
+// The size of the body and the sum of its bytes, so a test can check
+// bodies that are held in the slot, in memory or on disk.
+// How often one address may ask: what the code says, and a count of its own.
+static readonly http.limiter tries = http.limiter(name: "tries", count: 3, per: 1h);
+
+resource rated implements http.controller {
+    const string route = '/rated/{what}';
+
+    @http.rate(per_minute: 2, burst: 2)
+    fn get(string what): http.response {
+        return http.response.text("rated\n");
+    }
+
+    @http.rate(per_minute: 6000, burst: 1000)
+    fn put(string what): http.response {
+        return http.response.text("often\n");
+    }
+
+    fn post(string what): !http.response {
+        try tries.take(what);
+        return http.response.text("left " + tries.left(what) + "\n");
+    }
+
+    destruct {}
+}
+
+// Answers that ocak keeps: each has the number of the time it was made.
+static shared int made = 0;
+
+fn next_made(): int {
+    lock (made) {
+        made++;
+        return made;
+    }
+}
+
+resource kept implements http.controller {
+    const string route = '/kept/{what}';
+
+    @http.cached(life: 1h, cookies: ["sid", "basket"])
+    fn get(string what, string color = "", array<int> ids = []): !http.response {
+        int n = next_made();
+        http.response r = http.response.text("{what} {color} " + ids.length + " no {n}\n");
+        if (what == "cookie") {
+            r.set_cookie(http.cookie(name: "seen", value: "1"));
+        } elseif (what == "private") {
+            r.set_header("cache-control", "private");
+        } elseif (what == "language") {
+            r.set_header("vary", "accept-language");
+        } elseif (what == "gone") {
+            return http.refusal(status: 404, message: "gone");
+        } elseif (what == "tagged") {
+            r.set_header("etag", "\"t1\"");
+            r.set_header("cache-control", "max-age=5");
+        } elseif (what == "slow") {
+            time.sleep(700ms);
+        }
+        return r;
+    }
+
+    // An edit.
+    fn post(string what): http.response {
+        http.forget(what == "all" ? "/kept/*" : "/kept/" + what);
+        return http.response.text("edited\n");
+    }
+
+    destruct {}
+}
+
+resource brief implements http.controller {
+    const string route = "/brief";
+
+    @http.cached(life: 700ms)
+    fn get(http.request req): http.response {
+        int n = next_made();
+        time.sleep(300ms);
+        return http.response.text("no {n}\n");
+    }
+
+    destruct {}
+}
+
+// Mail by the host.
+resource letter implements http.controller {
+    const string route = "/letter";
+
+    fn post(string from, string to, string text = "hello"): !http.response {
+        mail.message m = mail.message(from: from, to: to.split(","), subject: "Ödev " + (text.lines().first() ?? ""), text: text, reply_to: "visitor@else.test", bcc: ["hidden@b.test"]);
+        if (r = mail.send(m) is) {
+            mail.refused: return http.response.text("refused: " + r.message + "\n");
+            error: return http.response.text("error: " + r.message + "\n");
+            default: return http.response.text("sent\n");
+        }
+    }
+
+    destruct {}
+}
+
+// Who asks, as the site sees it.
+resource who implements http.controller {
+    const string route = "/who";
+
+    fn get(http.request req): http.response {
+        return http.response.text(req.scheme + " " + req.remote_address + " " + req.remote_port + "\n");
+    }
+
+    destruct {}
+}
+
+// The scheme the request came with, and its host.
+resource scheme implements http.controller {
+    const string route = "/scheme";
+
+    fn get(http.request req): http.response {
+        return http.response.text(req.scheme + " " + (req.header("host") ?? "") + "\n");
+    }
+
+    destruct {}
+}
+
+resource sum implements http.controller {
+    const string route = "/sum";
+
+    fn post(http.request req): !http.response {
+        bytes b = try req.body();
+        int total = 0;
+        for (int i = 0; i < b.length; i++) {
+            total += int(b[i]);
+        }
+        return http.response.text("{b.length} {total}\n");
+    }
+
+    destruct {}
+}
+
+// The same through `body_reader`.
+resource read implements http.controller {
+    const string route = "/read";
+
+    fn post(http.request req): !http.response {
+        io.reader from = req.body_reader();
+        int count = 0;
+        int total = 0;
+        while (true) {
+            bytes b = try from.read(30000);
+            if (b.is_empty()) {
+                return http.response.text("{count} {total}\n");
+            }
+            count += b.length;
+            for (int i = 0; i < b.length; i++) {
+                total += int(b[i]);
+            }
+        }
+    }
+
+    destruct {}
+}
+
+// A form with a file: its value, the size and sum of the file's bytes, what
+// `save_to` kept, and how many files of the last request are still there.
+resource form implements http.controller {
+    const string route = "/form";
+
+    fn post(string title, http.upload file): !http.response {
+        io.file f = try file.open();
+        bytes b = try f.read_all_bytes();
+        int total = 0;
+        for (int i = 0; i < b.length; i++) {
+            total += int(b[i]);
+        }
+        discard fs.remove("/tmp/kept");
+        try file.save_to("/tmp/kept");
+        int kept = (try fs.info("/tmp/kept")).size;
+        int here = (try fs.list("/tmp")).filter(fn(string n) => n.starts_with("ppl-upload-")).length;
+        return http.response.text("{title} {file.name} {file.size} {total} {kept} {here}\n");
+    }
+
+    destruct {}
+}
+
+// An answer larger than a response slot.
+resource big implements http.controller {
+    const string route = "/big";
+
+    fn get(): http.response {
+        return http.response.text("0123456789abcdef".repeat(200000));
+    }
+
+    destruct {}
+}
+
+resource slow implements http.controller {
+    const string route = "/slow";
+
+    fn get(): http.response {
+        time.sleep(3s);
+        return http.response.text("slept\n");
+    }
+
+    destruct {}
+}
+
+// Computes past its time without reaching a call that could stop it.
+resource spin implements http.controller {
+    const string route = "/spin";
+
+    fn get(): http.response {
+        int n = 0;
+        for (int i = 0; i < 4000000000; i++) {
+            n = (n + i) % 1000003;
+        }
+        return http.response.text("{n}\n");
+    }
+
+    destruct {}
+}
+
+resource boom implements http.controller {
+    const string route = "/boom";
+
+    fn get(): http.response {
+        panic("boom");
+    }
+
+    destruct {}
+}
+
+resource feed implements http.controller {
+    const string route = "/feed";
+
+    fn get(): http.response {
+        return http.response.streamed(fn(http.stream w): !void {
+            for (int i = 0; i < 3; i++) {
+                try w.write("line {i}\n");
+                try w.flush();
+            }
+        }, content_type: "text/plain");
+    }
+
+    destruct {}
+}
+
+// What the worker sees of the host (spec/ocak.md, Isolation and limits
+// while running): whether a file can be read, a file written in /tmp, a
+// program run, and the umask of the files it makes.
+resource look implements http.controller {
+    const string route = "/look";
+
+    fn get(string path): http.response {
+        if (b = fs.read_bytes(path) is) {
+            error: return http.response.text("no\n");
+            default: return http.response.text("read {b.length}\n");
+        }
+    }
+
+    destruct {}
+}
+
+resource scratch implements http.controller {
+    const string route = "/scratch";
+
+    fn get(): !http.response {
+        try fs.write_text("/tmp/probe.txt", "kept");
+        fs.file_info i = try fs.info("/tmp/probe.txt");
+        string text = try fs.read_text("/tmp/probe.txt");
+        return http.response.text(text + " " + i.mode + "\n");
+    }
+
+    destruct {}
+}
+
+resource run implements http.controller {
+    const string route = "/run";
+
+    fn get(): http.response {
+        if (r = process.run(["/bin/true"]) is) {
+            error: return http.response.text("refused\n");
+            default: return http.response.text("ran\n");
+        }
+    }
+
+    destruct {}
+}
+
+// Every path that no other route and no static file takes.
+resource rest implements http.controller {
+    const string route = "*";
+
+    fn get(http.request req): http.response {
+        return http.response.text("rest {req.path}\n", status: 404);
+    }
+
+    destruct {}
+}
+
+// A notice for every socket of a room, from a page that is not a
+// WebSocket controller.
+resource announce implements http.controller {
+    const string route = '/announce/{room}';
+
+    fn post(http.request req, string room): !http.response {
+        discard http.publish(room, "notice: " + try req.text());
+        return http.response.text("sent\n");
+    }
+
+    destruct {}
+}
+
+// A chat: each message goes to every socket of the room, and the socket
+// counts its own messages in its data.
+resource chat implements http.wscontroller {
+    const string route = '/chat/{room}';
+
+    fn on_open(http.ws socket, string room): !void {
+        if (room == "closed") {
+            return http.refusal(status: 403, message: "this room is closed");
+        }
+        try socket.subscribe(room);
+        try socket.data.set("count", "0");
+        try socket.send("welcome to {room}");
+    }
+
+    fn on_message(http.ws socket, string room, http.ws_message m): !void {
+        int n = 1;
+        if (c = int.parse(socket.data.get("count") ?? "0") is) {
+            error: {}
+            default: n = c + 1;
+        }
+        try socket.data.set("count", string(n));
+        string text = m.text ?? "";
+        if (text == "bye") {
+            try socket.close(4000, "bye");
+            return;
+        }
+        try socket.publish(room, "{n}: {text}");
+    }
+
+    fn on_close(http.ws socket, string room, int code) {
+        log.info("chat {room} closed with {code}");
+    }
+
+    destruct {}
+}
+
+// For the review tests (spec/ocak.md, Review of December 22 and 23, 2026).
+
+// A stream whose writer fails after its head has gone.
+resource failing implements http.controller {
+    const string route = "/failing";
+
+    fn get(): http.response {
+        return http.response.streamed(fn(http.stream w): !void {
+            try w.write("part one\n");
+            try w.flush();
+            return error("the export broke half way");
+        }, content_type: "text/plain");
+    }
+
+    destruct {}
+}
+
+// A stream that goes on for as long as it is read.
+resource drip implements http.controller {
+    const string route = "/drip";
+
+    fn get(): http.response {
+        return http.response.streamed(fn(http.stream w): !void {
+            for (int i = 0; i < 100000; i++) {
+                try w.write("0123456789abcdef".repeat(4096));
+                try w.flush();
+            }
+        }, content_type: "text/plain");
+    }
+
+    destruct {}
+}
+
+// Answers after a second; with and without `ignore_abort`.
+resource pay implements http.controller {
+    const string route = "/pay";
+    const bool ignore_abort = true;
+
+    fn get(): http.response {
+        time.sleep(1s);
+        return http.response.text("paid\n");
+    }
+
+    destruct {}
+}
+
+resource slowish implements http.controller {
+    const string route = "/slowish";
+
+    fn get(): http.response {
+        time.sleep(1s);
+        return http.response.text("done\n");
+    }
+
+    destruct {}
+}
+
+// The body as text, in whatever charset its Content-Type names.
+resource said implements http.controller {
+    const string route = "/said";
+
+    fn post(http.request req): !http.response {
+        return http.response.text((try req.text()) + "\n");
+    }
+
+    destruct {}
+}

@@ -1,0 +1,347 @@
+@hosting_safe;
+
+// std.http.fastcgi (section 19.12): the records of FastCGI, version 1, and
+// a client that sends one request to an application. `http.listen_fastcgi`
+// in std.http answers requests with a program's controllers.
+//
+// Reading is strict, as for HTTP: a record of another version, a stream
+// that ends inside a record, or parameters whose lengths do not fit are
+// refused, never guessed at.
+
+import std.http;
+import std.io;
+import std.net;
+
+public enum record_type: int {
+    begin_request = 1;
+    abort_request = 2;
+    end_request = 3;
+    params = 4;
+    stdin = 5;
+    stdout = 6;
+    stderr = 7;
+    data = 8;
+    get_values = 9;
+    get_values_result = 10;
+    unknown_type = 11;
+}
+
+// The number of a request on a connection: two bytes in each record. 0 is for
+// the records that are about the connection itself.
+@rule.range(0, 65535)
+public type request_number = int;
+
+// One record: its type, the request it belongs to (0 for the records that
+// are about the connection), and its content without the padding.
+public record fcgi_record {
+    record_type kind;
+    request_number request_id;
+    bytes content;
+}
+
+// What the other side sent breaks the protocol.
+public error record protocol_error {}
+
+// A record of a type this module does not know; an application answers
+// it with an `unknown_type` record that names `number`.
+public error record unknown_record {
+    int number;
+    request_number request_id;
+}
+
+// The roles of `begin_request`, and the `protocol_status` of
+// `end_request`.
+public const int RESPONDER = 1;
+public const int AUTHORIZER = 2;
+public const int FILTER = 3;
+public const int REQUEST_COMPLETE = 0;
+public const int CANT_MPX_CONN = 1;
+public const int OVERLOADED = 2;
+public const int UNKNOWN_ROLE = 3;
+
+// The most bytes of content in one record.
+public const int MAX_CONTENT = 65535;
+
+fn bad(string why): protocol_error {
+    return protocol_error(message: "FastCGI: " + why);
+}
+
+// The bytes of one record of at most MAX_CONTENT bytes, padded to 8.
+fn one_record(record_type kind, request_number request_id, bytes content): bytes {
+    int length = content.length;
+    int padding = (8 - length % 8) % 8;
+    array<byte> head = [byte(1), byte(kind.value), byte((request_id / 256) % 256), byte(request_id % 256), byte(length / 256), byte(length % 256), byte(padding), byte(0)];
+    array<byte> pad = [];
+    for (int i = 0; i < padding; i += 1) {
+        pad.push(byte(0));
+    }
+    return bytes.of(head) + content + bytes.of(pad);
+}
+
+// The bytes of `content` as records of `kind`: split at MAX_CONTENT, each
+// padded to 8. Empty content is one empty record, which ends a stream.
+public fn records(record_type kind, request_number request_id, bytes content): bytes {
+    if (content.is_empty()) {
+        return one_record(kind, request_id, b"");
+    }
+    array<bytes> out = [];
+    int at = 0;
+    while (at < content.length) {
+        int end = at + MAX_CONTENT < content.length ? at + MAX_CONTENT : content.length;
+        out.push(one_record(kind, request_id, content.slice(at, end)));
+        at = end;
+    }
+    return out.join(b"");
+}
+
+// Writes `content` as records of `kind` (see `records`).
+public fn write_record(io.writer to, record_type kind, request_number request_id, bytes content): !void {
+    try to.write_bytes(records(kind, request_id, content));
+    try to.flush();
+}
+
+// Exactly `count` bytes, or fewer when the other side ended.
+fn read_count(io.reader from, int count): !bytes {
+    array<bytes> parts = [];
+    int have = 0;
+    while (have < count) {
+        bytes got = try from.read(count - have);
+        if (got.is_empty()) {
+            break;
+        }
+        parts.push(got);
+        have += got.length;
+    }
+    return parts.join(b"");
+}
+
+// The next record, or `null` when the other side ended between two
+// records. The version must be 1; a stream that ends inside a record is a
+// `protocol_error`, and a type this module does not know an
+// `unknown_record`, after which the next record can be read.
+public fn read_record(io.reader from): !?fcgi_record {
+    bytes head = try read_count(from, 8);
+    if (head.is_empty()) {
+        return null;
+    }
+    if (head.length < 8) {
+        return bad("the connection ended inside the head of a record");
+    }
+    if (head[0] != 1) {
+        return bad("a record of version " + int(head[0]) + "; only version 1 is spoken");
+    }
+    int number = int(head[1]);
+    // Two bytes, so it is in range without a test.
+    request_number id = int(head[2]) * 256 + int(head[3]);
+    int length = int(head[4]) * 256 + int(head[5]);
+    int padding = int(head[6]);
+    bytes content = try read_count(from, length);
+    if (content.length < length) {
+        return bad("the connection ended inside a record");
+    }
+    if ((try read_count(from, padding)).length < padding) {
+        return bad("the connection ended inside the padding of a record");
+    }
+    ?record_type kind = record_type.from(number);
+    if (kind is null) {
+        return unknown_record(message: "FastCGI: a record of the unknown type " + number, number: number, request_id: id);
+    }
+    return fcgi_record(kind: kind, request_id: id, content: content);
+}
+
+// The length of a name or value: one byte below 128, else four with the
+// highest bit set.
+fn length_bytes(int n): bytes {
+    if (n < 128) {
+        return bytes.of([byte(n)]);
+    }
+    return bytes.of([byte(128 + (n / 16777216) % 128), byte((n / 65536) % 256), byte((n / 256) % 256), byte(n % 256)]);
+}
+
+// Names and values in the form of `params` and `get_values` records.
+public fn encode_params(array<http.field> pairs): bytes {
+    array<bytes> out = [];
+    foreach (pairs as p) {
+        bytes name = p.name.bytes();
+        bytes value = p.value.bytes();
+        if (name.length < 128 && value.length < 128) {
+            out.push(bytes.of([byte(name.length), byte(value.length)]), name, value);
+        } else {
+            out.push(length_bytes(name.length), length_bytes(value.length), name, value);
+        }
+    }
+    return out.join(b"");
+}
+
+// The names and values of `params` or `get_values` content, of at most
+// `max_pairs` pairs. Lengths that go past the end, and text that is not
+// UTF-8, are a `protocol_error`.
+public fn decode_params(bytes data, int max_pairs = 1000): !array<http.field> {
+    array<http.field> out = [];
+    int at = 0;
+    while (at < data.length) {
+        if (out.length >= max_pairs) {
+            return bad("more than " + max_pairs + " parameters");
+        }
+        array<int> lengths = [];
+        for (int k = 0; k < 2; k += 1) {
+            if (at >= data.length) {
+                return bad("the parameters end inside a length");
+            }
+            int first = int(data[at]);
+            if (first < 128) {
+                lengths.push(first);
+                at += 1;
+            } else {
+                if (at + 4 > data.length) {
+                    return bad("the parameters end inside a length");
+                }
+                lengths.push((first - 128) * 16777216 + int(data[at + 1]) * 65536 + int(data[at + 2]) * 256 + int(data[at + 3]));
+                at += 4;
+            }
+        }
+        int name_length = lengths.get(0) ?? 0;
+        int value_length = lengths.get(1) ?? 0;
+        if (name_length > data.length - at || value_length > data.length - at - name_length) {
+            return bad("a parameter is longer than what was sent");
+        }
+        string name = "";
+        string value = "";
+        if (t = string.from_utf8(data.slice(at, at + name_length)) is) {
+            error: return bad("the name of a parameter is not UTF-8");
+            default: name = t;
+        }
+        at += name_length;
+        if (t = string.from_utf8(data.slice(at, at + value_length)) is) {
+            error: return bad("the value of " + name + " is not UTF-8");
+            default: value = t;
+        }
+        at += value_length;
+        if (name == "") {
+            return bad("a parameter has no name");
+        }
+        out.push(http.field(name: name, value: value));
+    }
+    return out;
+}
+
+// The content of a `begin_request` record.
+public fn begin_content(int role, bool keep_conn): bytes {
+    return bytes.of([byte(role / 256), byte(role % 256), byte(keep_conn ? 1 : 0), byte(0), byte(0), byte(0), byte(0), byte(0)]);
+}
+
+// The content of an `end_request` record.
+public fn end_content(int app_status, int protocol_status): bytes {
+    int s = app_status < 0 ? app_status + 4294967296 : app_status;
+    return bytes.of([byte((s / 16777216) % 256), byte((s / 65536) % 256), byte((s / 256) % 256), byte(s % 256), byte(protocol_status), byte(0), byte(0), byte(0)]);
+}
+
+// Sends one request, as request 1, to the application on `c` and reads
+// its answer: what it writes to its standard output goes to `on_stdout`
+// and its standard error to `on_stderr`, piece by piece. `params` are the
+// meta-variables, and `body` is read to its end as the request's input.
+// With `keep_conn` the application keeps the connection open for the
+// next request. What comes back is the application's status; an answer
+// that ends with another protocol status is a `protocol_error` that names
+// it.
+public fn request(net.connection c, array<http.field> params, io.reader body, bool keep_conn, fn(bytes): void on_stdout, fn(bytes): void on_stderr): !int {
+    request_number id = 1;
+    try c.write_bytes(one_record(record_type.begin_request, id, begin_content(RESPONDER, keep_conn)));
+    bytes p = encode_params(params);
+    if (!p.is_empty()) {
+        try c.write_bytes(records(record_type.params, id, p));
+    }
+    try c.write_bytes(one_record(record_type.params, id, b""));
+    while (true) {
+        bytes part = try body.read(MAX_CONTENT);
+        if (part.is_empty()) {
+            break;
+        }
+        try c.write_bytes(one_record(record_type.stdin, id, part));
+    }
+    try c.write_bytes(one_record(record_type.stdin, id, b""));
+    while (true) {
+        ?fcgi_record r = try read_record(c);
+        if (r is null) {
+            return bad("the application closed the connection before it ended the request");
+        }
+        if (r.request_id != id) {
+            return bad("a record for request " + r.request_id + ", not " + id);
+        }
+        if (r.kind == record_type.stdout) {
+            if (!r.content.is_empty()) {
+                on_stdout(r.content);
+            }
+        } elseif (r.kind == record_type.stderr) {
+            if (!r.content.is_empty()) {
+                on_stderr(r.content);
+            }
+        } elseif (r.kind == record_type.end_request) {
+            if (r.content.length != 8) {
+                return bad("an end_request record does not have 8 bytes");
+            }
+            bytes e = r.content;
+            int status = int(e[0]) * 16777216 + int(e[1]) * 65536 + int(e[2]) * 256 + int(e[3]);
+            if (status >= 2147483648) {
+                status -= 4294967296;
+            }
+            int protocol = int(e[4]);
+            if (protocol != REQUEST_COMPLETE) {
+                string why = protocol == CANT_MPX_CONN ? "cannot take a second request on the connection" : protocol == OVERLOADED ? "is overloaded" : protocol == UNKNOWN_ROLE ? "does not take the responder role" : "ended the request with the protocol status " + protocol;
+                return bad("the application " + why);
+            }
+            return status;
+        } else {
+            return bad("a record of the type " + r.kind.value + " from the application");
+        }
+    }
+}
+
+// Reads the records in `from` for tests of the reader: one line for each,
+// "TYPE ID LENGTH", with the number of pairs of `params` and
+// `get_values`, the pairs of `get_values_result` and the protocol status
+// of `end_request`; a record that is refused ends the list with "refused"
+// and its reason.
+public fn read_all(io.reader from, int max_pairs = 1000): array<string> {
+    array<string> out = [];
+    while (out.length < 10000) {
+        if (r = read_record(from) is) {
+            unknown_record: out.push("unknown " + r.number + " " + r.request_id);
+            error: {
+                out.push("refused: " + r.message);
+                return out;
+            }
+            null: return out;
+            default: {
+                string line = r.kind.value + " " + r.request_id + " " + r.content.length;
+                if (r.kind == record_type.end_request && r.content.length == 8) {
+                    line += ", protocol status " + int(r.content[4]);
+                }
+                if (r.kind == record_type.get_values_result) {
+                    if (pairs = decode_params(r.content, max_pairs) is) {
+                        error: {
+                            out.push(line + " refused: " + pairs.message);
+                            return out;
+                        }
+                        default: {
+                            foreach (pairs as p) {
+                                line += ", " + p.name + "=" + p.value;
+                            }
+                        }
+                    }
+                }
+                if (r.kind == record_type.params || r.kind == record_type.get_values) {
+                    if (pairs = decode_params(r.content, max_pairs) is) {
+                        error: {
+                            out.push(line + " refused: " + pairs.message);
+                            return out;
+                        }
+                        default: line += ", " + pairs.length + " pairs";
+                    }
+                }
+                out.push(line);
+            }
+        }
+    }
+    return out;
+}

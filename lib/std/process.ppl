@@ -1,0 +1,389 @@
+// std.process (section 19.7): this program and the programs it runs.
+//
+// `run`, `output` and `start` pass each array element to the program as
+// one argument, with no shell in between; `shell` and `shell_output` go
+// through `sh -c`. Each takes the named options `dir` (where the program
+// starts), `env` (variables added to this program's environment) and,
+// except `start`, `input` (what the program reads) and `timeout` (how
+// long to wait before the program is killed and the call gives
+// `process.timed_out`). They also take `clean_env` (`env` is then the
+// whole environment), `stdin_from` (a file of this program as the
+// program's standard input, in place of a pipe), `session` (a session of
+// its own, so `kill()` stops its whole process group) and `umask` (its
+// file mode creation mask).
+
+import std.fs;
+import std.io;
+import std.time;
+
+public extern c {
+    // The command-line arguments, the program's name first.
+    fn args(): array<string>;
+    // Ends the program at once. Standard output and error are flushed;
+    // destructors do not run.
+    fn exit(int code);
+    // The number that the system has for this program.
+    fn id(): int;
+    // The folder that the program works in.
+    fn current_dir(): string;
+}
+
+extern c {
+    fn last_kind(): int;
+    fn last_message(): string;
+    fn set_current_dir_c(string path);
+    fn on_stop_c(fn(): void handler);
+}
+
+// Runs `handler` on a thread of its own when the program is asked to stop
+// (SIGINT or SIGTERM); the program ends with exit code 0 when it returns.
+// Given again, each handler runs, in the order given. Without one, the
+// system ends the program as usual. The runtime holds the handlers, so
+// the threads of a server never reach them through a static.
+public fn on_stop(fn(): void handler) {
+    on_stop_c(handler);
+}
+
+// Goes to another folder.
+public fn set_current_dir(string path): !void {
+    set_current_dir_c(path);
+    int kind = last_kind();
+    if (kind == 0) {
+        return;
+    }
+    string message = last_message();
+    if (kind == 1) {
+        return fs.not_found(path: path, message: message);
+    }
+    if (kind == 2) {
+        return fs.permission_denied(path: path, message: message);
+    }
+    return fs.io_error(path: path, message: message);
+}
+
+// The program in `command[0]` was not found.
+public error record not_found {
+    string program;
+}
+
+// The program could not be started for another reason.
+public error record start_failed {
+    string program;
+}
+
+// From `output` and `shell_output`: the program ended with a nonzero code.
+public error record failed {
+    string program;
+    int exit_code;
+    bytes err;
+}
+
+// The program was still running after the `timeout` it was given, so it
+// was killed, with the programs it had started.
+public error record timed_out {
+    string program;
+    duration timeout;
+}
+
+// What `run` and `shell` give: the exit code, and what the program wrote.
+public record result {
+    int exit_code;
+    bytes out;
+    bytes err;
+
+    public fn out_text(): !string {
+        return string.from_utf8(this.out);
+    }
+
+    public fn err_text(): !string {
+        return string.from_utf8(this.err);
+    }
+}
+
+// The runtime's number for a program that was started (section 9.6).
+@rule.resource_only
+type child_handle = int;
+
+// A program started with `start`, running alongside this one. When its
+// owner's scope ends while it still runs, it is stopped and waited for.
+public resource child {
+    child_handle handle;
+    bool session;
+    public int pid;
+    public io.file stdin;
+    public io.file stdout;
+    public io.file stderr;
+
+    construct(int handle, bool session, move io.file input, move io.file out, move io.file err) {
+        this.handle = child_handle(handle);
+        this.session = session;
+        this.pid = child_pid(handle);
+        this.stdin = move input;
+        this.stdout = move out;
+        this.stderr = move err;
+    }
+
+    // Closes the program's standard input, then waits for it to end and
+    // gives its exit code. What it writes meanwhile is kept in memory and
+    // can be read afterwards.
+    public fn wait(): !int {
+        int code = wait_c(int(this.handle));
+        if (last_kind() == 8) {
+            return time.cancelled_error(last_message());
+        }
+        return code;
+    }
+
+    // Stops the program with SIGKILL; with `session: true`, its whole
+    // process group.
+    public fn kill(): !void {
+        if (this.session) {
+            return this.kill_group();
+        }
+        kill_c(int(this.handle));
+        if (last_kind() != 0) {
+            return error(last_message());
+        }
+    }
+
+    // SIGKILL to the program's process group: the program and those it
+    // started that stayed in the group, found without /proc.
+    public fn kill_group(): !void {
+        signal_c(int(this.handle), 9, true);
+        if (last_kind() != 0) {
+            return error(last_message());
+        }
+    }
+
+    // Sends a signal, such as 15 (SIGTERM) before a kill.
+    public fn signal(int sig): !void {
+        signal_c(int(this.handle), sig, false);
+        if (last_kind() != 0) {
+            return error(last_message());
+        }
+    }
+
+    // The pipe of the program's standard output, moved out to be passed
+    // on; `stdout` is closed after this.
+    public fn take_stdout(): io.file {
+        return io.adopt(take_c(int(this.handle), 1), "the standard output of program " + this.pid);
+    }
+
+    public fn take_stderr(): io.file {
+        return io.adopt(take_c(int(this.handle), 2), "the standard error of program " + this.pid);
+    }
+
+    public fn is_running(): bool {
+        return running_c(int(this.handle));
+    }
+
+    destruct {
+        free_c(int(this.handle));
+    }
+}
+
+extern c {
+    fn run_c(
+        array<string> command,
+        string dir,
+        bool has_dir,
+        array<string> env,
+        bytes input,
+        int timeout_ns,
+        bool clean_env,
+        int stdin_h,
+        bool session,
+        int umask,
+    ): int;
+    fn run_out(): bytes;
+    fn run_err(): bytes;
+    fn start_c(array<string> command, string dir, bool has_dir, array<string> env, bool clean_env, int stdin_h, bool session, int umask): int;
+    fn signal_c(int handle, int sig, bool group);
+    fn take_c(int handle, int which): int;
+    fn child_file(int handle, int which): int;
+    fn child_pid(int handle): int;
+    fn wait_c(int handle): int;
+    fn kill_c(int handle);
+    fn running_c(int handle): bool;
+    fn free_c(int handle);
+}
+
+fn program(array<string> command): string {
+    return command.first() ?? "";
+}
+
+fn start_error(array<string> command): error {
+    string message = last_message();
+    if (last_kind() == 1) {
+        return not_found(program: program(command), message: message);
+    }
+    return start_failed(program: program(command), message: message);
+}
+
+fn env_list(?map<string, string> env): array<string> {
+    array<string> list = [];
+    if (env is map<string, string>) {
+        foreach (env as name => value) {
+            list.push(name + "=" + value);
+        }
+    }
+    return list;
+}
+
+fn bad_env(?map<string, string> env): ?string {
+    if (env is map<string, string>) {
+        foreach (env as name => value) {
+            if (name.is_empty() || name.contains("=")) {
+                return name;
+            }
+        }
+    }
+    return null;
+}
+
+// Runs the program in `command[0]` and waits for it. Any exit code is a
+// result, since programs like `grep` use 1 for an ordinary answer.
+public fn run(
+    array<string> command,
+    ?string dir = null,
+    ?map<string, string> env = null,
+    ?bytes input = null,
+    ?duration timeout = null,
+    bool clean_env = false,
+    ?io.file stdin_from = null,
+    bool session = false,
+    ?int umask = null,
+): !result {
+    if (stdin_from is io.file && input is bytes) {
+        return start_failed(program: program(command), message: "give `input` or `stdin_from`, not both");
+    }
+    ?string bad = bad_env(env);
+    if (bad is string) {
+        return start_failed(
+            program: program(command),
+            message: "\"{bad}\" is not a valid environment variable name",
+        );
+    }
+    int limit = -1;
+    duration allowed = 0s;
+    if (timeout is duration) {
+        allowed = timeout;
+        if (timeout < 0s) {
+            return start_failed(program: program(command), message: "the timeout must not be negative");
+        }
+        limit = timeout.to_nanos();
+    }
+    int stdin_h = stdin_from is io.file ? io.file_handle(stdin_from) : 0;
+    int code = run_c(command, dir ?? "", dir is string, env_list(env), input ?? b"", limit, clean_env, stdin_h, session, umask ?? -1);
+    if (code == -3) {
+        discard run_out();
+        discard run_err();
+        string name = program(command);
+        return time.cancelled_error("\"{name}\" was still running at the deadline, so it was stopped");
+    }
+    if (code == -2) {
+        discard run_out();
+        discard run_err();
+        string name = program(command);
+        string shown = allowed.to_string();
+        return timed_out(
+            program: name,
+            timeout: allowed,
+            message: "\"{name}\" was still running after {shown}, so it was stopped",
+        );
+    }
+    if (code < 0) {
+        return start_error(command);
+    }
+    return result(exit_code: code, out: run_out(), err: run_err());
+}
+
+// Standard output as text, without its last newline. A nonzero exit is
+// `process.failed`.
+public fn output(
+    array<string> command,
+    ?string dir = null,
+    ?map<string, string> env = null,
+    ?bytes input = null,
+    ?duration timeout = null,
+    bool clean_env = false,
+    ?io.file stdin_from = null,
+    bool session = false,
+    ?int umask = null,
+): !string {
+    result r = try run(command, dir: dir, env: env, input: input, timeout: timeout, clean_env: clean_env, stdin_from: stdin_from, session: session, umask: umask);
+    if (r.exit_code != 0) {
+        string name = program(command);
+        string code = "" + r.exit_code;
+        string detail = "";
+        if (e = r.err_text() is) {
+            string: detail = e.trim();
+            default: detail = "";
+        }
+        string message = "\"{name}\" exited with code {code}";
+        if (!detail.is_empty()) {
+            string first = detail.lines().first() ?? "";
+            message = message + ": " + first;
+        }
+        return failed(program: name, exit_code: r.exit_code, err: r.err, message: message);
+    }
+    string text = try r.out_text();
+    if (text.ends_with("\r\n")) {
+        return text.slice(0, text.length - 2);
+    }
+    if (text.ends_with("\n")) {
+        return text.slice(0, text.length - 1);
+    }
+    return text;
+}
+
+// The same as `run`, through `sh -c`, for pipes and redirections.
+public fn shell(
+    string command_line,
+    ?string dir = null,
+    ?map<string, string> env = null,
+    ?bytes input = null,
+    ?duration timeout = null,
+): !result {
+    return run(["sh", "-c", command_line], dir: dir, env: env, input: input, timeout: timeout);
+}
+
+// What a command line of the shell prints, or an error when it fails.
+public fn shell_output(
+    string command_line,
+    ?string dir = null,
+    ?map<string, string> env = null,
+    ?bytes input = null,
+    ?duration timeout = null,
+): !string {
+    return output(["sh", "-c", command_line], dir: dir, env: env, input: input, timeout: timeout);
+}
+
+// Starts the program and returns at once.
+public fn start(
+    array<string> command,
+    ?string dir = null,
+    ?map<string, string> env = null,
+    bool clean_env = false,
+    ?io.file stdin_from = null,
+    bool session = false,
+    ?int umask = null,
+): !child {
+    ?string bad = bad_env(env);
+    if (bad is string) {
+        return start_failed(
+            program: program(command),
+            message: "\"{bad}\" is not a valid environment variable name",
+        );
+    }
+    int stdin_h = stdin_from is io.file ? io.file_handle(stdin_from) : 0;
+    int h = start_c(command, dir ?? "", dir is string, env_list(env), clean_env, stdin_h, session, umask ?? -1);
+    if (h == 0) {
+        return start_error(command);
+    }
+    string name = program(command);
+    io.file input = io.adopt(child_file(h, 0), name);
+    io.file out = io.adopt(child_file(h, 1), name);
+    io.file err = io.adopt(child_file(h, 2), name);
+    return new child(h, session, move input, move out, move err);
+}

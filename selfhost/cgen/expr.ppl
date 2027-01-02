@@ -1,0 +1,1759 @@
+// Expressions.
+//
+// Every expression becomes one C expression. When an expression needs a
+// temporary it uses a statement expression `(\{ … })`. C leaves the order
+// of operands and arguments open, so when two or more of them could have
+// side effects they are first stored in temporaries, left to right.
+import sema.types;
+import sema.types.{ty};
+import sema.checker.{enuminfo, fld};
+import sema.hir.{hx, plc, sx, fnbody, X_INT, X_FLOAT, X_BOOL, X_STR, X_BYTES, X_DUR, X_NULL, X_UNDEF, X_INTERP, X_LOCAL, X_CONST, X_ENUMCASE, X_UNARY, X_BINARY, X_CONCAT, X_IS, X_TERNARY, X_COALESCE, X_FIELD, X_CALL, X_BUILTIN, X_RECORD, X_WITH, X_TRY, X_MOVE, X_MATCH, X_CHECK, X_COERCE, X_ARRAY, X_MAP, X_SET, X_INDEX, X_COLL, X_COLLMUT, X_INCDEC, X_ZERO, X_NARROW, X_OBJFIELD, X_STATIC, X_NEW, X_VIRTUAL, X_IFACECALL, X_CLOSURE, X_FNREF, X_CALLVALUE, X_FILL, X_PLACEADDR, X_SPAWN, X_WAIT, X_DEREF, X_LOCKTRY, X_SYNC, P_DEREF, P_LOCAL, P_FIELD, OPENED, P_INDEX, P_OBJFIELD, P_STATIC, S_RETURN};
+import cgen.gen;
+import cgen.gen.{member_c, gen, cleanup, CL_PIN, code, opnds, two, named, ct, int_c, int_s, int_lit, float_lit, data_lit, lit_s, i64_lit, c_text, with_pre, conv, conv_b, conv_o, boxes, read_member, eq, text_code, is_cond, nil_object, has_member};
+import sema.body.{by_ref, hold};
+import cgen.mem.{managed, pool_name, rt_val, rl_code, pool, pin_code, pool_var, take, cond, rt_fn, rl_fn};
+import cgen.resource.{forget_code, exit_cleanup, undo_part};
+import cgen.stmt.{quiet};
+import cgen.objects.{obj_field, obj_slot, shares, shared_eq, static_c, dynamic_call, new_obj, used};
+import cgen.func.{call_target, target, pass, fn_ref, closure, call_value};
+import cgen.coll.{elem_ty, has_index, index_place, array_lit, map_lit, index_read, coll, coll_mut, fill, zero};
+import cgen.matrix as mats;
+import sema.matrix;
+import cgen.prim.{prim, replace_steps, rep};
+import cgen.cinterop.{c_call, c_fn_ptr, c_memory, c_layout_query};
+import cgen.stmt.{match_code, check_code, changes_local, children};
+import cgen.tests.{test_check};
+import cgen.thread.{take_thread_local, spawn_code, wait_code, deref, lock_try, sync};
+
+// Reading it twice, or out of order, changes nothing.
+fn pure(gen g, int x): bool {
+    if (x < 0) {
+        return true;
+    }
+    hx e = g.h(x);
+    int k = e.k;
+    if (literal_kind(k) || k == X_LOCAL || k == X_FNREF) {
+        return true;
+    } elseif (k == X_COERCE || k == X_NARROW || k == X_FIELD || k == X_IS) {
+        return pure(g, e.a);
+    } elseif (k == X_UNARY) {
+        return e.s != "neg" && pure(g, e.a);
+    } elseif (k == X_CONCAT) {
+        return pure(g, e.a) && pure(g, e.b);
+    } elseif (k == X_TERNARY) {
+        return pure(g, e.a) && pure(g, e.b) && pure(g, e.c);
+    } elseif (k == X_INTERP) {
+        return e.xs.all(fn(int y) => pure(g, y));
+    }
+    return false;
+}
+
+fn literal_kind(int k): bool {
+    return k == X_INT || k == X_FLOAT || k == X_BOOL || k == X_STR || k == X_BYTES || k == X_DUR || k == X_NULL || k == X_UNDEF || k == X_ENUMCASE || k == X_CONST;
+}
+
+// 0, 1, 2 …
+fn in_order(int n): array<int> {
+    array<int> out = [];
+    for (int i = 0; i < n; i++) {
+        out.push(i);
+    }
+    return out;
+}
+
+// The order to run a call's arguments or a record's fields in: as written,
+// then the defaults, which come from elsewhere in the file.
+fn written_order(gen g, array<int> args, hx call): array<int> {
+    array<int> order = in_order(args.length);
+    array<int> keys = [];
+    foreach (args as a) {
+        hx x = g.h(a);
+        bool written = x.lo >= call.lo && x.hi <= call.hi;
+        keys.push(written ? x.lo : x.lo + (1 << 40));
+    }
+    order.sort(fn(int a, int b) => (keys.get(a) ?? 0) <=> (keys.get(b) ?? 0));
+    return order;
+}
+
+// The operands in order, each borrowed: when any could have a side effect,
+// each one is stored in a temporary first, so they run left to right.
+fn operands(gen g, array<int> es): opnds {
+    return operands_in(g, es, in_order(es.length), []);
+}
+
+// The operands run in the given order; `own[i]` says whether operand `i`
+// is wanted as a value the code holds (for an argument or a field) rather
+// than one it borrows.
+fn operands_in(gen g, array<int> es, array<int> order, array<bool> own): opnds {
+    // One operand that only computes with numbers, such as the
+    // index in `values.get(at + k)`, can fail but cannot change the
+    // others, so they need not be held in temporaries.
+    int impure = 0;
+    bool one_arith = false;
+    foreach (es as e) {
+        if (!pure(g, e)) {
+            impure += 1;
+            one_arith = impure == 1 && arith(g, e);
+        }
+    }
+    array<string> out = [];
+    if (es.length < 2 || one_arith || impure == 0) {
+        foreach (es as i => e) {
+            out.push((own.get(i) ?? false) ? owned(g, e) : expr(g, e));
+        }
+        return opnds(pre: "", v: out);
+    }
+    foreach (es as e) {
+        out.push("");
+    }
+    string pre = "";
+    foreach (order as i) {
+        int x = es.get(i) ?? -1;
+        hx e = g.h(x);
+        bool hold = own.get(i) ?? false;
+        string c = "";
+        if (literal_kind(e.k) || g.voidish(e.ty)) {
+            c = hold ? owned(g, x) : expr(g, x);
+        } elseif (managed(g, e.ty) && (hold || !keeps_still(g, es, i))) {
+            // Held in a pool temporary, so a later operand cannot let go
+            // of it, and so an early exit lets go of it.
+            two p = pool_var(g, owned(g, x), e.ty);
+            pre += p.a + "; ";
+            c = hold ? take(g, p.b, e.ty) : p.b;
+        } else {
+            string v = expr(g, x);
+            c = g.tmp();
+            string tc = ct(g, e.ty);
+            pre += "{tc} {c} = {v}; ";
+        }
+        discard out[i] = c;
+    }
+    return opnds(pre: pre, v: out);
+}
+
+// Like `operands_in` with every operand held, for code that allocates
+// before it stores the operands: each one that could leave the function,
+// as `try` does, has run by then, so leaving loses nothing.
+fn operands_first(gen g, array<int> es, array<int> order): opnds {
+    opnds o = operands_in(g, es, order, es.map(fn(int x) => true));
+    if (es.length == 1 && o.pre == "") {
+        int x = es.first() ?? -1;
+        int t = g.h(x).ty;
+        if (!pure(g, x) && !g.voidish(t)) {
+            string c = ct(g, t);
+            string v = g.tmp();
+            return opnds(pre: "{c} {v} = " + (o.v.first() ?? "") + "; ", v: [v]);
+        }
+    }
+    return o;
+}
+
+// Operands of a call: `own[i]` as for `operands_in`, and
+// `lend[i]` for an argument the function borrows. A lent argument that
+// reads a local, or a record field of one, is passed as it is: the
+// function cannot change the caller's locals. Any other lent argument (a
+// field of an object, a static, a fresh value) is held in a pool temporary
+// until the statement ends, so the function cannot let go of it while it
+// runs.
+fn call_operands(gen g, array<int> es, array<int> order, array<bool> own, array<bool> lend): opnds {
+    array<bool> own2 = [];
+    foreach (es as i => x) {
+        bool hold = (lend.get(i) ?? false) && managed(g, g.h(x).ty) && !stable(g, x);
+        own2.push((own.get(i) ?? false) || hold);
+    }
+    opnds o = operands_in(g, es, order, own2);
+    array<string> v = o.v;
+    foreach (es as i => x) {
+        if ((own2.get(i) ?? false) && !(own.get(i) ?? false)) {
+            string c = pool(g, v.get(i) ?? "", g.h(x).ty);
+            discard v[i] = c;
+        }
+    }
+    return opnds(pre: o.pre, v: v);
+}
+
+// Whether an expression only reads locals and constants and computes with
+// numbers and bools: it may panic, but changes nothing.
+fn arith(gen g, int x): bool {
+    if (pure(g, x)) {
+        return true;
+    }
+    hx e = g.h(x);
+    if (e.k == X_BINARY) {
+        int k = g.kind(e.c);
+        return (k == types.K_INT || k == types.K_FLOAT || k == types.K_BOOL) && arith(g, e.a) && arith(g, e.b);
+    } elseif (e.k == X_UNARY && e.s == "neg") {
+        int k = g.kind(g.h(e.a).ty);
+        return (k == types.K_INT || k == types.K_FLOAT) && arith(g, e.a);
+    } elseif (e.k == X_COERCE || e.k == X_NARROW) {
+        return arith(g, e.a);
+    }
+    return false;
+}
+
+// Whether `x` is the last read of a local, which takes its value.
+fn moved_out(gen g, int x): bool {
+    // The iterator of a `foreach` stays, since the loop closes it.
+    return !g.in_part && g.plan.moves.has(x) && !g.iters.has(g.h(x).iv);
+}
+
+// Whether `x` only looks at an object that keeps its owner while the
+// statement runs (section 12.2).
+fn looks(gen g, int x): bool {
+    return g.plan.looks.has(core_at(g, x));
+}
+
+fn core_at(gen g, int x): int {
+    int at = x;
+    hx e = g.h(at);
+    while (e.k == X_COERCE || e.k == X_NARROW) {
+        at = e.a;
+        e = g.h(at);
+    }
+    return at;
+}
+
+// Whether the borrowed operand `i` of `es` stays as it is while the others
+// run: it looks at an object, or reads a local that none of them changes
+// or empties.
+fn keeps_still(gen g, array<int> es, int i): bool {
+    if (!g.plan.on()) {
+        return false;
+    }
+    int x = es.get(i) ?? -1;
+    if (looks(g, x)) {
+        return true;
+    } elseif (!stable(g, x)) {
+        return false;
+    }
+    hx e = g.h(x);
+    while (e.k == X_COERCE || e.k == X_NARROW || e.k == X_FIELD) {
+        // A conversion that makes a new box does not only read.
+        if (e.k == X_COERCE && boxes(g, g.h(e.a).ty, e.ty)) {
+            return false;
+        }
+        e = g.h(e.a);
+    }
+    if (e.k != X_LOCAL) {
+        return true;
+    }
+    foreach (es as j => y) {
+        if (i != j && (changes_local(g, y, e.iv) || empties(g, y, e.iv))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Whether running `x` takes the value out of local `l`.
+fn empties(gen g, int x, int l): bool {
+    hx e = g.h(x);
+    if (e.k == X_LOCAL) {
+        return e.iv == l && moved_out(g, x);
+    }
+    return children(g, e).any(fn(int y) => empties(g, y, l));
+}
+
+// Whether an expression reads a value that nothing the call runs can let
+// go of: a literal, a constant, a local, or a record field or conversion
+// of one of these.
+fn stable(gen g, int x): bool {
+    if (looks(g, x)) {
+        return true;
+    }
+    hx e = g.h(x);
+    if (e.k == X_LOCAL) {
+        return !g.t.joins(e.ty);
+    } elseif (e.k == X_FIELD) {
+        return g.kind(g.h(e.a).ty) == types.K_RECORD && stable(g, e.a);
+    } elseif (e.k == X_COERCE || e.k == X_NARROW) {
+        return stable(g, e.a);
+    }
+    return literal_kind(e.k);
+}
+
+// An expression as a value the code borrows: a fresh value goes into the
+// pool, released when the statement ends.
+fn expr(gen g, int x): string {
+    code c = val(g, x);
+    return c.own ? pool(g, c.c, g.h(x).ty) : c.c;
+}
+
+// An expression as a value the code holds: a borrowed value is retained.
+fn owned(gen g, int x): string {
+    code c = val(g, x, true);
+    return c.own ? c.c : rt_val(g, c.c, g.h(x).ty);
+}
+
+// An expression converted to `to`, as a value the code holds.
+fn owned_to(gen g, int x, int to): string {
+    string c = owned(g, x);
+    return conv_o(g, c, g.h(x).ty, to);
+}
+
+// An expression converted to `to`, as a value the code borrows.
+fn expr_to(gen g, int x, int to): string {
+    string c = expr(g, x);
+    return conv_b(g, c, g.h(x).ty, to);
+}
+
+// The text of each part of a joined string, borrowed, and the code that
+// works them out.
+fn text_parts(gen g, array<int> ps): opnds {
+    // `string(n)` in a joined string is just n's text.
+    array<int> xs = ps.map(fn(int x) => text_of(g, x));
+    opnds o = operands(g, xs);
+    array<string> list = [];
+    foreach (o.v as i => c) {
+        list.push(text_b(g, c, g.h(xs.get(i) ?? -1).ty));
+    }
+    return opnds(pre: o.pre, v: list);
+}
+
+// A part of `s += …` that replaces bytes in a text, written straight into
+// s: a `replace` chain that runs as one pass, or a call of a
+// function whose whole body returns such a chain over its one parameter,
+// like `escape(x)`. Gives the text the bytes are replaced in, the bytes
+// and their replacements; `base` is -1 for any other part.
+fn fused_rep(gen g, int x): rep {
+    hx e = g.h(x);
+    rep none = rep(base: -1);
+    if (e.k == X_BUILTIN && e.s == "prim.replace") {
+        return replace_steps(g, e.xs);
+    } elseif (e.k != X_CALL || e.xs.length != 1) {
+        return none;
+    }
+    fnbody f = g.fun(e.iv);
+    int arg = e.xs.first() ?? -1;
+    if (f.no_body || g.c.extern_c.has(e.iv) || f.params.length != 1 || g.param(e.iv, 0).ty != g.h(arg).ty || f.ret != e.ty) {
+        return none;
+    }
+    array<int> stmts = g.b.blk(f.block);
+    if (stmts.length != 1) {
+        return none;
+    }
+    sx s = g.b.st(stmts.first() ?? -1);
+    if (s.k != S_RETURN || s.a < 0) {
+        return none;
+    }
+    hx r = g.h(s.a);
+    if (r.k != X_BUILTIN || r.s != "prim.replace") {
+        return none;
+    }
+    rep p = replace_steps(g, r.xs);
+    if (p.base < 0) {
+        return none;
+    }
+    hx b = g.h(p.base);
+    if (b.k != X_LOCAL || b.iv != g.param(e.iv, 0).local) {
+        return none;
+    }
+    p.base = arg;
+    return p;
+}
+
+// The value whose text an expression is: `x` for `string(x)` when x is a
+// number, a bool or a duration, else the expression itself.
+fn text_of(gen g, int x): int {
+    hx e = g.h(x);
+    if (e.k == X_BUILTIN && e.s == "convert" && e.ty == types.STRING) {
+        int a = e.xs.first() ?? -1;
+        int k = g.kind(g.h(a).ty);
+        if (k == types.K_INT || k == types.K_FLOAT || k == types.K_BOOL || k == types.K_DURATION || k == types.K_DECIMAL || k == types.K_COMPLEX) {
+            return a;
+        }
+    }
+    return x;
+}
+
+// The text of a printable value, borrowed. A number's text is written into
+// a buffer on the stack of the function, so it makes no string;
+// such text lasts until the statement ends, like the pool.
+fn text_b(gen g, string c, int t): string {
+    ty x = g.t.get(t);
+    if (x.k == types.K_STRING || x.k == types.K_BYTES) {
+        return c;
+    } elseif (x.k == types.K_BOOL) {
+        return "ppl_str_from_bool({c})";
+    }
+    string f = "";
+    string size = "PPL_NUM_BUF";
+    string arg = c;
+    if (x.k == types.K_INT && types.int_bits(x.a) == 128) {
+        f = "ppl_" + int_s(x.a) + "_buf";
+        size = "PPL_WIDE_BUF";
+    } elseif (x.k == types.K_INT && types.int_signed(x.a)) {
+        f = "ppl_i64_buf";
+        arg = "(int64_t)({c})";
+    } elseif (x.k == types.K_INT) {
+        f = "ppl_u64_buf";
+        arg = "(uint64_t)({c})";
+    } elseif (x.k == types.K_FLOAT) {
+        f = x.a == types.F64 ? "ppl_f64_buf" : "ppl_f32_buf";
+        size = "PPL_FLOAT_BUF";
+    } elseif (x.k == types.K_DURATION) {
+        f = "ppl_dur_buf";
+        size = "PPL_DUR_BUF";
+    }
+    if (f == "" || g.scopes.is_empty()) {
+        return pool(g, text_code(g, c, t), types.STRING);
+    }
+    g.pool_n += 1;
+    string name = "_n{g.pool_n}";
+    g.scratch_decls.push("char {name}[{size}]");
+    return "{f}({arg}, {name})";
+}
+
+// An expression, and whether the code holds the value (a fresh value such
+// as a call's result) or only borrows it from a place.
+// `take`: the value is wanted as one the code holds, so the last read of
+// a local may take it out of the local.
+fn val(gen g, int x, bool out = false): code {
+    hx e = g.h(x);
+    int k = e.k;
+    bool m = managed(g, e.ty);
+    if (k == X_LOCAL) {
+        if (!g.peek_threads && g.t.joins(e.ty)) {
+            return code(c: take_thread_local(g, e.iv), own: true);
+        }
+        named l = g.local(e.iv);
+        if (out && m && moved_out(g, x)) {
+            return code(c: take(g, l.name, l.ty), own: true);
+        }
+        if (g.refs.has(e.iv)) {
+            // A closure refers to the resource it captured (section 10.4).
+            return code(c: hold_test(g, x, pin_code(g, l.name, l.ty, ref_name(g, e.iv), g.line(e.f, e.lo))));
+        }
+        return code(c: l.name);
+    } elseif (k == X_INT) {
+        return code(c: int_lit(g, e.iv, e.c == 1, e.ty));
+    } elseif (k == X_STR) {
+        return code(c: g.apart > 0 && e.s.length * 4 >= g.apart ? data_lit(g, e.s.bytes()) : lit_s(e.s));
+    } elseif (k == X_COERCE || k == X_NARROW) {
+        code c = val(g, e.a, out);
+        int from = g.h(e.a).ty;
+        if (c.own || (m && g.t.is_resource(from))) {
+            // A resource that becomes a counted iterator is handed over.
+            return code(c: conv_o(g, c.c, from, e.ty), own: m);
+        }
+        return code(c: conv_b(g, c.c, from, e.ty));
+    } elseif (k == X_CALL) {
+        return code(c: g.is_import(e.iv) ? c_call(g, e) : holding(g, e, e.iv, call(g, e)), own: m);
+    } elseif (k == X_FIELD) {
+        string c = expr(g, e.a);
+        ty ot = g.t.get(g.h(e.a).ty);
+        if (ot.k == types.K_RECORD) {
+            return code(c: "({c})." + g.field_c(ot.a, e.iv));
+        }
+        string f = ["message", "cause", "file", "line", "function"].get(e.iv) ?? "";
+        return code(c: f == "cause" ? "((ppl_plain_error *)({c}))->cause" : "({c})->{f}");
+    } elseif (k == X_OBJFIELD) {
+        string c = obj_field(g, used(g, expr(g, e.a), g.h(e.a).ty), e.b, e.iv);
+        fld f = g.cls_field(e.b, e.iv);
+        if (f.lent) {
+            c = pin_code(g, c, f.ty, f.name, g.line(e.f, e.lo));
+        }
+        return code(c: hold_test(g, x, c));
+    } elseif (k == X_FLOAT) {
+        return code(c: float_lit(g, e.fv, e.ty));
+    } elseif (k == X_BOOL) {
+        return code(c: e.iv != 0 ? "true" : "false");
+    } elseif (k == X_BYTES) {
+        return code(c: data_lit(g, g.b.bytes_of(e)));
+    } elseif (k == X_DUR) {
+        return code(c: "(" + i64_lit(e.iv) + ")");
+    } elseif (k == X_NULL || k == X_UNDEF) {
+        return code(c: "((uint8_t)0)");
+    } elseif (k == X_INTERP) {
+        return code(c: interp(g, e.xs), own: m);
+    } elseif (k == X_CONST) {
+        return code(c: g.const_name(e.iv));
+    } elseif (k == X_ENUMCASE) {
+        return code(c: "((int32_t){e.b})");
+    } elseif (k == X_UNARY) {
+        return code(c: unary(g, e.s, e.a, g.line(e.f, e.lo)));
+    } elseif (k == X_INCDEC) {
+        return code(c: inc_dec(g, e.s, e.a, g.line(e.f, e.lo), e.iv == 1));
+    } elseif (k == X_PLACEADDR) {
+        return code(c: place_addr(g, e.a, g.line(e.f, e.lo)));
+    } elseif (k == X_BINARY) {
+        // Only `bytes + bytes` makes a new value.
+        string c = binary(g, e, g.line(e.f, e.lo));
+        return code(c: c, own: m && e.s == "+" && e.c == types.BYTES);
+    } elseif (k == X_CONCAT) {
+        array<int> ps = concat_parts(g, x, []);
+        // `a + b + c …` is measured and copied once.
+        opnds o = text_parts(g, ps);
+        string list = o.v.join(", ");
+        string c = ps.length == 2 ? "ppl_str_concat({list})" : "ppl_str_concatn(" + ps.length + ", (ppl_str[])\{{list}})";
+        return code(c: with_pre(o.pre, c), own: m);
+    } elseif (k == X_IS) {
+        hx s = g.h(e.a);
+        string c = expr(g, e.a);
+        if (s.k == X_LOCAL) {
+            return code(c: is_cond(g, c, s.ty, e.iv));
+        }
+        string test_ = is_cond(g, "@", s.ty, e.iv);
+        if (!test_.contains("@")) {
+            return code(c: "((void)({c}), {test_})");
+        }
+        string t = g.tmp();
+        string tc = ct(g, s.ty);
+        string body = test_.replace("@", t);
+        return code(c: "(\{ {tc} {t} = {c}; {body}; })");
+    } elseif (k == X_TERNARY) {
+        return ternary(g, e, m);
+    } elseif (k == X_COALESCE) {
+        return code(c: coalesce(g, e));
+    } elseif (k == X_BUILTIN) {
+        return builtin(g, e, m);
+    } elseif (k == X_RECORD) {
+        return code(c: record_lit(g, e), own: m);
+    } elseif (k == X_WITH) {
+        return code(c: with_code(g, e), own: m);
+    } elseif (k == X_TRY) {
+        return code(c: try_code(g, e.a, e.ty, e.iv - 1));
+    } elseif (k == X_MOVE) {
+        return code(c: move_code(g, e.a));
+    } elseif (k == X_MATCH || k == X_CHECK) {
+        if (g.voidish(e.ty)) {
+            string c = k == X_MATCH ? match_code(g, e, "", 0) : check_code(g, e, "", 0);
+            return code(c: "(\{ {c} })");
+        }
+        string r = g.tmp();
+        string tc = ct(g, e.ty);
+        string c = k == X_MATCH ? match_code(g, e, r, e.ty) : check_code(g, e, r, e.ty);
+        return code(c: "(\{ {tc} {r}; {c} {r}; })", own: m);
+    } elseif (k == X_ARRAY) {
+        return code(c: array_lit(g, e.xs, e.ty), own: m);
+    } elseif (k == X_MAP || k == X_SET) {
+        return code(c: map_lit(g, e), own: m);
+    } elseif (k == X_INDEX) {
+        return code(c: index_read(g, e, g.line(e.f, e.lo)), own: m && e.iv != 1);
+    } elseif (k == X_COLL) {
+        // The length of an array of threads only looks at it.
+        bool peek = g.peek_threads;
+        g.peek_threads = e.s == "len" || e.s == "is_empty";
+        code c = coll(g, x);
+        g.peek_threads = peek;
+        return c;
+    } elseif (k == X_COLLMUT) {
+        return code(c: coll_mut(g, e, g.line(e.f, e.lo)), own: m);
+    } elseif (k == X_ZERO) {
+        return code(c: zero(g, e.ty));
+    } elseif (k == X_FILL) {
+        return code(c: fill(g, e.a, e.ty), own: m);
+    } elseif (k == X_STATIC) {
+        return code(c: static_c(g, e.b, e.iv));
+    } elseif (k == X_NEW) {
+        return code(c: new_obj(g, x), own: m);
+    } elseif (k == X_VIRTUAL || k == X_IFACECALL) {
+        int f = k == X_VIRTUAL ? g.cls(e.b).slot_decl.get(e.iv) ?? -1 : -1;
+        return code(c: holding(g, e, f, dynamic_call(g, x)), own: m);
+    } elseif (k == X_FNREF) {
+        return code(c: fn_ref(g, e.iv, e.ty));
+    } elseif (k == X_CLOSURE) {
+        return code(c: closure(g, x), own: m);
+    } elseif (k == X_CALLVALUE) {
+        return code(c: call_value(g, e), own: m);
+    } elseif (k == X_SPAWN) {
+        return code(c: spawn_code(g, e, g.line(e.f, e.lo)), own: true);
+    } elseif (k == X_WAIT) {
+        return code(c: wait_code(g, e.iv, e.ty), own: m);
+    } elseif (k == X_DEREF) {
+        return code(c: deref(g, e.iv));
+    } elseif (k == X_LOCKTRY) {
+        return code(c: lock_try(g, e, g.line(e.f, e.lo)));
+    } elseif (k == X_SYNC) {
+        return code(c: sync(g, e, g.line(e.f, e.lo)), own: m);
+    }
+    panic("no C for expression kind {k}");
+}
+
+// A call of a function of the program or of the runtime.
+fn call(gen g, hx e): string {
+    // Arguments run in the order they are written, so a named argument
+    // given first runs first; defaults run last. The function holds its
+    // arguments. A function of the runtime borrows them.
+    array<int> order = written_order(g, e.xs, e);
+    string rt = g.c.extern_c.get(e.iv, "");
+    target tg = call_target(g, e.iv, e.xs.length);
+    array<bool> own = tg.lend.map(fn(bool l) => rt == "" && !l);
+    opnds o = call_operands(g, e.xs, order, own, tg.lend);
+    array<string> v = [];
+    foreach (o.v as j => c) {
+        v.push(pass(g, e.iv, j, c, g.h(e.xs.get(j) ?? -1).ty));
+    }
+    return with_pre(o.pre, (rt == "" ? tg.name : rt) + "(" + v.join(", ") + ")");
+}
+
+fn ternary(gen g, hx e, bool m): code {
+    string c = cond(g, e.a);
+    code a = val(g, e.b);
+    code b = val(g, e.c);
+    int at = g.h(e.b).ty;
+    int bt = g.h(e.c).ty;
+    string ac = a.c;
+    string bc = b.c;
+    bool own = a.own;
+    if (a.own != b.own) {
+        // Both held, so the result is one or the other.
+        ac = a.own ? ac : rt_val(g, ac, at);
+        bc = b.own ? bc : rt_val(g, bc, bt);
+        own = true;
+    }
+    ac = own ? conv_o(g, ac, at, e.ty) : conv_b(g, ac, at, e.ty);
+    bc = own ? conv_o(g, bc, bt, e.ty) : conv_b(g, bc, bt, e.ty);
+    return code(c: "(({c}) ? ({ac}) : ({bc}))", own: own && m);
+}
+
+fn record_lit(gen g, hx e): string {
+    int r = e.iv;
+    opnds o = operands_in(g, e.xs, written_order(g, e.xs, e), e.xs.map(fn(int x) => true));
+    int rt = g.rec_ty(r);
+    string rc = ct(g, rt);
+    array<string> v = o.v;
+    string c = "";
+    if (g.rec(r).is_error) {
+        array<string> h = [];
+        for (int i = 0; i < 5; i++) {
+            h.push(v.get(i) ?? "");
+        }
+        c = "(({rc})\{ .h = \{ " + g.tid(rt) + ", sizeof({rc}), " + (h.get(0) ?? "") + ", " + (h.get(2) ?? "") + ", " + (h.get(3) ?? "") + ", " + (h.get(4) ?? "") + " }, .cause = " + (h.get(1) ?? "");
+        foreach (v as i => x) {
+            if (i >= 5) {
+                c += ", ." + g.field_c(r, i) + " = {x}";
+            }
+        }
+        c += " })";
+    } elseif (v.is_empty()) {
+        c = "(({rc})\{0})";
+    } else {
+        array<string> inits = [];
+        foreach (v as i => x) {
+            inits.push("." + g.field_c(r, i) + " = {x}");
+        }
+        c = "(({rc})\{ " + inits.join(", ") + " })";
+    }
+    return with_pre(o.pre, c);
+}
+
+record changed {
+    int i;
+    string v;
+    int ty;
+}
+
+fn with_code(gen g, hx e): string {
+    int rt = g.h(e.a).ty;
+    int r = g.t.get(rt).a;
+    // The base and the new values run first, each held by the pool; then
+    // the copy takes its own hold of each field.
+    string rc = ct(g, rt);
+    string t = g.tmp();
+    two base = pool_var(g, owned(g, e.a), rt);
+    string s = "(\{ {base.a}; ";
+    array<changed> vals = [];
+    for (int i = 0; i + 1 < e.xs.length; i += 2) {
+        int at = e.xs.get(i) ?? 0;
+        int fty = g.field(r, at).ty;
+        two p = pool_var(g, owned_to(g, e.xs.get(i + 1) ?? -1, fty), fty);
+        s += "{p.a}; ";
+        vals.push(changed(i: at, v: p.b, ty: fty));
+    }
+    string b = rt_val(g, base.b, rt);
+    s += "{rc} {t} = {b}; ";
+    foreach (vals as v) {
+        string fc = "{t}." + g.field_c(r, v.i);
+        string rl = rl_code(g, fc, v.ty);
+        string nv = rt_val(g, v.v, v.ty);
+        s += "{rl}{fc} = {nv}; ";
+    }
+    return s + "{t}; })";
+}
+
+// The expression inside implicit conversions.
+fn core(gen g, int x): hx {
+    hx e = g.h(x);
+    while (e.k == X_COERCE || e.k == X_NARROW) {
+        e = g.h(e.a);
+    }
+    return e;
+}
+
+fn move_code(gen g, int x): string {
+    // The value, then the variable it came from is emptied of its
+    // resource; anything counted stays with the variable.
+    string c = expr(g, x);
+    hx inner = core(g, x);
+    if (inner.k != X_LOCAL) {
+        return c;
+    }
+    named l = g.local(inner.iv);
+    string t = g.tmp();
+    string tc = ct(g, g.h(x).ty);
+    string f = forget_code(g, l.name, l.ty);
+    return "(\{ {tc} {t} = {c}; {f}{t}; })";
+}
+
+fn interp(gen g, array<int> ps): string {
+    string b = g.tmp();
+    string s = "(\{ ppl_buf {b} = \{0}; ";
+    foreach (ps as p) {
+        hx e = g.h(p);
+        if (e.k == X_STR && e.lo == e.hi) {
+            if (e.s != "") {
+                s += "ppl_buf_add(&{b}, " + c_text(e.s) + ", " + e.s.bytes().length + "); ";
+            }
+            continue;
+        }
+        int v = text_of(g, p);
+        string c = expr(g, v);
+        string t = text_b(g, c, g.h(v).ty);
+        s += "ppl_buf_str(&{b}, {t}); ";
+    }
+    return s + "ppl_buf_done(&{b}); })";
+}
+
+fn unary(gen g, string op, int x, int line): string {
+    string c = expr(g, x);
+    int t = g.h(x).ty;
+    if (op == "wneg") {
+        return "ppl_wsub_" + int_s(g.t.get(t).a) + "(0, {c})";
+    } elseif (op == "neg") {
+        ty u = g.t.get(t);
+        if (u.k == types.K_INT) {
+            return "ppl_neg_" + int_s(u.a) + "({c}, {line})";
+        } elseif (u.k == types.K_DURATION) {
+            return "ppl_neg_i64({c}, {line})";
+        } elseif (u.k == types.K_DECIMAL) {
+            return "ppl_dec_neg({c})";
+        }
+        return "(-({c}))";
+    } elseif (op == "bitnot") {
+        return "((" + ct(g, t) + ")~({c}))";
+    } elseif (op == "not") {
+        return "(!({c}))";
+    }
+    return c;
+}
+
+// ------------------------------------------------------------------ places
+
+// A place with no index in it, as a C lvalue.
+fn place(gen g, int p): string {
+    plc x = g.b.pl(p);
+    if (x.k == P_LOCAL) {
+        return g.local(x.a).name;
+    } elseif (x.k == P_FIELD && x.cls == OPENED) {
+        return place(g, x.a) + (nil_object(g, place_ty(g, x.a)) >= 0 ? "" : ".u.m" + g.tid(x.elem));
+    } elseif (x.k == P_FIELD) {
+        int r = g.t.get(place_ty(g, x.a)).a;
+        return place(g, x.a) + "." + g.field_c(r, x.b);
+    } elseif (x.k == P_STATIC) {
+        return static_c(g, x.a, x.b);
+    } elseif (x.k == P_DEREF) {
+        return deref(g, x.a);
+    }
+    panic("a place with an index or an object is written through `index_place`");
+}
+
+fn place_ty(gen g, int p): int {
+    plc x = g.b.pl(p);
+    if (x.k == P_LOCAL) {
+        return g.local(x.a).ty;
+    } elseif (x.k == P_FIELD && x.cls == OPENED) {
+        return x.elem;
+    } elseif (x.k == P_FIELD) {
+        return g.field(g.t.get(place_ty(g, x.a)).a, x.b).ty;
+    } elseif (x.k == P_INDEX) {
+        return elem_ty(g, place_ty(g, x.a));
+    } elseif (x.k == P_OBJFIELD) {
+        return g.cls_field(x.cls, x.b).ty;
+    } elseif (x.k == P_DEREF) {
+        return g.t.handle_inner(g.local(x.a).ty);
+    }
+    return g.cls_static(x.a, x.b).ty;
+}
+
+// A pointer to a place, which a C function changes in place.
+fn place_addr(gen g, int p, int line): string {
+    if (has_index(g, p)) {
+        two x = index_place(g, p, line, 0);
+        return "(\{ {x.a}(void *)({x.b}); })";
+    }
+    return "((void *)&" + place(g, p) + ")";
+}
+
+fn inc_dec(gen g, string op, int p, int line, bool wraps): string {
+    int pt = place_ty(g, p);
+    if (has_index(g, p)) {
+        two x = index_place(g, p, line, 0);
+        string v = g.tmp();
+        string c = ct(g, pt);
+        string code = inc_dec_on(g, op, "(*{v})", pt, line, wraps);
+        return "(\{ {x.a}{c} *{v} = {x.b}; {code}; })";
+    }
+    return inc_dec_on(g, op, place(g, p), pt, line, wraps);
+}
+
+fn inc_dec_on(gen g, string op, string pc, int pt, int line, bool wraps): string {
+    int i = g.t.get(pt).a;
+    string f = (wraps ? "w" : "") + (op == "preinc" || op == "postinc" ? "+" : "-");
+    string c = int_c(i);
+    int bt = g.t.base_of(pt);
+    string t = g.tmp();
+    if (bt != pt) {
+        // The new value keeps the rule of the type (section 3.12).
+        string v = g.tmp();
+        string made = binop(g, f, bt, t, "1", line);
+        string test_ = rule_guard(g, pt, v, line);
+        return "(\{ {c} {t} = {pc}, {v} = {made}; {test_} {pc} = {v}; " + (op.starts_with("pre") ? v : t) + "; })";
+    }
+    if (op == "preinc" || op == "predec") {
+        return "({pc} = " + binop(g, f, pt, pc, "1", line) + ")";
+    }
+    return "(\{ {c} {t} = {pc}; {pc} = " + binop(g, f, pt, t, "1", line) + "; {t}; })";
+}
+
+// --------------------------------------------------------------- operators
+
+fn binary(gen g, hx e, int line): string {
+    if (e.s == "&&" || e.s == "||") {
+        string a = expr(g, e.a);
+        string b = expr(g, e.b);
+        return "(({a}) {e.s} ({b}))";
+    }
+    if (e.s == "==" || e.s == "!=") {
+        hx a = g.h(e.a);
+        hx b = g.h(e.b);
+        if (a.k == X_OBJFIELD && b.k == X_OBJFIELD && a.ty == b.ty && shares(g, a.ty) && g.cls_field(a.b, a.iv).ty == a.ty && g.cls_field(b.b, b.iv).ty == a.ty && quiet(g, e.a) && quiet(g, e.b)) {
+            // Both are behind pointers: compared there, without a copy of either.
+            string x = obj_slot(g, used(g, expr(g, a.a), g.h(a.a).ty), a.b, a.iv);
+            string y = obj_slot(g, used(g, expr(g, b.a), g.h(b.a).ty), b.b, b.iv);
+            return "(" + (e.s == "!=" ? "!" : "") + shared_eq(g, a.ty) + "({x}, {y}))";
+        }
+    }
+    // `n * 5s` is kept as `5s * n`, so the right operand may be the one
+    // written first.
+    array<int> order = g.h(e.b).lo < g.h(e.a).lo ? [1, 0] : [0, 1];
+    opnds o = operands_in(g, [e.a, e.b], order, []);
+    if (e.iv == 1 && (e.s == "+" || e.s == "-" || e.s == "*") && g.t.int_ty(e.c) >= 0) {
+        // Proven to fit its type, so there is no overflow test (section
+        // 5.4, Proven ranges).
+        return with_pre(o.pre, "((" + ct(g, e.c) + ")((" + (o.v.get(0) ?? "") + ") {e.s} (" + (o.v.get(1) ?? "") + ")))");
+    }
+    string c = binop(g, e.s, e.c, o.v.get(0) ?? "", o.v.get(1) ?? "", line);
+    return with_pre(o.pre, c);
+}
+
+static readonly map<string, string> op_names = ["+" => "add", "-" => "sub", "*" => "mul", "/" => "div", "%" => "rem", "**" => "pow", "<<" => "shl", ">>" => "shr", "w+" => "wadd", "w-" => "wsub", "w*" => "wmul", "w**" => "wpow"];
+
+// `a op b` where `a` has type `t`; for shifts and for scaling a duration,
+// `b` is an integer.
+fn binop(gen g, string op, int t, string a, string b, int line): string {
+    if (op == "==") {
+        return eq(g, a, b, t);
+    } elseif (op == "!=") {
+        return "(!" + eq(g, a, b, t) + ")";
+    } elseif (op == "<=>") {
+        // Compare two temporaries, so each side runs once.
+        string x = g.tmp();
+        string y = g.tmp();
+        string c = ct(g, t);
+        string lt = binop(g, "<", t, x, y, line);
+        string gt = binop(g, ">", t, x, y, line);
+        // Written as a choice, so `(a <=> b) < 0` reduces to `a < b` once
+        // the C compiler sees both.
+        return "(\{ {c} {x} = {a}; {c} {y} = {b}; ({lt}) ? INT64_C(-1) : (int64_t)({gt}); })";
+    }
+    ty x = g.t.get(t);
+    string n = op_names.get(op, "");
+    if (x.k == types.K_INT) {
+        string s = int_s(x.a);
+        if (n == "shl" || n == "shr") {
+            return "ppl_{n}_{s}({a}, (int64_t)({b}), {line})";
+        } elseif (op.starts_with("w") && op != "w**") {
+            return "ppl_{n}_{s}({a}, {b})";
+        } elseif (n != "") {
+            return "ppl_{n}_{s}({a}, {b}, {line})";
+        } elseif (op == "&" || op == "|" || op == "^") {
+            return "((" + int_c(x.a) + ")(({a}) {op} ({b})))";
+        }
+    } elseif (x.k == types.K_FLOAT) {
+        string f = x.a == types.F32 ? "f" : "";
+        if (op == "%") {
+            return "fmod{f}({a}, {b})";
+        } elseif (op == "**") {
+            return "pow{f}({a}, {b})";
+        }
+    } elseif (x.k == types.K_DURATION) {
+        if (op == "+" || op == "-") {
+            return "ppl_{n}_i64({a}, {b}, {line})";
+        } elseif (op == "*" || op == "/") {
+            return "ppl_{n}_i64({a}, (int64_t)({b}), {line})";
+        }
+    } elseif (x.k == types.K_COMPLEX) {
+        return op == "*" || op == "/" ? "ppl_{n}_" + (x.a == types.F64 ? "c64" : "c32") + "({a}, {b})" : "(({a}) {op} ({b}))";
+    } elseif (x.k == types.K_DECIMAL) {
+        if (n != "") {
+            return "ppl_dec_{n}({a}, {b}, {line})";
+        }
+        return "(ppl_dec_cmp({a}, {b}) {op} 0)";
+    } elseif (x.k == types.K_STRING) {
+        return "(ppl_str_cmp({a}, {b}) {op} 0)";
+    } elseif (x.k == types.K_BYTES) {
+        return "ppl_str_concat({a}, {b})";
+    } elseif (x.k == types.K_ENUM) {
+        // Backed enums order by their values (section 5.5).
+        int bt = (g.c.enums.get(x.a) ?? new enuminfo("", -1, -1)).backing;
+        string values = g.enum_values(x.a);
+        return binop(g, op, bt, "{values}[{a}]", "{values}[{b}]", line);
+    }
+    return "(({a}) {op} ({b}))";
+}
+
+// The member of `?T` that is not `null`.
+fn not_null(gen g, int t): int {
+    foreach (g.t.members(t) as m) {
+        if (m != types.NULL) {
+            return m;
+        }
+    }
+    return types.UNKNOWN;
+}
+
+fn coalesce(gen g, hx e): string {
+    int at = g.h(e.a).ty;
+    int inner = not_null(g, at);
+    string ac = expr(g, e.a);
+    string t = g.tmp();
+    string uc = ct(g, at);
+    string v = conv_b(g, read_member(g, t, inner, at), inner, e.ty);
+    string bc = expr_to(g, e.b, e.ty);
+    return "(\{ {uc} {t} = {ac}; " + has_member(g, t, at, types.NULL) + " ? ({bc}) : ({v}); })";
+}
+
+// The items of `resource_list` and `resource_map` (`sema/items.ppl`), which
+// keep the place of each in memory.
+fn item_code(gen g, hx e, int x, int line): string {
+    string c = expr(g, x);
+    if (e.s == "res_keep") {
+        return "(int64_t)(intptr_t)({c})";
+    } elseif (e.s == "res_busy") {
+        return "(((ppl_obj *)(intptr_t)({c}))->color != 0)";
+    } elseif (e.s == "res_give") {
+        return "((ppl_obj *)(intptr_t)({c}))";
+    }
+    hx at = g.h(x);
+    if (at.k == X_LOCAL) {
+        // In a `foreach`, which keeps the whole list as it is.
+        return "((ppl_obj *)(intptr_t)({c}))";
+    }
+    // Lent until the statement ends: closing it before that is a panic.
+    string pin = pool_name(g, g.t.resource_members(e.ty).first() ?? e.ty);
+    g.until_end(cleanup(k: CL_PIN, s: pin));
+    string v = g.tmp();
+    string o = g.tmp();
+    if (!g.t.is_union(e.ty)) {
+        return "(\{ ppl_obj *{o} = (ppl_obj *)(intptr_t)({c}); ppl_res_pin(&{pin}, {o}); {o}; })";
+    }
+    int from = at.ty;
+    string fc = ct(g, from);
+    string rc = ct(g, e.ty);
+    int item = g.t.resource_members(e.ty).first() ?? types.UNKNOWN;
+    // The error of an index that misses is the same in both unions.
+    string failed = "({rc})\{ .tag = {v}.tag, .u.err = {v}.u.err }";
+    string found = conv_o(g, o, item, e.ty);
+    string r = g.tmp();
+    return "(\{ {fc} {v} = {c}; {rc} {r}; if (ppl_is_error_tag({v}.tag)) \{ {r} = {failed}; } else \{ ppl_obj *{o} = (ppl_obj *)(intptr_t)(" + read_member(g, v, types.INT, from) + "); ppl_res_pin(&{pin}, {o}); {r} = {found}; } {r}; })";
+}
+
+// The name in the source of the captured resource in local `l`.
+fn ref_name(gen g, int l): string {
+    foreach (g.fun(g.fn_no).params as p) {
+        if (p.local == l) {
+            return p.name;
+        }
+    }
+    return "";
+}
+
+// The use `x` of a resource through an object or a closure, with its code
+// `c`: a panic while something holds it (section 9.2).
+fn hold_test(gen g, int x, string c): string {
+    if (!g.b.held_uses.has(x)) {
+        return c;
+    }
+    by_ref u = g.b.held_uses.get(x, by_ref(name: "", fine: [], inside: false));
+    hx e = g.h(x);
+    string fine = u.fine.map(fn(int id) => string(g.b.held_ids.index_of(id) ?? -1) + ", ").join("");
+    return "ppl_hold_test({c}, " + g.line(e.f, e.lo) + ", " + c_text(u.name) + ", (const int32_t[])\{ {fine}-1 }, {u.inside})";
+}
+
+// The call `e` of function `f`, with its code `c`: when its result holds an
+// argument that objects or closures may refer to, that is noted until the
+// result closes.
+fn holding(gen g, hx e, int f, string c): string {
+    if (g.b.held_ids.is_empty() || !g.b.holds.has(f)) {
+        return c;
+    }
+    string s = "";
+    string r = g.tmp();
+    foreach (g.b.holds.get(f, []) as i => d) {
+        int id = g.b.held_ids.index_of((f << 8) | i) ?? -1;
+        if (id < 0) {
+            continue;
+        }
+        // A variable, or a field of one: reading it again does nothing.
+        string what = expr(g, e.xs.get(d.param) ?? -1);
+        string from = c_text(g.c.sig(f).name) + ", " + g.c.line_of(e.f, e.lo);
+        foreach (g.t.resource_members(e.ty) as m) {
+            string by = g.t.is_union(e.ty) ? member_c(g, r, e.ty, m) : r;
+            string when = g.t.is_union(e.ty) ? "if (" + has_member(g, r, e.ty, m) + ") " : "";
+            s += "{when}ppl_hold_add({by}, {what}, {id}, {from}); ";
+        }
+    }
+    string rc = ct(g, e.ty);
+    return s == "" ? c : "(\{ {rc} {r} = {c}; {s}{r}; })";
+}
+
+fn try_code(gen g, int x, int res, int parent = -1): string {
+    int inner = g.h(x).ty;
+    string c = expr(g, x);
+    if (!g.t.has_error(inner)) {
+        return c;
+    }
+    string t = g.tmp();
+    string e = g.tmp();
+    string ic = ct(g, inner);
+    bool u = g.t.is_union(inner);
+    string test_ = u ? "ppl_is_error_tag({t}.tag)" : "1";
+    string ptr = u ? "{t}.u.err" : conv_b(g, t, inner, types.ERROR);
+    string cleanup = exit_cleanup(g);
+    string on_err = "";
+    if (g.is_main) {
+        // Held, so the cleanup cannot let go of it first.
+        on_err = "ppl_err_rt({e}); {cleanup}ppl_top_error({e});";
+    } else {
+        // The error may belong to a temporary the cleanup lets go of.
+        string r = conv(g, e, types.ERROR, g.ret);
+        on_err = "ppl_err_rt({e}); {cleanup}return {r};";
+    }
+    if (parent >= 0) {
+        // The parent could not be made: what it has by then is closed here,
+        // and `undo` of the child leaves it alone.
+        string o = expr(g, g.h(x).xs.first() ?? -1);
+        on_err = undo_part(g, parent) + "({o}); ({o})->root |= 2; {on_err}";
+    }
+    string value = g.voidish(res) ? "(void)0" : conv_b(g, t, inner, res);
+    return "(\{ {ic} {t} = {c}; if ({test_}) \{ ppl_err_head *{e} = {ptr}; {on_err} } {value}; })";
+}
+
+// ---------------------------------------------------------------- builtins
+
+static readonly array<string> fresh_builtins = ["plain_error", "c_str_to_string", "c_read_bytes", "str_index", "parse", "wrap", "cause_text", "concat", "vec_widen", "vec_map", "mat_zero", "mat_of", "mat_turn", "mat_row", "mat_column", "mat_dot", "test_temp_dir", "rule_checked"];
+static readonly array<string> prim_builtins = ["byte_at", "byte_len", "bytes_of", "from_utf8", "from_code_point"];
+
+fn builtin(gen g, hx e, bool m): code {
+    string b = e.s;
+    int line = g.line(e.f, e.lo);
+    if (b.starts_with("prim.")) {
+        return prim(g, b.slice(5), e, line);
+    } elseif (prim_builtins.contains(b)) {
+        return prim(g, b, e, line);
+    }
+    int a0 = e.xs.first() ?? -1;
+    int t0 = a0 < 0 ? types.UNKNOWN : g.h(a0).ty;
+    if (b.starts_with("res_")) {
+        return code(c: item_code(g, e, a0, line));
+    }
+    if (b == "is_class") {
+        return code(c: "((" + expr(g, a0) + ") == {e.iv})");
+    }
+    if (b == "rule_check") {
+        return rule_check(g, e, a0, line);
+    }
+    if (b == "rule_kept") {
+        return code(c: rule_kept(g, e, a0, line));
+    }
+    bool fresh = fresh_builtins.contains(b);
+    string c = "";
+    if (b == "rule_checked") {
+        c = rule_checked(g, e, a0, line);
+    } elseif (b == "convert") {
+        fresh = e.ty == types.STRING && t0 != types.STRING && t0 != types.BYTES;
+        c = convert(g, expr(g, a0), t0, e.ty, line);
+    } elseif (b == "str_len") {
+        c = "ppl_str_len(" + expr(g, a0) + ")";
+    } elseif (b == "str_index") {
+        opnds o = operands(g, e.xs);
+        c = with_pre(o.pre, "ppl_str_index(" + (o.v.get(0) ?? "") + ", (int64_t)(" + (o.v.get(1) ?? "") + "), {line})");
+    } elseif (b == "enum_value") {
+        c = g.enum_values(g.t.get(t0).a) + "[" + expr(g, a0) + "]";
+    } elseif (b == "enum_from") {
+        c = enum_from(g, e, a0);
+    } elseif (b == "wide_lit") {
+        c = wide_lit(g.h(a0).s, e.c == 1, int_c(g.t.get(e.ty).a));
+    } elseif (b == "dec_lit") {
+        c = dec_lit(g.h(a0).s, e.iv, e.c == 1);
+    } elseif (b == "parse") {
+        c = parse(g, expr(g, a0), e.ty, line);
+    } elseif (b == "caller_place") {
+        int r = g.t.get(e.ty).a;
+        string tc = ct(g, e.ty);
+        array<string> names = [g.field_c(r, 0), g.field_c(r, 1), g.field_c(r, 2)];
+        string file = "PPL_POS_FILE({line})";
+        c = "(({tc})\{ ." + (names.get(0) ?? "") + " = \{ {file}, (int64_t)strlen({file}), NULL }, ." + (names.get(1) ?? "") + " = PPL_POS_LINE({line}), ." + (names.get(2) ?? "") + " = " + lit_s(g.fn_name) + " })";
+    } elseif (b == "plain_error") {
+        string msg = expr(g, a0);
+        c = "ppl_error_new({msg}, {line}, " + lit_s(g.fn_name) + ")";
+    } elseif (b == "wrap") {
+        c = wrap_code(g, e, t0);
+    } elseif (b == "concat") {
+        // A variadic parameter given `...` spreads (section 10.3).
+        opnds o = operands(g, e.xs);
+        ty at = g.t.get(e.ty);
+        int et = at.k == types.K_ARRAY ? at.a : types.UNKNOWN;
+        string ec = ct(g, et);
+        string sh = rt_fn(g, et);
+        string tv = g.tmp();
+        c = with_pre(o.pre, "(\{ ppl_vec {tv}[] = \{ " + o.v.join(", ") + " }; ppl_vec_concat(sizeof({ec}), {sh}, " + string(o.v.length) + ", {tv}); })");
+    } elseif (b == "complex_new") {
+        opnds o = operands(g, e.xs);
+        string re = o.v.get(0) ?? "";
+        string im = o.v.get(1) ?? "";
+        string part = ct(g, g.t.part_of(e.ty));
+        return code(c: with_pre(o.pre, "__builtin_complex(({part})({re}), ({part})({im}))"));
+    } elseif (b == "vec_widen") {
+        // A spread array whose element type only fits the parameter's.
+        int from = g.t.get(t0).a;
+        int et = g.t.get(e.ty).a;
+        string fc = ct(g, from);
+        string tc = ct(g, et);
+        string sh = rt_fn(g, et);
+        string rl = rl_fn(g, et);
+        string src = expr(g, a0);
+        string s = g.tmp();
+        string r = g.tmp();
+        string i = g.tmp();
+        string item = conv_o(g, rt_val(g, "(({fc} *)ppl_vdata({s}))[{i}]", from), from, et);
+        c = "(\{ ppl_vec {s} = {src}; ppl_vec {r} = \{NULL}; for (int64_t {i} = 0; {i} < ppl_vec_len({s}); {i}++) *({tc} *)ppl_vec_push(&{r}, sizeof({tc}), {sh}, {rl}) = {item}; {r}; })";
+    } elseif (b == "vec_map") {
+        c = vec_map(g, e, line);
+    } elseif (b.starts_with("mat_")) {
+        c = mats.builtin(g, e, line);
+    } elseif (b == "vec_reduce") {
+        c = vec_reduce(g, e, line);
+    } elseif (b == "from_end") {
+        // Read by the `slice` that takes it, which counts it from the end.
+        c = expr(g, a0);
+    } elseif (b == "cause_text") {
+        c = cause_text_code(g, e, t0);
+    } elseif (b == "assert") {
+        string v = expr(g, a0);
+        string msg = e.xs.length > 1 ? expr(g, e.xs.get(1) ?? -1) : "PPL_LIT(\"\", 0)";
+        c = "(\{ if (!({v})) ppl_assert_fail({line}, {msg}); })";
+    } elseif (b == "panic") {
+        c = "ppl_panic_at({line}, \"\", " + expr(g, a0) + ")";
+    } elseif (b == "identity") {
+        c = "((int64_t)(intptr_t)(" + expr(g, a0) + "))";
+    } elseif (b == "c_str_temp") {
+        // Only as a C call's argument, which frees it (`c_call`).
+        c = "ppl_cstr_tmp(" + expr(g, a0) + ", {line})";
+    } elseif (b == "c_size_of" || b == "c_align_of" || b == "c_offset_of") {
+        c = c_layout_query(g, e);
+    } elseif (b == "c_addr") {
+        c = "((void *)&" + expr(g, a0) + ")";
+    } elseif (b == "c_str_to_string") {
+        c = "ppl_cstr_to_str(" + expr(g, a0) + ", {line})";
+    } elseif (b == "c_fn_ptr") {
+        c = c_fn_ptr(g, a0);
+    } elseif (b == "c_is_null") {
+        c = "((" + expr(g, a0) + ") == NULL)";
+    } elseif (b.starts_with("test_")) {
+        c = test_check(g, e, line);
+    } elseif (b.starts_with("c_")) {
+        c = c_memory(g, e, line);
+    } else {
+        panic("no C for `{b}`");
+    }
+    return code(c: c, own: fresh && m);
+}
+
+// ------------------------------------------------------- types with rules
+
+// The rule of type `to` as a message ends: "1000..100000 for `salary`".
+fn rule_text(gen g, int to): string {
+    types.rule r = g.t.rule(g.t.rule_of(to));
+    string ends = r.is_float ? string(r.flo) + ".." + string(r.fhi) : string(r.lo) + ".." + string(r.hi);
+    return ends + " for `" + r.name + "`";
+}
+
+// What a test of `v` against the rule of `to` needs: `n`, the number that
+// is tested, as C; `bad`, the condition that it breaks the rule; and
+// `kind`, "i", "f" or "n" for an integer, a float or a length.
+record rule_parts {
+    string n;
+    string bad;
+    string kind;
+}
+
+fn rule_test(gen g, int to, string v): rule_parts {
+    types.rule r = g.t.rule(g.t.rule_of(to));
+    if (r.kind == types.R_LENGTH) {
+        int k = g.kind(r.base);
+        string n = k == types.K_STRING ? "ppl_str_len({v})" : k == types.K_BYTES ? "({v}).len" : "ppl_vec_len({v})";
+        return rule_parts(n: n, bad: "@ < " + i64_lit(r.lo) + " || @ > " + i64_lit(r.hi), kind: "n");
+    } elseif (r.is_float) {
+        return rule_parts(n: "(double)({v})", bad: "!(@ >= " + float_lit(g, r.flo, types.FLOAT) + " && @ <= " + float_lit(g, r.fhi, types.FLOAT) + ")", kind: "f");
+    }
+    return rule_parts(n: "(int64_t)({v})", bad: "@ < " + i64_lit(r.lo) + " || @ > " + i64_lit(r.hi), kind: "i");
+}
+
+// The helper that panics when a value breaks its rule.
+fn rule_fail(gen g, string kind): string {
+    string name = "ppl_rule_fail_{kind}";
+    if (g.first(name)) {
+        string ct_ = kind == "f" ? "double" : "int64_t";
+        string fmt = kind == "f" ? "\"value %.17g out of range %s\"" : kind == "n" ? "\"length %\" PRId64 \" out of range %s\"" : "\"value %\" PRId64 \" out of range %s\"";
+        string nan = kind == "f" ? "    if (v != v) \{\n        snprintf(buf, sizeof buf, \"value NaN out of range %s\", rule);\n        ppl_panic_c(line, buf);\n    }\n" : "";
+        g.helper("PPL_NORETURN PPL_UNUSED static void {name}(int64_t line, {ct_} v, const char *rule) \{\n    char buf[256];\n{nan}    snprintf(buf, sizeof buf, {fmt}, v, rule);\n    ppl_panic_c(line, buf);\n}\n\n");
+    }
+    return name;
+}
+
+// `name(x)` for a type with a rule, when the value is not proven: the
+// value itself, after a test that panics (section 3.12).
+fn rule_check(gen g, hx e, int a0, int line): code {
+    code inner = val(g, a0);
+    string tc = ct(g, e.ty);
+    string v = g.tmp();
+    string test_ = rule_guard(g, e.iv, v, line);
+    return code(c: "(\{ {tc} {v} = {inner.c}; {test_} {v}; })", own: inner.own);
+}
+
+// The statements that panic when the C variable `v` breaks the rule of `to`.
+fn rule_guard(gen g, int to, string v, int line): string {
+    string n = g.tmp();
+    rule_parts p = rule_test(g, to, v);
+    string nc = p.kind == "f" ? "double" : "int64_t";
+    string fail = rule_fail(g, p.kind);
+    string bad = p.bad.replace("@", n);
+    string rule = "\"" + rule_text(g, to) + "\"";
+    return "{nc} {n} = {p.n}; if ({bad}) {fail}({line}, {n}, {rule});";
+}
+
+// `name(x)` for a type with `@rule.check`: `a0` calls the function of the
+// type, which gives the value or an error; an error panics here.
+fn rule_kept(gen g, hx e, int a0, int line): string {
+    int ut = g.h(a0).ty;
+    string t = g.tmp();
+    string c = expr(g, a0);
+    string uc = ct(g, ut);
+    string name = g.t.rule(g.t.rule_of(e.iv)).name;
+    string own = g.c.check_rec < 0 ? "-1" : string(g.tid(g.rec_ty(g.c.check_rec)));
+    return "(\{ {uc} {t} = {c}; if (ppl_is_error_tag({t}.tag)) ppl_panic_at({line}, {t}.tag == {own} ? \"`{name}`: \" : \"\", {t}.u.err->message); " + conv_b(g, t, ut, e.iv) + "; })";
+}
+
+// `name.checked(x)`: the value in the union `e.ty`, or a `range_error` or
+// a `length_error` (section 3.12).
+fn rule_checked(gen g, hx e, int a0, int line): string {
+    int to = e.iv;
+    types.rule r = g.t.rule(g.t.rule_of(to));
+    bool length = r.kind == types.R_LENGTH;
+    int rec = length ? g.c.length_rec : g.c.range_rec;
+    int et = g.rec_ty(rec);
+    string ec = ct(g, et);
+    string helper = length ? "ppl_length_err" : r.is_float ? "ppl_range_err_f" : "ppl_range_err_i";
+    if (g.first(helper)) {
+        string head = "\{ " + g.tid(et) + ", sizeof({ec}), ppl_cstr(buf), ppl_cstr(PPL_POS_FILE(line)), PPL_POS_LINE(line), function }, .cause = PPL_LIT(\"\", 0)";
+        string f5 = g.field_c(rec, 5);
+        string f6 = g.field_c(rec, 6);
+        string f7 = g.field_c(rec, 7);
+        if (length) {
+            g.helper("PPL_UNUSED static ppl_err_head *{helper}(int64_t v, int64_t lo, int64_t hi, const char *rule, int64_t line, ppl_str function) \{\n    char buf[256];\n    snprintf(buf, sizeof buf, \"length %\" PRId64 \" out of range %s\", v, rule);\n    {ec} e = \{ .h = {head}, .{f5} = v, .{f6} = lo, .{f7} = hi };\n    return ppl_box(&e, sizeof e);\n}\n\n");
+        } elseif (r.is_float) {
+            g.helper("PPL_UNUSED static ppl_err_head *{helper}(double v, double lo, double hi, const char *rule, int64_t line, ppl_str function) \{\n    char buf[256];\n    snprintf(buf, sizeof buf, \"value %.17g out of range %s\", v, rule);\n    {ec} e = \{ .h = {head}, .{f5} = ppl_str_from_f64(v), .{f6} = ppl_str_from_f64(lo), .{f7} = ppl_str_from_f64(hi) };\n    return ppl_box(&e, sizeof e);\n}\n\n");
+        } else {
+            g.helper("PPL_UNUSED static ppl_err_head *{helper}(int64_t v, int64_t lo, int64_t hi, const char *rule, int64_t line, ppl_str function) \{\n    char buf[256];\n    snprintf(buf, sizeof buf, \"value %\" PRId64 \" out of range %s\", v, rule);\n    {ec} e = \{ .h = {head}, .{f5} = ppl_str_from_i64(v), .{f6} = ppl_str_from_i64(lo), .{f7} = ppl_str_from_i64(hi) };\n    return ppl_box(&e, sizeof e);\n}\n\n");
+        }
+    }
+    string tc = ct(g, to);
+    string uc = ct(g, e.ty);
+    string v = g.tmp();
+    string n = g.tmp();
+    string u = g.tmp();
+    string err = g.tmp();
+    rule_parts p = rule_test(g, to, v);
+    string nc = p.kind == "f" ? "double" : "int64_t";
+    string bad = p.bad.replace("@", n);
+    string rule = "\"" + rule_text(g, to) + "\"";
+    string lo = r.is_float ? float_lit(g, r.flo, types.FLOAT) : i64_lit(r.lo);
+    string hi = r.is_float ? float_lit(g, r.fhi, types.FLOAT) : i64_lit(r.hi);
+    string func = lit_s(g.fn_name);
+    string src = expr(g, a0);
+    string held = rt_val(g, v, to);
+    return "(\{ {tc} {v} = {src}; {nc} {n} = {p.n}; {uc} {u}; if ({bad}) \{ ppl_err_head *{err} = {helper}({n}, {lo}, {hi}, {rule}, {line}, {func}); {u}.tag = {err}->type; {u}.u.err = {err}; } else \{ {u}.tag = " + g.tid(to) + "; {u}.u.m" + g.tid(to) + " = {held}; } {u}; })";
+}
+
+fn enum_from(gen g, hx e, int a0): string {
+    enuminfo en = g.c.enums.get(e.iv) ?? new enuminfo("", -1, -1);
+    int et = not_null(g, e.ty);
+    string bc = ct(g, en.backing);
+    string uc = ct(g, e.ty);
+    string v = expr(g, a0);
+    string t = g.tmp();
+    string r = g.tmp();
+    string i = g.tmp();
+    string values = g.enum_values(e.iv);
+    string test_ = eq(g, "{values}[{i}]", t, en.backing);
+    return "(\{ {bc} {t} = {v}; {uc} {r}; {r}.tag = " + types.NULL + "; for (int32_t {i} = 0; {i} < " + en.cases.length + "; {i}++) if ({test_}) \{ {r}.tag = " + g.tid(et) + "; {r}.u.m" + g.tid(et) + " = {i}; break; } {r}; })";
+}
+
+fn wrap_code(gen g, hx e, int et): string {
+    opnds o = operands(g, e.xs);
+    array<string> v = o.v;
+    string ptr = "";
+    if (g.t.is_union(et)) {
+        string t = g.tmp();
+        string c = ct(g, et);
+        ptr = "(\{ {c} {t} = " + (v.get(0) ?? "") + "; {t}.u.err; })";
+    } else {
+        ptr = conv_b(g, v.get(0) ?? "", et, types.ERROR);
+    }
+    discard v[0] = ptr;
+    string w = with_pre(o.pre, "ppl_wrap(" + v.join(", ") + ")");
+    return conv_o(g, w, types.ERROR, e.ty);
+}
+
+// The text `wrap` puts in a cause, for `try … as` (section 8.3).
+fn cause_text_code(gen g, hx e, int et): string {
+    opnds o = operands(g, e.xs);
+    string ptr = "";
+    if (g.t.is_union(et)) {
+        string t = g.tmp();
+        string c = ct(g, et);
+        ptr = "(\{ {c} {t} = " + (o.v.get(0) ?? "") + "; {t}.u.err; })";
+    } else {
+        ptr = conv_b(g, o.v.get(0) ?? "", et, types.ERROR);
+    }
+    return with_pre(o.pre, "ppl_cause_text(" + ptr + ")");
+}
+
+static readonly array<string> int_mins = ["-128", "-32768", "-2147483648", "-9223372036854775808", "0", "0", "0", "0"];
+static readonly array<string> int_maxs = ["127", "32767", "2147483647", "9223372036854775807", "255", "65535", "4294967295", "18446744073709551615"];
+
+fn int_min(int i): string {
+    return int_mins.get(i) ?? "0";
+}
+
+fn int_max(int i): string {
+    return int_maxs.get(i) ?? "0";
+}
+
+// `int8(x)`, `float(n)`, `string(x)` and the other conversions (section
+// 3.11).
+fn convert(gen g, string c, int from, int to, int line): string {
+    string tc = ct(g, to);
+    ty a = g.t.get(from);
+    ty b = g.t.get(to);
+    bool pa = a.k == types.K_CSTR || a.k == types.K_CPTR;
+    bool pb = b.k == types.K_CSTR || b.k == types.K_CPTR;
+    if (pa && pb) {
+        return "(({tc})({c}))";
+    } elseif ((a.k == types.K_CPTR && b.k == types.K_INT) || (a.k == types.K_INT && b.k == types.K_CPTR)) {
+        // An address as a number and back (section 15.6).
+        return "(({tc})(uintptr_t)({c}))";
+    } elseif (b.k == types.K_STRING) {
+        return text_code(g, c, from);
+    } elseif (a.k == types.K_DECIMAL && b.k == types.K_FLOAT) {
+        return "(({tc})ppl_dec_to_f64({c}))";
+    } elseif (a.k == types.K_DECIMAL) {
+        // The whole part, which must fit the integer (section 3.11).
+        string ok = g.tmp();
+        string w = g.tmp();
+        if (types.int_bits(b.a) == 128) {
+            string sg = types.int_signed(b.a) ? "true" : "false";
+            return "(\{ bool {ok}; ppl_i128 {w} = ppl_dec_to_i128({c}, {sg}, &{ok}); if (!{ok}) ppl_panic_c({line}, \"integer overflow in conversion to " + types.int_name(b.a) + "\"); ({tc}){w}; })";
+        }
+        string whole = "(\{ bool {ok}; int64_t {w} = ppl_dec_to_i64({c}, &{ok}); if (!{ok}) ppl_panic_c({line}, \"integer overflow in conversion to " + types.int_name(b.a) + "\"); {w}; })";
+        return convert(g, whole, types.INT, to, line);
+    } elseif (b.k == types.K_DECIMAL && a.k == types.K_FLOAT) {
+        return "ppl_dec_from_f64((double)({c}), " + (a.a == types.F32 ? "true" : "false") + ", {line})";
+    } elseif (b.k == types.K_DECIMAL && types.int_bits(a.a) == 128) {
+        return "ppl_dec_from_" + int_s(a.a) + "({c}, {line})";
+    } elseif (b.k == types.K_DECIMAL) {
+        return types.int_signed(a.a) ? "ppl_dec_from_i64((int64_t)({c}))" : "ppl_dec_from_u64((uint64_t)({c}))";
+    } elseif (a.k == types.K_INT && b.k == types.K_INT) {
+        // A conversion that loses range overflows, and overflow panics
+        // (sections 3.11 and 5.4).
+        array<string> conds = [];
+        string t = g.tmp();
+        bool sa = types.int_signed(a.a);
+        bool sb = types.int_signed(b.a);
+        int wa = types.int_bits(a.a);
+        int wb = types.int_bits(b.a);
+        string lo = int_min(b.a);
+        string hi = int_max(b.a);
+        if (wb == 128) {
+            // To 128 bits: only a negative number, or the top half of
+            // `uint128`, has no place.
+            if (sa && !sb) {
+                conds.push("{t} < 0");
+            } elseif (wa == 128 && !sa && sb) {
+                conds.push("{t} > (ppl_u128)PPL_I128_MAX");
+            }
+        } elseif (wa == 128) {
+            // From 128 bits: compared as 128-bit numbers.
+            if (sa) {
+                conds.push("{t} < (ppl_i128)" + (sb ? (b.a == types.I64 ? "INT64_MIN" : "INT64_C({lo})") : "0"));
+                conds.push("{t} > (ppl_i128)UINT64_C({hi})");
+            } else {
+                conds.push("{t} > (ppl_u128)UINT64_C({hi})");
+            }
+        } else {
+            if (sa && (!sb || wa > wb)) {
+                conds.push("{t} < {lo}");
+            }
+            if (wa > wb || (wa == wb && !sa && sb)) {
+                conds.push(sa ? "(int64_t){t} > INT64_C({hi})" : "(uint64_t){t} > UINT64_C({hi})");
+            }
+        }
+        if (conds.is_empty()) {
+            return "(({tc})({c}))";
+        }
+        return "(\{ " + int_c(a.a) + " {t} = {c}; if (" + conds.join(" || ") + ") ppl_panic_c({line}, \"integer overflow in conversion to " + types.int_name(b.a) + "\"); ({tc}){t}; })";
+    } elseif (a.k == types.K_FLOAT && b.k == types.K_INT) {
+        return "ppl_f2i_" + int_s(b.a) + "((double)({c}), {line})";
+    }
+    return "(({tc})({c}))";
+}
+
+// An integer of more than 64 bits written in the program, from its
+// digits: a constant of C, nineteen digits at a time.
+fn wide_lit(string digits, bool negative, string tc): string {
+    string code = "";
+    int at = digits.length % 19;
+    if (at > 0) {
+        code = "(unsigned __int128)UINT64_C(" + digits.slice(0, at) + ")";
+    }
+    while (at < digits.length) {
+        string part = digits.slice(at, at + 19);
+        // A zero in front would make C read the rest as octal.
+        while (part.length > 1 && part.starts_with("0")) {
+            part = part.slice(1);
+        }
+        code = code == "" ? "(unsigned __int128)UINT64_C({part})" : "({code} * UINT64_C(10000000000000000000) + UINT64_C({part}))";
+        at += 19;
+    }
+    // Negated while unsigned, so the lowest `int128` is no overflow.
+    return negative ? "(({tc})((unsigned __int128)0 - {code}))" : "(({tc}){code})";
+}
+
+// A decimal written in the program: its digits without the point, and how
+// many of them stand after it. It is a constant of C, so it also stands
+// where C wants one.
+fn dec_lit(string digits, int scale, bool negative): string {
+    string high = digits.length > 19 ? digits.slice(0, digits.length - 19) : "0";
+    string low = digits.length > 19 ? digits.slice(digits.length - 19) : digits;
+    string sign = negative ? "-" : "";
+    // A zero in front would make C read the rest as octal.
+    while (low.length > 1 && low.starts_with("0")) {
+        low = low.slice(1);
+    }
+    return "((ppl_dec)\{ {sign}(__int128)((unsigned __int128)UINT64_C({high}) * UINT64_C(10000000000000000000) + UINT64_C({low})), {scale} })";
+}
+
+// `int("12")` and the other parses from text, giving `T|error`.
+fn parse(gen g, string c, int rt, int line): string {
+    int to = types.UNKNOWN;
+    foreach (g.t.members(rt) as m) {
+        if (!g.t.is_error_member(m)) {
+            to = m;
+            break;
+        }
+    }
+    string uc = ct(g, rt);
+    string tc = ct(g, to);
+    string s = g.tmp();
+    string r = g.tmp();
+    string v = g.tmp();
+    string e = g.tmp();
+    string func = lit_s(g.fn_name);
+    ty x = g.t.get(to);
+    string decl = "";
+    string test_ = "";
+    string name = "";
+    if (x.k == types.K_DECIMAL) {
+        decl = "ppl_dec {v};";
+        test_ = "ppl_dec_parse({s}, &{v})";
+        name = "decimal";
+    } elseif (x.k == types.K_INT && types.int_bits(x.a) == 128) {
+        decl = "ppl_u128 {v};";
+        test_ = "ppl_parse_wide({s}, " + (types.int_signed(x.a) ? "true" : "false") + ", &{v})";
+        name = types.int_name(x.a);
+    } elseif (x.k == types.K_INT) {
+        string lo = x.a == types.I64 ? "INT64_MIN" : "INT64_C(" + int_min(x.a) + ")";
+        string sg = types.int_signed(x.a) ? "true" : "false";
+        decl = "uint64_t {v};";
+        test_ = "ppl_parse_i({s}, {lo}, UINT64_C(" + int_max(x.a) + "), {sg}, &{v})";
+        name = types.int_name(x.a);
+    } elseif (x.a == types.F32) {
+        // Read as the type it has, so a `float32` is rounded once.
+        decl = "float {v};";
+        test_ = "ppl_parse_f32({s}, &{v})";
+        name = "float32";
+    } else {
+        decl = "double {v};";
+        test_ = "ppl_parse_f({s}, &{v})";
+        name = "float";
+    }
+    return "(\{ ppl_str {s} = {c}; {uc} {r}; {decl} if ({test_}) \{ {r}.tag = " + g.tid(to) + "; {r}.u.m" + g.tid(to) + " = ({tc}){v}; } else \{ ppl_err_head *{e} = ppl_parse_error({s}, \"{name}\", {line}, {func}); {r}.tag = {e}->type; {r}.u.err = {e}; } {r}; })";
+}
+
+// The operands of a chain of `+` that joins strings, left to right, after
+// `before`.
+fn concat_parts(gen g, int x, array<int> before): array<int> {
+    hx e = g.h(x);
+    if (e.k == X_CONCAT) {
+        return concat_parts(g, e.b, concat_parts(g, e.a, before));
+    }
+    array<int> out = before;
+    out.push(x);
+    return out;
+}
+
+// ------------------------------------------------- arithmetic on arrays
+
+// The element type of an array, or -1.
+fn vec_elem(gen g, int t): int {
+    ty x = g.t.get(t);
+    if (x.k == types.K_RECORD) {
+        return matrix.held(g.b.c, t);
+    }
+    return x.k == types.K_ARRAY || x.k == types.K_FIXED ? x.a : -1;
+}
+
+// `vec_map`: a new array whose elements the postfix work in its first
+// argument gives, reading the other arguments, in one loop with the data
+// marked `restrict` (Numeric work, B3 and B4).
+fn vec_map(gen g, hx e, int line): string {
+    string prog = g.h(e.xs.get(0) ?? -1).s;
+    array<int> leaves = e.xs.slice(1);
+    opnds o = operands(g, leaves);
+    int r = vec_elem(g, e.ty);
+    string rc = ct(g, r);
+    string n = g.tmp();
+    string s = "(\{ ";
+    array<string> names = [];
+    array<bool> casts = [];
+    array<bool> arrs = [];
+    string ptrs = "";
+    bool have_n = false;
+    // The rows and columns of the first matrix, and so of the result.
+    string rows = "";
+    string cols = "";
+    for (int k = 0; k < leaves.length; k++) {
+        int lt = g.h(leaves.get(k) ?? -1).ty;
+        string v = o.v.get(k) ?? "";
+        int el = vec_elem(g, lt);
+        if (el >= 0 && g.kind(lt) == types.K_RECORD) {
+            string a = g.tmp();
+            string d = g.tmp();
+            string ec = ct(g, el);
+            string size = mats.sizes(g, a, lt);
+            s += ct(g, lt) + " {a} = {v}; ";
+            if (have_n) {
+                s += "PPL_MAT_SAME({rows}, {cols}, {size}, {line}); ";
+            } else {
+                rows = g.tmp();
+                cols = g.tmp();
+                s += "int64_t {rows} = " + mats.part(g, a, lt, 0) + ", {cols} = " + mats.part(g, a, lt, 1) + ", {n} = {rows} * {cols}; ";
+                have_n = true;
+            }
+            ptrs += "const {ec} *restrict {d} = (const {ec} *)ppl_vdata(" + mats.part(g, a, lt, 2) + "); ";
+            names.push(d);
+            casts.push(el != r);
+            arrs.push(true);
+        } elseif (el >= 0 && g.kind(lt) == types.K_FIXED) {
+            // A fixed-size array: its length was compared by the checker.
+            string a = g.tmp();
+            string d = g.tmp();
+            string ec = ct(g, el);
+            string fc = ct(g, lt);
+            s += "{fc} {a} = {v}; ";
+            if (!have_n) {
+                s += "int64_t {n} = INT64_C(" + g.t.get(lt).n + "); ";
+                have_n = true;
+            }
+            ptrs += "const {ec} *restrict {d} = {a}.a; ";
+            names.push(d);
+            casts.push(el != r);
+            arrs.push(true);
+        } elseif (el >= 0) {
+            string a = g.tmp();
+            string d = g.tmp();
+            string ec = ct(g, el);
+            s += "ppl_vec {a} = {v}; ";
+            if (have_n) {
+                s += "if (ppl_vec_len({a}) != {n}) ppl_vec_lens_fail({n}, ppl_vec_len({a}), {line}); ";
+            } else {
+                s += "int64_t {n} = ppl_vec_len({a}); ";
+                have_n = true;
+            }
+            ptrs += "const {ec} *restrict {d} = (const {ec} *)ppl_vdata({a}); ";
+            names.push(d);
+            casts.push(el != r);
+            arrs.push(true);
+        } else {
+            string c = ct(g, lt);
+            string tv = g.tmp();
+            s += "{c} {tv} = {v}; ";
+            names.push(tv);
+            casts.push(lt != r);
+            arrs.push(false);
+        }
+    }
+    string res = g.tmp();
+    string out = g.tmp();
+    string i = g.tmp();
+    s += ptrs;
+    if (g.kind(e.ty) == types.K_FIXED) {
+        string fc = ct(g, e.ty);
+        s += "{fc} {res}; {rc} *restrict {out} = {res}.a; ";
+    } else {
+        s += "ppl_vec {res} = ppl_vec_new(sizeof({rc}), {n}); {rc} *restrict {out} = ({rc} *)ppl_vdata({res}); ";
+    }
+    // Proven to stay inside the element type: no overflow tests.
+    bool plain = e.iv == 1 && g.t.int_ty(r) >= 0;
+    array<string> stack = [];
+    foreach (prog.split(" ") as tk) {
+        if (k = int.parse(tk) is) {
+            int: {
+                string name = names.get(k) ?? "";
+                string at = (arrs.get(k) ?? false) ? "{name}[{i}]" : name;
+                stack.push((casts.get(k) ?? false) ? "(({rc}){at})" : at);
+            }
+            default: {
+                string b = stack.pop() ?? "";
+                if (tk == "wneg") {
+                    stack.push("ppl_wsub_" + int_s(g.t.get(r).a) + "(0, {b})");
+                } elseif (tk == "neg") {
+                    ty u = g.t.get(r);
+                    stack.push(u.k == types.K_DECIMAL ? "ppl_dec_neg({b})" : (u.k == types.K_INT && !plain ? "ppl_neg_" + int_s(u.a) + "({b}, {line})" : "(({rc})(-({b})))"));
+                } elseif (plain) {
+                    string a = stack.pop() ?? "";
+                    stack.push("(({rc})(({a}) {tk} ({b})))");
+                } else {
+                    string a = stack.pop() ?? "";
+                    stack.push(binop(g, tk, r, a, b, line));
+                }
+            }
+        }
+    }
+    string x = stack.pop() ?? "";
+    string loop = "for (int64_t {i} = 0; {i} < {n}; {i}++) {out}[{i}] = {x};";
+    s += (plain ? loop + " " : quick_sum(g, prog, r, names, arrs, out, n, i, loop)) + (rows == "" ? res : mats.made(g, e.ty, rows, cols, res)) + "; })";
+    return with_pre(o.pre, s);
+}
+
+// The loop of a `vec_map` of whole numbers with a sign that only adds, takes away and
+// turns signs, in a form that the wide registers can do: whether a step left the type is
+// gathered in the top bit of `lost`, and only then `loop`, which tests each step, runs and
+// stops the program. `loop` itself for all other work.
+fn quick_sum(gen g, string prog, int r, array<string> names, array<bool> arrs, string out, string n, string i, string loop): string {
+    ty t = g.t.get(g.t.based(r));
+    if (t.k != types.K_INT || !types.int_signed(t.a) || types.int_bits(t.a) > 64) {
+        return loop + " ";
+    }
+    string rc = ct(g, r);
+    string uc = "uint" + types.int_bits(t.a) + "_t";
+    string lost = g.tmp();
+    string body = "";
+    array<string> stack = [];
+    foreach (prog.split(" ") as tk) {
+        if (k = int.parse(tk) is) {
+            int: {
+                string name = names.get(k) ?? "";
+                string v = g.tmp();
+                body += "{rc} {v} = ({rc}){name}" + ((arrs.get(k) ?? false) ? "[{i}]" : "") + "; ";
+                stack.push(v);
+            }
+            default: {
+                string b = stack.pop() ?? "";
+                string v = g.tmp();
+                if (tk == "neg") {
+                    body += "{rc} {v} = ({rc})(({uc})0 - ({uc}){b}); {lost} |= {b} & {v}; ";
+                } elseif (tk == "+" || tk == "-") {
+                    string a = stack.pop() ?? "";
+                    string other = tk == "+" ? "({b} ^ {v})" : "({a} ^ {b})";
+                    body += "{rc} {v} = ({rc})(({uc}){a} {tk} ({uc}){b}); {lost} |= ({a} ^ {v}) & {other}; ";
+                } else {
+                    return loop + " ";
+                }
+                stack.push(v);
+            }
+        }
+    }
+    string v = stack.pop() ?? "";
+    return "{rc} {lost} = 0; for (int64_t {i} = 0; {i} < {n}; {i}++) \{ {body}{out}[{i}] = {v}; } if ({lost} < 0) {loop} ";
+}
+
+// `vec_reduce`: `sum`, `product`, `min`, `max` or `dot` of an array.
+fn vec_reduce(gen g, hx e, int line): string {
+    string m = g.h(e.xs.get(0) ?? -1).s;
+    array<int> arrays = e.xs.slice(1);
+    opnds o = operands(g, arrays);
+    string rc = ct(g, e.ty);
+    string n = g.tmp();
+    string acc = g.tmp();
+    string i = g.tmp();
+    string s = "(\{ ";
+    array<string> ds = [];
+    array<string> firsts = [];
+    for (int k = 0; k < arrays.length; k++) {
+        int el = vec_elem(g, g.h(arrays.get(k) ?? -1).ty);
+        string ec = ct(g, el);
+        string a = g.tmp();
+        string d = g.tmp();
+        int at = g.h(arrays.get(k) ?? -1).ty;
+        if (g.kind(at) == types.K_FIXED) {
+            s += ct(g, at) + " {a} = " + (o.v.get(k) ?? "") + "; ";
+            if (k == 0) {
+                s += "int64_t {n} = INT64_C(" + g.t.get(at).n + "); ";
+            }
+            s += "const {ec} *restrict {d} = {a}.a; ";
+        } else {
+            s += "ppl_vec {a} = " + (o.v.get(k) ?? "") + "; ";
+            if (k == 0) {
+                s += "int64_t {n} = ppl_vec_len({a}); ";
+            } else {
+                s += "if (ppl_vec_len({a}) != {n}) ppl_vec_lens_fail({n}, ppl_vec_len({a}), {line}); ";
+            }
+            s += "const {ec} *restrict {d} = (const {ec} *)ppl_vdata({a}); ";
+        }
+        ds.push(el != e.ty ? "(({rc}){d}[{i}])" : "{d}[{i}]");
+        firsts.push(el != e.ty ? "(({rc}){d}[0])" : "{d}[0]");
+    }
+    string d0 = ds.get(0) ?? "";
+    if (m == "sum" || m == "product") {
+        string start = m == "sum" ? "0" : "1";
+        string c = binop(g, m == "sum" ? "+" : "*", e.ty, acc, d0, line);
+        if (g.kind(e.ty) == types.K_DECIMAL) {
+            start = "\{ " + start + ", 0 }";
+        }
+        s += "{rc} {acc} = ({rc}){start}; for (int64_t {i} = 0; {i} < {n}; {i}++) {acc} = {c}; ";
+    } elseif (m == "dot") {
+        string p = binop(g, "*", e.ty, d0, ds.get(1) ?? "", line);
+        string c = binop(g, "+", e.ty, acc, p, line);
+        string start = g.kind(e.ty) == types.K_DECIMAL ? "\{ 0, 0 }" : "0";
+        s += "{rc} {acc} = ({rc}){start}; for (int64_t {i} = 0; {i} < {n}; {i}++) {acc} = {c}; ";
+    } else {
+        string cmp = m == "min" ? "<" : ">";
+        string f0 = firsts.get(0) ?? "";
+        s += "if ({n} == 0) ppl_vec_empty_fail(\"{m}\", {line}); {rc} {acc} = {f0}; for (int64_t {i} = 1; {i} < {n}; {i}++) if (" + binop(g, cmp, e.ty, d0, acc, line) + ") {acc} = {d0}; ";
+    }
+    s += "{acc}; })";
+    return with_pre(o.pre, s);
+}

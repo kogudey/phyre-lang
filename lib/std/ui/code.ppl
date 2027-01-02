@@ -1,0 +1,2592 @@
+// std.ui.code: an editor for source code.
+//
+//   code_text    the lines of a text, with undo and redo; no window
+//   code_editor  the element that shows and edits one, tag "codeeditor"
+//
+// `code_editor` has line numbers, undo and redo, indenting, and commands on
+// whole lines. An edit costs what it changes, not the length of the file,
+// and only the lines in view are drawn. It sends events.input after each
+// change, events.change when the user leaves it changed, and
+// events.selectionchange when the caret or the selection moved.
+import std.ui.code_colors.{code_kind, code_language, code_line, code_span};
+import std.ui.code_help;
+import std.ui.code_help.{code_mark, code_tip, suggestion, suggestion_list};
+import std.ui.css;
+import std.ui.dom;
+import std.ui.dom.{caret_blink, change_event, element, event, events, extent, key_event, kind, mouse_event, rect, text_event};
+import std.ui.draw.{painter};
+import std.ui.layout;
+import std.ui.platform;
+import std.ui.scrolling;
+import std.ui.text;
+import std.ui.text_ranges;
+import std.ui.widget.{color_var, menu, same_case, text_words, typing};
+
+// See std.ui.text_ranges, which needs nothing else of std.ui.
+public type text_range = text_ranges.text_range;
+
+// The range of a caret alone.
+public fn caret_at(int row, int col): text_range {
+    return text_range(from_row: row, from_col: col, row: row, col: col);
+}
+
+// A part of a text and what comes in its place, see `edit_all`.
+public record code_edit {
+    text_range place;
+    string text;
+}
+
+// Something that is drawn in a text, as a formula in the place of its code. One that has its
+// place on one line stands there instead of the text; one over several lines stands at their
+// right, beside them. Either way the lines get the height that it needs, also while it is not
+// `shown`, so that nothing moves when it comes and goes.
+public record inlay {
+    text_range place;
+    float w;
+    float h;
+    // How far below its top the line of the text around it is; -1 has it in the middle.
+    float base = -1.0;
+    bool shown = true;
+    // Which one it is, for what draws it.
+    int id = 0;
+}
+
+// A line that is higher than the others: the room over and under its text, and that of all
+// such lines before it.
+record row_room {
+    int row;
+    float above = 0.0;
+    float below = 0.0;
+    float before = 0.0;
+}
+
+// How far one that stands beside lines is from their text, and from the lines after them.
+const float BESIDE = 24.0;
+const float UNDER = 4.0;
+
+// Where a part of a text is after a change; null when the change took some of it away.
+fn moved_place(text_range m, text_change c): ?text_range {
+    text_range o = c.old;
+    int down = c.now.row - o.row;
+    int by = c.now.col - o.col;
+    text_range to = m;
+    if (m.from_row > o.row || m.from_row == o.row && m.from_col >= o.col && !(o.is_empty() && m.from_col == o.col && m.col == o.col)) {
+        // All of it is after the change.
+        to.from_row += down;
+        to.from_col += m.from_row == o.row ? by : 0;
+        to.row += down;
+        to.col += m.row == o.row ? by : 0;
+    } elseif (m.row < o.from_row || m.row == o.from_row && m.col <= o.from_col) {
+        // Before it.
+    } elseif ((m.from_row < o.from_row || m.from_row == o.from_row && m.from_col <= o.from_col) && (m.row > o.row || m.row == o.row && m.col >= o.col)) {
+        // Around it.
+        to.row += down;
+        to.col += m.row == o.row ? by : 0;
+    } else {
+        return null;
+    }
+    return to;
+}
+
+// What an edit was, to join letters typed one after another in one step.
+public enum edit_kind {
+    other;
+    typing;
+    erasing;
+}
+
+record edit_step {
+    int id;
+    edit_kind kind;
+    int row;
+    int col;
+    string removed;
+    string added;
+    text_range before;
+    text_range after;
+}
+
+// Where `s` ends when it starts at (row, col).
+fn end_of(int row, int col, string s): text_range {
+    if (!s.contains("\n")) {
+        return caret_at(row, col + s.length);
+    }
+    array<string> parts = s.split("\n");
+    return caret_at(row + parts.length - 1, (parts.last() ?? "").length);
+}
+
+// Which of two places in a text comes first, as `<=>`.
+fn places(int row, int col, int other_row, int other_col): int {
+    return row != other_row ? row <=> other_row : col <=> other_col;
+}
+
+// The start of `s` with as many characters that are no spaces as `like` has.
+fn as_far(string s, string like): string {
+    int left = like.chars().filter(fn(string c) => c.trim() != "").length;
+    array<string> out = [];
+    foreach (s.chars() as c) {
+        if (left == 0) {
+            break;
+        }
+        out.push(c);
+        left -= c.trim() != "" ? 1 : 0;
+    }
+    return out.join("");
+}
+
+// The last change of a text: the range that was replaced, and the one that
+// what came in its place has.
+public record text_change {
+    text_range old = text_range();
+    text_range now = text_range();
+}
+
+fn plain_lines(string s): string {
+    return s.contains("\r") ? s.replace("\r\n", "\n").replace("\r", "\n") : s;
+}
+
+// The lines of a text, and the steps that changed it.
+public class code_text {
+    // There is always one line, which may be empty.
+    protected(set) array<string> lines = [""];
+    // What `value()` puts between the lines: that of the text it was given.
+    public string line_ending = "\n";
+    array<edit_step> done = [];
+    array<edit_step> undone = [];
+    int last_id = 0;
+    // The step after which the text was saved; 0 before the first.
+    int saved = 0;
+    // The next edit begins a step of its own.
+    bool apart = false;
+    // How many changes there were, and the last one; `set_value` counts,
+    // and has no change to show.
+    protected(set) int version = 0;
+    protected(set) ?text_change last_change = null;
+
+    construct(string value = "") {
+        if (value != "") {
+            this.set_value(value);
+        }
+    }
+
+    fn value(): string {
+        return this.lines.join(this.line_ending);
+    }
+
+    // Sets the text and forgets the steps before it.
+    fn set_value(string s) {
+        this.line_ending = s.contains("\r\n") ? "\r\n" : "\n";
+        this.lines = plain_lines(s).split("\n");
+        this.done = [];
+        this.undone = [];
+        this.saved = 0;
+        this.last_id = 0;
+        this.apart = false;
+        this.version++;
+        this.last_change = null;
+    }
+
+    fn line(int row): string {
+        return this.lines.get(row) ?? "";
+    }
+
+    // The part of the text in `r`, its lines joined with "\n".
+    fn part(text_range r): string {
+        text_range o = r.ordered();
+        if (o.from_row == o.row) {
+            return this.line(o.row).slice(o.from_col, o.col);
+        }
+        array<string> out = [this.line(o.from_row).slice(o.from_col)];
+        out.push(...this.lines.slice(o.from_row + 1, o.row));
+        out.push(this.line(o.row).slice(0, o.col));
+        return out.join("\n");
+    }
+
+    // `r` moved into the text where it is not.
+    fn within(text_range r): text_range {
+        int last = this.lines.length - 1;
+        int a = r.from_row < 0 ? 0 : (r.from_row > last ? last : r.from_row);
+        int b = r.row < 0 ? 0 : (r.row > last ? last : r.row);
+        int la = this.line(a).length;
+        int lb = this.line(b).length;
+        return text_range(from_row: a, from_col: r.from_col < 0 ? 0 : (r.from_col > la ? la : r.from_col), row: b, col: r.col < 0 ? 0 : (r.col > lb ? lb : r.col));
+    }
+
+    // Puts `s` in place of `r` as one step, and returns the range just
+    // after it. `before` is the selection to go back to on undo, and
+    // `after` the one to have now, by default the end of `s`.
+    fn edit(text_range r, string s, edit_kind kind = edit_kind.other, ?text_range before = null, ?text_range after = null): text_range {
+        text_range o = this.within(r).ordered();
+        string added = plain_lines(s);
+        string removed = this.part(o);
+        text_range was = before ?? r;
+        text_range now = after ?? end_of(o.from_row, o.from_col, added);
+        if (removed == added) {
+            return now;
+        }
+        this.put(o, added);
+        this.undone = [];
+        ?edit_step last = this.done.last();
+        if (last is edit_step && !this.apart && last.id != this.saved) {
+            ?edit_step one = joined(last, kind, o, removed, added);
+            if (one is edit_step) {
+                edit_step whole = one;
+                whole.after = now;
+                discard this.done.pop();
+                this.done.push(whole);
+                return now;
+            }
+        }
+        this.apart = false;
+        this.last_id++;
+        this.done.push(edit_step(id: this.last_id, kind: kind, row: o.from_row, col: o.from_col, removed: removed, added: added, before: was, after: now));
+        return now;
+    }
+
+    // The next edit is not joined to the one before it.
+    fn end_step() {
+        this.apart = true;
+    }
+
+    fn can_undo(): bool {
+        return !this.done.is_empty();
+    }
+
+    fn can_redo(): bool {
+        return !this.undone.is_empty();
+    }
+
+    // Takes back the last step; the selection to show, or null when there
+    // is nothing to take back.
+    fn undo(): ?text_range {
+        ?edit_step s = this.done.pop();
+        if (s is null) {
+            return null;
+        }
+        text_range e = end_of(s.row, s.col, s.added);
+        this.put(text_range(from_row: s.row, from_col: s.col, row: e.row, col: e.col), s.removed);
+        this.undone.push(s);
+        this.apart = true;
+        return s.before;
+    }
+
+    fn redo(): ?text_range {
+        ?edit_step s = this.undone.pop();
+        if (s is null) {
+            return null;
+        }
+        text_range e = end_of(s.row, s.col, s.removed);
+        this.put(text_range(from_row: s.row, from_col: s.col, row: e.row, col: e.col), s.added);
+        this.done.push(s);
+        this.apart = true;
+        return s.after;
+    }
+
+    fn state(): int {
+        ?edit_step s = this.done.last();
+        return s is edit_step ? s.id : 0;
+    }
+
+    // Whether the text differs from the one that was set or saved last;
+    // undoing back to that one makes it false again.
+    fn modified(): bool {
+        return this.state() != this.saved;
+    }
+
+    fn mark_saved() {
+        this.saved = this.state();
+    }
+
+    fn put(text_range o, string s) {
+        text_range e = end_of(o.from_row, o.from_col, s);
+        this.version++;
+        this.last_change = text_change(old: o, now: text_range(from_row: o.from_row, from_col: o.from_col, row: e.row, col: e.col));
+        string head = this.line(o.from_row).slice(0, o.from_col);
+        string tail = this.line(o.row).slice(o.col);
+        if (o.from_row == o.row && !s.contains("\n")) {
+            discard this.lines[o.row] = head + s + tail;
+            return;
+        }
+        array<string> parts = (head + s + tail).split("\n");
+        int old = o.row - o.from_row + 1;
+        int by = parts.length - old;
+        if (by > 32 || by < -32) {
+            array<string> out = this.lines.slice(0, o.from_row);
+            out.push(...parts);
+            out.push(...this.lines.slice(o.row + 1));
+            this.lines = out;
+            return;
+        }
+        for (int i = 0; i < parts.length; i++) {
+            string p = parts.get(i) ?? "";
+            if (i < old) {
+                discard this.lines[o.from_row + i] = p;
+            } else {
+                this.lines.insert(o.from_row + i, p);
+            }
+        }
+        for (int i = parts.length; i < old; i++) {
+            discard this.lines.remove(o.from_row + parts.length);
+        }
+    }
+}
+
+// `last` with the edit after it, when the two are one step for the user:
+// the letters of one word, or characters erased one after another.
+fn joined(edit_step last, edit_kind kind, text_range o, string removed, string added): ?edit_step {
+    if (kind != last.kind || kind == edit_kind.other || removed.contains("\n") || added.contains("\n")) {
+        return null;
+    }
+    edit_step s = last;
+    if (kind == edit_kind.typing) {
+        bool next = removed == "" && !last.added.contains("\n") && o.from_row == last.row && o.from_col == last.col + last.added.length;
+        // A new word is a new step.
+        if (!next || last.added.ends_with(" ") && !added.starts_with(" ")) {
+            return null;
+        }
+        s.added = last.added + added;
+        return s;
+    }
+    if (last.removed.contains("\n") || o.from_row != last.row) {
+        return null;
+    }
+    if (o.col == last.col) {
+        s.removed = removed + last.removed;
+        s.col = o.from_col;
+        return s;
+    }
+    if (o.from_col == last.col) {
+        s.removed = last.removed + removed;
+        return s;
+    }
+    return null;
+}
+
+fn floor(float x): float {
+    float t = float(int(x));
+    return t > x ? t - 1.0 : t;
+}
+
+// The spaces and tabs that `s` starts with.
+fn indent_of(string s): string {
+    return s.slice(0, s.length - s.trim_start().length);
+}
+
+fn is_blank(string s): bool {
+    return s.trim() == "";
+}
+
+// Letters and digits are of one kind, spaces of another, and the rest of
+// a third: Ctrl with an arrow, and a double click, go by it.
+fn char_kind(string ch): int {
+    if (ch == " " || ch == "\t") {
+        return 0;
+    }
+    return ch == "_" || ch.is_letter() || ch >= "0" && ch <= "9" ? 1 : 2;
+}
+
+// Where the word, or the run of signs, before `at` starts.
+public fn code_word_start(string s, int at): int {
+    array<string> cs = s.slice(0, at).chars();
+    int i = cs.length;
+    while (i > 0 && char_kind(cs.get(i - 1) ?? "") == 0) {
+        i--;
+    }
+    int k = char_kind(cs.get(i - 1) ?? "");
+    while (i > 0 && char_kind(cs.get(i - 1) ?? "") == k) {
+        i--;
+    }
+    return i;
+}
+
+// Where the one after `at` ends.
+public fn code_word_end(string s, int at): int {
+    array<string> cs = s.chars();
+    int i = at;
+    while (i < cs.length && char_kind(cs.get(i) ?? "") == 0) {
+        i++;
+    }
+    int k = char_kind(cs.get(i) ?? "");
+    while (i < cs.length && char_kind(cs.get(i) ?? "") == k) {
+        i++;
+    }
+    return i;
+}
+
+// A part of the text and what it is, for `set_tokens`: rows and columns
+// count from 0.
+public record code_token {
+    int row;
+    int col;
+    int length;
+    code_kind kind;
+}
+
+// The custom property with the color of each kind of word, and its color
+// without one; plain words have the text's own color.
+record paint_kind {
+    string name;
+    int color;
+}
+
+static readonly map<code_kind, paint_kind> kind_colors = [
+    code_kind.keyword => paint_kind(name: "code-keyword", color: 0xFF1B4FA8),
+    code_kind.text => paint_kind(name: "code-string", color: 0xFF9A3412),
+    code_kind.number => paint_kind(name: "code-number", color: 0xFF8A2BA0),
+    code_kind.comment => paint_kind(name: "code-comment", color: 0xFF5E7A4C),
+    code_kind.identifier => paint_kind(name: "code-identifier", color: 0),
+    code_kind.operator => paint_kind(name: "code-operator", color: 0),
+    code_kind.type_name => paint_kind(name: "code-type", color: 0xFF00696B),
+    code_kind.variable => paint_kind(name: "code-variable", color: 0xFF7A5200),
+];
+
+// How long the mouse rests on a word before a tip shows, in milliseconds.
+const int REST = 450;
+
+const string BRACKETS = "()[]\{}";
+
+// How many lines `go_to_bracket` looks at before it gives up.
+const int FAR = 100000;
+
+// How many characters a tab is wide. A type with a rule (section 3.12): the
+// editor divides by it, so it is never 0.
+@rule.range(1, 32)
+public type tab_width = int;
+
+// An editor for code, with colors, words to choose and undo.
+public class code_editor extends element {
+    public bool read_only = false;
+    public bool line_numbers = true;
+    // How wide a tab is, and how far Tab indents, in characters.
+    public tab_width tab_size = 4;
+    // Whether Tab puts a tab, not spaces. `set_value` sets it from the
+    // first indented line of the text.
+    public bool use_tabs = false;
+    // What Ctrl+/ puts before a line; "" for none.
+    public string comment = "//";
+    // The text itself: its lines, and undo without the caret.
+    public readonly code_text doc = new code_text();
+    text_range at = text_range();
+    // The selection at the last selectionchange.
+    text_range told = text_range();
+    bool dirty_since = false;
+    bool dragging = false;
+    // The mouse picks whole lines, from the line numbers.
+    bool by_lines = false;
+    readonly caret_blink blink = new caret_blink();
+    // Where up and down keep the caret, in pixels; -1 when not moving so.
+    float goal_x = -1.0;
+    // Bring the caret into view at the next layout; with `middle`, not to
+    // the edge but with lines around it.
+    bool reveal = false;
+    bool middle = false;
+    ?code_language language = null;
+    // How each line ends, for the lines from the first one that were read
+    // since they changed.
+    array<int> ends = [];
+    // What was read of the lines drawn last, by row.
+    map<int, code_line> read = [];
+    // What `set_tokens` said, by row.
+    map<int, array<code_span>> tokens = [];
+    // The version of the text that these are of.
+    int seen = 0;
+    // The brackets to mark, for the caret and the text they were looked up
+    // for.
+    array<text_range> pair = [];
+    text_range pair_at = text_range(from_row: -1);
+    int pair_seen = -1;
+    // The columns of the longest line.
+    int longest = 0;
+    array<code_mark> marks = [];
+    // The list of words and the tip that show, if any.
+    ?suggestion_list list = null;
+    ?code_tip tip = null;
+    // The tip of a function or method whose name was taken from the list:
+    // what it is called with. It stays until the `)` that ends the call is
+    // typed (`call_tip`). `call_col` is where the name ends.
+    ?code_tip call = null;
+    int call_col = -1;
+    // Where the mouse rests on the text and since when; -1 when it does not.
+    text_range rest_at = text_range();
+    int rest_since = -1;
+    ?fn(string): void suggest_call = null;
+    ?fn(int, int): void rest_call = null;
+    ?fn(int, int): void follow_call = null;
+
+    construct(string value = "") {
+        parent.construct("codeeditor");
+        this.tab_index = 0;
+        this.set_value(value);
+    }
+
+    // ---- the text ----
+
+    fn value(): string {
+        return this.doc.value();
+    }
+
+    // Sets the text without an event and forgets the steps to undo; the
+    // caret goes to the start.
+    fn set_value(string s) {
+        this.doc.set_value(s);
+        this.at = text_range();
+        this.told = this.at;
+        this.dirty_since = false;
+        this.scroll_x = 0.0;
+        this.scroll_y = 0.0;
+        this.goal_x = -1.0;
+        this.reveal = false;
+        this.marks = [];
+        this.inlays = [];
+        this.roomy = false;
+        this.list = null;
+        this.tip = null;
+        this.measure_all();
+        foreach (this.doc.lines as l) {
+            if (l.starts_with("\t") || l.starts_with("  ")) {
+                this.use_tabs = l.starts_with("\t");
+                break;
+            }
+        }
+    }
+
+    fn line_count(): int {
+        return this.doc.lines.length;
+    }
+
+    // The text of a line, counted from 1.
+    fn line(int number): string {
+        return this.doc.line(number - 1);
+    }
+
+    fn modified(): bool {
+        return this.doc.modified();
+    }
+
+    fn mark_saved() {
+        this.doc.mark_saved();
+    }
+
+    // ---- the colors ----
+
+    // Colors the text as `l` reads it, as `new ppl_language()` of
+    // std.ui.code_colors; null for no colors.
+    fn set_language(?code_language l) {
+        this.language = l;
+        this.ends = [];
+        this.read = [];
+        this.pair_seen = -1;
+    }
+
+    // What the parts of the text are, over what the language says: from a
+    // language server, for the text of DSL blocks. They take the place of
+    // those given before, and move along when the text is edited.
+    fn set_tokens(array<code_token> all) {
+        this.sync();
+        this.tokens = [];
+        foreach (all as t) {
+            array<code_span> row = this.tokens.get(t.row, []);
+            row.push(code_span(col: t.col, length: t.length, kind: t.kind));
+            this.tokens[t.row] = row;
+        }
+    }
+
+    // ---- marks, tips and suggestions ----
+
+    // The parts of the text with a wave under them, in place of those given
+    // before. They move along when the text is edited.
+    fn set_marks(array<code_mark> all) {
+        this.sync();
+        this.marks = all;
+    }
+
+    // The marks at a place, by row and column from 0.
+    fn marks_at(int row, int col): array<code_mark> {
+        this.sync();
+        return this.marks.filter(fn(code_mark m) => (m.from_row < row || m.from_row == row && m.from_col <= col) && (m.row > row || m.row == row && (m.col >= col || m.from_row == m.row && m.from_col == m.col)));
+    }
+
+    // Runs `call` with a row and a column when the mouse rests on the text,
+    // so that the program can say something there with `show_tip`. What the
+    // marks there say shows by itself.
+    fn on_rest(fn(int, int): void call) {
+        this.rest_call = call;
+    }
+
+    // Shows a tip about the word at a place, under what the marks there say,
+    // as long as the mouse rests on it.
+    fn show_tip(string says, int row, int col) {
+        if (this.rest_at != caret_at(row, col) || this.list is suggestion_list || says.trim() == "") {
+            return;
+        }
+        this.tip_at(row, col, says);
+    }
+
+    // The word around a place, on its row: where it starts and ends.
+    fn word_at(int row, int col): text_range {
+        array<string> cs = this.doc.line(row).chars();
+        int a = col;
+        int b = col;
+        while (a > 0 && char_kind(cs.get(a - 1) ?? "") == 1) {
+            a--;
+        }
+        while (b < cs.length && char_kind(cs.get(b) ?? "") == 1) {
+            b++;
+        }
+        return text_range(from_row: row, from_col: a, row: row, col: b);
+    }
+
+    fn tip_at(int row, int col, string says) {
+        text_range w = this.word_at(row, col);
+        code_tip t = new code_tip(row, w.from_col, w.col > w.from_col ? w.col : w.col + 1);
+        foreach (this.marks_at(row, col) as m) {
+            t.add(m.message, m.kind);
+            if (m.from_row == row && m.row == row) {
+                t.col = m.from_col < t.col ? m.from_col : t.col;
+                t.end = m.col > t.end ? m.col : t.end;
+            }
+        }
+        if (says != "") {
+            t.add(says, null);
+        }
+        this.tip = t.says.is_empty() ? null : t;
+    }
+
+    fn hide_tip() {
+        this.tip = null;
+        this.rest_since = -1;
+        this.rest_at = text_range(from_row: -1);
+    }
+
+    // The tip of the call that is being written, if one is: the caret is
+    // still after the name that was taken, on its row, what follows the
+    // name is `(` or nothing yet, and the `)` of that `(` is not there
+    // before the caret. Brackets in texts do not count.
+    fn call_tip(): ?code_tip {
+        ?code_tip t = this.call;
+        if (t is null) {
+            return null;
+        }
+        bool stays = this.at.row == t.row && this.at.col >= this.call_col && !this.has_selection();
+        if (stays) {
+            array<string> cs = this.doc.line(t.row).slice(this.call_col, this.at.col).trim_start().chars();
+            stays = cs.is_empty() || (cs.first() ?? "") == "(";
+            int deep = 0;
+            string quote = "";
+            for (int i = 0; i < cs.length && stays; i++) {
+                string ch = cs.get(i) ?? "";
+                if (quote != "") {
+                    if (ch == "\\") {
+                        i++;
+                    } elseif (ch == quote) {
+                        quote = "";
+                    }
+                } elseif (ch == "\"" || ch == "'") {
+                    quote = ch;
+                } elseif (ch == "(") {
+                    deep++;
+                } elseif (ch == ")") {
+                    deep--;
+                    stays = deep > 0;
+                }
+            }
+        }
+        if (!stays) {
+            this.call = null;
+            return null;
+        }
+        return t;
+    }
+
+    // The tip that shows: the one for the mouse, or else the one of a call.
+    fn shown_tip(): ?code_tip {
+        ?code_tip t = this.tip;
+        return t is code_tip ? t : this.call_tip();
+    }
+
+    // Whether a word's detail says that it is called with something, as
+    // `fn add(int by): int` and not `fn clear()` or `int count`.
+    fn takes_values(string detail): bool {
+        array<string> cs = detail.chars();
+        for (int i = 0; i + 1 < cs.length; i++) {
+            if ((cs.get(i) ?? "") == "(") {
+                return (cs.get(i + 1) ?? "") != ")";
+            }
+        }
+        return false;
+    }
+
+    // Runs `call` when a list of words is wanted: with "" for Ctrl+Space,
+    // and with what was typed after each letter or sign when no list shows.
+    // The program answers with `suggest`, at once or later.
+    fn on_suggest(fn(string): void call) {
+        this.suggest_call = call;
+    }
+
+    // Shows a list of words that take the place of the one from (row, col)
+    // to the caret. Nothing shows when the caret has left that word by now.
+    // While letters are typed the list keeps those that fit.
+    fn suggest(array<suggestion> all, int row, int col) {
+        if (!this.focused || this.read_only) {
+            return;
+        }
+        this.list = new suggestion_list(all, row, col);
+        this.narrow_list();
+        if (this.list is suggestion_list) {
+            this.hide_tip();
+        }
+    }
+
+    fn suggests(): bool {
+        return this.list is suggestion_list;
+    }
+
+    fn close_list() {
+        this.list = null;
+    }
+
+    // Fits the list to the word at the caret, or closes it.
+    fn narrow_list() {
+        ?suggestion_list l = this.list;
+        if (l is null) {
+            return;
+        }
+        string typed = this.at.row == l.row && this.at.col >= l.col && !this.has_selection() ? this.doc.line(l.row).slice(l.col, this.at.col) : " ";
+        if (typed.chars().any(fn(string c) => char_kind(c) != 1)) {
+            // Signs are in words such as `--color` and `background-color`:
+            // then those stay that begin like this.
+            l.narrow(typed, only_start: true);
+            if (l.fits.is_empty()) {
+                this.list = null;
+            }
+            return;
+        }
+        l.narrow(typed);
+        if (l.fits.is_empty()) {
+            this.list = null;
+        }
+    }
+
+    // Puts the marked word of the list into the text. One that ends with a
+    // sign, as `click: `, asks for the next list as if that was typed.
+    fn take_suggestion() {
+        ?suggestion_list l = this.list;
+        ?suggestion s = l is suggestion_list ? l.chosen() : null;
+        this.list = null;
+        if (l is suggestion_list && s is suggestion) {
+            this.replace(text_range(from_row: l.row, from_col: l.col, row: l.row, col: this.at.col), s.insert == "" ? s.label : s.insert, edit_kind.other);
+            // What a function is called with stays in view while the call
+            // is written: the names of its parameters are easy to forget.
+            // A word inside that call leaves the tip of the call.
+            if (s.insert == "" && this.takes_values(s.detail)) {
+                code_tip t = new code_tip(l.row, l.col, this.at.col);
+                t.add(s.detail, null);
+                this.call = t;
+                this.call_col = this.at.col;
+            }
+            string last = s.insert.slice(s.insert.length - 1);
+            ?fn(string): void call = this.suggest_call;
+            if (last != "" && char_kind(last) != 1 && call is fn(string): void) {
+                call(last);
+            }
+        }
+    }
+
+    // Runs `call` with a row and a column for a click with Ctrl, as to go to
+    // where the word there is declared.
+    fn on_follow(fn(int, int): void call) {
+        this.follow_call = call;
+    }
+
+    // Where a part of a row is, in the window.
+    fn part_place(int row, int col): rect {
+        return rect(x: this.content.x + this.gutter() - this.scroll_x + this.col_x(row, col), y: this.content.y - this.scroll_y + this.words_top(row), h: this.row_height());
+    }
+
+    fn popup_open(): bool {
+        return this.list is suggestion_list || this.tip is code_tip || this.call_tip() is code_tip;
+    }
+
+    fn popup_rect(): rect {
+        ?suggestion_list l = this.list;
+        if (l is suggestion_list) {
+            rect at = this.part_place(l.row, l.col);
+            at.x -= 8.0;
+            return l.place(this.computed, at, this.popup_room());
+        }
+        ?code_tip t = this.shown_tip();
+        return t is code_tip ? t.place(this.computed, this.part_place(t.row, t.col), this.popup_room()) : rect();
+    }
+
+    fn paint_popup(painter p) {
+        ?suggestion_list l = this.list;
+        ?code_tip t = this.shown_tip();
+        if (l is suggestion_list) {
+            l.paint(p, this.computed, this.popup_rect());
+            // The tip of a call stays above its name while a list for one
+            // of its values shows under the caret.
+            ?code_tip of_call = this.call_tip();
+            if (of_call is code_tip) {
+                of_call.paint(p, this.computed, of_call.place(this.computed, this.part_place(of_call.row, of_call.col), this.popup_room()));
+            }
+        } elseif (t is code_tip) {
+            t.paint(p, this.computed, this.popup_rect());
+        }
+    }
+
+    fn popup_modal(): bool {
+        return false;
+    }
+
+    fn close_popup() {
+        this.list = null;
+        this.call = null;
+        this.hide_tip();
+    }
+
+    fn popup_mouse(kind k, float x, float y) {
+        ?suggestion_list l = this.list;
+        if (l is suggestion_list) {
+            l.hot = l.row_at(this.computed, this.popup_rect(), y);
+            if (k == events.mouseup) {
+                this.take_suggestion();
+            }
+        }
+    }
+
+    fn popup_wheel(float dy) {
+        ?suggestion_list l = this.list;
+        if (l is suggestion_list) {
+            l.scroll(dy > 0.0 ? -3 : 3);
+        }
+    }
+
+    fn popup_key(key_event e): bool {
+        ?suggestion_list l = this.list;
+        if (l is null) {
+            // Escape closes the tip of a call too; other keys leave it.
+            bool shown = this.tip is code_tip || this.call is code_tip;
+            this.hide_tip();
+            if (e.key == "Escape") {
+                this.call = null;
+                return shown;
+            }
+            return false;
+        }
+        if (e.ctrl || e.alt || e.meta) {
+            return false;
+        }
+        if (e.key ==) {
+            "ArrowDown": l.move(1);
+            "ArrowUp": l.move(-1);
+            "PageDown": l.move(code_help.ROWS);
+            "PageUp": l.move(-code_help.ROWS);
+            "Escape": this.list = null;
+            "Enter": {
+                // The word is there already: a new line is meant.
+                ?suggestion s = l.chosen();
+                if (s is suggestion && s.insert == "" && s.label == this.doc.line(l.row).slice(l.col, this.at.col)) {
+                    this.list = null;
+                    return false;
+                }
+                this.take_suggestion();
+            }
+            "Tab": this.take_suggestion();
+            default: return false;
+        }
+        return true;
+    }
+
+    // Whether what is at the caret is code, and not a comment or a text.
+    fn in_code(): bool {
+        int col = this.at.col - 1;
+        return !this.spans(this.at.row).any(fn(code_span s) => s.col <= col && s.col + s.length > col && (s.kind == code_kind.comment || s.kind == code_kind.text));
+    }
+
+    // Moves the marks along with a change of the text.
+    fn move_marks(text_change c) {
+        array<code_mark> out = [];
+        foreach (this.marks as m) {
+            ?text_range to = moved_place(text_range(from_row: m.from_row, from_col: m.from_col, row: m.row, col: m.col), c);
+            if (to is text_range) {
+                out.push(m with { from_row: to.from_row, from_col: to.from_col, row: to.row, col: to.col });
+            }
+        }
+        this.marks = out;
+    }
+
+    fn move_inlays(text_change c) {
+        if (this.inlays.is_empty()) {
+            return;
+        }
+        array<inlay> out = [];
+        foreach (this.inlays as x) {
+            ?text_range to = moved_place(x.place, c);
+            // One whose text is gone is gone too.
+            if (to is text_range && !to.is_empty()) {
+                out.push(x with { place: to });
+            }
+        }
+        this.inlays = out;
+        this.roomy = false;
+    }
+
+    // Brings what is known of the lines up to the last change.
+    fn sync() {
+        if (this.seen == this.doc.version) {
+            return;
+        }
+        ?text_change c = this.doc.last_change;
+        if (c is null || this.seen + 1 != this.doc.version) {
+            this.ends = [];
+            this.read = [];
+            this.tokens = [];
+            this.inlays = [];
+            this.roomy = false;
+        } else {
+            this.ends.truncate(c.old.from_row);
+            int first = c.old.from_row;
+            this.read = this.read.filter(fn(int r, code_line l) => r < first);
+            this.move_tokens(c);
+            this.move_marks(c);
+            this.move_inlays(c);
+        }
+        this.seen = this.doc.version;
+    }
+
+    fn move_tokens(text_change c) {
+        if (this.tokens.is_empty()) {
+            return;
+        }
+        text_range o = c.old;
+        array<code_span> head = [];
+        array<code_span> tail = [];
+        int by = c.now.col - o.col;
+        bool one = o.from_row == o.row && o.row == c.now.row;
+        foreach (this.tokens.get(o.from_row, []) as s) {
+            int end = s.col + s.length;
+            if (end <= o.from_col && !(one && end == o.from_col && by > 0 && o.from_col == o.col)) {
+                head.push(s);
+            } elseif (one && s.col <= o.from_col && end >= o.col && s.length + by > 0) {
+                // Typed in the word, or at its end.
+                head.push(code_span(col: s.col, length: s.length + by, kind: s.kind));
+            } elseif (s.col < o.from_col) {
+                head.push(code_span(col: s.col, length: o.from_col - s.col, kind: s.kind));
+            }
+        }
+        foreach (this.tokens.get(o.row, []) as s) {
+            if (s.col >= o.col && !(one && s.col <= o.from_col && s.col + s.length >= o.col && s.length + by > 0)) {
+                tail.push(code_span(col: s.col + by, length: s.length, kind: s.kind));
+            } elseif (!one && s.col + s.length > o.col) {
+                // Its end is left.
+                tail.push(code_span(col: c.now.col, length: s.col + s.length - o.col, kind: s.kind));
+            }
+        }
+        int down = c.now.row - o.row;
+        if (down != 0 || o.row != o.from_row) {
+            map<int, array<code_span>> to = [];
+            foreach (this.tokens as r => row) {
+                if (r < o.from_row) {
+                    to[r] = row;
+                } elseif (r > o.row) {
+                    to[r + down] = row;
+                }
+            }
+            this.tokens = to;
+        }
+        this.tokens[o.from_row] = head;
+        array<code_span> last = this.tokens.get(c.now.row, []);
+        last.push(...tail);
+        this.tokens[c.now.row] = last;
+    }
+
+    // A line as the language reads it.
+    fn line_read(int row): code_line {
+        ?code_language l = this.language;
+        if (l is null) {
+            return code_line();
+        }
+        this.sync();
+        if (this.read.has(row)) {
+            return this.read.get(row, code_line());
+        }
+        for (int i = this.ends.length; i < row; i++) {
+            this.ends.push(l.after(this.doc.line(i), this.ends.last() ?? 0));
+        }
+        code_line got = l.read(this.doc.line(row), row == 0 ? 0 : this.ends.get(row - 1) ?? 0);
+        if (this.read.length > 1000) {
+            this.read = [];
+        }
+        this.read[row] = got;
+        return got;
+    }
+
+    // The spans to draw a line with.
+    fn spans(int row): array<code_span> {
+        array<code_span> own = this.line_read(row).spans;
+        this.sync();
+        if (!this.tokens.has(row)) {
+            return own;
+        }
+        array<code_span> over = this.tokens.get(row, []);
+        // Those of the language stay where there are none over them.
+        array<code_span> out = own.filter(fn(code_span s) => !over.any(fn(code_span o) => o.col < s.col + s.length && o.col + o.length > s.col));
+        foreach (own as s) {
+            if (s.kind == code_kind.block) {
+                out = out.filter(fn(code_span x) => x != s);
+            }
+        }
+        out.push(...over);
+        out.sort(fn(code_span a, code_span b) => a.col <=> b.col);
+        return out;
+    }
+
+    // What the character at a place is, as far as brackets go: 0 in code, 1
+    // in the text of a DSL block, 2 in a string or a comment.
+    fn place_kind(int row, int col): int {
+        foreach (this.line_read(row).spans as s) {
+            if (col >= s.col && col < s.col + s.length) {
+                return s.kind == code_kind.block ? 1 : (s.kind == code_kind.text || s.kind == code_kind.comment || s.kind == code_kind.keyword ? 2 : 0);
+            }
+        }
+        return 0;
+    }
+
+    // The bracket at a place and the one that goes with it, both as ranges
+    // of one character; none when there is no bracket, or no other one
+    // between the lines `from` and `to`.
+    fn brackets_at(int row, int col, int from, int to): array<text_range> {
+        string here = this.doc.line(row).slice(col, col + 1);
+        ?int which = here == "" ? null : BRACKETS.find(here);
+        int kind = which is int ? this.place_kind(row, col) : 2;
+        if (which is null || kind == 2) {
+            return [];
+        }
+        bool down = which % 2 == 0;
+        string other = BRACKETS.slice(down ? which + 1 : which - 1, down ? which + 2 : which);
+        int depth = 0;
+        for (int r = row; r >= from && r <= to; r += down ? 1 : -1) {
+            string l = this.doc.line(r);
+            if (!l.contains(here) && !l.contains(other)) {
+                continue;
+            }
+            array<string> cs = l.chars();
+            int c = r == row ? col : (down ? 0 : cs.length - 1);
+            while (c >= 0 && c < cs.length) {
+                string ch = cs.get(c) ?? "";
+                if ((ch == here || ch == other) && this.place_kind(r, c) == kind) {
+                    depth += ch == here ? 1 : -1;
+                    if (depth == 0) {
+                        return [text_range(from_row: row, from_col: col, row: row, col: col + 1), text_range(from_row: r, from_col: c, row: r, col: c + 1)];
+                    }
+                }
+                c += down ? 1 : -1;
+            }
+        }
+        return [];
+    }
+
+    // The brackets for the caret: the one after it, else the one before.
+    fn brackets(int from, int to): array<text_range> {
+        array<text_range> got = this.brackets_at(this.at.row, this.at.col, from, to);
+        return got.is_empty() && this.at.col > 0 ? this.brackets_at(this.at.row, this.at.col - 1, from, to) : got;
+    }
+
+    // Moves the caret from a bracket to the one that goes with it.
+    fn go_to_bracket() {
+        array<text_range> got = this.brackets(this.at.row - FAR, (this.at.row + FAR).min(this.line_count() - 1));
+        ?text_range to = got.get(1);
+        if (to is text_range) {
+            this.middle = true;
+            this.select(caret_at(to.row, to.from_col));
+        }
+    }
+
+    // ---- the caret and the selection ----
+
+    // The line and the column of the caret, both from 1. A tab is one
+    // column.
+    fn caret_line(): int {
+        return this.at.row + 1;
+    }
+
+    fn caret_column(): int {
+        return this.at.col + 1;
+    }
+
+    fn range(): text_range {
+        return this.at;
+    }
+
+    // Selects `r`, whose caret comes into view.
+    fn select(text_range r) {
+        this.at = this.doc.within(r);
+        this.goal_x = -1.0;
+        this.reveal = true;
+        this.doc.end_step();
+        this.tell();
+    }
+
+    // Puts the caret at a line and column, both from 1, as an error message
+    // gives them.
+    fn go_to(int line, int column = 1) {
+        this.middle = true;
+        this.select(caret_at(line - 1, column - 1));
+    }
+
+    fn has_selection(): bool {
+        return !this.at.is_empty();
+    }
+
+    fn selection(): string {
+        return this.doc.part(this.at);
+    }
+
+    fn select_all() {
+        int last = this.line_count() - 1;
+        this.select(text_range(row: last, col: this.doc.line(last).length));
+        this.reveal = false;
+    }
+
+    // Selects the next place after the caret that has `part`, or with
+    // `backward` the one before, in any case unless `exact`, and goes on
+    // from the other end of the text. False when there is none.
+    fn find(string part, bool backward = false, bool exact = false): bool {
+        if (part == "" || part.contains("\n")) {
+            return false;
+        }
+        string wanted = exact ? part : same_case(part);
+        text_range o = this.at.ordered();
+        int n = this.line_count();
+        for (int i = 0; i <= n; i++) {
+            int r = backward ? (o.from_row - i + n) % n : (o.row + i) % n;
+            string t = exact ? this.doc.line(r) : same_case(this.doc.line(r));
+            ?int hit = null;
+            if (backward) {
+                hit = last_in(i == 0 ? t.slice(0, o.from_col) : t, wanted);
+            } else {
+                int from = i == 0 ? o.col : 0;
+                ?int got = t.slice(from).find(wanted);
+                if (got is int) {
+                    hit = from + got;
+                }
+            }
+            if (hit is int) {
+                this.middle = true;
+                this.select(text_range(from_row: r, from_col: hit, row: r, col: hit + part.length));
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Puts `by` in place of every `part`, as one step to undo; how many
+    // there were.
+    fn replace_all(string part, string by, bool exact = false): int {
+        if (this.read_only || part == "" || part.contains("\n")) {
+            return 0;
+        }
+        string wanted = exact ? part : same_case(part);
+        int first = -1;
+        int last = 0;
+        int count = 0;
+        array<string> out = [];
+        for (int r = 0; r < this.line_count(); r++) {
+            string rest = this.doc.line(r);
+            string made = "";
+            bool any = false;
+            while (true) {
+                ?int hit = (exact ? rest : same_case(rest)).find(wanted);
+                if (hit is null) {
+                    break;
+                }
+                made = made + rest.slice(0, hit) + by;
+                rest = rest.slice(hit + part.length);
+                any = true;
+                count++;
+            }
+            if (any) {
+                first = first < 0 ? r : first;
+                last = r;
+            }
+            if (first >= 0) {
+                out.push(made + rest);
+            }
+        }
+        if (count > 0) {
+            this.set_rows(first, last, out.slice(0, last - first + 1), caret_at(this.at.row, this.at.col));
+        }
+        return count;
+    }
+
+    // Makes several changes, as a language server gives them, in one step to
+    // undo. Their places are those before the first of them. The selection
+    // stays at the characters where it is; in a part that is replaced, it
+    // goes after as many characters that are no spaces as before. False when
+    // two of them cross, and then nothing changes.
+    fn edit_all(array<code_edit> all): bool {
+        array<code_edit> edits = all.map(fn(code_edit e) => code_edit(place: this.doc.within(e.place).ordered(), text: plain_lines(e.text)));
+        edits.sort(fn(code_edit a, code_edit b): int => places(a.place.from_row, a.place.from_col, b.place.from_row, b.place.from_col));
+        ?code_edit first = edits.first();
+        ?code_edit last = edits.last();
+        if (this.read_only || first is null || last is null) {
+            return !this.read_only;
+        }
+        text_range whole = text_range(from_row: first.place.from_row, from_col: first.place.from_col, row: last.place.row, col: last.place.col);
+        string made = "";
+        // Up to where the old text was read.
+        text_range at = caret_at(whole.from_row, whole.from_col);
+        // Where the start and the end of the selection go.
+        array<text_range> ends = [caret_at(this.at.from_row, this.at.from_col), caret_at(this.at.row, this.at.col)];
+        array<?text_range> to = [null, null];
+        foreach (edits as e) {
+            if (places(e.place.from_row, e.place.from_col, at.row, at.col) < 0) {
+                return false;
+            }
+            text_range kept = text_range(from_row: at.row, from_col: at.col, row: e.place.from_row, col: e.place.from_col);
+            foreach (ends as i => x) {
+                if (places(x.row, x.col, at.row, at.col) < 0 || places(x.row, x.col, e.place.row, e.place.col) > 0) {
+                    continue;
+                }
+                string before = made;
+                if (places(x.row, x.col, e.place.from_row, e.place.from_col) <= 0) {
+                    before += this.doc.part(text_range(from_row: at.row, from_col: at.col, row: x.row, col: x.col));
+                } else {
+                    string over = this.doc.part(text_range(from_row: e.place.from_row, from_col: e.place.from_col, row: x.row, col: x.col));
+                    before += this.doc.part(kept) + as_far(e.text, over);
+                }
+                discard to[i] = end_of(whole.from_row, whole.from_col, before);
+            }
+            made += this.doc.part(kept) + e.text;
+            at = caret_at(e.place.row, e.place.col);
+        }
+        text_range end = end_of(whole.from_row, whole.from_col, made);
+        array<text_range> now = [];
+        foreach (ends as i => x) {
+            ?text_range moved = to.get(i);
+            if (places(x.row, x.col, whole.from_row, whole.from_col) < 0) {
+                now.push(x);
+            } elseif (moved is text_range) {
+                now.push(moved);
+            } else {
+                now.push(caret_at(x.row + end.row - whole.row, x.row == whole.row ? x.col + end.col - whole.col : x.col));
+            }
+        }
+        text_range a = now.get(0) ?? end;
+        text_range b = now.get(1) ?? end;
+        this.doc.end_step();
+        this.replace(whole, made, edit_kind.other, text_range(from_row: a.row, from_col: a.col, row: b.row, col: b.col));
+        this.doc.end_step();
+        return true;
+    }
+
+    // ---- editing ----
+
+    // Puts `s` in place of the selection, and the caret after it.
+    fn insert_text(string s) {
+        this.replace(this.at, s, edit_kind.other);
+    }
+
+    fn undo() {
+        ?text_range r = this.read_only ? null : this.doc.undo();
+        if (r is text_range) {
+            this.stepped(r);
+        }
+    }
+
+    fn redo() {
+        ?text_range r = this.read_only ? null : this.doc.redo();
+        if (r is text_range) {
+            this.stepped(r);
+        }
+    }
+
+    fn can_undo(): bool {
+        return !this.read_only && this.doc.can_undo();
+    }
+
+    fn can_redo(): bool {
+        return !this.read_only && this.doc.can_redo();
+    }
+
+    fn cut() {
+        if (this.has_selection() && !this.read_only) {
+            this.copy();
+            this.insert_text("");
+        }
+    }
+
+    fn copy() {
+        if (this.has_selection()) {
+            string s = this.selection();
+            platform.set_clipboard(this.doc.line_ending == "\n" ? s : s.replace("\n", this.doc.line_ending));
+        }
+    }
+
+    fn paste() {
+        string s = platform.clipboard();
+        if (s != "") {
+            this.insert_text(s);
+        }
+    }
+
+    // Moves the picked lines, or the caret's, one step to the right.
+    fn indent() {
+        string by = this.one_indent();
+        this.each_row(fn(string l) => is_blank(l) ? l : by + l);
+    }
+
+    // One step to the left, those that have room for it.
+    fn unindent() {
+        int size = this.tab_size;
+        this.each_row(fn(string l) => less_indent(l, size));
+    }
+
+    // Makes the picked lines comments, or, when they all are, takes the
+    // marks away.
+    fn toggle_comment() {
+        string mark = this.comment;
+        if (mark == "") {
+            return;
+        }
+        text_range rows = this.picked_rows();
+        int least = -1;
+        bool all = true;
+        for (int r = rows.from_row; r <= rows.row; r++) {
+            string l = this.doc.line(r);
+            if (!is_blank(l)) {
+                int n = indent_of(l).length;
+                least = least < 0 || n < least ? n : least;
+                all = all && l.slice(n).starts_with(mark);
+            }
+        }
+        if (least < 0) {
+            return;
+        }
+        int at = least;
+        if (all) {
+            this.each_row(fn(string l) => without_mark(l, mark));
+        } else {
+            this.each_row(fn(string l) => is_blank(l) ? l : l.slice(0, at) + mark + " " + l.slice(at));
+        }
+    }
+
+    // Moves the picked lines over the line above them, or below them.
+    fn move_lines(bool down) {
+        text_range rows = this.picked_rows();
+        int first = down ? rows.from_row : rows.from_row - 1;
+        int last = down ? rows.row + 1 : rows.row;
+        if (this.read_only || first < 0 || last >= this.line_count()) {
+            return;
+        }
+        array<string> all = this.doc.lines.slice(first, last + 1);
+        string over = all.remove(down ? all.length - 1 : 0);
+        if (down) {
+            all.insert(0, over);
+        } else {
+            all.push(over);
+        }
+        int by = down ? 1 : -1;
+        text_range to = this.at;
+        to.from_row += by;
+        to.row += by;
+        this.set_rows(first, last, all, to);
+    }
+
+    // Puts a copy of the picked lines under them, which is picked then.
+    fn duplicate_lines() {
+        text_range rows = this.picked_rows();
+        array<string> all = this.doc.lines.slice(rows.from_row, rows.row + 1);
+        int n = all.length;
+        all.push(...this.doc.lines.slice(rows.from_row, rows.row + 1));
+        text_range to = this.at;
+        to.from_row += n;
+        to.row += n;
+        this.set_rows(rows.from_row, rows.row, all, to);
+    }
+
+    fn delete_lines() {
+        if (this.read_only) {
+            return;
+        }
+        text_range rows = this.picked_rows();
+        int last = this.line_count() - 1;
+        text_range cut = text_range(from_row: rows.from_row, row: rows.row + 1);
+        if (rows.row == last) {
+            // The last line goes with the end of the one before it.
+            int r = rows.from_row - 1;
+            cut = text_range(from_row: r < 0 ? 0 : r, from_col: r < 0 ? 0 : this.doc.line(r).length, row: last, col: this.doc.line(last).length);
+        }
+        this.replace(cut, "", edit_kind.other, caret_at(rows.from_row, this.at.col));
+    }
+
+    // The lines that the selection touches; one that it only ends at the
+    // start of is not among them.
+    fn picked_rows(): text_range {
+        text_range o = this.at.ordered();
+        if (o.row > o.from_row && o.col == 0) {
+            o.row -= 1;
+        }
+        return o;
+    }
+
+    fn one_indent(): string {
+        return this.use_tabs ? "\t" : " ".repeat(this.tab_size);
+    }
+
+    fn each_row(fn(string): string to) {
+        text_range rows = this.picked_rows();
+        array<string> all = this.doc.lines.slice(rows.from_row, rows.row + 1).map(to);
+        text_range now = this.at;
+        now.from_col = this.kept_col(now.from_row, now.from_col, rows, all);
+        now.col = this.kept_col(now.row, now.col, rows, all);
+        this.set_rows(rows.from_row, rows.row, all, now);
+    }
+
+    // Where a column of a line is after the line's start changed.
+    fn kept_col(int row, int col, text_range rows, array<string> all): int {
+        ?string l = row < rows.from_row ? null : all.get(row - rows.from_row);
+        if (l is null || col == 0 && this.has_selection()) {
+            return col;
+        }
+        int to = col + l.length - this.doc.line(row).length;
+        return to < 0 ? 0 : to;
+    }
+
+    fn set_rows(int first, int last, array<string> all, text_range after) {
+        this.replace(text_range(from_row: first, row: last, col: this.doc.line(last).length), all.join("\n"), edit_kind.other, after);
+    }
+
+    fn replace(text_range r, string s, edit_kind kind, ?text_range after = null) {
+        if (this.read_only) {
+            return;
+        }
+        text_range o = this.doc.within(r).ordered();
+        // The longest line may get shorter.
+        bool again = false;
+        for (int i = o.from_row; i <= o.row && !again; i++) {
+            again = this.columns(this.doc.line(i)) >= this.longest;
+        }
+        text_range now = this.doc.edit(o, s, kind, this.at, after);
+        this.sync();
+        this.at = this.doc.within(now);
+        if (after is null && !again) {
+            for (int i = o.from_row; i <= this.at.row; i++) {
+                int n = this.columns(this.doc.line(i));
+                this.longest = n > this.longest ? n : this.longest;
+            }
+        } elseif (o.from_row == this.at.row && after is null && this.columns(this.doc.line(o.from_row)) >= this.longest) {
+            this.longest = this.columns(this.doc.line(o.from_row));
+        } else {
+            this.measure_all();
+        }
+        this.changed();
+    }
+
+    // After undo or redo.
+    fn stepped(text_range r) {
+        this.sync();
+        this.list = null;
+        this.at = this.doc.within(r);
+        this.measure_all();
+        this.changed();
+    }
+
+    fn changed() {
+        this.goal_x = -1.0;
+        this.reveal = true;
+        this.dirty_since = true;
+        this.wake(platform.ticks());
+        dom.fire(this, events.input, new change_event());
+        this.tell();
+    }
+
+    // Sends selectionchange when the selection is another one.
+    fn tell() {
+        if (this.at != this.told) {
+            this.told = this.at;
+            dom.fire(this, events.selectionchange, new change_event());
+        }
+    }
+
+    // ---- where things are ----
+
+    // The columns that a line takes, with its tabs.
+    fn columns(string l): int {
+        return l.contains("\t") ? this.shown(l).length : l.length;
+    }
+
+    // A line as it is drawn: a tab goes to the next tab stop.
+    fn shown(string l): string {
+        if (!l.contains("\t")) {
+            return l;
+        }
+        string out = "";
+        bool first = true;
+        foreach (l.split("\t") as part) {
+            if (!first) {
+                out += " ".repeat(this.tab_size - out.length % this.tab_size);
+            }
+            out += part;
+            first = false;
+        }
+        return out;
+    }
+
+    fn measure_all() {
+        int n = 0;
+        foreach (this.doc.lines as l) {
+            int c = this.columns(l);
+            n = c > n ? c : n;
+        }
+        this.longest = n;
+    }
+
+    fn row_height(): float {
+        return floor(text.line_height(this.computed) + 0.5);
+    }
+
+    fn char_width(): float {
+        return text.width(this.computed, "0");
+    }
+
+    // ---- what is drawn in the text ----
+
+    // In the order of the text; `show_inlays` sets them, and edits move them.
+    private(set) array<inlay> inlays = [];
+    // Called for a double click on one.
+    ?fn(inlay): void inlay_call = null;
+    // Draws one at its place in the window.
+    public fn(painter, inlay, rect): void draw_inlay = fn(painter p, inlay i, rect at) {};
+    // The higher lines in order, and all of their room; right while `roomy` is.
+    array<row_room> rooms = [];
+    float room = 0.0;
+    bool roomy = true;
+    // The height of the other lines that this was made for.
+    float room_h = 0.0;
+    // Those that show in a line, by the line.
+    map<int, array<inlay>> in_row = [];
+    // How far to the right they go.
+    float inlay_w = 0.0;
+
+    // Shows these in the text, in place of those before. The line of the caret stays where
+    // it is in the window, or else the first one.
+    fn show_inlays(array<inlay> all) {
+        bool any = !this.inlays.is_empty() || !all.is_empty();
+        if (!any) {
+            return;
+        }
+        float h = this.row_height();
+        int first = this.row_at(this.scroll_y);
+        float caret = this.row_top(this.at.row) - this.scroll_y;
+        int still = caret >= 0.0 && caret + h <= this.content.h ? this.at.row : first;
+        float before = this.words_top(still);
+        this.inlays = all.filter(fn(inlay x) => x.place.row < this.line_count());
+        this.inlays.sort(fn(inlay a, inlay b): int => places(a.place.from_row, a.place.from_col, b.place.from_row, b.place.from_col));
+        this.roomy = false;
+        float moved = this.words_top(still) - before;
+        if (moved != 0.0) {
+            this.scroll_y = (this.scroll_y + moved).max(0.0);
+        }
+    }
+
+    fn on_inlay(fn(inlay): void call) {
+        this.inlay_call = call;
+    }
+
+    // Works out the higher lines. Only with inlays: a text without them pays nothing.
+    fn make_rooms() {
+        float h = this.row_height();
+        if (this.roomy && this.room_h == h) {
+            return;
+        }
+        this.roomy = true;
+        this.room_h = h;
+        this.in_row = [];
+        this.inlay_w = 0.0;
+        float line = text.baseline(this.computed, h);
+        map<int, row_room> all = [];
+        foreach (this.inlays as x) {
+            int row = x.place.row;
+            row_room had = all.get(row, row_room(row: row));
+            if (x.place.from_row == row) {
+                float base = x.base < 0.0 ? x.h / 2.0 + line - h / 2.0 : x.base;
+                had.above = had.above.max((base - line).ceil());
+                had.below = had.below.max((x.h - base - (h - line)).ceil());
+                if (x.shown) {
+                    array<inlay> those = this.in_row.get(row, []);
+                    those.push(x);
+                    this.in_row[row] = those;
+                }
+            } else {
+                had.below = had.below.max((x.h + UNDER - h * float(row - x.place.from_row + 1)).ceil());
+            }
+            all[row] = had;
+        }
+        this.rooms = [];
+        this.room = 0.0;
+        foreach (all.keys().sorted() as row) {
+            row_room one = all.get(row, row_room(row: row));
+            if (one.above > 0.0 || one.below > 0.0) {
+                this.rooms.push(one with { before: this.room });
+                this.room += one.above + one.below;
+            }
+        }
+        foreach (this.inlays as x) {
+            if (x.shown) {
+                float to = x.place.from_row == x.place.row ? this.col_x(x.place.row, this.doc.line(x.place.row).length) : this.beside_x(x.place) + x.w;
+                this.inlay_w = this.inlay_w.max(to);
+            }
+        }
+    }
+
+    // Where one beside these lines starts, from the start of the lines.
+    fn beside_x(text_range place): float {
+        float out = 0.0;
+        for (int r = place.from_row; r <= place.row; r++) {
+            out = out.max(this.col_x(r, this.doc.line(r).length));
+        }
+        return out.ceil() + BESIDE;
+    }
+
+    // Which of the higher lines is the first from line `row` on.
+    fn room_from(int row): int {
+        int a = 0;
+        int b = this.rooms.length;
+        while (a < b) {
+            int m = (a + b) / 2;
+            if ((this.rooms.get(m)?.row ?? 0) < row) {
+                a = m + 1;
+            } else {
+                b = m;
+            }
+        }
+        return a;
+    }
+
+    fn room_of(int row): row_room {
+        if (!this.inlays.is_empty()) {
+            this.make_rooms();
+            ?row_room x = this.rooms.get(this.room_from(row));
+            if (x is row_room && x.row == row) {
+                return x;
+            }
+        }
+        return row_room(row: row);
+    }
+
+    // How far a line is from the start of the text, and how high it is.
+    fn row_top(int row): float {
+        float plain = float(row) * this.row_height();
+        if (this.inlays.is_empty()) {
+            return plain;
+        }
+        this.make_rooms();
+        return plain + (this.rooms.get(this.room_from(row))?.before ?? this.room);
+    }
+
+    fn row_tall(int row): float {
+        row_room x = this.room_of(row);
+        return this.row_height() + x.above + x.below;
+    }
+
+    // The same for the text of a line, which has the usual height.
+    fn words_top(int row): float {
+        return this.row_top(row) + this.room_of(row).above;
+    }
+
+    // The line at a distance from the start of the text; it may be after the last one.
+    fn row_at(float y): int {
+        float h = this.row_height();
+        if (this.inlays.is_empty()) {
+            return int(floor(y / h));
+        }
+        this.make_rooms();
+        // The last of the higher lines that starts before that.
+        int a = 0;
+        int b = this.rooms.length;
+        while (a < b) {
+            int m = (a + b) / 2;
+            row_room x = this.rooms.get(m) ?? row_room(row: 0);
+            if (float(x.row) * h + x.before <= y) {
+                a = m + 1;
+            } else {
+                b = m;
+            }
+        }
+        ?row_room x = this.rooms.get(a - 1);
+        if (x is null) {
+            return int(floor(y / h));
+        }
+        float under = float(x.row) * h + x.before + h + x.above + x.below;
+        return y < under ? x.row : x.row + 1 + int(floor((y - under) / h));
+    }
+
+    fn text_height(): float {
+        if (!this.inlays.is_empty()) {
+            this.make_rooms();
+        }
+        return float(this.line_count()) * this.row_height() + (this.inlays.is_empty() ? 0.0 : this.room);
+    }
+
+    // Those that show in a line in place of its text.
+    fn drawn_in(int row): array<inlay> {
+        if (this.inlays.is_empty()) {
+            return [];
+        }
+        this.make_rooms();
+        return this.in_row.get(row, []);
+    }
+
+    // The one that has a column of a line inside, not at its ends.
+    fn inlay_around(int row, int col): ?inlay {
+        return this.drawn_in(row).find(fn(inlay x) => x.place.from_col < col && col < x.place.col);
+    }
+
+    // The place in the window of one that shows.
+    fn inlay_rect(inlay x): rect {
+        float left = this.content.x + this.gutter() - this.scroll_x;
+        float top = this.content.y - this.scroll_y;
+        text_range at = x.place;
+        if (at.from_row != at.row) {
+            return rect(x: floor(left + this.beside_x(at)), y: top + this.row_top(at.from_row), w: x.w, h: x.h);
+        }
+        float h = this.row_height();
+        float line = text.baseline(this.computed, h);
+        float base = x.base < 0.0 ? x.h / 2.0 + line - h / 2.0 : x.base;
+        return rect(x: floor(left + this.col_x(at.row, at.from_col)), y: floor(top + this.words_top(at.row) + line - base), w: x.w, h: x.h);
+    }
+
+    // The room of the line numbers.
+    fn gutter(): float {
+        if (!this.line_numbers) {
+            return 4.0;
+        }
+        int digits = "{this.doc.lines.length}".length;
+        return floor(float(digits < 3 ? 3 : digits) * this.char_width() + 0.5) + 16.0;
+    }
+
+    // How far from the start of its line a column is, in pixels. A column inside of what is
+    // drawn in place of the text is at its start.
+    fn col_x(int row, int col): float {
+        float x = this.plain_x(row, col);
+        if (this.inlays.is_empty()) {
+            return x;
+        }
+        foreach (this.drawn_in(row) as i) {
+            if (i.place.from_col >= col) {
+                break;
+            }
+            float from = this.plain_x(row, i.place.from_col);
+            x += col >= i.place.col ? i.w - (this.plain_x(row, i.place.col) - from) : from - this.plain_x(row, col);
+        }
+        return x;
+    }
+
+    // The same as if all of the line was text.
+    fn plain_x(int row, int col): float {
+        string l = this.doc.line(row);
+        string s = this.shown(l);
+        int c = l.contains("\t") ? this.columns(l.slice(0, col)) : col;
+        return platform.text_prefix(text.face(this.computed), this.computed.font_size, s, c);
+    }
+
+    // The column at `x` pixels from the start of the line.
+    fn hit_col(int row, float x): int {
+        if (this.inlays.is_empty()) {
+            return this.plain_hit(row, x);
+        }
+        float more = 0.0;
+        int least = 0;
+        foreach (this.drawn_in(row) as i) {
+            float from = this.plain_x(row, i.place.from_col) + more;
+            if (x < from) {
+                break;
+            }
+            if (x < from + i.w) {
+                return x < from + i.w / 2.0 ? i.place.from_col : i.place.col;
+            }
+            more = from + i.w - this.plain_x(row, i.place.col);
+            least = i.place.col;
+        }
+        return this.plain_hit(row, x - more).max(least);
+    }
+
+    fn plain_hit(int row, float x): int {
+        string l = this.doc.line(row);
+        int c = platform.text_hit(text.face(this.computed), this.computed.font_size, this.shown(l), x);
+        if (!l.contains("\t")) {
+            return c;
+        }
+        // The column of the text whose place is nearest.
+        int i = 0;
+        int place = 0;
+        foreach (l.chars() as ch) {
+            int next = place + (ch == "\t" ? this.tab_size - place % this.tab_size : 1);
+            if (c < next) {
+                return c - place > next - c ? i + 1 : i;
+            }
+            place = next;
+            i++;
+        }
+        return i;
+    }
+
+    fn hit_row(float y): int {
+        int r = this.row_at(y - this.content.y + this.scroll_y);
+        int last = this.line_count() - 1;
+        return r < 0 ? 0 : (r > last ? last : r);
+    }
+
+    fn hit(float x, float y): text_range {
+        int r = this.hit_row(y);
+        return caret_at(r, this.hit_col(r, x - this.content.x - this.gutter() + this.scroll_x));
+    }
+
+    fn full_width(): float {
+        float w = float(this.longest) * this.char_width();
+        if (!this.inlays.is_empty()) {
+            this.make_rooms();
+            w = w.max(this.inlay_w);
+        }
+        return this.gutter() + w + 2.0;
+    }
+
+    fn measure(float max): extent {
+        float w = this.full_width();
+        return extent(w: w, h: this.text_height() + (w > max ? layout.bar_high() : 0.0));
+    }
+
+    fn min_content(): float {
+        return 0.0;
+    }
+
+    fn auto_cursor(): string {
+        return "text";
+    }
+
+    // Under the caret.
+    fn menu_place(): rect {
+        return this.part_place(this.at.row, this.at.col);
+    }
+
+    fn arrange() {
+        this.lines = [];
+        float h = this.row_height();
+        this.scroll_w = this.full_width();
+        this.scroll_h = this.text_height();
+        if (!this.reveal) {
+            return;
+        }
+        this.reveal = false;
+        float y = this.row_top(this.at.row);
+        float view = this.content.h;
+        float tall = this.row_tall(this.at.row);
+        if (tall > view) {
+            // A line that is higher than the window: its text counts.
+            y = this.words_top(this.at.row);
+            tall = h;
+        }
+        if (y < this.scroll_y || y + tall > this.scroll_y + view) {
+            if (this.middle) {
+                this.scroll_y = y - floor(view / 3.0 / h) * h;
+            } else {
+                this.scroll_y = y < this.scroll_y ? y : y + tall - view;
+            }
+        }
+        this.middle = false;
+        float x = this.col_x(this.at.row, this.at.col);
+        float across = this.content.w - this.gutter();
+        if (x < this.scroll_x) {
+            this.scroll_x = x;
+        } elseif (x + 2.0 > this.scroll_x + across) {
+            this.scroll_x = x + 2.0 - across;
+        }
+    }
+
+    fn paint_content(painter p) {
+        typing(this, p, this.content);
+        css.computed c = this.computed;
+        int f = text.face(c);
+        float size = c.font_size;
+        float h = this.row_height();
+        float base = text.baseline(c, h);
+        float gutter = this.gutter();
+        float left = this.content.x + gutter;
+        float x = left - this.scroll_x;
+        float top = this.content.y;
+        float bottom = top + this.content.h;
+        int number = color_var(c, "line-number", 0xFF8C8C8C);
+        int number_here = color_var(c, "line-number-here", 0xFF303030);
+        int sel_color = this.focused ? color_var(c, "selection", 0xFFB4CDF0) : color_var(c, "selection-inactive", 0xFFDDDDDD);
+        bool sel = this.has_selection();
+        text_range o = this.at.ordered();
+        bool even = this.inlays.is_empty();
+        int first = this.row_at(this.scroll_y).max(0);
+        int count = int(this.content.h / h) + 2;
+        int end = first + count > this.line_count() ? this.line_count() : first + count;
+        if (!even) {
+            end = (this.row_at(this.scroll_y + this.content.h) + 1).min(end);
+        }
+        float here = top - this.scroll_y + this.words_top(this.at.row);
+        p.clip(this.content.x, top, this.content.w, this.content.h);
+        if (this.focused && !sel) {
+            p.fill(left, top - this.scroll_y + this.row_top(this.at.row), this.content.w - gutter, this.row_tall(this.at.row), color_var(c, "line-here", 0xFFF3F6FA));
+        }
+        if (this.line_numbers) {
+            p.fill(this.content.x, top, gutter - 5.0, this.content.h, color_var(c, "gutter", 0xFFF0F0F0));
+            for (int r = first; r < end; r++) {
+                int nth = r + 1;
+                string n = "{nth}";
+                float w = platform.text_width(f, size, n);
+                int color = r == this.at.row ? number_here : number;
+                foreach (this.marks as m) {
+                    if (m.from_row == r) {
+                        color = code_help.mark_color(c, m.kind);
+                        break;
+                    }
+                }
+                p.text(f, size, this.content.x + gutter - 11.0 - w, top - this.scroll_y + (even ? float(r) * h : this.words_top(r)) + base, n, color);
+            }
+        }
+        p.unclip();
+        if (this.pair_seen != this.doc.version || this.pair_at != text_range(from_row: first, from_col: end, row: this.at.row, col: this.at.col)) {
+            this.pair = this.brackets(first, end - 1);
+            this.pair_seen = this.doc.version;
+            this.pair_at = text_range(from_row: first, from_col: end, row: this.at.row, col: this.at.col);
+        }
+        map<code_kind, int> colors = [];
+        foreach (kind_colors as k => n) {
+            colors[k] = color_var(c, n.name, n.color);
+        }
+        p.clip(left - 1.0, top, this.content.w - gutter + 1.0, this.content.h);
+        for (int r = first; r < end; r++) {
+            // The usual text has lines of one height, and asks for no more.
+            float over = top - this.scroll_y + (even ? float(r) * h : this.row_top(r));
+            if (over > bottom) {
+                break;
+            }
+            float y = even ? over : top - this.scroll_y + this.words_top(r);
+            float tall = even ? h : this.row_tall(r);
+            if (sel && r >= o.from_row && r <= o.row) {
+                float a = r == o.from_row ? this.col_x(r, o.from_col) : 0.0;
+                float b = r == o.row ? this.col_x(r, o.col) : this.col_x(r, this.doc.line(r).length) + size * 0.4;
+                p.fill(x + a, over, b - a, tall, sel_color);
+            }
+            if (this.focused && !sel) {
+                foreach (this.pair as b) {
+                    if (b.row == r) {
+                        float a = floor(x + this.col_x(r, b.from_col));
+                        float w = floor(x + this.col_x(r, b.col)) - a;
+                        p.fill(a, y, w, h, color_var(c, "bracket", 0xFFCFE0B8));
+                    }
+                }
+            }
+            if (even) {
+                this.paint_row(p, r, x, y + base, f, size, c.color, colors);
+            } else {
+                this.paint_line(p, r, x, y + base, over, tall, f, size, c.color, colors);
+            }
+            if (sel && r >= o.from_row && r <= o.row && c.vars.has("selection-text")) {
+                float a = r == o.from_row ? this.col_x(r, o.from_col) : 0.0;
+                float b = this.col_x(r, r == o.row ? o.col : this.doc.line(r).length);
+                int ink = color_var(c, "selection-text", c.color);
+                map<code_kind, int> one = [];
+                foreach (kind_colors as k => n) {
+                    one[k] = ink;
+                }
+                p.clip(x + a, y, b - a, h);
+                p.fill(x + a, y, b - a, h, sel_color);
+                this.paint_line(p, r, x, y + base, over, tall, f, size, ink, one);
+                p.unclip();
+            }
+            foreach (this.marks as m) {
+                if (m.from_row <= r && m.row >= r) {
+                    int length = this.doc.line(r).length;
+                    int a = m.from_row == r ? m.from_col : indent_of(this.doc.line(r)).length;
+                    int b = m.row == r ? m.col : length;
+                    float wa = floor(x + this.col_x(r, a > length ? length : a));
+                    float wb = floor(x + this.col_x(r, b > length ? length : b));
+                    // One without a width still shows.
+                    wb = wb < wa + 7.0 ? wa + 7.0 : wb;
+                    code_help.paint_wave(p, wa < left ? left : wa, wb > left + this.content.w ? left + this.content.w : wb, y + h, code_help.mark_color(c, m.kind));
+                }
+            }
+        }
+        foreach (this.inlays as i) {
+            // Those beside the lines; the others were drawn with their line.
+            if (i.shown && i.place.from_row != i.place.row && i.place.from_row < end) {
+                rect at = this.inlay_rect(i);
+                if (at.y < bottom && at.y + at.h > top) {
+                    this.draw_inlay(p, i, at);
+                }
+            }
+        }
+        if (this.focused && this.blink.on && !this.disabled) {
+            float cx = floor(x + this.col_x(this.at.row, this.at.col)) + 0.5;
+            p.caret(cx, here, here + h, c.color);
+        }
+        p.unclip();
+    }
+
+    // Draws a line with what stands in it in place of some of its text.
+    fn paint_line(painter p, int row, float x, float base, float over, float tall, int f, float size, int plain, map<code_kind, int> colors) {
+        array<inlay> all = this.drawn_in(row);
+        if (all.is_empty()) {
+            this.paint_row(p, row, x, base, f, size, plain, colors);
+            return;
+        }
+        // The text between them, each part moved by what comes before it.
+        int from = 0;
+        float more = 0.0;
+        foreach (all as i) {
+            this.paint_between(p, row, from, i.place.from_col, x + more, base, over, tall, f, size, plain, colors);
+            this.draw_inlay(p, i, this.inlay_rect(i));
+            more += i.w - (this.plain_x(row, i.place.col) - this.plain_x(row, i.place.from_col));
+            from = i.place.col;
+        }
+        this.paint_between(p, row, from, this.doc.line(row).length, x + more, base, over, tall, f, size, plain, colors);
+    }
+
+    fn paint_between(painter p, int row, int from, int to, float x, float base, float over, float tall, int f, float size, int plain, map<code_kind, int> colors) {
+        if (to <= from) {
+            return;
+        }
+        float a = x + this.plain_x(row, from);
+        p.clip(a, over, x + this.plain_x(row, to) - a, tall);
+        this.paint_row(p, row, x, base, f, size, plain, colors);
+        p.unclip();
+    }
+
+    // Draws the text of a line, from `x` on.
+    fn paint_row(painter p, int row, float x, float base, int f, float size, int plain, map<code_kind, int> colors) {
+        string l = this.doc.line(row);
+        if (is_blank(l)) {
+            return;
+        }
+        string all = this.shown(l);
+        bool tabs = l.contains("\t");
+        // The columns as drawn, where a color ends and the next begins.
+        int done = 0;
+        int had = plain;
+        int from = 0;
+        foreach (this.spans(row) as s) {
+            int color = colors.get(s.kind, plain);
+            color = color == 0 ? plain : color;
+            if (color == plain) {
+                continue;
+            }
+            int a = tabs ? this.columns(l.slice(0, s.col)) : s.col;
+            int b = tabs ? this.columns(l.slice(0, s.col + s.length)) : s.col + s.length;
+            if (a > done) {
+                if (had != plain) {
+                    this.paint_part(p, all, from, done, x, base, f, size, had);
+                    from = done;
+                }
+                had = plain;
+                done = a;
+            }
+            if (color != had) {
+                this.paint_part(p, all, from, done, x, base, f, size, had);
+                from = done;
+                had = color;
+            }
+            done = b;
+        }
+        if (had != plain) {
+            this.paint_part(p, all, from, done, x, base, f, size, had);
+            from = done;
+        }
+        this.paint_part(p, all, from, all.length, x, base, f, size, plain);
+    }
+
+    fn paint_part(painter p, string all, int from, int to, float x, float base, int f, float size, int color) {
+        string t = all.slice(from, to);
+        if (!is_blank(t)) {
+            p.text(f, size, x + (from == 0 ? 0.0 : platform.text_prefix(f, size, all, from)), base, t, color);
+        }
+    }
+
+    fn wants_ticks(): bool {
+        return this.focused && !this.disabled && (this.blink.waits() || this.rest_since >= 0);
+    }
+
+    fn tick(int now_ms): bool {
+        bool changed = this.blink.waits() && this.blink.tick(now_ms);
+        if (this.rest_since >= 0 && now_ms - this.rest_since >= REST) {
+            this.rest_since = -1;
+            this.tip_at(this.rest_at.row, this.rest_at.col, "");
+            ?fn(int, int): void call = this.rest_call;
+            if (call is fn(int, int): void) {
+                call(this.rest_at.row, this.rest_at.col);
+            }
+            changed = true;
+        }
+        return changed;
+    }
+
+    fn next_tick(int now_ms): int {
+        int blink = this.blink.waits() ? this.blink.next(now_ms) : 1000;
+        int rest = this.rest_since >= 0 ? this.rest_since + REST - now_ms : 1000;
+        rest = rest < 0 ? 0 : rest;
+        return blink < rest ? blink : rest;
+    }
+
+    // The mouse moves over the text without a button.
+    fn rest_mouse(float x, float y) {
+        text_range to = this.hit(x, y);
+        float at = x - this.content.x - this.gutter() + this.scroll_x;
+        bool on_text = at >= 0.0 && at <= this.col_x(to.row, this.doc.line(to.row).length) + 4.0 && y < this.content.y + this.text_height() - this.scroll_y;
+        // The character that the mouse is on, and not the nearest gap.
+        if (on_text && to.col > 0 && this.col_x(to.row, to.col) > at) {
+            to = caret_at(to.row, to.col - 1);
+        }
+        ?code_tip t = this.tip;
+        if (t is code_tip) {
+            if (on_text && to.row == t.row && to.col >= t.col && to.col < t.end) {
+                return;
+            }
+            this.hide_tip();
+        }
+        if (!on_text || this.list is suggestion_list) {
+            this.rest_since = -1;
+            return;
+        }
+        this.rest_at = to;
+        this.rest_since = platform.ticks();
+    }
+
+    fn show_caret(bool on) {
+        this.blink.show(on, platform.ticks());
+    }
+
+    fn wake(int now_ms) {
+        this.blink.wake(now_ms);
+    }
+
+    // ---- the mouse and the keys ----
+
+    fn own_menu(): ?menu {
+        menu m = new menu();
+        if (!this.read_only) {
+            m.add(text_words.undo, fn() => this.undo(), "Ctrl+Z").disabled = !this.can_undo();
+            m.add(text_words.redo, fn() => this.redo(), "Ctrl+Shift+Z").disabled = !this.can_redo();
+            m.add_separator();
+            m.add(text_words.cut, fn() => this.cut(), "Ctrl+X").disabled = !this.has_selection();
+        }
+        m.add(text_words.copy, fn() => this.copy(), "Ctrl+C").disabled = !this.has_selection();
+        if (!this.read_only) {
+            m.add(text_words.paste, fn() => this.paste(), "Ctrl+V").disabled = platform.clipboard() == "";
+        }
+        m.add_separator();
+        discard m.add(text_words.select_all, fn() => this.select_all(), "Ctrl+A");
+        return m;
+    }
+
+    fn default_action(event e) {
+        if (this.disabled) {
+            return;
+        }
+        if (e is mouse_event) {
+            this.mouse(e);
+            return;
+        }
+        if (e is text_event) {
+            if (e.of(events.text) && !this.read_only) {
+                e.prevent_default();
+                bool open = this.list is suggestion_list;
+                this.typed(e.text);
+                this.narrow_list();
+                ?fn(string): void call = this.suggest_call;
+                // What comes after a dot is not among the words for the letters
+                // before it, so it is asked for even while their list shows.
+                if ((!open || e.text == ".") && call is fn(string): void && this.in_code()) {
+                    call(e.text);
+                }
+            }
+            return;
+        }
+        if (e is key_event) {
+            ?fn(string): void call = this.suggest_call;
+            if (e.of(events.keydown) && e.key == " " && e.ctrl && !e.alt && call is fn(string): void) {
+                e.prevent_default();
+                call("");
+                return;
+            }
+            if (e.of(events.keydown) && this.key(e)) {
+                e.prevent_default();
+                this.wake(platform.ticks());
+                this.narrow_list();
+            }
+            return;
+        }
+        if (e.of(events.blur)) {
+            this.close_popup();
+            this.doc.end_step();
+            if (this.dirty_since) {
+                this.dirty_since = false;
+                dom.fire(this, events.change, new change_event());
+            }
+        }
+    }
+
+    fn mouse(mouse_event e) {
+        if (e.of(events.mousedown) || e.of(events.mouseleave) || e.of(events.wheel)) {
+            this.hide_tip();
+        }
+        ?fn(inlay): void opens = this.inlay_call;
+        if (e.of(events.mousedown) && e.button == 0 && e.detail == 2 && opens is fn(inlay): void) {
+            foreach (this.inlays as i) {
+                if (i.shown && this.inlay_rect(i).contains(e.x, e.y)) {
+                    this.dragging = false;
+                    opens(i);
+                    return;
+                }
+            }
+        }
+        ?fn(int, int): void follow = this.follow_call;
+        if (e.of(events.mousedown) && e.button == 0 && e.command() && follow is fn(int, int): void) {
+            text_range to = this.hit(e.x, e.y);
+            this.at = to;
+            this.tell();
+            follow(to.row, to.col);
+            return;
+        }
+        if (e.of(events.mousedown) && (e.button == 0 || e.button == 2 && !this.has_selection())) {
+            this.goal_x = -1.0;
+            this.wake(platform.ticks());
+            this.doc.end_step();
+            text_range to = this.hit(e.x, e.y);
+            string l = this.doc.line(to.row);
+            this.dragging = e.button == 0;
+            this.by_lines = e.button == 0 && (e.detail >= 3 || this.line_numbers && e.x < this.content.x + this.gutter() - 5.0);
+            if (this.by_lines) {
+                this.pick_lines(e.shift ? this.at.from_row : to.row, to.row);
+            } elseif (e.detail == 2 && e.button == 0) {
+                // The word, the spaces or the signs under the pointer.
+                array<string> cs = l.chars();
+                int a = to.col;
+                int b = to.col;
+                int k = char_kind(cs.get(a) ?? cs.last() ?? "");
+                while (a > 0 && char_kind(cs.get(a - 1) ?? "") == k) {
+                    a--;
+                }
+                while (b < cs.length && char_kind(cs.get(b) ?? "") == k) {
+                    b++;
+                }
+                this.at = text_range(from_row: to.row, from_col: a, row: to.row, col: b);
+            } elseif (e.shift) {
+                this.at.row = to.row;
+                this.at.col = to.col;
+            } else {
+                this.at = to;
+            }
+            this.tell();
+        } elseif (e.of(events.mousemove) && this.dragging && this.pressed) {
+            // Past the edges the view scrolls along.
+            float h = this.row_height();
+            if (e.y < this.content.y) {
+                this.scroll_y -= h;
+                scrolling.by_hand(this);
+            } elseif (e.y > this.content.y + this.content.h) {
+                this.scroll_y += h;
+                scrolling.by_hand(this);
+            }
+            text_range to = this.hit(e.x, e.y);
+            if (this.by_lines) {
+                bool up = this.at.row < this.at.from_row;
+                this.pick_lines(up ? this.at.from_row - 1 : this.at.from_row, to.row);
+            } else {
+                this.at.row = to.row;
+                this.at.col = to.col;
+            }
+            this.tell();
+        } elseif (e.of(events.mousemove) && !this.pressed) {
+            this.rest_mouse(e.x, e.y);
+        } elseif (e.of(events.mouseup)) {
+            this.dragging = false;
+        }
+    }
+
+    // Selects whole lines, from line `a` to line `b`, where the caret goes.
+    fn pick_lines(int a, int b) {
+        int last = this.line_count() - 1;
+        if (b < a) {
+            this.at = this.doc.within(text_range(from_row: a + 1, row: b));
+            if (a == last) {
+                this.at.from_row = last;
+                this.at.from_col = this.doc.line(last).length;
+            }
+        } elseif (b == last) {
+            this.at = text_range(from_row: a, row: b, col: this.doc.line(b).length);
+        } else {
+            this.at = text_range(from_row: a, row: b + 1);
+        }
+    }
+
+    // Text from the keyboard.
+    fn typed(string s) {
+        string before = this.doc.line(this.at.row).slice(0, this.at.col);
+        // A closing bracket that starts a line goes one step back.
+        if ((s == "}" || s == ")" || s == "]") && !this.has_selection() && before != "" && is_blank(before)) {
+            string to = less_indent(before, this.tab_size) + s;
+            this.replace(text_range(from_row: this.at.row, row: this.at.row, col: this.at.col), to, edit_kind.other);
+            return;
+        }
+        this.replace(this.at, s, edit_kind.typing);
+    }
+
+    fn new_line() {
+        text_range o = this.at.ordered();
+        string l = this.doc.line(o.from_row);
+        string before = l.slice(0, o.from_col);
+        string after = this.doc.line(o.row).slice(o.col).trim_start();
+        string deep = indent_of(before);
+        string last = before.trim_end();
+        bool opens = last.ends_with("\{") || last.ends_with("(") || last.ends_with("[");
+        if (is_blank(before)) {
+            // Nothing but spaces is left on this line, and the next one
+            // keeps its own.
+            o.from_col = 0;
+        } else {
+            // The spaces after the caret go, as the new line gets others.
+            o.col = this.doc.line(o.row).length - after.length;
+        }
+        if (!opens) {
+            this.replace(o, "\n" + deep, edit_kind.other);
+            return;
+        }
+        string inside = "\n" + deep + this.one_indent();
+        if (after.starts_with("}") || after.starts_with(")") || after.starts_with("]")) {
+            // The caret between the brackets, on a line of its own.
+            this.replace(o, inside + "\n" + deep, edit_kind.other, caret_at(o.from_row + 1, inside.length - 1));
+        } else {
+            this.replace(o, inside, edit_kind.other);
+        }
+    }
+
+    // Moves the caret; with `grow` the selection goes along.
+    fn move_to(int row, int col, bool grow) {
+        text_range to = this.doc.within(text_range(from_row: this.at.from_row, from_col: this.at.from_col, row: row, col: col));
+        this.at = grow ? to : caret_at(to.row, to.col);
+        this.reveal = true;
+        this.doc.end_step();
+        this.tell();
+    }
+
+    // The caret some lines up or down, keeping its place across the line.
+    fn vertical(int by, bool grow) {
+        float goal = this.goal_x < 0.0 ? this.col_x(this.at.row, this.at.col) : this.goal_x;
+        int r = this.at.row + by;
+        int last = this.line_count() - 1;
+        r = r < 0 ? 0 : (r > last ? last : r);
+        this.move_to(r, this.hit_col(r, goal), grow);
+        this.goal_x = goal;
+    }
+
+    fn erase(bool back, bool word) {
+        if (this.has_selection()) {
+            this.insert_text("");
+            return;
+        }
+        int r = this.at.row;
+        int col = this.at.col;
+        string l = this.doc.line(r);
+        ?inlay whole = this.drawn_in(r).find(fn(inlay x) => back ? x.place.col == col : x.place.from_col == col);
+        if (whole is inlay) {
+            // The first time it is only picked, so that nobody loses it by one key.
+            this.select(whole.place);
+            return;
+        }
+        text_range gone = this.at;
+        if (back && col == 0) {
+            if (r == 0) {
+                return;
+            }
+            gone.from_row = r - 1;
+            gone.from_col = this.doc.line(r - 1).length;
+        } elseif (back) {
+            string before = l.slice(0, col);
+            if (word) {
+                gone.from_col = code_word_start(l, col);
+            } elseif (is_blank(before) && before.ends_with(" ") && !before.contains("\t")) {
+                // Among the spaces of the indent, to the step before.
+                gone.from_col = (col - 1) / this.tab_size * this.tab_size;
+            } else {
+                gone.from_col = col - 1;
+            }
+        } elseif (col >= l.length) {
+            if (r == this.line_count() - 1) {
+                return;
+            }
+            gone.row = r + 1;
+            gone.col = 0;
+        } else {
+            gone.col = word ? code_word_end(l, col) : col + 1;
+        }
+        this.replace(gone, "", word ? edit_kind.other : edit_kind.erasing);
+    }
+
+    // What a key does; true when the editor used it.
+    fn key(key_event e): bool {
+        string k = e.key;
+        bool shift = e.shift;
+        // With Alt too, Ctrl is AltGr, which types a character.
+        bool command = e.command() && !e.alt;
+        if (k == "ArrowUp" || k == "ArrowDown") {
+            int by = k == "ArrowUp" ? -1 : 1;
+            if (e.alt) {
+                this.move_lines(by > 0);
+            } elseif (command) {
+                this.scroll_y += float(by) * this.row_height();
+            } else {
+                this.vertical(by, shift);
+            }
+            return true;
+        }
+        if ((k == "PageUp" || k == "PageDown") && !command) {
+            int page = int(this.content.h / this.row_height()) - 1;
+            page = page < 1 ? 1 : page;
+            this.vertical(k == "PageUp" ? -page : page, shift);
+            return true;
+        }
+        if ((k == "ArrowLeft" || k == "ArrowRight") && !e.alt) {
+            this.goal_x = -1.0;
+            this.across(k == "ArrowLeft", command, shift);
+            return true;
+        }
+        if (k == "Home" || k == "End") {
+            this.goal_x = -1.0;
+            bool home = k == "Home";
+            int r = command ? (home ? 0 : this.line_count() - 1) : this.at.row;
+            string l = this.doc.line(r);
+            int col = home ? 0 : l.length;
+            if (home && !command) {
+                // To the text of the line first, then to its start.
+                int start = is_blank(l) ? 0 : indent_of(l).length;
+                col = this.at.col == start ? 0 : start;
+            }
+            this.move_to(r, col, shift);
+            return true;
+        }
+        if (command && (k == "a" || k == "c")) {
+            if (k == "a") {
+                this.select_all();
+            } else {
+                this.copy();
+            }
+            return true;
+        }
+        if (this.read_only) {
+            return false;
+        }
+        if (k == "Backspace" || k == "Delete") {
+            this.erase(k == "Backspace", command);
+            return true;
+        }
+        if (k == "Enter" && !command) {
+            this.new_line();
+            return true;
+        }
+        if (k == "Tab" && !e.command() && !e.alt) {
+            if (shift) {
+                this.unindent();
+            } elseif (this.at.from_row != this.at.row) {
+                this.indent();
+            } elseif (this.use_tabs) {
+                this.insert_text("\t");
+            } else {
+                int col = this.columns(this.doc.line(this.at.row).slice(0, this.at.ordered().from_col));
+                this.insert_text(" ".repeat(this.tab_size - col % this.tab_size));
+            }
+            return true;
+        }
+        if (!command) {
+            return false;
+        }
+        if (k == "z" && !shift) {
+            this.undo();
+        } elseif (k == "z" || k == "y" && !shift) {
+            this.redo();
+        } elseif (k == "x" && !shift) {
+            this.cut();
+        } elseif (k == "v" && !shift) {
+            this.paste();
+        } elseif (k == "d" && !shift) {
+            this.duplicate_lines();
+        } elseif (k == "m" && !shift) {
+            this.go_to_bracket();
+        } elseif (k == "k" && shift) {
+            this.delete_lines();
+        } elseif (k == "/" || k == "7" && shift) {
+            // On many keyboards the slash is Shift+7.
+            this.toggle_comment();
+        } else {
+            return false;
+        }
+        return true;
+    }
+
+    fn across(bool left, bool word, bool grow) {
+        if (this.has_selection() && !grow) {
+            text_range o = this.at.ordered();
+            this.move_to(left ? o.from_row : o.row, left ? o.from_col : o.col, false);
+            return;
+        }
+        int r = this.at.row;
+        int col = this.at.col;
+        string l = this.doc.line(r);
+        if (left && col == 0) {
+            if (r > 0) {
+                this.move_to(r - 1, this.doc.line(r - 1).length, grow);
+            }
+        } elseif (left) {
+            int to = word ? code_word_start(l, col) : col - 1;
+            // Over what is drawn there as over one letter.
+            this.move_to(r, this.inlay_around(r, to)?.place.from_col ?? to, grow);
+        } elseif (col >= l.length) {
+            if (r < this.line_count() - 1) {
+                this.move_to(r + 1, 0, grow);
+            }
+        } else {
+            int to = word ? code_word_end(l, col) : col + 1;
+            this.move_to(r, this.inlay_around(r, to)?.place.col ?? to, grow);
+        }
+    }
+}
+
+// `l` without one step of its indent: a tab, or up to `size` spaces.
+fn less_indent(string l, int size): string {
+    if (l.starts_with("\t")) {
+        return l.slice(1);
+    }
+    int n = 0;
+    while (n < size && l.slice(n, n + 1) == " ") {
+        n++;
+    }
+    return l.slice(n);
+}
+
+// A line without its comment mark, and the space after it.
+fn without_mark(string l, string mark): string {
+    int n = indent_of(l).length;
+    if (!l.slice(n).starts_with(mark)) {
+        return l;
+    }
+    string rest = l.slice(n + mark.length);
+    return l.slice(0, n) + (rest.starts_with(" ") ? rest.slice(1) : rest);
+}
+
+// Where the last `part` in `s` starts.
+fn last_in(string s, string part): ?int {
+    ?int at = null;
+    int from = 0;
+    while (true) {
+        ?int got = s.slice(from).find(part);
+        if (got is null) {
+            return at;
+        }
+        at = from + got;
+        from += got + 1;
+    }
+}

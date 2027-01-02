@@ -1,0 +1,1585 @@
+// std.ui.draw: what a window paints, as a list of commands. std.ui makes
+// the list for a frame, compares it with the last one and paints only when
+// they differ, so a mouse move that changes nothing costs no painting.
+// Widgets paint their content through a `painter`.
+
+import std.math;
+import std.ui.platform;
+import std.ui.platform.{box_paint};
+import std.ui.dom.{element, page_node, rect};
+import std.ui.inks;
+import std.ui.motion;
+import std.ui.picture.{picture};
+
+public enum op {
+    box;
+    text;
+    line;
+    picture;
+    clip;
+    unclip;
+    // In a terminal: the cursor, at (x, y).
+    caret;
+    // In a page: what comes until `leave` is in the element with the number
+    // `picture`, whose tag and attributes are in `text`.
+    enter;
+    leave;
+    // In a page: a control of the browser, as a text field; `text` has its kind
+    // and its attributes.
+    field;
+    // Something with round edges or gradients, that `how` describes; see
+    // ui_shapes.h. `color` is about how it looks, for a terminal.
+    shape;
+    // The commands in `inner` painted as one picture, which goes to its place as
+    // `how` says.
+    group;
+}
+
+// One command. A box uses the place, corners, borders, background and
+// shadow; text the place (`x` and the baseline in `y`), `font`, `size`,
+// `text` and `color`; a line goes from (x, y) to (w, h) with `size` as its
+// width; a picture and a clip use the place, and a shape and a group say in it
+// where they paint.
+public record command {
+    op op;
+    float x = 0.0;
+    float y = 0.0;
+    float w = 0.0;
+    float h = 0.0;
+    float r1 = 0.0;
+    float r2 = 0.0;
+    float r3 = 0.0;
+    float r4 = 0.0;
+    float b1 = 0.0;
+    float b2 = 0.0;
+    float b3 = 0.0;
+    float b4 = 0.0;
+    int c1 = 0;
+    int c2 = 0;
+    int c3 = 0;
+    int c4 = 0;
+    int top = 0;
+    int bottom = 0;
+    int shadow = 0;
+    float sx = 0.0;
+    float sy = 0.0;
+    float blur = 0.0;
+    float spread = 0.0;
+    float alpha = 1.0;
+    int font = 0;
+    float size = 0.0;
+    string text = "";
+    int color = 0;
+    // The `id` of a picture.
+    int picture = 0;
+    // Of a shape, of a group, and of text whose letters are not only filled.
+    string how = "";
+    // Of a group that only fades: the number that the window keeps its picture
+    // under, or 0.
+    int kept = 0;
+    array<command> inner = [];
+}
+
+// A shadow of text.
+public record text_shade {
+    float x = 0.0;
+    float y = 0.0;
+    float blur = 0.0;
+    int color = 0;
+}
+
+// A line at text: `underline`, `overline` or `line-through`. `at` is how far it
+// is below the baseline; `skips` whether it leaves out letters that reach into
+// it.
+public record text_line {
+    string kind = "underline";
+    string style = "solid";
+    int color = 0;
+    float width = 1.0;
+    float at = 0.0;
+    bool skips = true;
+    bool all = false;
+}
+
+// How text is painted beside its color, see std.ui.inks.
+public record text_ink {
+    // How much the letters lean, and how much heavier they are than the font's.
+    float slant = 0.0;
+    float bold = 0.0;
+    // Their outline.
+    float stroke = 0.0;
+    int stroke_color = 0;
+    bool stroke_first = false;
+    // Another color for what is in it.
+    bool filled = false;
+    int fill = 0;
+    array<text_shade> shades = [];
+    // Only the shadows are painted.
+    bool under = false;
+    array<text_line> lines = [];
+    // A sign over each letter, or under it.
+    string mark = "";
+    int mark_color = 0;
+    bool mark_under = false;
+    // What goes down and not to the right.
+    bool down = false;
+}
+
+// What a mark holds: all of an element, as `layers.paint` or `render.paint` paint it,
+// what `layers.paint_alone` paints of it, or only its background and borders.
+public enum marked {
+    whole;
+    tree;
+    alone;
+    box;
+}
+
+// The commands that an element with something on its way is painted with, so that
+// its next step needs only those again.
+public class mark {
+    public int to = 0;
+    // What cuts it off, once `seen` says that this is known.
+    public ?area clip = null;
+    public bool seen = false;
+
+    // It goes from `from` up to `to` in the list, which is that of the group at `path`:
+    // the place of each group in the list around it. `alpha` is how the painter was
+    // then, and `layer` whether it was a layer; it is painted elsewhere when that
+    // changes.
+    construct(public readonly element e, public readonly marked kind, public readonly array<int> path, public readonly int from, public readonly float alpha, public readonly bool layer) {}
+}
+
+// Collects the commands of a frame. `alpha` is the opacity everything
+// painted now gets, for elements with `opacity`.
+public class painter {
+    public array<command> list = [];
+    public float alpha = 1.0;
+    // Whether a group around what is painted now turns it.
+    public bool turned = false;
+    // How text is painted now, when not only in its color.
+    public ?text_ink ink = null;
+    // The color of the caret, when a style has another one than that of the text.
+    public ?int caret_ink = null;
+    // What is painted here goes over a picture that it cannot look at.
+    public bool apart = false;
+    // All text is black, for what only needs its form.
+    public bool black = false;
+    // How many dashes the very long borders have so far.
+    public int dashes = 0;
+    // The pictures that commands name.
+    public map<int, picture> pictures = [];
+    // The lists around the groups that are open.
+    array<array<command>> outer = [];
+    // The number of this painting, when it has marks, and else 0; the marks; and
+    // which one is open.
+    public int run = 0;
+    public array<mark> marks = [];
+    public int open = -1;
+    // The places of the groups that are open, as long as they only cut something off.
+    ?array<int> path = [];
+    array<?array<int>> paths = [];
+
+    // What is painted until `end_mark` is of this element; for others than those
+    // that move, or are painted as one group, nothing is kept. Gives what `end_mark`
+    // needs.
+    fn begin_mark(element e, marked kind, bool layer, bool keeps = false): int {
+        if (this.run == 0 || this.black || !keeps && !(e.css_box.rare?.moves is motion.moves)) {
+            return -1;
+        }
+        if (this.open >= 0) {
+            // It is painted again with the one around it.
+            if ((this.marks.get(this.open)?.e ?? e) != e) {
+                e.css_box.mark_in = this.run;
+                e.css_box.mark = this.open;
+            }
+            return -1;
+        }
+        ?array<int> path = this.path;
+        if (path is null || this.turned) {
+            e.css_box.mark_in = 0;
+            return -1;
+        }
+        // One that is painted twice cannot be told apart.
+        if (e.css_box.mark_in == this.run || e.css_box.mark_in == -this.run) {
+            e.css_box.mark_in = -this.run;
+            return -1;
+        }
+        e.css_box.mark_in = this.run;
+        e.css_box.mark = this.marks.length;
+        this.marks.push(new mark(e, kind, path, this.list.length, this.alpha, layer));
+        this.open = this.marks.length - 1;
+        return this.open;
+    }
+
+    fn end_mark(int which) {
+        ?mark m = which < 0 ? null : this.marks.get(which);
+        if (m is mark) {
+            m.to = this.list.length;
+            this.open = -1;
+        }
+    }
+
+    fn add(command c) {
+        this.list.push(c);
+    }
+
+    // A rectangle with one color and no border.
+    fn fill(float x, float y, float w, float h, int color, float radius = 0.0) {
+        this.add(command(op: op.box, x: x, y: y, w: w, h: h, r1: radius, r2: radius, r3: radius, r4: radius, top: color, bottom: color, alpha: this.alpha));
+    }
+
+    // A rectangle that goes from one color at its top to another.
+    fn shade(float x, float y, float w, float h, int from, int to) {
+        this.add(command(op: op.box, x: x, y: y, w: w, h: h, top: from, bottom: to, alpha: this.alpha));
+    }
+
+    fn text(int font, float size, float x, float baseline, string text, int color) {
+        ?text_ink ink = this.ink;
+        if (ink is text_ink && text != "") {
+            this.ink = null;
+            inks.paint(this, ink, font, size, x, baseline, text, color);
+            this.ink = ink;
+            return;
+        }
+        if (text != "") {
+            this.add(command(op: op.text, x: x, y: baseline, font: font, size: size, text: text, color: this.black ? 0xFF000000 : fade(color, this.alpha)));
+        }
+    }
+
+    fn line(float x1, float y1, float x2, float y2, float width, int color) {
+        this.add(command(op: op.line, x: x1, y: y1, w: x2, h: y2, size: width, color: fade(color, this.alpha)));
+    }
+
+    // The caret of a text field, from `top` to `bottom`: in a terminal its
+    // own cursor.
+    fn caret(float x, float top, float bottom, int color) {
+        if (platform.in_cells()) {
+            this.add(command(op: op.caret, x: x, y: top));
+        } else {
+            this.line(x, top + 1.0, x, bottom - 1.0, 1.0, this.caret_ink ?? color);
+        }
+    }
+
+    // In a page, what is painted until `leave` is in an element of the page:
+    // the one of `e`. Elsewhere nothing.
+    fn enter(element e) {
+        if (platform.in_page()) {
+            page_node n = new page_node(e.tag);
+            e.page_about(n);
+            this.add(command(op: op.enter, x: e.frame.x, y: e.frame.y, w: e.frame.w, h: e.frame.h, picture: e.page_number(), text: n.written()));
+        }
+    }
+
+    // The same for a part of what a widget paints, as an item of a menu.
+    fn part(rect r, page_node n) {
+        if (platform.in_page()) {
+            this.add(command(op: op.enter, x: r.x, y: r.y, w: r.w, h: r.h, text: n.written()));
+        }
+    }
+
+    fn leave() {
+        if (platform.in_page()) {
+            this.add(command(op: op.leave));
+        }
+    }
+
+    // In a page: a control of the browser at `r`, with text of this look.
+    fn field(rect r, page_node n, int font = 0, float size = 0.0, int color = 0) {
+        if (platform.in_page()) {
+            this.add(command(op: op.field, x: r.x, y: r.y, w: r.w, h: r.h, font: font, size: size, color: color, text: n.written()));
+        }
+    }
+
+    // A picture, made as large as the rectangle.
+    fn picture(picture from, float x, float y, float w, float h, float alpha = 1.0) {
+        this.pictures[from.id] = from;
+        this.add(command(op: op.picture, x: x, y: y, w: w, h: h, picture: from.id, alpha: this.alpha * alpha));
+    }
+
+    // What `how` describes, which paints inside `at`; `color` is about how it
+    // looks.
+    fn shape(rect at, string how, int color = 0) {
+        this.add(command(op: op.shape, x: at.x, y: at.y, w: at.w, h: at.h, how: how, color: color, alpha: this.alpha));
+    }
+
+    // Text whose letters are painted as `how` says.
+    fn letters(int font, float size, float x, float baseline, string text, string how, int color) {
+        if (text != "") {
+            this.add(command(op: op.text, x: x, y: baseline, font: font, size: size, text: text, how: how, color: color, alpha: this.alpha));
+        }
+    }
+
+    // A picture whose pixels stay squares when it is larger.
+    fn squares(picture from, float x, float y, float w, float h) {
+        this.pictures[from.id] = from;
+        this.add(command(op: op.picture, x: x, y: y, w: w, h: h, picture: from.id, alpha: this.alpha, how: "n"));
+    }
+
+    // The commands of a mark in the finished list. Once more it tells what cuts them
+    // off.
+    fn at(mark m): array<command> {
+        array<command> list = this.list;
+        ?area clip = m.clip;
+        for (int d = 0; d <= m.path.length; d++) {
+            int here = m.path.get(d) ?? m.from;
+            if (!m.seen) {
+                follower f = new follower();
+                if (clip is area) {
+                    f.clips.push(clip);
+                }
+                for (int k = 0; k < here; k++) {
+                    ?command c = list.get(k);
+                    if (c is command && (c.op == op.clip || c.op == op.unclip)) {
+                        discard f.take(c, false);
+                    }
+                }
+                clip = f.clips.last();
+            }
+            if (d < m.path.length) {
+                ?command c = list.get(here);
+                if (c is command) {
+                    if (!m.seen) {
+                        area a = around(c);
+                        clip = clip is area ? inside(clip, a) : a;
+                    }
+                    list = c.inner;
+                }
+            }
+        }
+        m.clip = clip;
+        m.seen = true;
+        return list.slice(m.from, m.to);
+    }
+
+    // Puts others in their place.
+    fn put(mark m, array<command> part) {
+        ?int first = m.path.first();
+        if (first is int) {
+            ?command c = this.list.get(first);
+            if (c is command) {
+                discard this.list[first] = c with { inner: with_part(c.inner, m.path.slice(1), m.from, part) };
+            }
+            return;
+        }
+        foreach (part as i => c) {
+            discard this.list[m.from + i] = c;
+        }
+    }
+
+    // What is painted until `end_group` is one picture.
+    fn begin_group() {
+        this.paths.push(this.path);
+        this.path = null;
+        this.outer.push(this.list);
+        this.list = [];
+    }
+
+    // The same for a group that only cuts off what is outside of a shape.
+    fn begin_cut() {
+        ?array<int> path = this.path;
+        int at = this.list.length;
+        this.begin_group();
+        if (path is array<int>) {
+            array<int> longer = path;
+            longer.push(at);
+            this.path = longer;
+        }
+    }
+
+    // The same for what was painted last.
+    fn begin_group_of_last() {
+        ?command last = this.list.pop();
+        this.begin_group();
+        if (last is command) {
+            this.add(last);
+        }
+    }
+
+    // Ends it: it goes to its place as `how` says. `at` is where it paints, or
+    // null for where its parts do.
+    fn end_group(string how, ?rect at = null) {
+        array<command> inner = this.list;
+        this.list = this.outer.pop() ?? [];
+        this.path = this.paths.pop();
+        if (inner.is_empty()) {
+            return;
+        }
+        rect r = at ?? extent_of(inner);
+        this.add(command(op: op.group, x: r.x, y: r.y, w: r.w, h: r.h, how: how, inner: inner));
+    }
+
+    // Paints what another one has.
+    fn take(painter from) {
+        this.list.push(...from.list);
+        foreach (from.pictures as id => p) {
+            this.pictures[id] = p;
+        }
+    }
+
+    // Paints only inside this rectangle until `unclip`.
+    fn clip(float x, float y, float w, float h) {
+        this.add(command(op: op.clip, x: x, y: y, w: w, h: h));
+    }
+
+    fn unclip() {
+        this.add(command(op: op.unclip));
+    }
+}
+
+// Where some commands paint.
+public fn extent_of(array<command> all): rect {
+    follower f = new follower();
+    ?area out = null;
+    foreach (all as c) {
+        ?area a = f.take(c, true);
+        if (a is area) {
+            out = out is area ? both_of(out, a) : a;
+        }
+    }
+    if (!(out is area)) {
+        return rect();
+    }
+    float x = held(out.x0);
+    float y = held(out.y0);
+    return rect(x: x, y: y, w: held(out.x1) - x, h: held(out.y1) - y);
+}
+
+// A place within what a program can still count with.
+fn held(float v): float {
+    return v > 1.0e9 ? 1.0e9 : (v < -1.0e9 ? -1.0e9 : (v == v ? v : 0.0));
+}
+
+// A color with its alpha multiplied by `alpha`.
+public fn fade(int color, float alpha): int {
+    if (alpha >= 1.0) {
+        return color;
+    }
+    int a = (color >> 24) & 255;
+    int na = int(float(a) * (alpha < 0.0 ? 0.0 : alpha) + 0.5);
+    return (na << 24) | (color & 0xFFFFFF);
+}
+
+// The whole number nearest to `x`.
+fn nearest(float x): int {
+    float v = x > 1.0e9 ? 1.0e9 : (x < -1.0e9 ? -1.0e9 : (x == x ? x : 0.0));
+    return v < 0.0 ? -int(0.5 - v) : int(v + 0.5);
+}
+
+fn u(int c): uint32 {
+    return uint32(c & 0xFFFFFFFF);
+}
+
+// How many commands are looked through for the place where two frames go on
+// alike, and how often that is done before the rest counts as changed.
+const int AHEAD = 48;
+const int MOST_LOOKS = 60000;
+// How many places a frame is painted in at most.
+const int MOST_PARTS = 6;
+
+// The places of the window where two frames differ. A command that both have,
+// under the same clips and in the same order, paints the same; where nothing
+// else paints, the window stays as it is.
+public fn changed_parts(array<command> old, array<command> now): array<rect> {
+    places out = new places();
+    compare(out, old, now, null);
+    with_backdrops(out, now);
+    return out.parts();
+}
+
+// Whether a group does nothing but cut what is in it by paths, so that each of its pixels
+// goes by what is painted there alone.
+fn only_cuts(command c): bool {
+    return c.kept == 0 && c.how != "" && c.how.split(";").all(fn(string part) => part.trim() == "" || part.trim().starts_with("P "));
+}
+
+// Something that shows what is in it (`at`) moved by so much since the last frame: what
+// was scrolled.
+public record slide {
+    // In whole pixels of the screen.
+    area at;
+    float dx = 0.0;
+    float dy = 0.0;
+    // How far it goes beyond that, which is less than a pixel, and where.
+    float rest = 0.0;
+    array<area> edges = [];
+}
+
+// That for a rectangle of a window with so many pixels for each of CSS; null when it does
+// not move by whole ones.
+public fn slide_of(rect r, float dx, float dy, float scale, float w, float h): ?slide {
+    float mx = dx * scale;
+    float my = dy * scale;
+    if ((mx - (mx + 0.5).floor()).abs() > 0.001 || (my - (my + 0.5).floor()).abs() > 0.001) {
+        return null;
+    }
+    area seen = inside(area(x0: 0.0, y0: 0.0, x1: w, y1: h), area(x0: r.x, y0: r.y, x1: r.x + r.w, y1: r.y + r.h));
+    area at = area(x0: (seen.x0 * scale - 0.001).ceil() / scale, y0: (seen.y0 * scale - 0.001).ceil() / scale, x1: (seen.x1 * scale + 0.001).floor() / scale, y1: (seen.y1 * scale + 0.001).floor() / scale);
+    float one = 1.0 / scale;
+    area all = area(x0: at.x0 - one, y0: at.y0 - one, x1: at.x1 + one, y1: at.y1 + one);
+    array<area> edges = [];
+    if (at.y0 - seen.y0 > 0.002) {
+        edges.push(all with { y1: at.y0 });
+    }
+    if (seen.y1 - at.y1 > 0.002) {
+        edges.push(all with { y0: at.y1 });
+    }
+    if (at.x0 - seen.x0 > 0.002) {
+        edges.push(all with { x1: at.x0 });
+    }
+    if (seen.x1 - at.x1 > 0.002) {
+        edges.push(all with { x0: at.x1 });
+    }
+    return slide(at: at, dx: dx, dy: dy, rest: edges.is_empty() ? 0.0 : one, edges: edges);
+}
+
+// How a clip of the frame before holds in this one: where nothing moved, and in what the
+// slide moves.
+record clip_pair {
+    bool still;
+    bool along;
+    ?area had;
+    ?area has;
+}
+
+// The places to paint when the pixels in a slide move with it. Null when all in it is as
+// quickly painted.
+public fn slid_parts(array<command> old, array<command> now, slide s): ?array<rect> {
+    area at = s.at;
+    slider l = new slider(at, s.dx, s.dy, s.rest);
+    if (at.x1 - at.x0 <= s.dx.abs() || at.y1 - at.y0 <= s.dy.abs() || !l.go(old, now)) {
+        return null;
+    }
+    if (l.full < l.enough) {
+        // Little stands there, as at the end of long lines: that is painted sooner.
+        return null;
+    }
+    // What comes in at the sides.
+    if (s.dy != 0.0) {
+        l.within.push(s.dy > 0.0 ? area(x0: at.x0, y0: at.y0, x1: at.x1, y1: at.y0 + s.dy) : area(x0: at.x0, y0: at.y1 + s.dy, x1: at.x1, y1: at.y1));
+    }
+    if (s.dx != 0.0) {
+        l.within.push(s.dx > 0.0 ? area(x0: at.x0, y0: at.y0, x1: at.x0 + s.dx, y1: at.y1) : area(x0: at.x1 + s.dx, y0: at.y0, x1: at.x1, y1: at.y1));
+    }
+    l.outside.push(...s.edges);
+    places out = new places();
+    out.most = MOST_PARTS * 2;
+    foreach (l.within as a) {
+        out.add(a);
+    }
+    foreach (l.outside as a) {
+        out.add(a);
+    }
+    with_backdrops(out, now);
+    float all = 0.0;
+    foreach (out.all as a) {
+        all += (is_none(inside(at, a)) ? 0.0 : size_of(inside(at, a)));
+    }
+    return all > size_of(at) * 0.6 ? null : out.parts();
+}
+
+// How many commands of rows are looked through for the next that both frames have, and how
+// many where some went and others came.
+const int ROWS = 400;
+const int NEAR = 12;
+
+// Goes through two frames, of which the second has what is in `at` moved by (dx, dy).
+class slider {
+    // What to paint in `at`, after its pixels moved, and what anywhere.
+    public array<area> within = [];
+    public array<area> outside = [];
+    array<clip_pair> clips = [];
+    readonly area at;
+    // The same with what is beyond whole pixels.
+    readonly area room;
+    readonly float dx;
+    readonly float dy;
+    // How much of `at` has something that moves with it, as far as that is asked for.
+    public float full = 0.0;
+    readonly float enough;
+
+    construct(area at, float dx, float dy, float rest) {
+        this.at = at;
+        float more = rest + 0.002;
+        this.room = area(x0: at.x0 - more, y0: at.y0 - more, x1: at.x1 + more, y1: at.y1 + more);
+        this.dx = dx;
+        this.dy = dy;
+        // Rows go up and down, and what goes to a side is mostly the end of a long one.
+        this.enough = size_of(at) * (dx == 0.0 ? 0.15 : 0.5);
+    }
+
+    // Counts what a command paints, until it is enough.
+    fn count(command c, ?area by) {
+        if (this.full < this.enough) {
+            area a = inside(this.at, this.cut(around(c), by));
+            this.full += is_none(a) ? 0.0 : size_of(a);
+        }
+    }
+
+    fn moved(area a): area {
+        return area(x0: a.x0 + this.dx, y0: a.y0 + this.dy, x1: a.x1 + this.dx, y1: a.y1 + this.dy);
+    }
+
+    // Whether `b` is `a` in another place: 1 when it moved with the slide, 0 when it is
+    // where it was, and -1 for another one.
+    fn kin(command a, command b): int {
+        if (a.op != b.op || a.op == op.text && (a.text != b.text || a.color != b.color)) {
+            return -1;
+        }
+        float x = b.x - a.x;
+        float y = b.y - a.y;
+        if (x == 0.0 && y == 0.0) {
+            return a == b ? 0 : -1;
+        }
+        if ((x - this.dx).abs() > 0.001 || (y - this.dy).abs() > 0.001 || a.how != "" || b.how != "" || a.op == op.group || a.op == op.shape) {
+            return -1;
+        }
+        command c = a;
+        c.x = b.x;
+        c.y = b.y;
+        if (a.op == op.line) {
+            if ((b.w - a.w - this.dx).abs() > 0.001 || (b.h - a.h - this.dy).abs() > 0.001) {
+                return -1;
+            }
+            c.w = b.w;
+            c.h = b.h;
+        } elseif ((b.w - a.w).abs() < 0.001 && (b.h - a.h).abs() < 0.001) {
+            c.w = b.w;
+            c.h = b.h;
+        }
+        return c == b ? 1 : -1;
+    }
+
+    fn is_in(area a): bool {
+        return is_none(a) || holds(this.room, a);
+    }
+
+    // Whether a clip that stays where it is cuts the same off from what moved.
+    fn goes_through(area a): bool {
+        bool across = a.x0 <= this.at.x0 + 0.002 && a.x1 >= this.at.x1 - 0.002;
+        bool down = a.y0 <= this.at.y0 + 0.002 && a.y1 >= this.at.y1 - 0.002;
+        return across && down || across && this.dy == 0.0 || down && this.dx == 0.0;
+    }
+
+    fn goes(?command a, ?command b): bool {
+        return a is command && b is command && a.op != op.unclip && this.kin(a, b) >= 0;
+    }
+
+    // Goes by a clip that both have.
+    fn clip(command a, command b, int kin) {
+        ?clip_pair top = this.clips.last();
+        area has = area(x0: b.x, y0: b.y, x1: b.x + b.w, y1: b.y + b.h);
+        ?area up_had = top?.had;
+        ?area up_has = top?.has;
+        this.clips.push(clip_pair(
+            still: (top?.still ?? true) && kin == 0,
+            along: (top?.along ?? true) && (kin == 1 || this.goes_through(has)),
+            had: up_had is area ? inside(up_had, clip_of(a)) : clip_of(a),
+            has: up_has is area ? inside(up_has, clip_of(b)) : clip_of(b),
+        ));
+    }
+
+    // Something that was there, and is not any more.
+    fn gone(command c) {
+        area a = this.cut(around(c), this.clips.last()?.had);
+        if (!is_none(a)) {
+            if (!holds(this.room, a)) {
+                this.outside.push(a);
+            }
+            this.put_in(this.moved(a));
+        }
+    }
+
+    fn came(command c) {
+        area a = this.cut(around(c), this.clips.last()?.has);
+        if (!is_none(a)) {
+            this.put(a);
+        }
+    }
+
+    // To be painted, wherever it is.
+    fn put(area a) {
+        if (holds(this.at, a)) {
+            this.within.push(a);
+        } else {
+            this.outside.push(a);
+        }
+    }
+
+    fn put_in(area a) {
+        area b = inside(this.at, a);
+        if (!is_none(b)) {
+            this.within.push(b);
+        }
+    }
+
+    fn cut(area a, ?area by): area {
+        return by is area ? inside(by, a) : a;
+    }
+
+    // One that both have. False when the pixels cannot be moved at all.
+    fn both(command a, command b, int kin): bool {
+        ?clip_pair top = this.clips.last();
+        if (b.op == op.clip) {
+            this.clip(a, b, kin);
+            return true;
+        }
+        if (b.op == op.unclip) {
+            discard this.clips.pop();
+            return true;
+        }
+        if (kin == 1 && top is clip_pair) {
+            area one = top.has ?? this.at;
+            area two = top.had ?? this.at;
+            if (is_none(one) && is_none(two) || top.along && this.is_in(one) && this.is_in(two)) {
+                // Wherever it is, it cannot be seen beside the slide.
+                this.count(b, top.has);
+                return true;
+            }
+        }
+        area has = this.cut(around(b), top?.has);
+        if (kin == 1) {
+            if (is_none(has) && is_none(this.cut(around(a), top?.had))) {
+                return true;
+            }
+            if ((top?.along ?? true) && this.is_in(has) && this.is_in(this.cut(around(a), top?.had))) {
+                this.count(b, top?.has);
+                return true;
+            }
+            this.gone(a);
+            this.came(b);
+            return true;
+        }
+        if (!(top?.still ?? true)) {
+            this.gone(a);
+            this.came(b);
+            return true;
+        }
+        area here = inside(this.at, has);
+        if (is_none(here)) {
+            return true;
+        }
+        if (looks_under(b)) {
+            return false;
+        }
+        command q = as_box(b);
+        // What it has at its edges is beside the slide.
+        float edge = max(max(q.r1, q.r2), max(q.r3, q.r4)) - 0.002;
+        area middle = area(x0: q.x + q.b4 + edge, y0: q.y + q.b1 + edge, x1: q.x + q.w - q.b2 - edge, y1: q.y + q.h - q.b3 - edge);
+        bool plain = q.op == op.box && ((q.shadow >> 24) & 255) == 0 && q.top == q.bottom;
+        middle = inside(area(x0: has.x0 - 0.002, y0: has.y0 - 0.002, x1: has.x1 + 0.002, y1: has.y1 + 0.002), middle);
+        if (plain && this.dx == 0.0 && middle.y0 <= this.at.y0 && middle.y1 >= this.at.y1 && !holds(middle, this.at)) {
+            // Each of its columns has one color.
+            return true;
+        }
+        if (plain && holds(middle, this.at)) {
+            if (((q.top >> 24) & 255) == 255 && q.alpha >= 1.0) {
+                // Nothing under it shows.
+                this.within = [];
+            }
+            return true;
+        }
+        this.within.push(here);
+        this.put_in(this.moved(here));
+        return true;
+    }
+
+    // False when the pixels are not to be moved.
+    fn go(array<command> old, array<command> now): bool {
+        int i = 0;
+        int j = 0;
+        int looks = 0;
+        while (i < old.length || j < now.length) {
+            ?command x = old.get(i);
+            ?command y = now.get(j);
+            if (x is command && y is command) {
+                int k = this.kin(x, y);
+                if (k >= 0) {
+                    if (!this.both(x, y, k)) {
+                        return false;
+                    }
+                    i++;
+                    j++;
+                    continue;
+                }
+            }
+            int skip_a = old.length - i;
+            int skip_b = now.length - j;
+            // Where one of them is at the end of a clip, the other goes up to there.
+            bool ends = (x?.op ?? op.unclip) == op.unclip || (y?.op ?? op.unclip) == op.unclip;
+            bool found = false;
+            // Rows that went at one end and came at the other are the usual change.
+            for (int n = 1; n <= ROWS && !found && !ends && looks < MOST_LOOKS; n++) {
+                looks += 2;
+                if (this.goes(old.get(i + n), y)) {
+                    found = true;
+                    skip_a = n;
+                    skip_b = 0;
+                } elseif (this.goes(x, now.get(j + n))) {
+                    found = true;
+                    skip_a = 0;
+                    skip_b = n;
+                }
+            }
+            for (int far = 2; far <= NEAR && !found && !ends && looks < MOST_LOOKS; far++) {
+                for (int n = 1; n < far && !found; n++) {
+                    looks++;
+                    if (this.goes(old.get(i + n), now.get(j + far - n))) {
+                        found = true;
+                        skip_a = n;
+                        skip_b = far - n;
+                    }
+                }
+            }
+            if (!found) {
+                // Up to where the clip around both ends.
+                skip_a = to_end(old, i);
+                skip_b = to_end(now, j);
+                if (skip_a < 0 || skip_b < 0 || skip_a + skip_b == 0) {
+                    return false;
+                }
+            }
+            // Clips that only one of them has: it is simpler to paint all.
+            for (int n = 0; n < skip_a; n++) {
+                ?command c = old.get(i + n);
+                if (c is command) {
+                    if (c.op == op.clip || c.op == op.unclip || looks_under(c)) {
+                        return false;
+                    }
+                    this.gone(c);
+                }
+            }
+            for (int n = 0; n < skip_b; n++) {
+                ?command c = now.get(j + n);
+                if (c is command) {
+                    if (c.op == op.clip || c.op == op.unclip || looks_under(c)) {
+                        return false;
+                    }
+                    this.came(c);
+                }
+            }
+            i += skip_a;
+            j += skip_b;
+        }
+        return true;
+    }
+}
+
+// A shape that is nothing but a rectangle of one color, as the box that it is.
+fn as_box(command c): command {
+    if (c.op != op.shape || !c.how.starts_with("ns ")) {
+        return c;
+    }
+    array<string> all = c.how.split("|R ");
+    array<string> at = (all.get(1) ?? "").trim().split(" ");
+    if (all.length != 2 || at.length != 4 || (all.first() ?? "") != "ns " + (c.color & 0xFFFFFFFF)) {
+        return c;
+    }
+    return command(op: op.box, x: c.x, y: c.y, w: c.w, h: c.h, top: c.color, bottom: c.color, alpha: c.alpha);
+}
+
+// How many commands there are before the next that ends a clip; -1 when another one
+// begins first.
+fn to_end(array<command> all, int from): int {
+    for (int i = from; i < all.length; i++) {
+        ?command c = all.get(i);
+        if (c is command && c.op == op.clip) {
+            return -1;
+        }
+        if (c is command && c.op == op.unclip) {
+            return i - from;
+        }
+    }
+    return all.length - from;
+}
+
+fn is_none(area a): bool {
+    return a.x1 <= a.x0 || a.y1 <= a.y0;
+}
+
+// A number that is the same for commands that are the same. Two others seldom have one, so
+// that most are told apart without a look at all of each, which is large.
+fn key_of(command c): int {
+    fn(float): int near = fn(float v): int => v > -100000.0 && v < 100000.0 ? int(v * 8.0) : 0;
+    return (near(c.x) * 1009 + near(c.y)) * 1009 + near(c.w) * 31 + c.color + c.top;
+}
+
+// The same for a part of a frame, inside of `clip`.
+fn compare(places out, array<command> old, array<command> now, ?area clip) {
+    follower a = new follower();
+    follower b = new follower();
+    if (clip is area) {
+        a.clips.push(clip);
+        b.clips.push(clip);
+    }
+    int i = 0;
+    int j = 0;
+    int looks = 0;
+    // The keys of both, made when something differs.
+    array<int> old_keys = [];
+    array<int> now_keys = [];
+    while (i < old.length || j < now.length) {
+        ?command x = old.get(i);
+        ?command y = now.get(j);
+        if (x is command && y is command && x == y && a.clips == b.clips) {
+            discard a.take(x, false);
+            discard b.take(y, false);
+            i++;
+            j++;
+            continue;
+        }
+        // Two groups with the same cut: only what differs in them.
+        if (x is command && y is command && x.op == op.group && y.op == op.group && a.clips == b.clips && only_cuts(x) && x with { inner: [] } == y with { inner: [] }) {
+            compare(out, x.inner, y.inner, a.take(x, true) ?? area(x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0));
+            i++;
+            j++;
+            continue;
+        }
+        // How many of each to leave out until they are alike again.
+        int skip_a = old.length - i;
+        int skip_b = now.length - j;
+        int most = min_of(AHEAD, skip_a + skip_b - 2);
+        if (looks < MOST_LOOKS) {
+            if (old_keys.length != old.length || now_keys.length != now.length) {
+                old_keys = old.map(fn(command c) => key_of(c));
+                now_keys = now.map(fn(command c) => key_of(c));
+            }
+            bool found = false;
+            for (int far = 1; far <= most && !found; far++) {
+                for (int n = 0; n <= far && !found; n++) {
+                    looks++;
+                    if ((old_keys.get(i + n) ?? -1) != (now_keys.get(j + far - n) ?? -2)) {
+                        continue;
+                    }
+                    ?command p = old.get(i + n);
+                    ?command q = now.get(j + far - n);
+                    if (p is command && q is command && p.op != op.unclip && p == q) {
+                        found = true;
+                        skip_a = n;
+                        skip_b = far - n;
+                    }
+                }
+            }
+            if (!found) {
+                skip_a = min_of(skip_a, AHEAD / 2);
+                skip_b = min_of(skip_b, AHEAD / 2);
+            }
+        }
+        for (int n = 0; n < skip_a; n++) {
+            ?command c = old.get(i + n);
+            if (c is command) {
+                out.add(a.take(c, true));
+            }
+        }
+        for (int n = 0; n < skip_b; n++) {
+            ?command c = now.get(j + n);
+            if (c is command) {
+                out.add(b.take(c, true));
+            }
+        }
+        i += skip_a;
+        j += skip_b;
+    }
+}
+
+// What elements with these marks look like now; null when the list has to be made
+// again. `paint` paints what a mark holds.
+public fn renewed(painter p, set<int> which, fn(mark, painter): void paint): ?map<int, painter> {
+    map<int, painter> out = [];
+    foreach (which as i) {
+        ?mark m = p.marks.get(i);
+        if (m is null) {
+            return null;
+        }
+        painter q = new painter();
+        q.run = p.run;
+        q.marks = p.marks;
+        q.open = i;
+        q.alpha = m.alpha;
+        paint(m, q);
+        if (q.list.length != m.to - m.from || has_backdrops(q.list)) {
+            return null;
+        }
+        out[i] = q;
+    }
+    return out;
+}
+
+// Puts that into the list of the frame, and tells where it changes the window.
+public fn put_in(painter p, map<int, painter> all): array<rect> {
+    places out = new places();
+    foreach (all as i => q) {
+        ?mark m = p.marks.get(i);
+        if (m is null) {
+            continue;
+        }
+        array<command> had = p.at(m);
+        array<command> now = fading(had, q.list, p.run % 100000 * 1000 + i % 1000 + 1);
+        compare(out, had, now, m.clip);
+        p.put(m, now);
+        foreach (q.pictures as id => from) {
+            p.pictures[id] = from;
+        }
+    }
+    return out.parts();
+}
+
+// The list `now`, where a group that is the one of `old` but for how much of it is seen
+// has a number to keep its picture under.
+fn fading(array<command> old, array<command> now, int key): array<command> {
+    if (now.length != 1 || old.length != 1 || platform.in_page()) {
+        return now;
+    }
+    ?command a = old.first();
+    ?command b = now.first();
+    if (a is command && b is command && a.op == op.group && b.op == op.group && a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h) {
+        ?string how = unfaded(b.how);
+        if (how is string && how == (unfaded(a.how) ?? "none") && a.inner == b.inner) {
+            return [b with { kept: key }];
+        }
+    }
+    return now;
+}
+
+// What a group says without its `O`, which has nothing but its number and a `B` after
+// it; null when there is none.
+fn unfaded(string how): ?string {
+    array<string> all = (" " + how).split(" O ");
+    string last = all.pop() ?? "";
+    if (all.is_empty() || last.contains(";")) {
+        return null;
+    }
+    return all.join(" O ") + " " + last.split(" ").slice(1).join(" ");
+}
+
+// A list with others from `from` on, in the group at `path`.
+fn with_part(array<command> all, array<int> path, int from, array<command> part): array<command> {
+    array<command> out = all;
+    ?int first = path.first();
+    ?command c = first is int ? out.get(first) : null;
+    if (first is int && c is command) {
+        command group = c;
+        group.inner = with_part(c.inner, path.slice(1), from, part);
+        discard out[first] = group;
+        return out;
+    }
+    foreach (part as i => k) {
+        discard out[from + i] = k;
+    }
+    return out;
+}
+
+// Whether nothing of a mark can be seen in a window of this size, also when it `turns`
+// around (x, y).
+public fn is_hidden(painter p, mark m, float w, float h, bool turns, float x, float y): bool {
+    array<command> list = p.at(m);
+    follower f = new follower();
+    f.clips.push(area(x0: 0.0, y0: 0.0, x1: w, y1: h));
+    ?area clip = m.clip;
+    ?area all = null;
+    foreach (list as c) {
+        if (c.op == op.clip || c.op == op.unclip) {
+            if (turns) {
+                return false;
+            }
+            discard f.take(c, false);
+            continue;
+        }
+        area a = around(c);
+        if (turns) {
+            all = all is area ? both_of(all, a) : a;
+        } elseif (shows(a, f.clips.last(), clip)) {
+            return false;
+        }
+    }
+    if (list.is_empty()) {
+        return false;
+    }
+    if (all is area) {
+        float dx = max((all.x0 - x).abs(), (all.x1 - x).abs());
+        float dy = max((all.y0 - y).abs(), (all.y1 - y).abs());
+        float far = math.sqrt(dx * dx + dy * dy);
+        return !shows(area(x0: x - far, y0: y - far, x1: x + far, y1: y + far), f.clips.last(), clip);
+    }
+    return true;
+}
+
+fn shows(area a, ?area one, ?area two): bool {
+    area out = one is area ? inside(one, a) : a;
+    out = two is area ? inside(two, out) : out;
+    return out.x1 > out.x0 - 2.0 && out.y1 > out.y0 - 2.0;
+}
+
+// Whether something in a frame paints what is under it in another way.
+public fn has_backdrops(array<command> all): bool {
+    return all.any(fn(command c) => looks_under(c));
+}
+
+// Whether a command paints what it finds under it in another way, as
+// `backdrop-filter` does.
+fn looks_under(command c): bool {
+    return c.op == op.group && (c.how.starts_with("G ") || c.how.contains(" G ") || c.inner.any(fn(command x) => looks_under(x)));
+}
+
+// Takes all of each such command into the places that touch it: beside them the
+// window has the filtered picture already, and not what is to be filtered.
+fn with_backdrops(places out, array<command> now) {
+    if (out.all.is_empty()) {
+        return;
+    }
+    follower f = new follower();
+    array<area> wide = [];
+    foreach (now as c) {
+        ?area a = f.take(c, looks_under(c));
+        if (a is area) {
+            wide.push(a);
+        }
+    }
+    bool more = !wide.is_empty();
+    while (more) {
+        more = false;
+        foreach (wide as a) {
+            if (out.all.any(fn(area p) => touch(p, a) && !holds(p, a))) {
+                out.widen(a);
+                more = true;
+            }
+        }
+    }
+}
+
+// Whether two rectangles are over each other or nearly so, as a place is
+// painted one pixel further than it is.
+fn touch(area a, area b): bool {
+    return a.x0 < b.x1 + 2.0 && b.x0 < a.x1 + 2.0 && a.y0 < b.y1 + 2.0 && b.y0 < a.y1 + 2.0;
+}
+
+fn holds(area a, area b): bool {
+    return a.x0 <= b.x0 && a.y0 <= b.y0 && a.x1 >= b.x1 && a.y1 >= b.y1;
+}
+
+fn min_of(int a, int b): int {
+    return a < b ? a : b;
+}
+
+// A rectangle by its sides.
+public record area {
+    float x0;
+    float y0;
+    float x1;
+    float y1;
+}
+
+fn both_of(area a, area b): area {
+    return area(x0: min(a.x0, b.x0), y0: min(a.y0, b.y0), x1: max(a.x1, b.x1), y1: max(a.y1, b.y1));
+}
+
+fn size_of(area a): float {
+    return (a.x1 - a.x0) * (a.y1 - a.y0);
+}
+
+// A few rectangles that others are taken into, each where the least is painted
+// for nothing.
+class places {
+    public array<area> all = [];
+    public int most = MOST_PARTS;
+
+    fn parts(): array<rect> {
+        return this.all.map(fn(area r) => rect(x: r.x0 - 1.0, y: r.y0 - 1.0, w: r.x1 - r.x0 + 2.0, h: r.y1 - r.y0 + 2.0));
+    }
+
+    // Makes one place of `a` and all that touch it.
+    fn widen(area a) {
+        area whole = a;
+        array<area> others = [];
+        foreach (this.all as p) {
+            if (touch(p, a)) {
+                whole = both_of(whole, p);
+            } else {
+                others.push(p);
+            }
+        }
+        others.push(whole);
+        this.all = others;
+    }
+
+    fn add(?area a) {
+        if (a is null) {
+            return;
+        }
+        area r = a;
+        // As long as it touches one, or all are taken.
+        while (true) {
+            int best = -1;
+            float least = 0.0;
+            foreach (this.all as i => p) {
+                area whole = both_of(p, r);
+                float more = size_of(whole) - size_of(p) - size_of(r);
+                if (best < 0 || more < least) {
+                    best = i;
+                    least = more;
+                }
+            }
+            if (best < 0 || least > 2000.0 && this.all.length < this.most) {
+                this.all.push(r);
+                return;
+            }
+            area into = this.all.get(best) ?? r;
+            area whole = both_of(into, r);
+            discard this.all.remove(best);
+            r = whole;
+        }
+    }
+}
+
+// Goes through commands with the clips that hold.
+class follower {
+    public array<area> clips = [];
+
+    // With `tell`, where the command paints, as far as the clip lets it show.
+    fn take(command c, bool tell): ?area {
+        if (c.op == op.clip) {
+            ?area top = this.clips.last();
+            area a = clip_of(c);
+            this.clips.push(top is area ? inside(top, a) : a);
+            return null;
+        }
+        if (c.op == op.unclip) {
+            discard this.clips.pop();
+            return null;
+        }
+        if (!tell) {
+            return null;
+        }
+        area a = around(c);
+        ?area clip = this.clips.last();
+        a = clip is area ? inside(clip, a) : a;
+        return a.x1 > a.x0 && a.y1 > a.y0 ? a : null;
+    }
+}
+
+// What a clip lets show: it goes by whole pixels, so that may be a little more.
+fn clip_of(command c): area {
+    return area(x0: (c.x + 0.002).floor(), y0: (c.y + 0.002).floor(), x1: (c.x + c.w - 0.002).ceil(), y1: (c.y + c.h - 0.002).ceil());
+}
+
+// The rectangle that a command paints in, or a larger one.
+fn around(command c): area {
+    if (c.op == op.shape || c.op == op.group) {
+        return area(x0: c.x - 1.0, y0: c.y - 1.0, x1: c.x + c.w + 1.0, y1: c.y + c.h + 1.0);
+    }
+    if (c.op == op.enter || c.op == op.leave) {
+        return area(x0: c.x, y0: c.y, x1: c.x, y1: c.y);
+    }
+    if (c.op == op.text) {
+        return area(x0: c.x - c.size, y0: c.y - 2.0 * c.size, x1: c.x + platform.text_width(c.font, c.size, c.text) + c.size, y1: c.y + c.size);
+    }
+    if (c.op == op.line) {
+        return area(x0: min(c.x, c.w) - c.size, y0: min(c.y, c.h) - c.size, x1: max(c.x, c.w) + c.size, y1: max(c.y, c.h) + c.size);
+    }
+    area out = area(x0: c.x, y0: c.y, x1: c.x + c.w, y1: c.y + c.h);
+    if (c.shadow != 0) {
+        float more = c.blur + c.spread + 1.0;
+        out = both_of(out, area(x0: c.x + c.sx - more, y0: c.y + c.sy - more, x1: c.x + c.sx + c.w + more, y1: c.y + c.sy + c.h + more));
+    }
+    return out;
+}
+
+// The part of `a` inside `clip`.
+fn inside(area clip, area a): area {
+    return area(x0: max(a.x0, clip.x0), y0: max(a.y0, clip.y0), x1: min(a.x1, clip.x1), y1: min(a.y1, clip.y1));
+}
+
+fn min(float a, float b): float {
+    return a < b ? a : b;
+}
+
+fn max(float a, float b): float {
+    return a > b ? a : b;
+}
+
+// Paints the commands into a window and shows the result; with `parts` only
+// there, when the rest is as in the frame before, and after its pixels moved by `slides`.
+public fn play(platform.window w, painter p, int background, ?array<rect> parts = null, ?slide slides = null) {
+    ?platform.dock_end end = w.dock;
+    if (end is platform.dock_end) {
+        send(end, p, background);
+        return;
+    }
+    bool moved = !(slides is slide) || w.shift(slides.at.x0, slides.at.y0, slides.at.x1 - slides.at.x0, slides.at.y1 - slides.at.y0, slides.dx, slides.dy);
+    if (parts is array<rect> && moved) {
+        foreach (parts as part) {
+            if (!w.begin(u(background), part.x, part.y, part.w, part.h)) {
+                // The window has another size now: all of it was painted.
+                paint_all(w, p.list, p, null, false);
+                break;
+            }
+            // Whole pixels are cleared, which go a little further.
+            paint_all(w, p.list, p, area(x0: part.x - 1.0, y0: part.y - 1.0, x1: part.x + part.w + 1.0, y1: part.y + part.h + 1.0), false);
+        }
+    } else {
+        discard w.begin(u(background));
+        paint_all(w, p.list, p, null, false);
+    }
+    w.end();
+}
+
+// `only`: what paints outside of it can be left out.
+fn paint_all(platform.window w, array<command> list, painter p, ?area only, bool grouped) {
+    foreach (list as c) {
+        if (only is area && c.op != op.clip && c.op != op.unclip && c.op != op.text) {
+            area a = around(c);
+            if (a.x0 > only.x1 || a.x1 < only.x0 || a.y0 > only.y1 || a.y1 < only.y0) {
+                continue;
+            }
+        }
+        if (only is area && c.op == op.text && (c.y - 2.0 * c.size > only.y1 || c.y + c.size < only.y0)) {
+            continue;
+        }
+        if (c.op == op.box) {
+            w.box(box_paint(
+                x: c.x,
+                y: c.y,
+                w: c.w,
+                h: c.h,
+                radius: [c.r1, c.r2, c.r3, c.r4],
+                border: [c.b1, c.b2, c.b3, c.b4],
+                border_color: [u(c.c1), u(c.c2), u(c.c3), u(c.c4)],
+                top: u(c.top),
+                bottom: u(c.bottom),
+                shadow_color: u(c.shadow),
+                shadow_x: c.sx,
+                shadow_y: c.sy,
+                shadow_blur: c.blur,
+                shadow_spread: c.spread,
+                alpha: c.alpha,
+            ));
+        } elseif (c.op == op.shape) {
+            w.next_in(c.x, c.y, c.w, c.h);
+            w.shape(c.how, c.alpha);
+        } elseif (c.op == op.group) {
+            if (platform.in_page()) {
+                // Where it paints before its own matrix moves it.
+                rect r = extent_of(c.inner);
+                w.next_in(r.x, r.y, r.w, r.h);
+            }
+            if (c.kept == 0) {
+                w.begin_group(c.how);
+                paint_all(w, c.inner, p, only is area && only_cuts(c) ? only : null, true);
+            } elseif (!w.keep_group(c.how, c.kept)) {
+                paint_all(w, c.inner, p, null, true);
+            }
+            w.end_group();
+        } elseif (c.op == op.text && c.how != "") {
+            w.letters(c.font, c.size, c.x, c.y, c.text, c.how, c.alpha);
+        } elseif (c.op == op.text) {
+            w.text(c.font, c.size, c.x, c.y, c.text, u(c.color));
+        } elseif (c.op == op.line) {
+            w.line(c.x, c.y, c.w, c.h, c.size, u(c.color));
+        } elseif (c.op == op.picture && (grouped || c.how != "")) {
+            float s = w.zoom();
+            int pw = nearest(c.w * s);
+            int ph = nearest(c.h * s);
+            if (p.pictures.has(c.picture)) {
+                if (from = p.pictures[c.picture] is) {
+                    picture: w.picture_in(c.how == "" ? from.at(pw < 1 ? 1 : pw, ph < 1 ? 1 : ph) : from.largest(), c.x, c.y, c.w, c.h, c.alpha, c.how != "");
+                    default: {}
+                }
+            }
+        } elseif (c.op == op.picture) {
+            float s = w.scale();
+            int x = nearest(c.x * s);
+            int y = nearest(c.y * s);
+            int pw = nearest((c.x + c.w) * s) - x;
+            int ph = nearest((c.y + c.h) * s) - y;
+            if (pw > 0 && ph > 0 && p.pictures.has(c.picture)) {
+                if (from = p.pictures[c.picture] is) {
+                    picture: w.picture(from.at(pw, ph), x, y, c.alpha);
+                    default: {}
+                }
+            }
+        } elseif (c.op == op.clip) {
+            w.clip(c.x, c.y, c.w, c.h);
+        } elseif (c.op == op.unclip) {
+            w.unclip();
+        } elseif (c.op == op.enter) {
+            w.enter(c.picture, c.x, c.y, c.w, c.h, c.text);
+        } elseif (c.op == op.leave) {
+            w.leave();
+        } elseif (c.op == op.field) {
+            w.field(c.x, c.y, c.w, c.h, c.font, c.size, c.color, c.text);
+        }
+    }
+}
+
+// The same painting, moved by `dx` and `dy`.
+public fn shifted(painter from, float dx, float dy): painter {
+    painter out = new painter();
+    out.pictures = from.pictures;
+    foreach (from.list as c) {
+        if (c.op == op.shape || c.op == op.group || c.op == op.text && c.how != "") {
+            out.list.push(command(op: op.group, x: c.x + dx, y: c.y + dy, w: c.w, h: c.h, how: "T 1 0 0 1 " + nums([dx, dy]), inner: [c]));
+            continue;
+        }
+        command m = c;
+        m.x += dx;
+        m.y += dy;
+        if (c.op == op.line) {
+            m.w += dx;
+            m.h += dy;
+        }
+        out.list.push(m);
+    }
+    return out;
+}
+
+// Paints the commands into a picture of `width` by `height` CSS pixels
+// without a window, so it needs neither a screen nor SDL3; `scale` gives it
+// more pixels for each. A program built for terminals only gets an empty one.
+// `background` is without alpha, as in a window, and so
+// is the picture.
+public fn to_pixels(painter p, int width, int height, int background, float scale = 1.0): platform.pixels {
+    ?platform.window w = platform.window.canvas(nearest(float(width) * scale), nearest(float(height) * scale), scale);
+    if (!(w is platform.window)) {
+        return platform.pixels(width: 0, height: 0, data: b"");
+    }
+    platform.set_text_scale(scale);
+    play(w, p, background);
+    return w.take_pixels();
+}
+
+// ---- a frame of a docked program, for the one that shows it ----
+
+fn nums(array<float> all): string {
+    return all.map(fn(float x) => x == x.round() && x.abs() < 1.0e15 ? string(int(x)) : string(x)).join(" ");
+}
+
+// A command as a line: a letter for what it is, and its numbers.
+fn written(command c): array<string> {
+    if (c.op ==) {
+        op.box: {
+            string line = nums([c.x, c.y, c.w, c.h]) + " {c.top} {c.bottom} " + nums([c.alpha]);
+            bool border = c.b1 > 0.0 || c.b2 > 0.0 || c.b3 > 0.0 || c.b4 > 0.0;
+            bool round = c.r1 > 0.0 || c.r2 > 0.0 || c.r3 > 0.0 || c.r4 > 0.0;
+            if (border || round || c.shadow != 0) {
+                line += " " + nums([c.r1, c.r2, c.r3, c.r4, c.b1, c.b2, c.b3, c.b4]) + " {c.c1} {c.c2} {c.c3} {c.c4} {c.shadow} " + nums([c.sx, c.sy, c.blur, c.spread]);
+            }
+            return ["b", line];
+        }
+        op.text: return c.how == "" ? ["t", nums([c.x, c.y, c.size]) + " {c.font} {c.color}", c.text] : ["t", nums([c.x, c.y, c.size]) + " {c.font} {c.color} " + nums([c.alpha]), c.text, c.how];
+        op.shape: return ["s", nums([c.x, c.y, c.w, c.h, c.alpha]) + " {c.color}", c.how];
+        op.group: return ["g", nums([c.x, c.y, c.w, c.h]) + " " + count_of(c.inner), c.how];
+        op.line: return ["l", nums([c.x, c.y, c.w, c.h, c.size]) + " {c.color}"];
+        op.picture: return ["p", nums([c.x, c.y, c.w, c.h, c.alpha]) + " {c.picture}" + (c.how == "" ? "" : " 1")];
+        op.clip: return ["c", nums([c.x, c.y, c.w, c.h])];
+        op.unclip: return ["u"];
+        op.caret: return ["k", nums([c.x, c.y])];
+        // Only a page has these.
+        op.enter, op.leave, op.field: return [""];
+    }
+}
+
+fn send(platform.dock_end end, painter p, int background) {
+    send_pictures(end, p);
+    end.wire.send(["draw", string(count_of(p.list)), string(background)]);
+    send_all(end, p.list);
+}
+
+// Those of a group come after it.
+fn send_all(platform.dock_end end, array<command> list) {
+    foreach (list as c) {
+        end.wire.send(written(c));
+        if (c.op == op.group) {
+            send_all(end, c.inner);
+        }
+    }
+}
+
+// How many commands there are, with those in groups.
+fn count_of(array<command> list): int {
+    int n = list.length;
+    foreach (list as c) {
+        if (c.op == op.group) {
+            n += count_of(c.inner);
+        }
+    }
+    return n;
+}
+
+// Puts commands that came one after another back into their groups.
+public fn nested(array<command> list): array<command> {
+    if (!list.any(fn(command c) => c.op == op.group)) {
+        return list;
+    }
+    array<command> out = [];
+    int i = 0;
+    while (i < list.length) {
+        ?command c = list.get(i);
+        i++;
+        if (c is command) {
+            if (c.op == op.group) {
+                out.push(c with { inner: nested(list.slice(i, i + c.picture)), picture: 0 });
+                i += c.picture;
+            } else {
+                out.push(c);
+            }
+        }
+    }
+    return out;
+}
+
+// Sends what a docked program shows over the window of the other side, and
+// the places where that takes the mouse.
+public fn play_over(platform.window w, painter p, array<rect> places) {
+    ?platform.dock_end end = w.dock;
+    if (end is platform.dock_end) {
+        send_pictures(end, p);
+        end.wire.send(["over", string(count_of(p.list)), places.map(fn(rect r) => nums([r.x, r.y, r.w, r.h])).join(" ")]);
+        send_all(end, p.list);
+    }
+}
+
+fn send_pictures(platform.dock_end end, painter p) {
+    foreach (p.pictures as id => from) {
+        if (!end.pictures.has(id)) {
+            end.pictures.add(id);
+            foreach (from.sizes as s) {
+                end.wire.send(["picture", string(id), string(s.width), string(s.height), platform.picture_text(s)]);
+            }
+        }
+    }
+}
+
+fn number(array<string> f, int i): float {
+    if (x = float.parse(f.get(i) ?? "0") is) {
+        float: return x;
+        error: return 0.0;
+    }
+}
+
+fn whole(array<string> f, int i): int {
+    if (n = int.parse(f.get(i) ?? "0") is) {
+        int: return n;
+        error: return 0;
+    }
+}
+
+// The command of a line; null for one that is none.
+public fn read_command(array<string> l): ?command {
+    array<string> f = (l.get(1) ?? "").split(" ");
+    float x = number(f, 0);
+    float y = number(f, 1);
+    float w = number(f, 2);
+    float h = number(f, 3);
+    if ((l.get(0) ?? "") ==) {
+        "b": return command(op: op.box, x: x, y: y, w: w, h: h, top: whole(f, 4), bottom: whole(f, 5), alpha: number(f, 6), r1: number(f, 7), r2: number(f, 8), r3: number(f, 9), r4: number(f, 10), b1: number(f, 11), b2: number(f, 12), b3: number(f, 13), b4: number(f, 14), c1: whole(f, 15), c2: whole(f, 16), c3: whole(f, 17), c4: whole(f, 18), shadow: whole(f, 19), sx: number(f, 20), sy: number(f, 21), blur: number(f, 22), spread: number(f, 23));
+        "t": return command(op: op.text, x: x, y: y, size: w, font: whole(f, 3), color: whole(f, 4), text: l.get(2) ?? "", how: l.get(3) ?? "", alpha: f.length > 5 ? number(f, 5) : 1.0);
+        "s": return command(op: op.shape, x: x, y: y, w: w, h: h, alpha: number(f, 4), color: whole(f, 5), how: l.get(2) ?? "");
+        // The number of commands in it is in `picture` until they are put there.
+        "g": return command(op: op.group, x: x, y: y, w: w, h: h, picture: whole(f, 4), how: l.get(2) ?? "");
+        "l": return command(op: op.line, x: x, y: y, w: w, h: h, size: number(f, 4), color: whole(f, 5));
+        "p": return command(op: op.picture, x: x, y: y, w: w, h: h, alpha: number(f, 4), picture: whole(f, 5), how: f.length > 6 ? "n" : "");
+        "c": return command(op: op.clip, x: x, y: y, w: w, h: h);
+        "u": return command(op: op.unclip);
+        "k": return command(op: op.caret, x: x, y: y);
+        default: return null;
+    }
+}

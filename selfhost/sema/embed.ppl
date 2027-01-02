@@ -1,0 +1,920 @@
+// `@embed(path)` (section 13.1): a constant made of one file of the
+// project, read when the program is built. A `bytes` constant takes the
+// file as it is, a `string` one takes it as UTF-8 text, and any other type
+// reads a `.json` file by the typed rules of `json.decode` (section 19.6).
+// The Rust compiler's `check/embed.rs` does the same, with the same words.
+import std.fs;
+import std.path;
+import cli.host;
+import sema.types;
+import sema.types.{ty};
+import sema.checker.{checker, recinfo, enuminfo};
+import sema.body.{bodyck, cval};
+import sema.hir.{hx, X_INT, X_FLOAT, X_BOOL, X_STR, X_BYTES, X_NULL, X_UNDEF, X_ARRAY, X_SET, X_MAP, X_RECORD, X_ENUMCASE};
+import sema.json.{record_keys, is_strict, key, plain_text};
+import sema.load.{file};
+import syntax.ast.{node};
+
+// The most bytes a file may have without `max:` (section 13.1).
+const int EMBED_LIMIT = 64 * 1024 * 1024;
+
+// The kinds of JSON value.
+const int J_NULL = 0;
+const int J_BOOL = 1;
+const int J_NUM = 2;
+const int J_STR = 3;
+const int J_ARR = 4;
+const int J_OBJ = 5;
+
+// A JSON value and the line it starts on. A number keeps its text, an
+// object its keys in the order the file gives them.
+class jv {
+    bool b = false;
+    string s = "";
+    array<jv> items = [];
+    array<string> keys = [];
+    construct(public int k, public int line) {}
+}
+
+// Reads JSON text; an error says what is wrong and where.
+class reader {
+    int i = 0;
+    int line = 1;
+    int line_start = 0;
+    construct(public bytes s) {}
+
+    fn err(string what): string {
+        return what + " at line {this.line}, column " + (this.i - this.line_start + 1);
+    }
+
+    fn peek(): int {
+        if (this.i < this.s.length) {
+            return int(this.s[this.i]);
+        }
+        return -1;
+    }
+
+    fn ws() {
+        while (true) {
+            int c = this.peek();
+            if (c == 32 || c == 9 || c == 13) {
+                this.i++;
+            } elseif (c == 10) {
+                this.i++;
+                this.line++;
+                this.line_start = this.i;
+            } else {
+                return;
+            }
+        }
+    }
+
+    fn unexpected(): string {
+        int c = this.peek();
+        if (c < 0) {
+            return this.err("the file ends before the value does");
+        }
+        if (c > 32 && c < 127) {
+            return this.err("`" + cp(c) + "` is not expected");
+        }
+        return this.err("a character is not expected");
+    }
+
+    fn word(string w, jv v): !jv {
+        bytes wb = w.bytes();
+        if (this.s.slice(this.i, this.i + wb.length) == wb) {
+            this.i += wb.length;
+            return v;
+        }
+        return error(this.unexpected());
+    }
+
+    fn digits(): int {
+        int at = this.i;
+        while (true) {
+            int c = this.peek();
+            if (c < 48 || c > 57) {
+                break;
+            }
+            this.i++;
+        }
+        return this.i - at;
+    }
+
+    fn value(int depth): !jv {
+        this.ws();
+        if (depth > 512) {
+            return error(this.err("the value is nested more than 512 levels deep"));
+        }
+        int line = this.line;
+        int c = this.peek();
+        if (c == 123) {
+            this.i++;
+            jv out = new jv(J_OBJ, line);
+            this.ws();
+            if (this.peek() == 125) {
+                this.i++;
+                return out;
+            }
+            while (true) {
+                this.ws();
+                if (this.peek() != 34) {
+                    return error(this.unexpected());
+                }
+                string k = try this.str();
+                this.ws();
+                if (this.peek() != 58) {
+                    return error(this.unexpected());
+                }
+                this.i++;
+                jv v = try this.value(depth + 1);
+                out.keys.push(k);
+                out.items.push(v);
+                this.ws();
+                int d = this.peek();
+                if (d == 44) {
+                    this.i++;
+                } elseif (d == 125) {
+                    this.i++;
+                    return out;
+                } else {
+                    return error(this.unexpected());
+                }
+            }
+        } elseif (c == 91) {
+            this.i++;
+            jv out = new jv(J_ARR, line);
+            this.ws();
+            if (this.peek() == 93) {
+                this.i++;
+                return out;
+            }
+            while (true) {
+                out.items.push(try this.value(depth + 1));
+                this.ws();
+                int d = this.peek();
+                if (d == 44) {
+                    this.i++;
+                } elseif (d == 93) {
+                    this.i++;
+                    return out;
+                } else {
+                    return error(this.unexpected());
+                }
+            }
+        } elseif (c == 34) {
+            jv out = new jv(J_STR, line);
+            out.s = try this.str();
+            return out;
+        } elseif (c == 116) {
+            jv out = new jv(J_BOOL, line);
+            out.b = true;
+            return try this.word("true", out);
+        } elseif (c == 102) {
+            return try this.word("false", new jv(J_BOOL, line));
+        } elseif (c == 110) {
+            return try this.word("null", new jv(J_NULL, line));
+        } elseif (c == 45 || (c >= 48 && c <= 57)) {
+            int start = this.i;
+            if (c == 45) {
+                this.i++;
+            }
+            int lead = this.peek();
+            int n = this.digits();
+            bool ok = n > 0 && !(lead == 48 && n > 1);
+            if (ok && this.peek() == 46) {
+                this.i++;
+                ok = this.digits() > 0;
+            }
+            if (ok && (this.peek() == 101 || this.peek() == 69)) {
+                this.i++;
+                if (this.peek() == 43 || this.peek() == 45) {
+                    this.i++;
+                }
+                ok = this.digits() > 0;
+            }
+            if (!ok) {
+                return error(this.err("a number is not written as JSON writes numbers"));
+            }
+            jv out = new jv(J_NUM, line);
+            out.s = text_of(this.s.slice(start, this.i));
+            return out;
+        }
+        return error(this.unexpected());
+    }
+
+    fn hex4(): !int {
+        int v = 0;
+        for (int k = 0; k < 4; k++) {
+            int c = this.peek();
+            int d = -1;
+            if (c >= 48 && c <= 57) {
+                d = c - 48;
+            } elseif (c >= 97 && c <= 102) {
+                d = c - 87;
+            } elseif (c >= 65 && c <= 70) {
+                d = c - 55;
+            }
+            if (d < 0) {
+                return error(this.err("`\\u` takes four hex digits"));
+            }
+            v = v * 16 + d;
+            this.i++;
+        }
+        return v;
+    }
+
+    // A string, at its opening quote.
+    fn str(): !string {
+        this.i++;
+        array<byte> out = [];
+        while (true) {
+            int c = this.peek();
+            if (c < 0) {
+                return error(this.err("the file ends inside a string"));
+            }
+            if (c == 34) {
+                this.i++;
+                // The file was checked to be UTF-8, and escapes add whole
+                // characters.
+                return text_of(bytes.of(out));
+            }
+            if (c == 92) {
+                this.i++;
+                int e = this.peek();
+                this.i++;
+                int ch = -1;
+                if (e == 34 || e == 92 || e == 47) {
+                    ch = e;
+                } elseif (e == 98) {
+                    ch = 8;
+                } elseif (e == 102) {
+                    ch = 12;
+                } elseif (e == 110) {
+                    ch = 10;
+                } elseif (e == 114) {
+                    ch = 13;
+                } elseif (e == 116) {
+                    ch = 9;
+                } elseif (e == 117) {
+                    int v = try this.hex4();
+                    if (v >= 0xd800 && v < 0xdc00) {
+                        if (this.s.slice(this.i, this.i + 2) == b"\\u") {
+                            this.i += 2;
+                            int lo = try this.hex4();
+                            if (!(lo >= 0xdc00 && lo < 0xe000)) {
+                                return error(this.err("a `\\u` escape is half of a character"));
+                            }
+                            v = 0x10000 + ((v - 0xd800) << 10) + (lo - 0xdc00);
+                        } else {
+                            return error(this.err("a `\\u` escape is half of a character"));
+                        }
+                    } elseif (v >= 0xdc00 && v < 0xe000) {
+                        return error(this.err("a `\\u` escape is half of a character"));
+                    }
+                    ch = v;
+                } else {
+                    this.i--;
+                    return error(this.err("a `\\` starts no escape that JSON has"));
+                }
+                bytes enc = cp(ch).bytes();
+                for (int k = 0; k < enc.length; k++) {
+                    out.push(enc[k]);
+                }
+                continue;
+            }
+            if (c < 32) {
+                return error(this.err("a string holds a control character; JSON writes it as an escape"));
+            }
+            out.push(byte(c));
+            this.i++;
+        }
+    }
+}
+
+// The character with code point `c`.
+fn cp(int c): string {
+    if (s = string.from_code_point(c) is) {
+        error: return "\u{fffd}";
+        string: return s;
+    }
+}
+
+// UTF-8 bytes as text; bytes that are not UTF-8 give "".
+fn text_of(bytes b): string {
+    if (s = string.from_utf8(b) is) {
+        error: return "";
+        string: return s;
+    }
+}
+
+// Where the first byte that is not valid UTF-8 is, or -1.
+fn bad_utf8(bytes b): int {
+    int i = 0;
+    int n = b.length;
+    while (i < n) {
+        int c = int(b[i]);
+        if (c < 0x80) {
+            i++;
+            continue;
+        }
+        int need = 0;
+        int lo = 0x80;
+        int hi = 0xbf;
+        if (c >= 0xc2 && c <= 0xdf) {
+            need = 1;
+        } elseif (c == 0xe0) {
+            need = 2;
+            lo = 0xa0;
+        } elseif (c >= 0xe1 && c <= 0xec) {
+            need = 2;
+        } elseif (c == 0xed) {
+            need = 2;
+            hi = 0x9f;
+        } elseif (c >= 0xee && c <= 0xef) {
+            need = 2;
+        } elseif (c == 0xf0) {
+            need = 3;
+            lo = 0x90;
+        } elseif (c >= 0xf1 && c <= 0xf3) {
+            need = 3;
+        } elseif (c == 0xf4) {
+            need = 3;
+            hi = 0x8f;
+        } else {
+            return i;
+        }
+        for (int k = 1; k <= need; k++) {
+            if (i + k >= n) {
+                return i;
+            }
+            int d = int(b[i + k]);
+            if (k == 1 ? (d < lo || d > hi) : (d < 0x80 || d > 0xbf)) {
+                return i;
+            }
+        }
+        i += need + 1;
+    }
+    return -1;
+}
+
+// Reads a whole JSON document.
+fn read_json(bytes text): !jv {
+    reader r = new reader(text);
+    jv v = try r.value(0);
+    r.ws();
+    if (r.i < text.length) {
+        return error(r.err("there is more text after the value"));
+    }
+    return v;
+}
+
+fn b64(int c): int {
+    if (c >= 65 && c <= 90) {
+        return c - 65;
+    } elseif (c >= 97 && c <= 122) {
+        return c - 71;
+    } elseif (c >= 48 && c <= 57) {
+        return c + 4;
+    } elseif (c == 43 || c == 45) {
+        return 62;
+    } elseif (c == 47 || c == 95) {
+        return 63;
+    }
+    return -1;
+}
+
+// The bytes of base64 text in either alphabet, padded or not, as
+// `json.decode` reads `bytes` (section 19.6); null when it is not base64.
+fn unbase64(string text): ?bytes {
+    bytes t = text.bytes();
+    if (t.ends_with(b"=")) {
+        if (t.length % 4 != 0) {
+            return null;
+        }
+        t = t.ends_with(b"==") ? t.slice(0, t.length - 2) : t.slice(0, t.length - 1);
+    }
+    if (t.length % 4 == 1) {
+        return null;
+    }
+    array<byte> out = [];
+    for (int at = 0; at < t.length; at += 4) {
+        int len = (t.length - at).min(4);
+        int n = 0;
+        for (int k = 0; k < len; k++) {
+            int v = b64(int(t[at + k]));
+            if (v < 0) {
+                return null;
+            }
+            n = n | (v << (18 - 6 * k));
+        }
+        int keep = len - 1;
+        // Bits a canonical text leaves at zero.
+        int spare = keep == 1 ? n & 0xffff : (keep == 2 ? n & 0xff : 0);
+        if (spare != 0) {
+            return null;
+        }
+        for (int k = 0; k < keep; k++) {
+            out.push(byte((n >> (16 - 8 * k)) & 0xff));
+        }
+    }
+    return bytes.of(out);
+}
+
+// The words for what a JSON value is.
+fn found(jv v): string {
+    return ["null", "a boolean", "a number", "a string", "an array", "an object"].get(v.k) ?? "";
+}
+
+fn is_file(string p): bool {
+    if (i = fs.info(p) is) {
+        error: return false;
+        fs.file_info: return i.is_file;
+    }
+}
+
+// The project directory: the nearest folder at or above `folder` with a
+// `project.ini`, otherwise the start file's folder (section 13.1).
+fn project_dir(string folder, string fallback): string {
+    string d = folder;
+    while (true) {
+        if (is_file(joined(d, "project.ini"))) {
+            return d;
+        }
+        if (d == "/" || d == ".") {
+            break;
+        }
+        d = path.dir_name(d);
+    }
+    return fallback;
+}
+
+// The folder of the start file, the project directory when no folder has
+// a `project.ini`.
+fn start_folder(checker c): string {
+    return path.absolute(path.dir_name(source_of(c, 0)));
+}
+
+fn joined(string dir, string name): string {
+    return dir.ends_with("/") ? dir + name : dir + "/" + name;
+}
+
+// The file a declaration is in, as it was read.
+fn source_of(checker c, int f): string {
+    ?file x = c.files.get(f);
+    if (x is null) {
+        return "";
+    }
+    return x.path != "" ? x.path : x.shown;
+}
+
+// The bytes that a size such as `4096`, `512kb`, `256mb` or `1gb` stands
+// for, in units of 1024 (section 15.5); null when it is not one.
+fn byte_count(string text): ?int {
+    string digits = text;
+    int unit = 1;
+    foreach (["kb", "mb", "gb"] as i => u) {
+        if (text.ends_with(u)) {
+            unit = 1 << (10 * (i + 1));
+            digits = text.slice(0, text.length - 2);
+        }
+    }
+    if (digits.starts_with("-") || digits.starts_with("+")) {
+        return null;
+    }
+    if (n = int.parse(digits) is) {
+        error: return null;
+        int: return n > 9223372036854775807 / unit ? null : n * unit;
+    }
+}
+
+// `embed_max` under `[build]` in the project's `project.ini`, if it has
+// one; the command line checks its form (section 15.5).
+fn embed_max(string root): int {
+    if (t = fs.read_text(joined(root, "project.ini")) is) {
+        error: return -1;
+        string: {
+            string section = "";
+            int out = -1;
+            foreach (t.lines() as raw) {
+                string line = raw.trim();
+                if (line.starts_with("[")) {
+                    section = (line.ends_with("]") ? line.slice(1, line.length - 1) : line.slice(1)).trim();
+                    continue;
+                }
+                ?int eq = line.find("=");
+                if (eq is int && section == "build" && line.slice(0, eq).trim() == "embed_max") {
+                    string v = line.slice(eq + 1);
+                    ?int sc = v.find(" ;");
+                    if (sc is int) {
+                        v = v.slice(0, sc);
+                    }
+                    out = byte_count(v.trim()) ?? -1;
+                }
+            }
+            return out;
+        }
+    }
+}
+
+// What `@embed` read and how it stands with `embed_max`.
+class embedder {
+    array<bytes> data = [];
+    array<string> names = [];
+    array<int> sizes = [];
+    construct() {}
+}
+
+// The value of a `const` of file `f` marked with the `@embed` annotation
+// node `a`, of type `t`.
+fn embed_const(bodyck b, int f, int a, int t): int {
+    checker c = b.c;
+    node an = c.nd(f, a);
+    int bad = b.unknown(f, an.lo, an.hi);
+    if (t == types.UNKNOWN) {
+        return bad;
+    }
+    if (an.d < 0) {
+        c.error_at(f, a, "`@embed` takes the path of the file first: `@embed(\"/assets/app.ico\")` (section 13.1)");
+        return bad;
+    }
+    ?string given = plain_text(c, f, an.d);
+    if (given is null) {
+        c.error_at(f, an.d, "the path of `@embed` is a plain string literal, with no interpolation (section 13.1)");
+        return bad;
+    }
+    string p = given;
+    int limit = EMBED_LIMIT;
+    for (int i = 0; i < c.count(f, an.b); i++) {
+        node fi = c.nd(f, c.item(f, an.b, i));
+        if (c.text(f, fi.a) != "max") {
+            c.error_at(f, fi.a, "`@embed` takes only `max:` after the path (section 13.1)");
+            continue;
+        }
+        int e = b.const_expr(f, fi.b, types.INT);
+        cval v = b.fold(e);
+        if (v.k == 0 && !v.big && v.iv > 0) {
+            limit = v.iv;
+        } elseif (b.ty_of(e) != types.UNKNOWN) {
+            c.error_at(f, fi.b, "`max:` is a constant `int` of bytes, more than 0 (section 13.1)");
+        }
+    }
+    ?bytes got = read_file(b, f, a, p, limit);
+    if (got is null) {
+        return bad;
+    }
+    bytes data = got;
+    if (t == types.BYTES) {
+        return put_bytes(b, data, t, f, an.lo, an.hi);
+    }
+    int at = bad_utf8(data);
+    if (t == types.STRING) {
+        if (at >= 0) {
+            c.error_at(f, a, "`{p}` is not UTF-8 text: the byte at offset {at} is not valid (section 13.1)");
+            return bad;
+        }
+        return b.put(hx(k: X_STR, ty: t, f: f, lo: an.lo, hi: an.hi, s: text_of(data)));
+    }
+    if (!p.ends_with(".json")) {
+        c.error_at(f, a, "`@embed` reads a `" + b.show(t) + "` only from a `.json` file, so no format is guessed; `{p}` is not one (section 13.1)");
+        return bad;
+    }
+    if (at >= 0) {
+        c.error_at(f, a, "`{p}` is not UTF-8 text: the byte at offset {at} is not valid (section 13.1)");
+        return bad;
+    }
+    if (doc = read_json(data) is) {
+        error: {
+            c.error_at(f, a, "`{p}` is not JSON: " + doc.message + " (section 13.1)");
+            return bad;
+        }
+        jv: {
+            if (x = json_const(b, doc, t, "$", f, an.lo, an.hi) is) {
+                error: {
+                    c.error_at(f, a, "`{p}`, " + x.message + " (section 13.1)");
+                    return bad;
+                }
+                int: return x;
+            }
+        }
+    }
+}
+
+// An X_BYTES of data that no token holds: its `iv` is -2 less the place
+// of the data in `bodyck.embedded.data`.
+fn put_bytes(bodyck b, bytes data, int t, int f, int lo, int hi): int {
+    b.embedded.data.push(data);
+    return b.put(hx(k: X_BYTES, ty: t, f: f, lo: lo, hi: hi, iv: -1 - b.embedded.data.length));
+}
+
+// Whether `p` is there, and whether it is a link: 0 not there, 1 there,
+// 2 a link. The `std.fs` that the Rust compiler builds this compiler with
+// does not tell links apart.
+fn kind_of(string p): int {
+    if (a = host.access_of(p) is) {
+        host.access: return a.link ? 2 : 1;
+        default: return 0;
+    }
+}
+
+fn info_of(string p): ?fs.file_info {
+    if (i = fs.info(p) is) {
+        error: return null;
+        fs.file_info: return i;
+    }
+}
+
+// The bytes of the file `p` names, from file `f`, which holds the
+// declaration; null after an error, which points at node `a`.
+fn read_file(bodyck b, int f, int a, string p, int limit): ?bytes {
+    checker c = b.c;
+    string fallback = path.absolute(path.dir_name(source_of(c, 0)));
+    if (got = read_in_project(source_of(c, f), p, limit, "`@embed`", true, fallback) is) {
+        error: {
+            c.error_at(f, a, got.message);
+            return null;
+        }
+        project_file: {
+            bytes data = got.data;
+            b.embedded.names.push(p);
+            b.embedded.sizes.push(data.length);
+            int total = 0;
+            foreach (b.embedded.sizes as s) {
+                total += s;
+            }
+            int m = embed_max(got.root);
+            if (m >= 0 && total > m && total - data.length <= m) {
+                c.error_at(f, a, "the files that `@embed` reads come to {total} bytes with `{p}`, more than the {m} that `embed_max` in project.ini allows (section 15.5)");
+            }
+            return data;
+        }
+    }
+}
+
+// A file of the project and the project directory.
+record project_file {
+    bytes data;
+    string root;
+    // The whole path of the file.
+    string path;
+}
+
+// Reads the project's file that path `p` names for `source`, the file
+// that names it, by the rules of `@embed` (section 13.1), which `src` on
+// a DSL block follows too (section 14.1). `what` names the reader in the
+// errors, and `max_hint` says that `max:` can raise the limit; `fallback`
+// is the project directory when no folder above has a `project.ini`.
+fn read_in_project(string source, string p, int limit, string what, bool max_hint, string fallback): !project_file {
+    string folder = path.absolute(path.dir_name(source));
+    string root = project_dir(folder, fallback);
+    string folder_msg = "`{p}` names a folder; {what} takes one file, and a folder of static files belongs to the web server (section 13.1)";
+    if (p == "" || p.ends_with("/")) {
+        return error(folder_msg);
+    }
+    string full = p.starts_with("/") ? path.absolute(joined(root, p.slice(1))) : path.absolute(joined(folder, p));
+    string pre = root == "/" ? "/" : root + "/";
+    if (!full.starts_with(pre) || full == root) {
+        return error("`{p}` is outside the project directory; {what} takes only the project's own files (section 13.1)");
+    }
+    string missing = "{what} finds no file `{p}` (section 13.1)";
+    string at = root;
+    foreach (full.slice(pre.length).split("/") as part) {
+        at = joined(at, part);
+        int kind = kind_of(at);
+        if (kind == 0) {
+            return error(missing);
+        }
+        if (kind == 2) {
+            return error("`{p}` goes through a link, which may lead outside the project; {what} takes the project's own files (section 13.1)");
+        }
+    }
+    ?fs.file_info meta = info_of(full);
+    if (meta is null) {
+        return error(missing);
+    }
+    if (meta.is_dir) {
+        return error(folder_msg);
+    }
+    if (meta.size > limit) {
+        string hint = max_hint ? "; `max:` raises the limit" : "";
+        return error("`{p}` has {meta.size} bytes, more than the {limit} that {what} takes{hint} (section 13.1)");
+    }
+    if (data = fs.read_bytes(full) is) {
+        error: return error("{what} cannot read `{p}` (section 13.1)");
+        bytes: return project_file(data: data, root: root, path: full);
+    }
+}
+
+fn int_min(int i): int {
+    if (!types.int_signed(i)) {
+        return 0;
+    }
+    int bits = types.int_bits(i);
+    return bits >= 64 ? -9223372036854775807 - 1 : -(1 << (bits - 1));
+}
+
+fn int_max(int i): int {
+    int bits = types.int_bits(i);
+    if (bits >= 64) {
+        return 9223372036854775807;
+    }
+    return types.int_signed(i) ? (1 << (bits - 1)) - 1 : (1 << bits) - 1;
+}
+
+fn cannot_embed(bodyck b, int t): string {
+    return "a `" + b.show(t) + "` has no constant form that JSON can give; `@embed` reads booleans, numbers, strings, `bytes`, enums, records, arrays, sets and maps with `string` keys";
+}
+
+// A JSON value as a constant of type `t`; `at` is where it is in the
+// document, such as `$.tags[2]`.
+fn json_const(bodyck b, jv v, int t, string at, int f, int lo, int hi): !int {
+    checker c = b.c;
+    types.types tt = c.t;
+    string shown = b.show(t);
+    string head = "line {v.line}: `{at}` holds " + found(v) + ", but `{shown}` takes ";
+    ty x = tt.get(t);
+    if (t == types.BOOL) {
+        if (v.k != J_BOOL) {
+            return error(head + "true or false");
+        }
+        return b.put(hx(k: X_BOOL, ty: t, f: f, lo: lo, hi: hi, iv: v.b ? 1 : 0));
+    }
+    if (x.k == types.K_INT) {
+        if (v.k != J_NUM) {
+            return error(head + "a whole number");
+        }
+        // JSON numbers are read as 64-bit `int`s, as `json.decode` reads
+        // them (section 19.6).
+        if (n = int.parse(v.s) is) {
+            int: {
+                if (n >= int_min(x.a) && n <= int_max(x.a)) {
+                    return b.put(hx(k: X_INT, ty: t, f: f, lo: lo, hi: hi, iv: n));
+                }
+            }
+            error: {}
+        }
+        return error("line {v.line}: `{at}` holds {v.s}, which is not an `{shown}`");
+    }
+    if (x.k == types.K_FLOAT) {
+        if (v.k != J_NUM) {
+            return error(head + "a number");
+        }
+        if (n = float.parse(v.s) is) {
+            float: {
+                if (n.is_finite()) {
+                    return b.put(hx(k: X_FLOAT, ty: t, f: f, lo: lo, hi: hi, fv: n));
+                }
+            }
+            error: {}
+        }
+        return error("line {v.line}: `{at}` holds {v.s}, which is not a `{shown}`");
+    }
+    if (t == types.STRING) {
+        if (v.k != J_STR) {
+            return error(head + "a string");
+        }
+        return b.put(hx(k: X_STR, ty: t, f: f, lo: lo, hi: hi, s: v.s));
+    }
+    if (t == types.BYTES) {
+        ?bytes d = v.k == J_STR ? unbase64(v.s) : null;
+        if (d is null) {
+            return error(head + "base64 text");
+        }
+        return put_bytes(b, d, t, f, lo, hi);
+    }
+    if (x.k == types.K_ARRAY || x.k == types.K_SET) {
+        if (v.k != J_ARR) {
+            return error(head + "an array");
+        }
+        array<int> xs = [];
+        foreach (v.items as i => it) {
+            int e = try json_const(b, it, x.a, at + "[{i}]", f, lo, hi);
+            xs.push(b.coerce(e, x.a));
+        }
+        return b.put(hx(k: x.k == types.K_SET ? X_SET : X_ARRAY, ty: t, f: f, lo: lo, hi: hi, xs: xs));
+    }
+    if (x.k == types.K_MAP && x.a == types.STRING) {
+        if (v.k != J_OBJ) {
+            return error(head + "an object");
+        }
+        array<int> xs = [];
+        foreach (v.items as i => it) {
+            string k = v.keys.get(i) ?? "";
+            int e = try json_const(b, it, x.b, at + "." + k, f, lo, hi);
+            xs.push(b.put(hx(k: X_STR, ty: types.STRING, f: f, lo: lo, hi: hi, s: k)));
+            xs.push(b.coerce(e, x.b));
+        }
+        return b.put(hx(k: X_MAP, ty: t, f: f, lo: lo, hi: hi, xs: xs));
+    }
+    if (x.k == types.K_RECORD && !c.rec(x.a).is_error) {
+        if (v.k != J_OBJ) {
+            return error(head + "an object");
+        }
+        recinfo rec = c.rec(x.a);
+        array<key> keys = record_keys(b, x.a);
+        if (rec.decl >= 0 && is_strict(c, rec.file, rec.decl)) {
+            foreach (v.keys as i => k) {
+                if (!keys.any(fn(key y) => !y.skip && y.json == k)) {
+                    int line = (v.items.get(i) ?? v).line;
+                    return error("line {line}: `{at}` has `{k}`, which `{shown}` does not have, and it is marked `@json.strict`");
+                }
+            }
+        }
+        array<int> defs = b.field_defaults.get(x.a, []);
+        array<int> xs = [];
+        foreach (keys as fi => k) {
+            ?jv given = null;
+            if (!k.skip) {
+                for (int i = v.keys.length - 1; i >= 0; i--) {
+                    if ((v.keys.get(i) ?? "") == k.json) {
+                        given = v.items.get(i);
+                        break;
+                    }
+                }
+            }
+            if (given is jv) {
+                int e = try json_const(b, given, k.ty, at + "." + k.json, f, lo, hi);
+                xs.push(b.coerce(e, k.ty));
+                continue;
+            }
+            int d = defs.get(fi) ?? -1;
+            if (d >= 0) {
+                xs.push(d);
+                continue;
+            }
+            int absent = absent_value(b, k.ty, f, lo, hi);
+            if (absent < 0) {
+                return error("line {v.line}: `{at}` has no `{k.json}`, which `{shown}` needs");
+            }
+            xs.push(b.coerce(absent, k.ty));
+        }
+        return b.put(hx(k: X_RECORD, ty: t, f: f, lo: lo, hi: hi, iv: x.a, xs: xs));
+    }
+    if (x.k == types.K_ENUM) {
+        enuminfo en = c.enums.get(x.a) ?? new enuminfo("", -1, -1);
+        array<int> vals = b.enum_vals.get(x.a, []);
+        int case = -1;
+        if (en.backing >= 0 && v.k == J_NUM) {
+            if (n = int.parse(v.s) is) {
+                int: {
+                    foreach (vals as j => e) {
+                        cval cv = b.fold(e);
+                        if (case < 0 && e >= 0 && cv.k == 0 && !cv.big && cv.iv == n) {
+                            case = j;
+                        }
+                    }
+                }
+                error: {}
+            }
+        } elseif (en.backing >= 0 && v.k == J_STR) {
+            foreach (vals as j => e) {
+                cval cv = b.fold(e);
+                if (case < 0 && e >= 0 && cv.k == 3 && cv.s == v.s) {
+                    case = j;
+                }
+            }
+        } elseif (en.backing < 0 && v.k == J_STR) {
+            foreach (en.cases as j => name) {
+                if (case < 0 && name == v.s) {
+                    case = j;
+                }
+            }
+        } elseif (en.backing >= 0) {
+            return error(head + (en.backing == types.STRING ? "a string" : "a whole number"));
+        } else {
+            return error(head + "a case name");
+        }
+        if (case < 0) {
+            string shown_v = v.k == J_NUM ? v.s : "\"" + v.s + "\"";
+            return error("line {v.line}: `{at}` holds {shown_v}, which is no case of `{shown}`");
+        }
+        return b.put(hx(k: X_ENUMCASE, ty: t, f: f, lo: lo, hi: hi, iv: x.a, b: case));
+    }
+    if (x.k == types.K_UNION) {
+        array<int> ms = tt.members(t);
+        array<int> rest = ms.filter(fn(int m) => m != types.NULL && m != types.UNDEFINED);
+        if (v.k == J_NULL && ms.contains(types.NULL)) {
+            return b.put(hx(k: X_NULL, ty: types.NULL, f: f, lo: lo, hi: hi));
+        }
+        if (rest.length == 1) {
+            return try json_const(b, v, rest.first() ?? 0, at, f, lo, hi);
+        }
+    }
+    return error(cannot_embed(b, t));
+}
+
+// What a missing key gives a field of type `t` that has no default:
+// `undefined` or `null` where the type takes it, or -1.
+fn absent_value(bodyck b, int t, int f, int lo, int hi): int {
+    if (b.c.t.kind(t) != types.K_UNION) {
+        return -1;
+    }
+    array<int> ms = b.c.t.members(t);
+    if (ms.contains(types.UNDEFINED)) {
+        return b.put(hx(k: X_UNDEF, ty: types.UNDEFINED, f: f, lo: lo, hi: hi));
+    }
+    if (ms.contains(types.NULL)) {
+        return b.put(hx(k: X_NULL, ty: types.NULL, f: f, lo: lo, hi: hi));
+    }
+    return -1;
+}

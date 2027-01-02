@@ -1,0 +1,262 @@
+// std.ui.shapes: what a float leaves for the text beside it (`shape-outside`,
+// `shape-margin` and `shape-image-threshold`).
+
+import std.math;
+import std.ui.boxes.{facts, facts_of, way};
+import std.ui.boxes;
+import std.ui.css;
+import std.ui.css.{property, value};
+import std.ui.css_math;
+import std.ui.dom.{element, rect, tree_of};
+import std.ui.draw;
+import std.ui.effects;
+import std.ui.flow.{margins};
+import std.ui.gradients;
+import std.ui.paths;
+import std.ui.paths.{point, round_rect};
+import std.ui.picture.{picture};
+import std.ui.pictures;
+import std.ui.platform.{pixels};
+import std.ui.surface;
+
+// The shape of a float, from the start of its lines and its top, with its
+// margins.
+public class outline {
+    // Lines that go around it, each from one point to the next and back.
+    array<array<point>> rings = [];
+    // Or, of a picture, where each row starts and ends; from 1 to 0 for none.
+    array<point> rows = [];
+    readonly float margin;
+    readonly float wide;
+
+    construct(float margin, float wide) {
+        this.margin = margin;
+        this.wide = wide;
+    }
+
+    // How far it reaches to one side between two places from its top; null when
+    // nothing of it is there.
+    fn reach(float from, float to, bool right): ?float {
+        ?float out = null;
+        if (this.margin <= 0.0) {
+            out = this.reach_of(from, to, right);
+        } else {
+            float m = this.margin;
+            float at = from - m;
+            // Not in more than some thousand steps.
+            float each = (to - from + 2.0 * m) / 4000.0;
+            each = each < 0.5 ? 0.5 : each;
+            while (at < to + m) {
+                float next = at + each;
+                ?float x = this.reach_of(at, next, right);
+                if (x is float) {
+                    float far = next < from ? from - next : (at > to ? at - to : 0.0);
+                    float more = far < m ? math.sqrt(m * m - far * far) : 0.0;
+                    float side = right ? x + more : x - more;
+                    out = out is null || (right ? side > out : side < out) ? side : out;
+                }
+                at = next;
+            }
+        }
+        if (out is null) {
+            return null;
+        }
+        return right ? (out > this.wide ? this.wide : out) : (out < 0.0 ? 0.0 : out);
+    }
+
+    private fn reach_of(float from, float to, bool right): ?float {
+        float lo = 1.0e9;
+        float hi = -1.0e9;
+        foreach (this.rings as ring) {
+            for (int i = 0; i < ring.length; i++) {
+                point a = ring.get(i) ?? point();
+                point b = ring.get(i + 1 < ring.length ? i + 1 : 0) ?? a;
+                float y0 = a.y < b.y ? a.y : b.y;
+                float y1 = a.y < b.y ? b.y : a.y;
+                if (y1 <= from + 0.02 || y0 >= to - 0.02) {
+                    continue;
+                }
+                foreach ([a, b] as p) {
+                    float y = p.y < from ? from : (p.y > to ? to : p.y);
+                    float x = y1 - y0 < 1.0e-6 ? p.x : a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y);
+                    lo = x < lo ? x : lo;
+                    hi = x > hi ? x : hi;
+                }
+            }
+        }
+        int last = css.as_int(to.ceil());
+        for (int i = css.as_int(from.floor()).max(0); i < last && i < this.rows.length; i++) {
+            ?point r = this.rows.get(i);
+            if (r is point && r.y > r.x) {
+                lo = r.x < lo ? r.x : lo;
+                hi = r.y > hi ? r.y : hi;
+            }
+        }
+        return hi < lo ? null : (right ? hi : lo);
+    }
+}
+
+fn given(element e, property p): ?value {
+    ?css.own_style o = e.css_box.own;
+    return o is css.own_style ? o.value_of(p) : null;
+}
+
+// The shape of a float that is `wide` by `high` without its margins; null for
+// all of its box.
+public fn of(element e, way w, margins m, float wide, float high): ?outline {
+    ?value v = given(e, property.shape_outside);
+    if (v is null || v.word == "none" && v.kind == css.kind.word) {
+        return null;
+    }
+    ?value more = given(e, property.shape_margin);
+    float all_l = wide + m.along();
+    float all_b = high + m.down();
+    float margin = more is value ? css_math.at(more, all_l) : 0.0;
+    // As it stands in the window.
+    float ml = w.vertical ? (w.first == boxes.LEFT ? m.first : m.last) : m.from;
+    float mt = w.vertical ? (w.left == boxes.TOP ? m.from : m.to) : m.first;
+    rect whole = w.vertical ? rect(w: all_b, h: all_l) : rect(w: all_l, h: all_b);
+    rect frame = w.vertical ? rect(x: ml, y: mt, w: high, h: wide) : rect(x: ml, y: mt, w: wide, h: high);
+    string box = "margin-box";
+    ?value shape = null;
+    foreach (css.pieces(v) as p) {
+        if (p.kind == css.kind.word) {
+            box = p.word;
+        } else {
+            shape = p;
+        }
+    }
+    outline out = new outline(margin, all_l);
+    fn(float, float): point turned = fn(float x, float y): point {
+        if (!w.vertical) {
+            return point(x: x, y: y);
+        }
+        return point(x: w.left == boxes.TOP ? y : whole.h - y, y: w.first == boxes.LEFT ? x : whole.w - x);
+    } using (w, whole);
+    if (shape is value && (shape.kind == css.kind.url || shape.kind == css.kind.call && !["inset", "rect", "xywh", "circle", "ellipse", "polygon", "path", "shape"].contains(shape.word))) {
+        rect box_in = surface.named_shape(e, frame, "content-box").box;
+        ?pixels px = null;
+        if (gradients.is_gradient(shape)) {
+            px = painted(shape, box_in);
+        } else {
+            ?picture p = pictures.oriented(pictures.of_value(tree_of(e).pictures, shape), e.css_box.passed);
+            px = p is picture ? p.sizes.last() : null;
+        }
+        if (px is null) {
+            return null;
+        }
+        ?value least = given(e, property.shape_image_threshold);
+        out.rows = rows_of(px, box_in, least is value ? css_math.at(least, 1.0) * (least.unit == css.unit.percent ? 0.01 : 1.0) : 0.0, w, whole);
+        return out;
+    }
+    string path = "";
+    if (shape is value) {
+        path = paths.shape_of(shape, box == "margin-box" ? whole : surface.named_shape(e, frame, box).box);
+        path = path.length > 2 ? path.slice(2) : "";
+    } elseif (box == "margin-box") {
+        path = with_margins(surface.shape_of(e, frame), whole).path();
+    } else {
+        path = surface.named_shape(e, frame, box).path();
+    }
+    array<paths.step> one = [];
+    array<paths.step> all = effects.steps_of(path);
+    all.push(paths.step(to: "M", at: [point()]));
+    foreach (all as s) {
+        if (s.to == "M" && !one.is_empty()) {
+            out.rings.push(paths.flat(one).map(fn(point p) => turned(p.x, p.y)));
+            one = [];
+        }
+        one.push(s);
+    }
+    return out;
+}
+
+// The round corners of a border box as they are at the margins.
+fn with_margins(round_rect r, rect whole): round_rect {
+    array<float> far = [r.box.x, r.box.y, whole.w - r.box.x - r.box.w, r.box.y, whole.w - r.box.x - r.box.w, whole.h - r.box.y - r.box.h, r.box.x, whole.h - r.box.y - r.box.h];
+    array<float> radii = [];
+    foreach (r.radii as i => a) {
+        float m = far.get(i) ?? 0.0;
+        float part = m > 0.0 && a < m ? a / m - 1.0 : 0.0;
+        radii.push(a <= 0.0 ? 0.0 : (m > 0.0 ? a + m * (1.0 + part * part * part) : (a + m < 0.0 ? 0.0 : a + m)));
+    }
+    return round_rect(box: whole, radii: radii);
+}
+
+// A gradient as a picture. What is painted has no alpha, so that comes from how
+// it looks on black and on white.
+fn painted(value v, rect box): ?pixels {
+    float most = box.w > box.h ? box.w : box.h;
+    if (box.w < 0.5 || box.h < 0.5) {
+        return null;
+    }
+    float scale = most > 800.0 ? 800.0 / most : 1.0;
+    rect to = rect(w: (box.w * scale).ceil(), h: (box.h * scale).ceil());
+    draw.painter p = new draw.painter();
+    p.shape(to, "n" + gradients.fill_of(v, to) + "|" + paths.boxed(to, paths.SQUARE), gradients.about(v));
+    pixels on_black = draw.to_pixels(p, int(to.w), int(to.h), 0xFF000000);
+    pixels on_white = draw.to_pixels(p, int(to.w), int(to.h), 0xFFFFFFFF);
+    if (on_black.width == 0 || on_black.data.length != on_white.data.length) {
+        return null;
+    }
+    array<byte> out = [];
+    for (int i = 0; i + 3 < on_black.data.length; i += 4) {
+        int clear = int(on_white.data[i]) - int(on_black.data[i]);
+        out.push(0, 0, 0, byte(255 - (clear < 0 ? 0 : clear)));
+    }
+    return pixels(width: on_black.width, height: on_black.height, data: bytes.of(out));
+}
+
+// How many rows of a float its shape is known of at most; it has none below them.
+const int MOST_ROWS = 100000;
+
+// Where each row of a picture in `box` starts and ends that is not clear, a row
+// for each pixel down from the top of the float `whole`; the rows go as the
+// lines around it do.
+fn rows_of(pixels px, rect box, float least, way w, rect whole): array<point> {
+    array<point> out = [];
+    if (px.width == 0 || box.w <= 0.0 || box.h <= 0.0) {
+        return [];
+    }
+    bool across = w.vertical;
+    // The start and the size of the picture down the rows and along them, both
+    // in the window.
+    float from = across ? box.x : box.y;
+    float down = across ? box.w : box.h;
+    float start = across ? box.y : box.x;
+    float long = across ? box.h : box.w;
+    int n = across ? px.width : px.height;
+    int m = across ? px.height : px.width;
+    float high = across ? whole.w : whole.h;
+    for (int b = 0; b < css.as_int(high.ceil()) && b < MOST_ROWS; b++) {
+        float at = float(b) + 0.5;
+        if (across && w.first == boxes.RIGHT) {
+            at = whole.w - at;
+        }
+        int row = css.as_int(((at - from) / down * float(n)).floor());
+        float lo = 1.0;
+        float hi = 0.0;
+        if (row >= 0 && row < n) {
+            int first = -1;
+            int last = -1;
+            for (int x = 0; x < m; x++) {
+                int i = across ? x * px.width + row : row * px.width + x;
+                if (float(int(px.data[i * 4 + 3])) / 255.0 > least) {
+                    first = first < 0 ? x : first;
+                    last = x;
+                }
+            }
+            if (first >= 0) {
+                lo = start + float(first) / float(m) * long;
+                hi = start + float(last + 1) / float(m) * long;
+                if (across && w.left != boxes.TOP) {
+                    float had = lo;
+                    lo = whole.h - hi;
+                    hi = whole.h - had;
+                }
+            }
+        }
+        out.push(point(x: lo, y: hi));
+    }
+    return out;
+}

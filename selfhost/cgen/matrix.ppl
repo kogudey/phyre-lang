@@ -1,0 +1,152 @@
+// Matrices (section 5.17): the record of `std.matrix`, whose methods and elements are
+// worked out here for each type of number. See `sema/matrix.ppl`.
+import sema.hir.{hx, plc, X_BUILTIN};
+import sema.matrix;
+import sema.matrix.{ROWS, COLS, CELLS};
+import cgen.gen.{gen, opnds, ct, with_pre};
+import cgen.mem.{rt_fn, rl_fn};
+import cgen.coll.{steps, place_ptr};
+import cgen.expr.{operands, place_ty, binop};
+
+fn is_at(gen g, int x): bool {
+    hx e = g.h(x);
+    return e.k == X_BUILTIN && e.s == "mat_at";
+}
+
+// Field `i` of the matrix `c` of type `t`.
+fn part(gen g, string c, int t, int i): string {
+    return "{c}." + g.field_c(g.t.get(t).a, i);
+}
+
+fn made(gen g, int t, string rows, string cols, string cells): string {
+    int r = g.t.get(t).a;
+    return "((" + ct(g, t) + ")\{ ." + g.field_c(r, ROWS) + " = {rows}, ." + g.field_c(r, COLS) + " = {cols}, ." + g.field_c(r, CELLS) + " = {cells} })";
+}
+
+fn sizes(gen g, string c, int t): string {
+    return part(g, c, t, ROWS) + ", " + part(g, c, t, COLS);
+}
+
+// `m[i, j]`, where `x.a` is the field `cells` of `m`.
+fn read(gen g, hx x, int line): string {
+    int m = g.h(x.a).a;
+    int t = g.h(m).ty;
+    array<int> ij = g.h(x.b).xs;
+    opnds o = operands(g, [m, ij.get(0) ?? -1, ij.get(1) ?? -1]);
+    string c = "(" + (o.v.get(0) ?? "") + ")";
+    string i = g.tmp();
+    string j = g.tmp();
+    string ec = ct(g, matrix.held(g.b.c, t));
+    string s = "(\{ int64_t {i} = " + (o.v.get(1) ?? "") + ", {j} = " + (o.v.get(2) ?? "") + "; PPL_MAT_IN({i}, {j}, " + sizes(g, c, t) + ", {line}); ((const {ec} *)ppl_vdata(" + part(g, c, t, CELLS) + "))[{i} * " + part(g, c, t, COLS) + " + {j}]; })";
+    return with_pre(o.pre, s);
+}
+
+// A pointer to the matrix at place `p`, whose numbers are its own then.
+fn own(gen g, int p, steps st): string {
+    int t = place_ty(g, p);
+    int item = matrix.held(g.b.c, t);
+    string b = place_ptr(g, p, st);
+    string m = g.tmp();
+    string sh = rt_fn(g, item);
+    string rl = rl_fn(g, item);
+    st.pre += ct(g, t) + " *{m} = {b}; ppl_vec_own(&" + part(g, "(*{m})", t, CELLS) + ", sizeof(" + ct(g, item) + "), 0, {sh}, {rl}); ";
+    return "(*{m})";
+}
+
+// A pointer to `m[i, j]` for a write; `x` is its place, and `i` and `j` are next.
+fn spot(gen g, plc x, steps st): string {
+    int p = g.b.pl(x.a).a;
+    int t = place_ty(g, p);
+    string m = own(g, p, st);
+    string i = st.next();
+    string j = st.next();
+    string ec = ct(g, x.elem);
+    string ep = g.tmp();
+    st.pre += "PPL_MAT_IN({i}, {j}, " + sizes(g, m, t) + ", {st.line}); {ec} *{ep} = ({ec} *)ppl_vdata(" + part(g, m, t, CELLS) + ") + {i} * " + part(g, m, t, COLS) + " + {j}; ";
+    return ep;
+}
+
+// `set_row` and `set_column` of the matrix that has the cells at place `x.a`.
+fn set(gen g, hx x, array<string> av, steps st): string {
+    int p = g.b.pl(x.a).a;
+    int t = place_ty(g, p);
+    string m = own(g, p, st);
+    string es = "sizeof(" + ct(g, matrix.held(g.b.c, t)) + ")";
+    return "ppl_{x.s}(" + part(g, m, t, CELLS) + ", " + sizes(g, m, t) + ", {es}, " + av.join(", ") + ", {st.line})";
+}
+
+// What makes a matrix, and what gives an array out of one.
+fn builtin(gen g, hx e, int line): string {
+    opnds o = operands(g, e.xs);
+    string v0 = o.v.get(0) ?? "";
+    string v1 = o.v.get(1) ?? "";
+    string s = "";
+    if (e.s == "mat_zero") {
+        string r = g.tmp();
+        string c = g.tmp();
+        string es = "sizeof(" + ct(g, matrix.held(g.b.c, e.ty)) + ")";
+        s = "(\{ int64_t {r} = {v0}, {c} = {v1}; " + made(g, e.ty, r, c, "ppl_mat_zero({r}, {c}, {es}, {line})") + "; })";
+    } elseif (e.s == "mat_of") {
+        string r = g.tmp();
+        string c = g.tmp();
+        string d = g.tmp();
+        string es = "sizeof(" + ct(g, matrix.held(g.b.c, e.ty)) + ")";
+        s = "(\{ int64_t {r}, {c}; ppl_vec {d} = ppl_mat_of({v0}, {es}, &{r}, &{c}, {line}); " + made(g, e.ty, r, c, d) + "; })";
+    } elseif (e.s == "mat_dot") {
+        s = dot(g, e, v0, v1, line);
+    } else {
+        int t = g.h(e.xs.first() ?? -1).ty;
+        string m = g.tmp();
+        string es = "sizeof(" + ct(g, matrix.held(g.b.c, t)) + ")";
+        string given = part(g, m, t, CELLS) + ", " + sizes(g, m, t) + ", {es}";
+        s = "(\{ " + ct(g, t) + " {m} = {v0}; " + (e.s == "mat_turn" ? made(g, e.ty, part(g, m, t, COLS), part(g, m, t, ROWS), "ppl_mat_turn({given})") : "ppl_{e.s}({given}, {v1}, {line})") + "; })";
+    }
+    return with_pre(o.pre, s);
+}
+
+// `a.dot(b)`. Each number of the result adds up its products from the first to the
+// last. The loops go along the rows of `b`, four at once and 64 at most before the next
+// row of the result, so that the memory is read in order and stays near.
+fn dot(gen g, hx e, string v0, string v1, int line): string {
+    int at = g.h(e.xs.get(0) ?? -1).ty;
+    int bt = g.h(e.xs.get(1) ?? -1).ty;
+    int r = matrix.held(g.b.c, e.ty);
+    int ra = matrix.held(g.b.c, at);
+    int rb = matrix.held(g.b.c, bt);
+    string rc = ct(g, r);
+    string ac = ct(g, ra);
+    string bc = ct(g, rb);
+    string a = g.tmp();
+    string b = g.tmp();
+    string x = g.tmp();
+    string y = g.tmp();
+    string z = g.tmp();
+    string out = g.tmp();
+    string n = g.tmp();
+    string k = g.tmp();
+    string m = g.tmp();
+    string from = g.tmp();
+    string to = g.tmp();
+    string i = g.tmp();
+    string l = g.tmp();
+    string j = g.tmp();
+    string row = g.tmp();
+    string line_of = g.tmp();
+    array<string> turns = [];
+    foreach ([4, 1] as rows) {
+        string sets = "";
+        string sum = "{row}[{j}]";
+        for (int q = 0; q < rows; q++) {
+            sets += "const {rc} {x}_{q} = ({rc}){x}[{i} * {k} + {l} + {q}]; const {bc} *restrict {line_of}_{q} = {y} + ({l} + {q}) * {m}; ";
+            sum = binop(g, "+", r, sum, binop(g, "*", r, "{x}_{q}", "(({rc}){line_of}_{q}[{j}])", line), line);
+        }
+        turns.push("\{ {sets}for (int64_t {j} = 0; {j} < {m}; {j}++) {row}[{j}] = {sum}; }");
+    }
+    string four = turns.first() ?? "";
+    string one = turns.last() ?? "";
+    string s = "(\{ " + ct(g, at) + " {a} = {v0}; " + ct(g, bt) + " {b} = {v1}; int64_t {n} = " + part(g, a, at, ROWS) + ", {k} = " + part(g, a, at, COLS) + ", {m} = " + part(g, b, bt, COLS) + "; ";
+    s += "if (" + part(g, b, bt, ROWS) + " != {k}) ppl_mat_dot_fail(" + sizes(g, a, at) + ", " + sizes(g, b, bt) + ", {line}); ppl_vec {out} = ppl_mat_zero({n}, {m}, sizeof({rc}), {line}); ";
+    s += "const {ac} *restrict {x} = (const {ac} *)ppl_vdata(" + part(g, a, at, CELLS) + "); const {bc} *restrict {y} = (const {bc} *)ppl_vdata(" + part(g, b, bt, CELLS) + "); {rc} *restrict {z} = ({rc} *)ppl_vdata({out}); ";
+    s += "for (int64_t {from} = 0; {from} < {k}; {from} += 64) \{ int64_t {to} = {from} + 64 < {k} ? {from} + 64 : {k}; for (int64_t {i} = 0; {i} < {n}; {i}++) \{ {rc} *restrict {row} = {z} + {i} * {m}; int64_t {l} = {from}; for (; {l} + 4 <= {to}; {l} += 4) {four} for (; {l} < {to}; {l}++) {one} } } ";
+    return s + made(g, e.ty, n, m, out) + "; })";
+}

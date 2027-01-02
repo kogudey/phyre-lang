@@ -1,0 +1,144 @@
+import answers;
+import std.sql;
+import std.sql.sqlite;
+import std.time;
+
+// std.sql.sqlite: the id and the row count of each statement, and values
+// that SQL text or C strings cannot hold.
+
+fn run(sqlite.database db, string statement, array<sql.value> params): !void {
+    answers.answer<sql.any_row> r = try answers.ask(db, statement, params);
+    ?int id = r.last_id();
+    echo id is int ? "id " + id : "no id", ", changed ", r.affected(), ": ", statement, "\n";
+}
+
+fn fails(!answers.answer<sql.any_row> r) {
+    if (r is) {
+        sql.sql_error: echo "error ", r.code, ": ", r.message, "\n";
+        error: echo "other error: ", r.message, "\n";
+        default: echo "no error\n";
+    }
+}
+
+fn ids(): !void {
+    sqlite.database db = try sqlite.open(":memory:");
+    foreach ([
+        "create table a (id integer primary key, x text unique)",
+        "create table b (id integer primary key, y text)",
+        "create table log (note text)",
+        "create table seen (id integer)",
+        "create table plain (k text primary key) without rowid",
+        "create trigger noted after insert on a begin insert into log values ('one'); insert into log values ('two'); end",
+        "create trigger before_b before insert on b begin insert into seen values (last_insert_rowid()); end",
+        "create trigger gone after delete on b begin insert into log values ('gone'); end",
+    ] as text) {
+        try db.exec(text);
+    }
+    // Every one of these tables gives its first row the id 1.
+    try run(db, "insert into b (y) values (?)", ["one"]);
+    try run(db, "insert into a (x) values (?)", ["two"]);
+    try run(db, "insert into b (y) values ('three')", []);
+    try run(db, "insert into a (x) values ('four') returning id", []);
+    try run(db, "insert into plain values ('k')", []);
+    try run(db, "insert or ignore into a (x) values ('four')", []);
+    try run(db, "insert into a (x) values ('four') on conflict (x) do update set x = 'five'", []);
+    try run(db, "delete from a", []);
+    try run(db, "delete from a", []);
+    try run(db, "insert into a (id, x) values (2, 'six') on conflict (x) do update set x = 'seven'", []);
+    try run(db, "update b set y = 'changed'", []);
+    try run(db, "delete from b where id = 2", []);
+    try run(db, "/* first */ -- and\n with t (v) as (select 'insert (') replace into b (id, y) select 2, v from t", []);
+    try run(db, "with t (v) as (select 2) delete from b where id in t", []);
+    try run(db, "select * from b", []);
+    answers.answer<sql.any_row> seen = try answers.ask(db, "select group_concat(id) as ids from seen", []);
+    foreach (seen.all() as row) {
+        echo "ids the trigger saw: ", row.text("ids"), "\n";
+    }
+}
+
+fn texts(): !void {
+    sqlite.database db = try sqlite.open(":memory:");
+    try db.exec("create table t (x text)");
+    string odd = "a\u{0}b \u{1F600}";
+    discard try db.run(sql.raw(sql.any_row, "insert into t values (?)", [odd]));
+    discard try db.run(sql.raw(sql.any_row, "insert into t values (?)", [""]));
+    answers.answer<sql.any_row> r = try answers.ask(db, "select x, typeof(x) as kind, hex(x) as stored from t", []);
+    foreach (r.all() as row) {
+        string x = row.text("x");
+        echo row.text("kind"), " ", row.text("stored"), " ", x == odd, " ", x == "", "\n";
+    }
+    fails(answers.ask(db, "select 1 as one, cast(x'ff41' as text) as s", []));
+    fails(answers.ask(db, "select 'a\u{0}b'", []));
+    if (e = db.exec("select 'a\u{0}b'") is) {
+        error: echo e.message, "\n";
+        default: echo "no error\n";
+    }
+    if (e = sqlite.open("a\u{0}b") is) {
+        error: echo e.message, "\n";
+        default: echo "no error\n";
+    }
+    string q = "select " + db.quote(odd) + " = ?1 as same, " + db.quote(1.0 / 0.0) + " as big, " + db.quote(-1.0 / 0.0) + " as small, " + db.quote(0.0 / 0.0) + " as none";
+    answers.answer<sql.any_row> s = try answers.ask(db, q, [odd]);
+    foreach (s.all() as row) {
+        echo row.text("same"), " ", row.text("big"), " ", row.text("small"), " ", row.text("none"), "\n";
+    }
+    // Comments may follow the one statement; another statement may not.
+    foreach (["select 1; -- done", "select 1 /* a */ ; /* b", "select 1; -- one\n;select 2"] as text) {
+        fails(answers.ask(db, text, []));
+    }
+}
+
+record booking {
+    int id;
+    decimal price;
+    ?decimal tax;
+    time.date day;
+    time.clock_time at;
+    time.datetime from;
+    time.instant made;
+    time.instant seen;
+}
+
+// SQLite has no decimals, dates or times: they are kept as the text SQL
+// writes them, and read back into the fields of a record.
+fn dates_and_decimals(): !void {
+    sqlite.database db = try sqlite.open(":memory:");
+    try db.exec("create table bookings (id integer primary key, price text, tax text, day text, at text, \"from\" text, made text, seen integer)");
+    time.date day = try time.make_date(2026, 12, 24);
+    time.clock_time at = try time.parse_clock("09:05:00.5");
+    time.datetime from = try time.parse_datetime("2026-12-24T18:00:00");
+    time.instant made = try time.parse_instant("2026-12-24T10:00:00+03:00");
+    try run(db, "insert into bookings values (?, ?, ?, ?, ?, ?, ?, ?)", [1, 1234567890123456.7891d, null, day, at, from, made, 86400]);
+    try run(db, "insert into bookings values (2, 5, 0.5, '2027-01-01', '23:59', '2027-01-01 00:00:00', '2027-01-01T00:00:00Z', 0)", []);
+    answers.answer<sql.any_row> raw = try answers.ask(db, "select price, day, at, \"from\", made from bookings where id = 1", []);
+    ?sql.any_row first = raw.fetch();
+    if (first is sql.any_row) {
+        echo "kept as: ", first.values.map(fn(sql.value v) => sql.text(v)).join(" | "), "\n";
+    }
+    echo "quoted: ", [db.quote(12.50d), db.quote(day), db.quote(at), db.quote(from), db.quote(made)].join(" "), "\n";
+    answers.answer<sql.any_row> found = try answers.ask(db, "select id from bookings where day = ? and price = ?", [day, 1234567890123456.7891d]);
+    echo "found: ", found.all().length, "\n";
+    answers.answer<booking> r = try answers.ask_as(db, booking, "select * from bookings order by id", []);
+    foreach (r.all() as b) {
+        ?decimal tax = b.tax;
+        echo "booking {b.id}: ", b.price, " ", tax is decimal ? string(tax) : "none", " ", b.day.to_string(), " ", b.at.to_string(), " ", b.from.to_string(), " ", b.made.to_string(), " ", b.seen.to_string(), "\n";
+    }
+    try run(db, "update bookings set day = 'tomorrow' where id = 2", []);
+    if (bad = answers.ask_as(db, booking, "select * from bookings where id = 2", []) is) {
+        error: echo "no date: ", bad.message, "\n";
+        default: echo "a word was read as a date\n";
+    }
+}
+
+if (r = dates_and_decimals() is) {
+    error: echo "error: ", r.message, "\n";
+    default: echo "dates and decimals done\n";
+}
+if (r = ids() is) {
+    error: echo "error: ", r.message, "\n";
+    default: echo "ids done\n";
+}
+if (r = texts() is) {
+    error: echo "error: ", r.message, "\n";
+    default: echo "texts done\n";
+}

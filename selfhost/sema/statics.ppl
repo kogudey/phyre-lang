@@ -1,0 +1,116 @@
+// The order static properties are set up in (section 13.2), as the Rust
+// checker's `statics.rs`.
+//
+// Each class with static properties has one setup function, which runs
+// its initializers and `static` blocks in source order. A setup runs after
+// every other setup that writes a static it reads, directly or through the
+// functions it calls. Setups that do not depend on each other keep the
+// order of their classes in the source. A cycle is an error that lists it.
+import sema.checker.{checker, fld};
+import sema.effects.{effects};
+
+record dep {
+    // The setup that writes, and which static: its class and index.
+    int on;
+    int cls;
+    int i;
+}
+
+class setups {
+    array<int> inits = [];
+    array<array<dep>> deps = [];
+    array<int> state = [];
+    array<int> out = [];
+    array<int> stack = [];
+
+    construct(public checker c, effects eff) {
+        this.inits = c.static_inits;
+        array<int> owner = [];
+        array<array<int>> reads = [];
+        array<set<int>> writes = [];
+        foreach (this.inits as f) {
+            owner.push(this.class_of(f));
+            reads.push(eff.static_reads(f));
+            set<int> w = set();
+            foreach (eff.static_writes(f) as s) {
+                discard w.add(s);
+            }
+            writes.push(w);
+        }
+        foreach (reads as a => rs) {
+            array<dep> ds = [];
+            foreach (writes as b => w) {
+                if (a == b) {
+                    continue;
+                }
+                foreach (rs as s) {
+                    // A setup writes its own class's statics even when the
+                    // initializer is a constant.
+                    int cls = s >> 28;
+                    if (w.has(s) || cls == (owner.get(b) ?? -1)) {
+                        ds.push(dep(on: b, cls: cls, i: s & ((1 << 28) - 1)));
+                        break;
+                    }
+                }
+            }
+            this.deps.push(ds);
+            this.state.push(0);
+        }
+        // Depth-first, visiting setups in source order.
+        foreach (c.as_read(this.inits.map(fn(int f) => c.cls(c.sig(f).owner).file)) as a) {
+            this.visit(a);
+        }
+        c.static_inits = this.out.map(fn(int i) => this.inits.get(i) ?? 0);
+    }
+
+    // The class whose setup `f` is, or -1.
+    fn class_of(int f): int {
+        return this.c.sig(f).owner;
+    }
+
+    fn visit(int a) {
+        int s = this.state.get(a) ?? 2;
+        if (s == 2) {
+            return;
+        } elseif (s == 1) {
+            this.cycle(a);
+            return;
+        }
+        discard this.state[a] = 1;
+        this.stack.push(a);
+        foreach (this.deps.get(a) ?? [] as d) {
+            this.visit(d.on);
+        }
+        discard this.stack.pop();
+        discard this.state[a] = 2;
+        this.out.push(a);
+    }
+
+    fn name_of(int a): string {
+        string n = this.c.sig(this.inits.get(a) ?? 0).name;
+        while (n.ends_with(".static")) {
+            n = n.slice(0, n.length - 7);
+        }
+        return n;
+    }
+
+    // Reports the part of the stack from `a` on as a cycle.
+    fn cycle(int a) {
+        checker c = this.c;
+        array<int> part = this.stack.slice(this.stack.index_of(a) ?? 0);
+        array<string> steps = [];
+        foreach (part as j => x) {
+            int next = part.get((j + 1) % part.length) ?? 0;
+            foreach (this.deps.get(x) ?? [] as d) {
+                if (d.on == next) {
+                    fld f = c.cls(d.cls).statics.get(d.i) ?? fld(name: "", ty: 0);
+                    steps.push("`" + this.name_of(x) + "` reads `" + c.cls(d.cls).name + "." + f.name + "`");
+                    break;
+                }
+            }
+        }
+        int ci = this.class_of(this.inits.get(a) ?? 0);
+        fld at = c.cls(ci).statics.first() ?? fld(name: "", ty: 0);
+        c.error(c.cls(ci).file, at.lo, at.hi, "the static properties depend on each other in a cycle, so none can be set up first: " + steps.join(", ") + " (section 13.2)");
+    }
+}

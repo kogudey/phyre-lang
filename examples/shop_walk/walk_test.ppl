@@ -1,0 +1,132 @@
+// A walk through the site of ../shop, over HTTP. `sh test.sh` starts the shop and runs it.
+import std.env;
+import std.http;
+import std.http.client;
+import std.test;
+import std.url;
+
+const string ADMIN = "admin@example.org";
+
+// A browser with one visitor: it keeps the cookie, and goes on where it is sent.
+class browser {
+    string cookie = "";
+    public string at = "";
+    public int status = 0;
+    public string page = "";
+
+    construct(private string server) {}
+
+    public fn get(string path): !void {
+        try this.ask(path, http.method.get, b"", "");
+    }
+
+    public fn post(string path, map<string, string> form): !void {
+        array<string> parts = [];
+        foreach (form as k => v) {
+            parts.push(url.encode(k) + "=" + url.encode(v));
+        }
+        try this.ask(path, http.method.post, parts.join("&").bytes(), "application/x-www-form-urlencoded");
+    }
+
+    public fn ask(string path, http.method method, bytes body, string kind): !void {
+        map<string, string> headers = ["cookie" => this.cookie];
+        if (kind != "") {
+            headers["content-type"] = kind;
+        }
+        client.reply r = try client.fetch(this.server + path, method: method, headers: headers, body: body);
+        foreach (r.headers as h) {
+            if (h.name.lower() == "set-cookie") {
+                this.cookie = h.value.split(";").first() ?? "";
+            }
+        }
+        this.at = path;
+        this.status = r.status;
+        this.page = try string.from_utf8(r.body);
+        if (r.status == 303) {
+            try this.get(r.header("location") ?? "/");
+        }
+    }
+
+    public fn shows(string text): bool {
+        return this.page.contains(text);
+    }
+}
+
+test "a visitor looks, buys and comes back; the admin sends it" {
+    string address = env.get("SHOP_URL") ?? "";
+    if (address == "") {
+        test.skip("sh test.sh starts the shop and runs this");
+    }
+
+    browser ada = new browser(address);
+    try ada.get("/");
+    test.equal([ada.status == 200, ada.shows("Bread board"), ada.shows("€ 29.00")], [true, true, true]);
+    try ada.get("/?q=tea");
+    test.equal([ada.shows("Teapot"), ada.shows("Notebook")], [true, false]);
+    try ada.get("/?q=%3Cb%3E");
+    test.equal([ada.shows("&lt;b&gt;"), ada.shows("<b>\"")], [true, false]);
+    try ada.get("/products/999");
+    test.equal([ada.status == 404, ada.shows("There is no such page")], [true, true]);
+
+    // The cart works before signing in, and is still there after it.
+    try ada.post("/cart", ["product" => "1", "amount" => "2"]);
+    test.equal([ada.at == "/cart", ada.shows("Teapot is in your cart."), ada.shows("€ 69.00")], [true, true, true]);
+    try ada.post("/cart/1", ["count" => "1"]);
+    test.equal(ada.shows("€ 34.50"), true);
+    try ada.get("/checkout");
+    test.equal(ada.at, "/sign-in?next=%2Fcheckout");
+    try ada.post("/sign-up", ["user[name]" => "Ada", "user[email]" => "ada", "user[password]" => "short"]);
+    test.equal([ada.status == 422, ada.shows("E-mail: "), ada.shows("Password: "), ada.shows("value=\"Ada\"")], [true, true, true, true]);
+    try ada.post("/sign-up", ["user[name]" => "Ada", "user[email]" => "ada@example.org", "user[password]" => "correct horse", "user[next]" => "/checkout"]);
+    test.equal([ada.at == "/checkout", ada.shows("Welcome, Ada!"), ada.shows("€ 34.50")], [true, true, true]);
+    try ada.post("/checkout", ["to[name]" => "Ada", "to[address]" => "Kordon 1", "to[city]" => "Izmir"]);
+    test.equal([ada.at == "/orders/1", ada.shows("Your order is number 1."), ada.shows("Kordon 1")], [true, true, true]);
+    try ada.get("/cart");
+    test.equal(ada.shows("Your cart is empty."), true);
+
+    // Her order is nobody else's, and the admin's pages are not there for her.
+    browser bora = new browser(address);
+    try bora.post("/sign-up", ["user[name]" => "Bora", "user[email]" => "bora@example.org", "user[password]" => "battery staple", "user[next]" => "//evil.example"]);
+    test.equal(bora.at, "/");
+    try bora.get("/orders/1");
+    test.equal(bora.status, 404);
+    foreach (["/admin/orders", "/admin/products", "/admin/customers", "/admin/products/1"] as path) {
+        try bora.get(path);
+        test.equal(bora.status, 404);
+    }
+
+    browser boss = new browser(address);
+    try boss.post("/sign-in", ["email" => ADMIN, "password" => "wrong"]);
+    test.equal([boss.status == 422, boss.shows("is wrong")], [true, true]);
+    try boss.post("/sign-in", ["email" => ADMIN.upper(), "password" => env.get("SHOP_PASSWORD") ?? ""]);
+    test.equal([boss.at == "/admin/orders", boss.shows("Order 1")], [true, true]);
+    try boss.post("/admin/orders/1", ["status" => "sent"]);
+    test.equal(boss.shows("The order is sent now."), true);
+    try boss.get("/admin/customers");
+    test.equal([boss.shows("ada@example.org"), boss.shows("1 orders")], [true, true]);
+    try boss.get("/admin/products/2");
+    test.equal(boss.shows("value=\"8.90\""), true);
+
+    // A product with a picture, as a browser sends it, and one that is no picture.
+    foreach ([b"\x89PNG\r\n\x1a\n0000", b"<script>"] as i => picture) {
+        bytes form = b"";
+        foreach (["name" => "Ruler {i}", "category" => "2", "price" => "4,50", "stock" => "3", "on_sale" => "1"] as k => v) {
+            form += "--x\r\ncontent-disposition: form-data; name=\"product[{k}]\"\r\n\r\n{v}\r\n".bytes();
+        }
+        form += b"--x\r\ncontent-disposition: form-data; name=\"product[picture]\"; filename=\"r.png\"\r\n\r\n" + picture + b"\r\n--x--\r\n";
+        try boss.ask("/admin/products/new", http.method.post, form, "multipart/form-data; boundary=x");
+        test.equal(boss.shows(i == 0 ? "Ruler 0 is saved." : "the picture is no JPEG, PNG or WebP"), true);
+    }
+    try ada.get("/?q=ruler");
+    string picture = (ada.page.split("src=\"/uploads/").get(1) ?? "").split("\"").first() ?? "";
+    test.equal([ada.shows("Ruler 0"), ada.shows("Ruler 1"), picture.ends_with(".png")], [true, false, true]);
+    try ada.get("/uploads/..%2fshop.db");
+    test.equal(ada.status >= 400, true);
+
+    // Another site cannot use her session.
+    client.reply r = try client.fetch(address + "/sign-out", method: http.method.post, headers: ["cookie" => ada.cookie, "sec-fetch-site" => "cross-site"]);
+    test.equal(r.status, 403);
+    try ada.post("/sign-out", []);
+    try ada.get("/orders");
+    test.equal(ada.at, "/sign-in?next=%2Forders");
+}

@@ -1,0 +1,159 @@
+// Requests from other sites (section 19.12): what a browser says of itself
+// decides, and `@http.from_anywhere` opens a method. Also a token of the
+// site's own, as an attribute. The program starts itself again as the server.
+import std.hash;
+import std.http;
+import std.http.{from_anywhere};
+import std.http.client;
+import std.io;
+import std.net;
+import std.process;
+
+abstract resource base implements http.controller {
+    fn token(): string {
+        return "s3cret";
+    }
+
+    destruct {}
+}
+
+attribute record with_token {
+    fn before(base c, http.request req): !void {
+        !string given = http.input<string>(try http.given(req), "token");
+        if (given is error || !hash.equal(given.bytes(), c.token().bytes())) {
+            return http.refusal(status: 403, message: "the form is too old; load the page again");
+        }
+    }
+}
+
+resource form extends base {
+    const string route = "/form";
+
+    fn get(): http.response {
+        return http.response.text("got");
+    }
+
+    fn query(): http.response {
+        return http.response.text("asked");
+    }
+
+    fn post(): http.response {
+        return http.response.text("posted");
+    }
+
+    fn put(): http.response {
+        return http.response.text("put");
+    }
+
+    fn patch(): http.response {
+        return http.response.text("patched");
+    }
+
+    @http.from_anywhere
+    fn delete(): http.response {
+        return http.response.text("deleted");
+    }
+}
+
+@from_anywhere
+resource paid extends base {
+    const string route = "/paid";
+
+    fn post(string reference): http.response {
+        return http.response.text("paid " + reference);
+    }
+}
+
+resource safe extends base {
+    const string route = "/safe";
+
+    @with_token
+    fn post(string token, string name): http.response {
+        return http.response.text("hello " + name);
+    }
+}
+
+@http.from_anywhere
+abstract resource open_base implements http.controller {
+    fn put(): http.response {
+        return http.response.text("put from anywhere");
+    }
+
+    destruct {}
+}
+
+resource below extends open_base {
+    const string route = "/below";
+
+    fn post(): http.response {
+        return http.response.text("posted from anywhere");
+    }
+}
+
+fn ask(string at, string path, http.method how, map<string, string> headers, string body = ""): !string {
+    map<string, string> all = headers;
+    if (body != "") {
+        all["content-type"] = "application/x-www-form-urlencoded";
+    }
+    client.reply r = try client.fetch("http://" + at + path, how, all, body.bytes());
+    return r.status + " " + (try r.text()).trim().replace("\n", ": ");
+}
+
+fn talk(process.child server): !void {
+    string at = "127.0.0.1:" + ((try server.stdout.read_line()) ?? "");
+    array<map<string, string>> from = [
+        [],
+        ["sec-fetch-site" => "same-origin", "origin" => "http://" + at],
+        ["sec-fetch-site" => "none"],
+        ["sec-fetch-site" => "same-site", "origin" => "http://other.test"],
+        ["sec-fetch-site" => "cross-site"],
+        // An older browser says only the origin.
+        ["origin" => "http://" + at],
+        ["origin" => "http://127.0.0.1"],
+        ["origin" => "https://other.test"],
+        ["origin" => "null"],
+    ];
+    foreach (from as h) {
+        string said = h.keys().map(fn(string k) => k + ": " + h.get(k, "").replace(at, "HERE")).join(", ");
+        echo said == "" ? "nothing" : said, " -> ", try ask(at, "/form", http.method.post, h), "\n";
+    }
+    foreach ([["http://other.test", "other.test"], ["https://other.test", "OTHER.test:443"], ["http://other.test", "other.test:443"], ["http://other.test:8080", "other.test:8080"]] as p) {
+        string origin = p.get(0) ?? "";
+        string host = p.get(1) ?? "";
+        net.connection c = try net.connect_tcp("127.0.0.1", try net.port.checked(try int.parse(at.slice(10))), timeout: 5s);
+        try c.write("POST /form HTTP/1.1\r\nhost: {host}\r\norigin: {origin}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        echo origin, " at ", host, " -> ", (try c.read_line(200)) ?? "", "\n";
+    }
+    map<string, string> other = ["sec-fetch-site" => "cross-site"];
+    foreach ([http.method.get, http.method.query, http.method.put, http.method.patch, http.method.delete] as m) {
+        echo m.value, " -> ", try ask(at, "/form", m, other), "\n";
+    }
+    echo "a controller that is open -> ", try ask(at, "/paid", http.method.post, other, "reference=7"), "\n";
+    echo "a base that is open -> ", try ask(at, "/below", http.method.post, other), ", ", try ask(at, "/below", http.method.put, other), "\n";
+    echo "with a token -> ", try ask(at, "/safe", http.method.post, [], "token=s3cret&name=ada"), "\n";
+    echo "with a wrong one -> ", try ask(at, "/safe", http.method.post, [], "token=x&name=ada"), "\n";
+    echo "without -> ", try ask(at, "/safe", http.method.post, [], "name=ada"), "\n";
+}
+
+fn run(): !void {
+    array<string> args = process.args();
+    if ((args.get(1) ?? "") == "serve") {
+        http.server s = try http.listen("127.0.0.1:0", threads: 2);
+        echo s.port(), "\n";
+        try io.stdout.flush();
+        try s.serve();
+        return;
+    }
+    process.child server = try process.start([args.get(0) ?? "", "serve"]);
+    if (r = talk(server) is) {
+        error: echo "error: ", r.message, "\n";
+        default: {}
+    }
+    try server.kill();
+    discard server.wait();
+}
+
+if (r = run() is) {
+    error: echo "error: ", r.message, "\n";
+    default: {}
+}

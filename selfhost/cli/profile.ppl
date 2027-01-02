@@ -1,0 +1,471 @@
+// `pplc profile <file>` (section 15.12): reads the profile that a program
+// built with `--profile` wrote when it ended, and says where its time and
+// its memory went.
+//
+// The file has lines of fields with tabs between them, written by
+// lib/runtime/ppl_rt.c (ppl_prof_write):
+//
+//   pplprof 1
+//   program <its name>      hz <looks in a second>
+//   wall_ns <n>             cpu_ns <n>
+//   samples <all> <outside of the program's functions> <lost>
+//   cycle_passes <count> <ns>
+//   outside <blocks> <bytes> <copies>      memory that no function asked for
+//   fn <number> <calls> <blocks> <bytes> <copies> <line> <file> <name>
+//   new <count> <tier> <line> <file> <class>      one `new`, and how often it ran
+//   stack <count> <numbers of the functions, the outermost first>
+import std.fs;
+import cli.messages.{say};
+
+class fn_row {
+    string name = "";
+    string file = "";
+    int line = 0;
+    int calls = 0;
+    int allocs = 0;
+    int bytes = 0;
+    int copies = 0;
+    // The looks that found it on top, and those that found it anywhere.
+    int own = 0;
+    int total = 0;
+    construct() {}
+}
+
+// One `new` of the program. The tier is how its objects are freed (section
+// 12.2), from 1, the stack, to 5, counted and checked for cycles; 0 with
+// `--memory=rc`, which counts every object.
+class new_row {
+    string name = "";
+    string file = "";
+    int line = 0;
+    int tier = 0;
+    int count = 0;
+    construct() {}
+}
+
+class report {
+    array<new_row> news = [];
+    string program = "";
+    int hz = 1000;
+    int wall = 0;
+    int cpu = 0;
+    int samples = 0;
+    int outside = 0;
+    int lost = 0;
+    int cc_runs = 0;
+    int cc_ns = 0;
+    int out_allocs = 0;
+    int out_bytes = 0;
+    int out_copies = 0;
+    array<fn_row> fns = [];
+    array<array<int>> stacks = [];
+    array<int> counts = [];
+    construct() {}
+}
+
+fn num(string s): int {
+    if (n = int.parse(s) is) {
+        int: return n;
+        default: return 0;
+    }
+}
+
+// The profile in `text`, or nothing when it is none.
+fn read(string text): ?report {
+    array<string> lines = text.split("\n");
+    if ((lines.first() ?? "") != "pplprof\t1") {
+        return null;
+    }
+    report p = new report();
+    foreach (lines as l) {
+        array<string> f = l.split("\t");
+        string kind = f.first() ?? "";
+        int a = num(f.get(1) ?? "");
+        int b = num(f.get(2) ?? "");
+        int c = num(f.get(3) ?? "");
+        if (kind ==) {
+            "program": p.program = f.get(1) ?? "";
+            "hz": p.hz = a < 1 ? 1000 : a;
+            "wall_ns": p.wall = a;
+            "cpu_ns": p.cpu = a;
+            "samples": {
+                p.samples = a;
+                p.outside = b;
+                p.lost = c;
+            }
+            "cycle_passes": {
+                p.cc_runs = a;
+                p.cc_ns = b;
+            }
+            "outside": {
+                p.out_allocs = a;
+                p.out_bytes = b;
+                p.out_copies = c;
+            }
+            "fn": {
+                if (a < 0 || a > 10000000 || f.length < 9) {
+                    return null;
+                }
+                while (p.fns.length <= a) {
+                    p.fns.push(new fn_row());
+                }
+                fn_row r = new fn_row();
+                r.calls = b;
+                r.allocs = c;
+                r.bytes = num(f.get(4) ?? "");
+                r.copies = num(f.get(5) ?? "");
+                r.line = num(f.get(6) ?? "");
+                r.file = f.get(7) ?? "";
+                r.name = f.slice(8).join("\t");
+                discard p.fns[a] = r;
+            }
+            "new": {
+                new_row r = new new_row();
+                r.count = a;
+                r.tier = b;
+                r.line = c;
+                r.file = f.get(4) ?? "";
+                r.name = f.slice(5).join("\t");
+                p.news.push(r);
+            }
+            "stack": {
+                array<int> frames = [];
+                foreach ((f.get(2) ?? "").split(" ") as n) {
+                    if (n != "") {
+                        frames.push(num(n));
+                    }
+                }
+                p.counts.push(a);
+                p.stacks.push(frames);
+            }
+            default: {}
+        }
+    }
+    foreach (p.stacks as i => st) {
+        int count = p.counts.get(i) ?? 0;
+        ?fn_row top = p.fns.get(st.last() ?? -1);
+        if (top is fn_row) {
+            top.own += count;
+        }
+        set<int> seen = set();
+        foreach (st as x) {
+            if (seen.has(x)) {
+                continue;
+            }
+            discard seen.add(x);
+            ?fn_row r = p.fns.get(x);
+            if (r is fn_row) {
+                r.total += count;
+            }
+        }
+    }
+    return p;
+}
+
+// `part` of `whole` in percent, with one digit after the point.
+fn percent(int part, int whole): string {
+    if (whole <= 0) {
+        return "0.0";
+    }
+    int t = part * 1000 / whole;
+    return "" + (t / 10) + "." + (t % 10);
+}
+
+// Nanoseconds as seconds, or as milliseconds below one second.
+fn time_text(int ns): string {
+    int us = ns / 1000;
+    if (us < 1000000) {
+        return "" + (us / 1000) + "." + ("" + (us % 1000) / 100) + " ms";
+    }
+    int ms = us / 1000;
+    return "" + (ms / 1000) + "." + ("" + (ms % 1000)).pad_start(3, "0") + " s";
+}
+
+fn size_text(int bytes): string {
+    array<string> units = ["bytes", "KB", "MB", "GB", "TB"];
+    int unit = 0;
+    int whole = bytes;
+    int rest = 0;
+    while (whole >= 1024 && unit < 4) {
+        rest = whole % 1024;
+        whole = whole / 1024;
+        unit += 1;
+    }
+    string name = units.get(unit) ?? "";
+    return unit == 0 ? "" + whole + " " + name : "" + whole + "." + (rest * 10 / 1024) + " " + name;
+}
+
+// The larger first, and of two that are equal the one that came first.
+fn by_most(int a, int b, int x, int y): int {
+    return a == b ? x <=> y : b <=> a;
+}
+
+// The numbers of the functions, those with the most of `of` first, and
+// without those that have none.
+fn ranked(array<int> of): array<int> {
+    array<int> order = [];
+    foreach (of as i => n) {
+        if (n > 0) {
+            order.push(i);
+        }
+    }
+    order.sort(fn(int x, int y): int => by_most(of.get(x) ?? 0, of.get(y) ?? 0, x, y));
+    return order;
+}
+
+fn place(fn_row r): string {
+    return r.file == "" ? "" : "  " + r.file + ":" + r.line;
+}
+
+// A path of calls, with a function that calls itself written once, and of a
+// long one the innermost functions.
+const int PATH_PARTS = 6;
+
+fn path_text(report p, array<int> st): string {
+    array<string> parts = [];
+    int i = 0;
+    while (i < st.length) {
+        int x = st.get(i) ?? -1;
+        int times = 1;
+        while ((st.get(i + times) ?? -2) == x) {
+            times += 1;
+        }
+        ?fn_row r = p.fns.get(x);
+        string name = r is fn_row ? r.name : "?";
+        parts.push(times > 1 ? name + " ×" + times : name);
+        i += times;
+    }
+    if (parts.length > PATH_PARTS) {
+        return "… > " + parts.slice(parts.length - PATH_PARTS).join(" > ");
+    }
+    return parts.join(" > ");
+}
+
+fn text_report(report p, int top): string {
+    int inside = p.samples - p.outside - p.lost;
+    string s = p.program + ": " + time_text(p.cpu) + " of processor time, " + time_text(p.wall) + " by the clock; " + p.samples + " looks, " + p.hz + " a second\n";
+    if (p.outside > 0) {
+        s += "  " + p.outside + " looks found no function of the program: threads of the runtime, and C code that waits\n";
+    }
+    if (p.lost > 0) {
+        s += "  " + p.lost + " looks were lost: there were more paths of calls than the profile has room for\n";
+    }
+    if (p.samples == 0) {
+        s += "  The program ended before the first look; its counts are below.\n";
+    }
+    array<int> own = p.fns.map(fn(fn_row r): int => r.own);
+    array<int> total = p.fns.map(fn(fn_row r): int => r.total);
+    array<int> bytes = p.fns.map(fn(fn_row r): int => r.bytes);
+    array<int> copies = p.fns.map(fn(fn_row r): int => r.copies);
+    array<int> by_time = ranked(own.map(fn(int n): int => n));
+    if (!by_time.is_empty()) {
+        s += "\nTime: in the function itself, and with what it calls\n";
+        s += "   itself  with calls        calls  function\n";
+        foreach (by_time.slice(0, top) as x) {
+            ?fn_row r = p.fns.get(x);
+            if (r is fn_row) {
+                s += (percent(r.own, inside) + "%").pad_start(9) + (percent(r.total, inside) + "%").pad_start(12) + ("" + r.calls).pad_start(13) + "  " + r.name + place(r) + "\n";
+            }
+        }
+    }
+    array<int> by_total = ranked(total).filter(fn(int x): bool => (own.get(x) ?? 0) * 2 < (total.get(x) ?? 0));
+    if (!by_total.is_empty()) {
+        s += "\nTime: the functions whose calls take most of it\n";
+        s += "   itself  with calls        calls  function\n";
+        foreach (by_total.slice(0, top) as x) {
+            ?fn_row r = p.fns.get(x);
+            if (r is fn_row) {
+                s += (percent(r.own, inside) + "%").pad_start(9) + (percent(r.total, inside) + "%").pad_start(12) + ("" + r.calls).pad_start(13) + "  " + r.name + place(r) + "\n";
+            }
+        }
+    }
+    array<int> by_bytes = ranked(bytes);
+    if (!by_bytes.is_empty() || p.out_bytes > 0) {
+        s += "\nMemory: what each function asked for itself, with the runtime's work for it\n";
+        s += "        asked       blocks       copies  function\n";
+        foreach (by_bytes.slice(0, top) as x) {
+            ?fn_row r = p.fns.get(x);
+            if (r is fn_row) {
+                s += size_text(r.bytes).pad_start(13) + ("" + r.allocs).pad_start(13) + ("" + r.copies).pad_start(13) + "  " + r.name + place(r) + "\n";
+            }
+        }
+        if (p.out_bytes > 0) {
+            s += size_text(p.out_bytes).pad_start(13) + ("" + p.out_allocs).pad_start(13) + ("" + p.out_copies).pad_start(13) + "  (outside of the program's functions)\n";
+        }
+    }
+    array<int> by_copies = ranked(copies);
+    if (!by_copies.is_empty()) {
+        s += "\nCopies: an array, map or set that two places held was copied because one of them changed it\n";
+        s += "       copies  function\n";
+        foreach (by_copies.slice(0, top) as x) {
+            ?fn_row r = p.fns.get(x);
+            if (r is fn_row) {
+                s += ("" + r.copies).pad_start(13) + "  " + r.name + place(r) + "\n";
+            }
+        }
+    }
+    s += objects_text(p, top);
+    if (p.cc_runs > 0) {
+        s += "\nCycle checks: " + p.cc_runs + ", " + time_text(p.cc_ns) + " in all\n";
+    }
+    array<int> paths = ranked(p.counts);
+    if (!paths.is_empty()) {
+        s += "\nPaths: the calls that were found most often\n";
+        foreach (paths.slice(0, top) as i) {
+            s += (percent(p.counts.get(i) ?? 0, inside) + "%").pad_start(9) + "  " + path_text(p, p.stacks.get(i) ?? []) + "\n";
+        }
+    }
+    return s;
+}
+
+const array<string> TIERS = ["counted (rc)", "on the stack", "in an arena", "freed at a known point", "counted", "counted, with the cycle check"];
+
+fn tier_text(int tier): string {
+    return TIERS.get(tier) ?? "?";
+}
+
+// The `new`s by how often they ran, with how their objects are freed: those
+// that are counted first, since they are what the memory report is about.
+fn objects_text(report p, int top): string {
+    if (p.news.is_empty()) {
+        return "";
+    }
+    array<int> by_tier = [0, 0, 0, 0, 0, 0];
+    int all = 0;
+    foreach (p.news as r) {
+        all += r.count;
+        if (r.tier >= 0 && r.tier < 6) {
+            discard by_tier[r.tier] = (by_tier.get(r.tier) ?? 0) + r.count;
+        }
+    }
+    string s = "\nObjects: " + all + " were made";
+    foreach (by_tier as tier => n) {
+        if (n > 0) {
+            s += ", " + percent(n, all) + "% " + tier_text(tier);
+        }
+    }
+    s += "\n";
+    array<int> counted = p.news.map(fn(new_row r): int => r.tier == 0 || r.tier >= 4 ? r.count : 0);
+    array<int> order = ranked(counted);
+    if (!order.is_empty()) {
+        s += "  the `new`s whose objects are counted, by how often they ran\n";
+        s += "         made  class  where  how\n";
+        foreach (order.slice(0, top) as x) {
+            ?new_row r = p.news.get(x);
+            if (r is new_row) {
+                s += ("" + r.count).pad_start(13) + "  " + r.name + "  " + r.file + ":" + r.line + "  " + tier_text(r.tier) + "\n";
+            }
+        }
+    }
+    return s;
+}
+
+// One line for each path, the functions with `;` between them and then the
+// count, as the tools that draw flame graphs read it.
+fn folded(report p): string {
+    string s = "";
+    foreach (p.stacks as i => st) {
+        array<string> names = [];
+        foreach (st as x) {
+            ?fn_row r = p.fns.get(x);
+            names.push(r is fn_row ? r.name.replace(";", ":").replace(" ", "_") : "?");
+        }
+        s += names.join(";") + " " + (p.counts.get(i) ?? 0) + "\n";
+    }
+    return s;
+}
+
+fn quoted(string s): string {
+    string out = "\"";
+    foreach (s as ch) {
+        if (ch == "\"" || ch == "\\") {
+            out += "\\" + ch;
+        } elseif (ch == "\n") {
+            out += "\\n";
+        } elseif (ch == "\t") {
+            out += "\\t";
+        } elseif (ch < " ") {
+            out += " ";
+        } else {
+            out += ch;
+        }
+    }
+    return out + "\"";
+}
+
+// The profile as one line of JSON, for other tools. Later versions may add
+// names, which a tool leaves aside.
+fn json_report(report p): string {
+    array<string> fns = [];
+    foreach (p.fns as r) {
+        fns.push("\{\"name\": " + quoted(r.name) + ", \"file\": " + quoted(r.file) + ", \"line\": " + r.line + ", \"calls\": " + r.calls + ", \"self\": " + r.own + ", \"total\": " + r.total + ", \"blocks\": " + r.allocs + ", \"bytes\": " + r.bytes + ", \"copies\": " + r.copies + "}");
+    }
+    array<string> stacks = [];
+    foreach (p.stacks as i => st) {
+        stacks.push("\{\"count\": " + (p.counts.get(i) ?? 0) + ", \"functions\": [" + st.map(fn(int x): string => "" + x).join(", ") + "]}");
+    }
+    string s = "\{\"program\": " + quoted(p.program) + ", \"hz\": " + p.hz + ", \"wall_ns\": " + p.wall + ", \"cpu_ns\": " + p.cpu;
+    s += ", \"samples\": " + p.samples + ", \"outside\": " + p.outside + ", \"lost\": " + p.lost;
+    s += ", \"cycle_checks\": \{\"count\": " + p.cc_runs + ", \"ns\": " + p.cc_ns + "}";
+    s += ", \"outside_memory\": \{\"blocks\": " + p.out_allocs + ", \"bytes\": " + p.out_bytes + ", \"copies\": " + p.out_copies + "}";
+    array<string> news = [];
+    foreach (p.news as r) {
+        news.push("\{\"class\": " + quoted(r.name) + ", \"file\": " + quoted(r.file) + ", \"line\": " + r.line + ", \"tier\": " + r.tier + ", \"count\": " + r.count + "}");
+    }
+    s += ", \"objects\": [" + news.join(", ") + "]";
+    s += ", \"functions\": [" + fns.join(", ") + "], \"stacks\": [" + stacks.join(", ") + "]}\n";
+    return s;
+}
+
+const string USAGE = "usage: pplc profile <file.pplprof> [--top <n>] [--json | --folded]";
+
+// `pplc profile`.
+fn command(array<string> args): int {
+    string file = "";
+    string form = "";
+    int top = 25;
+    int i = 0;
+    while (i < args.length) {
+        string a = args.get(i) ?? "";
+        i++;
+        if (a == "--json" || a == "--folded") {
+            if (form != "") {
+                say("pplc: `--json` and `--folded` are two forms; give one");
+                return 2;
+            }
+            form = a;
+        } elseif (a == "--top" || a.starts_with("--top=")) {
+            string n = a == "--top" ? (args.get(i) ?? "") : a.slice(6);
+            i += a == "--top" ? 1 : 0;
+            top = num(n);
+            if (top < 1) {
+                say("pplc: `--top` needs a number above 0" + (n == "" ? "" : ", not `{n}`"));
+                return 2;
+            }
+        } elseif (a.starts_with("-") || file != "") {
+            say(USAGE);
+            return 2;
+        } else {
+            file = a;
+        }
+    }
+    if (file == "") {
+        say(USAGE);
+        return 2;
+    }
+    if (t = fs.read_text(file) is) {
+        string: {
+            ?report p = read(t);
+            if (p is null) {
+                say("pplc: {file} is no profile; a program built with `--profile` writes one when it ends");
+                return 1;
+            }
+            echo form == "--json" ? json_report(p) : form == "--folded" ? folded(p) : text_report(p, top);
+            return 0;
+        }
+        error: {
+            say("pplc: cannot read {file}: " + t.message);
+            return 1;
+        }
+    }
+}

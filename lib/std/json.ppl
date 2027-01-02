@@ -1,0 +1,1435 @@
+// std.json (section 19.6): JSON text to PPL values and back.
+//
+// `encode` and `decode` work on any record, class, enum, collection or
+// simple type. The compiler writes the code that turns each type into a
+// `json.value` and back when the program uses it (see `__json_out` and
+// `__json_in` below), so nothing is looked up while the program runs.
+// `parse` gives a `json.value` for documents with no type to match.
+
+@hosting_safe;
+
+import std.encoding;
+import std.io;
+import std.time;
+
+extern c {
+    fn parse_c(string text, int max_depth): array<string>;
+    fn err_line(): int;
+    fn err_column(): int;
+    fn err_text(): string;
+    fn quote(string s): string;
+    fn bad(): bool;
+    fn duration_c(string s): int;
+    fn scan_c(bytes b, int start, int state, bool eof): int;
+    fn scan_state(): int;
+    fn skip_ws_c(bytes b, int start): int;
+    fn byte_c(bytes b, int i): int;
+    fn newlines_c(bytes b, int from, int to): int;
+    fn column_c(bytes b, int from, int to, int col): int;
+}
+
+// How deep arrays and objects may be nested, read or written.
+const int max_depth = 512;
+
+// How much of a stream `json.reader` reads at a time, and how much
+// `json.writer` keeps before it writes.
+const int chunk_size = 65536;
+
+// What a `json.value` holds.
+public enum kind {
+    missing;
+    null;
+    bool;
+    number;
+    string;
+    array;
+    object;
+}
+
+// How `@json.case` renames fields: `camel` gives `userName`, `pascal`
+// `UserName`, `kebab` `user-name`, and `snake` keeps `user_name`.
+public enum case_style {
+    camel;
+    pascal;
+    snake;
+    kebab;
+}
+
+// The text is not JSON. `input_line` and `input_column` count from 1.
+public error record syntax_error {
+    int input_line;
+    int input_column;
+}
+
+// A part of the document holds another kind of value than the type needs.
+public error record type_mismatch {
+    string path;
+}
+
+// A key the type needs is not in the document.
+public error record missing_field {
+    string path;
+}
+
+// A value that breaks a rule of its type (section 3.12): `reason` is what
+// the rule says, `type_name` the type, and `min` and `max` the ends of
+// `@rule.range` or `@rule.length`, or "".
+public error record broken_rule {
+    string path;
+    string type_name;
+    string reason;
+    string min = "";
+    string max = "";
+}
+
+// With `@json.strict`: a key the type does not have.
+public error record unknown_field {
+    string path;
+}
+
+// `encode` met an object that holds itself.
+public error record cycle {
+    string path;
+}
+
+// `encode` met a float that is infinite or not a number.
+public error record not_finite {
+    string path;
+}
+
+// A `json.writer` call out of order, such as `end()` with nothing open.
+public error record write_order {}
+
+// Any JSON value, with the path where it was found, such as `$.tags[2]`.
+// A key or index that is not there gives a value of kind `missing`, and
+// the error comes from the `as_` call at the end of a chain.
+public class value {
+    private kind k;
+    // The text of a number or a string.
+    private string text = "";
+    private bool flag = false;
+    private array<value> list = [];
+    private array<string> names = [];
+    private map<string, value> fields = [];
+    // Whether this came from a form or a query string (std.http), where
+    // every value is text: a string may then stand for a number or for
+    // true or false, one value may stand for a list of one, and a list of
+    // values sent under one plain name stands for its last value.
+    private bool loose = false;
+    // A cell of a table with nothing in it: null, and "" for a string.
+    bool blank = false;
+    // Whether this is a file that a form sent (std.http), which no text can claim.
+    private bool file = false;
+    public readonly string path;
+    // Items in an array or keys in an object, otherwise 0.
+    public int length = 0;
+
+    construct(kind k, string path) {
+        this.k = k;
+        this.path = path;
+    }
+
+    public fn kind(): kind {
+        return this.blank ? kind.null : this.k;
+    }
+
+    public fn exists(): bool {
+        return this.k != kind.missing;
+    }
+
+    public fn is_null(): bool {
+        return this.k == kind.null || this.blank;
+    }
+
+    public fn get(string key): value {
+        if (this.k == kind.object) {
+            key_error|value v = this.fields[key];
+            if (v is value) {
+                return v;
+            }
+        }
+        return new value(kind.missing, key_path(this.path, key));
+    }
+
+    public fn at(int i): value {
+        if (this.k == kind.array) {
+            ?value v = this.list.get(i);
+            if (v is value) {
+                return v;
+            }
+        }
+        return new value(kind.missing, this.path + "[" + i + "]");
+    }
+
+    public fn keys(): array<string> {
+        if (this.k == kind.object) {
+            return this.names;
+        }
+        return [];
+    }
+
+    public fn items(): array<value> {
+        if (this.k == kind.array) {
+            return this.list;
+        }
+        if (this.k == kind.object) {
+            array<value> out = [];
+            foreach (this.names as n) {
+                key_error|value v = this.fields[n];
+                if (v is value) {
+                    out.push(v);
+                }
+            }
+            return out;
+        }
+        return [];
+    }
+
+    public fn as_bool(): !bool {
+        if (this.loose) {
+            value v = this.last_one();
+            string t = v.text.lower();
+            if (v.k == kind.string && (t == "1" || t == "true" || t == "on" || t == "yes")) {
+                return true;
+            }
+            if (v.k == kind.string && (t == "0" || t == "false" || t == "off" || t == "no")) {
+                return false;
+            }
+            return v.mismatch("true or false");
+        }
+        if (this.k != kind.bool) {
+            return this.mismatch("true or false");
+        }
+        return this.flag;
+    }
+
+    // The text of a string, or of a number as it was written; `null` for
+    // any other value.
+    public fn as_text(): ?string {
+        return this.k == kind.string || this.k == kind.number ? this.text : null;
+    }
+
+    public fn as_string(): !string {
+        if (this.loose && this.k == kind.array) {
+            return this.last_one().as_string();
+        }
+        if (this.k != kind.string) {
+            return this.mismatch("a string");
+        }
+        return this.text;
+    }
+
+    // A number with no fraction or exponent that fits in 64 bits.
+    public fn as_int(): !int {
+        if (this.loose) {
+            value v = this.last_one();
+            int|error n = int.parse(v.text.trim());
+            if (v.k == kind.string && n is int) {
+                return n;
+            }
+            return v.mismatch("a whole number");
+        }
+        if (this.k != kind.number) {
+            return this.mismatch("a whole number");
+        }
+        if (this.text.contains(".") || this.text.contains("e") || this.text.contains("E")) {
+            return this.mismatch("a whole number");
+        }
+        int|error n = int.parse(this.text);
+        if (n is int) {
+            return n;
+        }
+        string p = this.path;
+        string t = this.text;
+        return type_mismatch(path: p, message: "{t} at {p} does not fit in an int");
+    }
+
+    // The digits of a number with no fraction or exponent, however many
+    // they are: what `int128` and `uint128` are read from.
+    public fn whole_digits(): !string {
+        value v = this.loose ? this.last_one() : this;
+        string t = v.text.trim();
+        bool number = this.loose ? v.k == kind.string || v.k == kind.number : v.k == kind.number;
+        if (!number || t == "" || t.contains(".") || t.contains("e") || t.contains("E")) {
+            return v.mismatch("a whole number");
+        }
+        return t;
+    }
+
+    public fn as_float(): !float {
+        if (this.loose) {
+            value v = this.last_one();
+            float|error f = float.parse(v.text.trim());
+            if (v.k == kind.string && f is float && f.is_finite()) {
+                return f;
+            }
+            return v.mismatch("a number");
+        }
+        if (this.k != kind.number) {
+            return this.mismatch("a number");
+        }
+        float|error f = float.parse(this.text);
+        if (f is float) {
+            return f;
+        }
+        return this.mismatch("a number");
+    }
+
+    // Turns this part into a type, as `json.decode` does.
+    public fn decode<T>(type<T> target): !T {
+        try finite(this);
+        return __json_in(this, target);
+    }
+
+    // Sets `key` in an object; `v` is any type `encode` takes.
+    public fn set<T>(string key, T v): !void {
+        if (this.k != kind.object) {
+            return this.mismatch("an object, for `set`");
+        }
+        encoder st = new encoder();
+        value item = try __json_out(v, st, key_path(this.path, key));
+        this.put(key, item);
+    }
+
+    // Adds `v` at the end of an array; `v` is any type `encode` takes.
+    public fn push<T>(T v): !void {
+        if (this.k != kind.array) {
+            return this.mismatch("an array, for `push`");
+        }
+        encoder st = new encoder();
+        value item = try __json_out(v, st, this.path + "[" + this.length + "]");
+        this.add(item);
+    }
+
+    // ------------------------------------------------ for the generated code
+
+    // Whether an array can be read from this: an array, or one value of
+    // a form, which stands for a list of one.
+    fn is_list(): bool {
+        return this.k == kind.array || (this.loose && this.k == kind.string);
+    }
+
+    // The values of a list (see `is_list`).
+    fn listed(): array<value> {
+        if (this.k == kind.array) {
+            return this.list;
+        }
+        return [this];
+    }
+
+    // Of the values that a form sent under one plain name, the last.
+    fn last_one(): value {
+        if (this.k == kind.array && this.loose) {
+            return this.list.last() ?? this;
+        }
+        return this;
+    }
+
+    fn set_loose() {
+        this.loose = true;
+    }
+
+    fn set_file() {
+        this.file = true;
+    }
+
+    // For the reader of an `http.upload`.
+    fn is_file(): bool {
+        return this.file;
+    }
+
+    fn mismatch(string want): error {
+        string p = this.path;
+        if (this.k == kind.missing) {
+            return missing_field(path: p, message: "{p} is missing; expected {want}");
+        }
+        string found = this.shown_kind();
+        return type_mismatch(path: p, message: "expected {want} at {p}, found {found}");
+    }
+
+    fn shown_kind(): string {
+        if (this.file) {
+            return "a file";
+        }
+        if (this.k == kind.null) {
+            return "null";
+        }
+        if (this.k == kind.bool) {
+            return this.flag ? "true" : "false";
+        }
+        if (this.k == kind.number) {
+            return "the number " + this.text;
+        }
+        if (this.k == kind.string) {
+            if (this.text.length > 40) {
+                return "a string";
+            }
+            return "the string " + quote(this.text);
+        }
+        if (this.k == kind.array) {
+            return "an array";
+        }
+        return "an object";
+    }
+
+    // With `@json.strict`: every key must be one of `known`.
+    fn only_keys(array<string> known): !void {
+        foreach (this.names as n) {
+            if (!known.contains(n)) {
+                string p = key_path(this.path, n);
+                return unknown_field(path: p, message: "unknown key {p}");
+            }
+        }
+    }
+
+    fn put(string key, value v) {
+        if (v.k == kind.missing) {
+            return;
+        }
+        if (!this.fields.has(key)) {
+            this.names.push(key);
+            this.length = this.names.length;
+        }
+        this.fields[key] = v;
+    }
+
+    fn add(value v) {
+        this.list.push(v);
+        this.length = this.list.length;
+    }
+
+    fn set_text(string t) {
+        this.text = t;
+    }
+
+    fn set_flag(bool b) {
+        this.flag = b;
+    }
+
+    fn text_of(): string {
+        return this.text;
+    }
+
+    fn flag_of(): bool {
+        return this.flag;
+    }
+}
+
+// Collects the pieces of JSON text as they are written.
+class sink {
+    public array<string> parts = [];
+    // The arrays and objects being written, to find loops.
+    public array<int> open = [];
+    // After a failure: whether a value holds itself, and the path to the
+    // place, from the value being left.
+    public bool loop = false;
+    public string place = "";
+}
+
+// What `encode` keeps while it works: the objects it is inside, to find
+// loops, and how many arrays and objects are open.
+class encoder {
+    public array<int> open = [];
+    public int depth = 0;
+
+    // Goes one level deeper; false when that is too deep.
+    public fn enter(): bool {
+        this.depth += 1;
+        return this.depth <= max_depth;
+    }
+
+    public fn leave() {
+        this.depth -= 1;
+    }
+}
+
+fn key_path(string path, string key): string {
+    bool plain = !key.is_empty();
+    foreach (key.chars() as c) {
+        bool letter = (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || c == "_";
+        if (!letter && !(c >= "0" && c <= "9")) {
+            plain = false;
+        }
+    }
+    if (plain) {
+        return path + "." + key;
+    }
+    return path + "[" + quote(key) + "]";
+}
+
+// An empty object, to put fields in with `set`.
+public fn new_object(): value {
+    return new value(kind.object, "$");
+}
+
+// An empty array, to put values in with `push`.
+public fn new_array(): value {
+    return new value(kind.array, "$");
+}
+
+fn null_value(): value {
+    return new value(kind.null, "$");
+}
+
+fn missing_value(): value {
+    return new value(kind.missing, "$");
+}
+
+fn of_bool(bool b): value {
+    value v = new value(kind.bool, "$");
+    v.set_flag(b);
+    return v;
+}
+
+fn of_number(string text): value {
+    value v = new value(kind.number, "$");
+    v.set_text(text);
+    return v;
+}
+
+fn of_float(float f, string at): !value {
+    if (!f.is_finite()) {
+        string shown = "" + f;
+        return not_finite(path: at, message: "cannot write {shown} at {at}: JSON has no such number");
+    }
+    return of_number("" + f);
+}
+
+fn of_string(string s): value {
+    value v = new value(kind.string, "$");
+    v.set_text(s);
+    return v;
+}
+
+// For std.http: a value of a form or a query string at `path`. Text that
+// is empty stands for no value, which is null.
+fn form_text(string s, string path): value {
+    if (s == "") {
+        return new value(kind.null, path);
+    }
+    value v = new value(kind.string, path);
+    v.set_text(s);
+    v.set_loose();
+    return v;
+}
+
+// For std.csv and std.options: the same, but an empty text is one for a string.
+fn cell_text(string s, string path): value {
+    value v = new value(kind.string, path);
+    v.set_text(s);
+    v.set_loose();
+    v.blank = s == "";
+    return v;
+}
+
+// For std.http: an empty object or array at `path`; `several` says that
+// an array holds the values sent under one plain name.
+fn form_object(string path): value {
+    return new value(kind.object, path);
+}
+
+fn form_array(string path, bool several): value {
+    value v = new value(kind.array, path);
+    if (several) {
+        v.set_loose();
+    }
+    return v;
+}
+
+// For std.http: a file that a form sent. Only this makes one, so what a request writes as
+// text or JSON never becomes an `http.upload`.
+fn form_file(string name, string content_type, int size, ?string place, string path): value {
+    value v = new value(kind.object, path);
+    v.put("name", file_part(kind.string, name, path, "name"));
+    v.put("content_type", file_part(kind.string, content_type, path, "content_type"));
+    v.put("size", file_part(kind.number, "{size}", path, "size"));
+    if (place is string) {
+        v.put("path", file_part(kind.string, place, path, "path"));
+    }
+    v.set_file();
+    return v;
+}
+
+fn file_part(kind k, string text, string path, string key): value {
+    value v = new value(k, key_path(path, key));
+    v.set_text(text);
+    return v;
+}
+
+fn form_put(value o, string key, value v) {
+    o.put(key, v);
+}
+
+fn form_add(value a, value v) {
+    a.add(v);
+}
+
+fn of_bytes(bytes b): value {
+    return of_string(encoding.base64(b));
+}
+
+fn bytes_of(value v): !bytes {
+    string s = try v.as_string();
+    ?bytes b = encoding.from_base64_any(s);
+    if (b is null) {
+        return v.mismatch("base64 text");
+    }
+    return b;
+}
+
+fn duration_of(value v): !duration {
+    string s = try v.as_string();
+    int n = duration_c(s);
+    if (bad()) {
+        return v.mismatch("a duration such as \"1h30m\"");
+    }
+    return n * 1ns;
+}
+
+fn int_in(value v, int lo, int hi, string name): !int {
+    int n = try v.as_int();
+    if (n < lo || n > hi) {
+        string p = v.path;
+        return type_mismatch(path: p, message: "{n} at {p} does not fit in {name}");
+    }
+    return n;
+}
+
+fn rule_broken(value v, string type_name, error e): error {
+    if (e is range_error) {
+        string reason = "must be from {e.min} to {e.max}";
+        return broken_rule(path: v.path, type_name: type_name, reason: reason, min: e.min, max: e.max, message: v.path + ": " + reason);
+    }
+    if (e is length_error) {
+        string what = v.kind() == kind.string ? "characters" : "values";
+        string reason = e.min == e.max ? "must have {e.min} {what}" : (e.min == 0 ? "must have at most {e.max} {what}" : "must have {e.min} to {e.max} {what}");
+        return broken_rule(path: v.path, type_name: type_name, reason: reason, min: string(e.min), max: string(e.max), message: v.path + ": " + reason);
+    }
+    return broken_rule(path: v.path, type_name: type_name, reason: e.message, message: v.path + ": " + e.message);
+}
+
+fn enum_mismatch(value v, string name): error {
+    return v.mismatch("one of the cases of `" + name + "`");
+}
+
+fn loop_error(string at, string what = "write"): error {
+    return cycle(path: at, message: "cannot {what} the object at {at}: it holds itself");
+}
+
+fn depth_error(string what = "write"): error {
+    return error("cannot {what} JSON nested more than {max_depth} levels deep");
+}
+
+fn instant_of(value v): !time.instant {
+    string s = try v.as_string();
+    time.instant|error t = time.parse_instant(s);
+    if (t is time.instant) {
+        return t;
+    }
+    return v.mismatch("a time such as \"2026-12-13T12:16:26Z\"");
+}
+
+fn datetime_of(value v): !time.datetime {
+    string s = try v.as_string();
+    time.datetime|error t = time.parse_datetime(s);
+    if (t is time.datetime) {
+        return t;
+    }
+    return v.mismatch("a date and time such as \"2026-12-13T15:16:26\"");
+}
+
+fn date_of(value v): !time.date {
+    string s = try v.as_string();
+    time.date|error t = time.parse_date(s);
+    if (t is time.date) {
+        return t;
+    }
+    return v.mismatch("a date such as \"2026-12-13\"");
+}
+
+fn clock_of(value v): !time.clock_time {
+    string s = try v.as_string();
+    time.clock_time|error t = time.parse_clock(s);
+    if (t is time.clock_time) {
+        return t;
+    }
+    return v.mismatch("a time of day such as \"15:16:26\"");
+}
+
+// ------------------------------------------------------------ reading
+
+class cursor {
+    public array<string> nodes;
+    public int at = 0;
+
+    construct(array<string> nodes) {
+        this.nodes = nodes;
+    }
+
+    fn next(): string {
+        string n = this.nodes.get(this.at) ?? "n";
+        this.at += 1;
+        return n;
+    }
+}
+
+fn count_of(string node): int {
+    int|error n = int.parse(node.slice(1, null));
+    if (n is int) {
+        return n;
+    }
+    return 0;
+}
+
+fn build(cursor c, string path): value {
+    string node = c.next();
+    string tag = node.slice(0, 1);
+    string rest = node.slice(1, null);
+    if (tag == "n") {
+        return new value(kind.null, path);
+    }
+    if (tag == "t" || tag == "f") {
+        value v = new value(kind.bool, path);
+        v.set_flag(tag == "t");
+        return v;
+    }
+    if (tag == "#") {
+        value v = new value(kind.number, path);
+        v.set_text(rest);
+        return v;
+    }
+    if (tag == "s") {
+        value v = new value(kind.string, path);
+        v.set_text(rest);
+        return v;
+    }
+    if (tag == "a") {
+        value v = new value(kind.array, path);
+        int n = count_of(node);
+        int i = 0;
+        while (i < n) {
+            v.add(build(c, path + "[" + i + "]"));
+            i += 1;
+        }
+        return v;
+    }
+    value v = new value(kind.object, path);
+    int n = count_of(node);
+    int i = 0;
+    while (i < n) {
+        string key = c.next().slice(1, null);
+        v.put(key, build(c, key_path(path, key)));
+        i += 1;
+    }
+    return v;
+}
+
+// Reads JSON text whose shape is not known.
+public fn parse(string text): !value {
+    array<string> nodes = parse_c(text, max_depth);
+    if (nodes.is_empty()) {
+        int line = err_line();
+        int column = err_column();
+        string what = err_text();
+        return syntax_error(
+            input_line: line,
+            input_column: column,
+            message: "not valid JSON at line {line}, column {column}: {what}",
+        );
+    }
+    return build(new cursor(nodes), "$");
+}
+
+// ------------------------------------------------------------ writing
+
+// False when `v` holds itself or is nested too deep; `out` then says which.
+fn write_to(value v, int indent, string pad, sink out): bool {
+    kind k = v.kind();
+    if (k == kind.null || k == kind.missing) {
+        out.parts.push("null");
+    } elseif (k == kind.bool) {
+        out.parts.push(v.flag_of() ? "true" : "false");
+    } elseif (k == kind.number) {
+        out.parts.push(v.text_of());
+    } elseif (k == kind.string) {
+        out.parts.push(quote(v.text_of()));
+    } elseif (k == kind.array) {
+        array<value> items = v.items();
+        if (!open_value(v, out)) {
+            return false;
+        }
+        if (items.is_empty()) {
+            out.parts.push("[]");
+            discard out.open.pop();
+            return true;
+        }
+        out.parts.push("[");
+        string inner = pad + " ".repeat(indent.max(0));
+        int i = 0;
+        foreach (items as item) {
+            if (i > 0) {
+                out.parts.push(",");
+            }
+            if (indent >= 0) {
+                out.parts.push("\n" + inner);
+            }
+            if (!write_to(item, indent, inner, out)) {
+                out.place = "[" + i + "]" + out.place;
+                return false;
+            }
+            i += 1;
+        }
+        if (indent >= 0) {
+            out.parts.push("\n" + pad);
+        }
+        out.parts.push("]");
+        discard out.open.pop();
+    } else {
+        array<string> keys = v.keys();
+        if (!open_value(v, out)) {
+            return false;
+        }
+        if (keys.is_empty()) {
+            out.parts.push("\{}");
+            discard out.open.pop();
+            return true;
+        }
+        out.parts.push("\{");
+        string inner = pad + " ".repeat(indent.max(0));
+        bool first = true;
+        foreach (keys as key) {
+            if (!first) {
+                out.parts.push(",");
+            }
+            first = false;
+            if (indent >= 0) {
+                out.parts.push("\n" + inner);
+            }
+            out.parts.push(quote(key));
+            out.parts.push(indent >= 0 ? ": " : ":");
+            if (!write_to(v.get(key), indent, inner, out)) {
+                out.place = key_path("", key) + out.place;
+                return false;
+            }
+        }
+        if (indent >= 0) {
+            out.parts.push("\n" + pad);
+        }
+        out.parts.push("}");
+        discard out.open.pop();
+    }
+    return true;
+}
+
+// Notes that `v` is being written; false when it already is, or when it is
+// nested too deep.
+fn open_value(value v, sink out): bool {
+    int id = __identity(v);
+    out.loop = out.open.contains(id);
+    if (out.loop || out.open.length >= max_depth) {
+        return false;
+    }
+    out.open.push(id);
+    return true;
+}
+
+// Whether `v` ends: false when it holds itself or is nested too deep.
+fn ends(value v, sink out): bool {
+    kind k = v.kind();
+    if (k != kind.array && k != kind.object) {
+        return true;
+    }
+    if (!open_value(v, out)) {
+        return false;
+    }
+    if (k == kind.array) {
+        int i = 0;
+        foreach (v.items() as item) {
+            if (!ends(item, out)) {
+                out.place = "[" + i + "]" + out.place;
+                return false;
+            }
+            i += 1;
+        }
+    } else {
+        foreach (v.keys() as key) {
+            if (!ends(v.get(key), out)) {
+                out.place = key_path("", key) + out.place;
+                return false;
+            }
+        }
+    }
+    discard out.open.pop();
+    return true;
+}
+
+// An error for a value built by hand that a type cannot be read from,
+// since reading it would not end. A parsed text is never such a value.
+fn finite(value v): !void {
+    sink out = new sink();
+    if (!ends(v, out)) {
+        string at = v.path + out.place;
+        return out.loop ? loop_error(at, "read") : depth_error("read");
+    }
+}
+
+// `indent` below 0 writes everything on one line.
+fn text_of(value v, int indent): !string {
+    sink out = new sink();
+    if (!write_to(v, indent, "", out)) {
+        return out.loop ? loop_error("$" + out.place) : depth_error();
+    }
+    return out.parts.join("");
+}
+
+// ------------------------------------------------------------ typed
+
+// One line of JSON.
+public fn encode<T>(T item): !string {
+    encoder st = new encoder();
+    value v = try __json_out(item, st, "$");
+    return try text_of(v, -1);
+}
+
+// Each item and key on its own line, nested `indent` spaces deeper.
+public fn encode_pretty<T>(T item, int indent = 2): !string {
+    encoder st = new encoder();
+    value v = try __json_out(item, st, "$");
+    return try text_of(v, indent.max(0));
+}
+
+// Reads JSON into a record or another type: `json.decode(text, user)`.
+public fn decode<T>(string text, type<T> target): !T {
+    value v = try parse(text);
+    return __json_in(v, target);
+}
+
+// ------------------------------------------------------------ large files
+
+// What a byte starts, for messages.
+fn kind_at(int c): string {
+    if (c == 123) {
+        return "an object";
+    }
+    if (c == 91) {
+        return "an array";
+    }
+    if (c == 34) {
+        return "a string";
+    }
+    if (c == 110) {
+        return "null";
+    }
+    if (c == 116 || c == 102) {
+        return "true or false";
+    }
+    if (c < 0) {
+        return "the end of the text";
+    }
+    if (c == 45 || (c >= 48 && c <= 57)) {
+        return "a number";
+    }
+    return "a character that starts no value";
+}
+
+fn path_error(string path): error {
+    return error("the path `" + path + "` is not `$` or `$` followed by keys, such as `$.rows`");
+}
+
+// Reads one item of a long JSON array, or one line of JSON Lines, at a
+// time, so memory holds one item however long the stream is.
+public resource reader {
+    io.reader source;
+    // What has been read of the stream and not handed over yet.
+    bytes buf = b"";
+    int pos = 0;
+    bool eof = false;
+    bool lines;
+    bool need_comma = false;
+    bool finished = false;
+    // `buf` at `mark` is at `line` and `column` of the stream.
+    int mark = 0;
+    int line = 1;
+    int column = 1;
+    string path = "$";
+    // Items read or skipped so far.
+    public int index = 0;
+
+    construct(move io.reader source, bool lines) {
+        this.source = move source;
+        this.lines = lines;
+    }
+
+    destruct {}
+
+    // The next item, decoded as `json.decode` does; `null` after the last.
+    public fn next<T>(type<T> target): !?T {
+        ?value v = try this.next_value();
+        if (v is null) {
+            return null;
+        }
+        T item = try __json_in(v, target);
+        return item;
+    }
+
+    // The next item with no type to match; `null` after the last.
+    public fn next_value(): !?value {
+        ?bytes raw = try this.next_text(true);
+        if (raw is null) {
+            return null;
+        }
+        int i = this.index;
+        this.index += 1;
+        int start_line = this.line;
+        int start_column = this.column;
+        string|error text = string.from_utf8(raw);
+        if (text is error) {
+            return this.fail(this.mark, "item {i} is not UTF-8 text");
+        }
+        array<string> nodes = parse_c(text, max_depth);
+        if (nodes.is_empty()) {
+            int l = err_line();
+            int line = start_line + l - 1;
+            int column = l == 1 ? start_column + err_column() - 1 : err_column();
+            string what = err_text();
+            return syntax_error(
+                input_line: line,
+                input_column: column,
+                message: "not valid JSON at line {line}, column {column}, in item {i}: {what}",
+            );
+        }
+        return build(new cursor(nodes), this.path + "[" + i + "]");
+    }
+
+    // Passes over one item without decoding it; `false` after the last.
+    public fn skip(): !bool {
+        ?bytes raw = try this.next_text(false);
+        if (raw is null) {
+            return false;
+        }
+        this.index += 1;
+        return true;
+    }
+
+    // Moves `line` and `column` on to byte `i` of `buf`.
+    fn advance(int i) {
+        if (i > this.mark) {
+            this.line += newlines_c(this.buf, this.mark, i);
+            this.column = column_c(this.buf, this.mark, i, this.column);
+            this.mark = i;
+        }
+    }
+
+    fn fail(int at, string what): error {
+        this.advance(at);
+        int line = this.line;
+        int column = this.column;
+        return syntax_error(
+            input_line: line,
+            input_column: column,
+            message: "not valid JSON at line {line}, column {column}: {what}",
+        );
+    }
+
+    // Drops the first `drop` bytes of `buf`, then reads more of the stream.
+    fn fill(int drop): !void {
+        if (drop > 0) {
+            this.advance(drop);
+            this.buf = this.buf.slice(drop, null);
+            this.pos -= drop;
+            this.mark -= drop;
+        }
+        if (this.eof) {
+            return;
+        }
+        bytes more = try this.source.read(chunk_size);
+        if (more.is_empty()) {
+            this.eof = true;
+            return;
+        }
+        this.buf = this.buf + more;
+    }
+
+    // The next byte that is not white space, reading more as needed; -1
+    // at the end of the stream.
+    fn peek(): !int {
+        while (true) {
+            this.pos = skip_ws_c(this.buf, this.pos);
+            if (this.pos < this.buf.length) {
+                return byte_c(this.buf, this.pos);
+            }
+            if (this.eof) {
+                return -1;
+            }
+            try this.fill(this.pos);
+        }
+    }
+
+    // The value at `pos`, whole when `keep`; `pos` moves past it.
+    fn take(bool keep): !bytes {
+        this.advance(this.pos);
+        int start = this.pos;
+        int from = start;
+        int state = 0;
+        while (true) {
+            int end = scan_c(this.buf, from, state, this.eof);
+            if (end >= 0) {
+                this.pos = end;
+                if (keep) {
+                    return this.buf.slice(start, end);
+                }
+                return b"";
+            }
+            if (end == -2) {
+                int c = byte_c(this.buf, start);
+                return this.fail(start, "expected a value, found " + kind_at(c));
+            }
+            if (this.eof) {
+                return this.fail(this.buf.length, "the text ends inside a value");
+            }
+            state = scan_state();
+            int scanned = this.buf.length;
+            int drop = keep ? start : scanned;
+            try this.fill(drop);
+            from = scanned - drop;
+            start = keep ? 0 : start - drop;
+        }
+    }
+
+    // The text of the next item, or `null` after the last.
+    fn next_text(bool keep): !?bytes {
+        if (this.finished) {
+            return null;
+        }
+        int c = try this.peek();
+        if (this.lines) {
+            if (c < 0) {
+                this.finished = true;
+                return null;
+            }
+            return try this.take(keep);
+        }
+        if (this.need_comma) {
+            if (c == 93) {
+                this.pos += 1;
+                this.finished = true;
+                return null;
+            }
+            if (c != 44) {
+                return this.fail(this.pos, "expected `,` or `]` after an item, found " + kind_at(c));
+            }
+            this.pos += 1;
+            c = try this.peek();
+            if (c == 93) {
+                return this.fail(this.pos, "expected a value; a `,` before a closing bracket is not allowed");
+            }
+        } elseif (c == 93) {
+            this.pos += 1;
+            this.finished = true;
+            return null;
+        }
+        if (c < 0) {
+            return this.fail(this.pos, "the text ends inside the array");
+        }
+        bytes text = try this.take(keep);
+        this.need_comma = true;
+        return text;
+    }
+
+    // Walks to the array at `path` and past its `[`.
+    fn walk(string path): !void {
+        if (path != "$" && !path.starts_with("$.")) {
+            return path_error(path);
+        }
+        array<string> keys = path == "$" ? [] : path.slice(2, null).split(".");
+        string at = "$";
+        foreach (keys as key) {
+            if (key.is_empty()) {
+                return path_error(path);
+            }
+            int c = try this.peek();
+            if (c != 123) {
+                if (c < 0) {
+                    return this.fail(this.pos, "the text ends before " + at);
+                }
+                string found = kind_at(c);
+                return type_mismatch(path: at, message: "expected an object at {at}, found {found}");
+            }
+            this.pos += 1;
+            bool found = false;
+            bool first = true;
+            while (!found) {
+                int d = try this.peek();
+                if (d == 125) {
+                    string p = key_path(at, key);
+                    return missing_field(path: p, message: "{p} is missing; expected an array");
+                }
+                if (!first) {
+                    if (d != 44) {
+                        return this.fail(this.pos, "expected `,` or `}`, found " + kind_at(d));
+                    }
+                    this.pos += 1;
+                    d = try this.peek();
+                }
+                first = false;
+                if (d != 34) {
+                    return this.fail(this.pos, "expected a key in double quotes");
+                }
+                int key_at = this.pos;
+                bytes raw = try this.take(true);
+                string|error text = string.from_utf8(raw);
+                array<string> nodes = text is string ? parse_c(text, 1) : [];
+                string name = nodes.get(0) ?? "";
+                if (!name.starts_with("s")) {
+                    return this.fail(key_at, "expected a key in double quotes");
+                }
+                int colon = try this.peek();
+                if (colon != 58) {
+                    return this.fail(this.pos, "expected `:` after a key");
+                }
+                this.pos += 1;
+                int v = try this.peek();
+                if (v < 0) {
+                    return this.fail(this.pos, "the text ends before a value");
+                }
+                if (name.slice(1, null) == key) {
+                    found = true;
+                } else {
+                    bytes skipped = try this.take(false);
+                }
+            }
+            at = key_path(at, key);
+        }
+        int c = try this.peek();
+        if (c != 91) {
+            if (c < 0) {
+                return this.fail(this.pos, "the text ends before " + at);
+            }
+            string found = kind_at(c);
+            return type_mismatch(path: at, message: "expected an array at {at}, found {found}");
+        }
+        this.pos += 1;
+        this.path = at;
+    }
+}
+
+// Reads the items of the array at `path`, such as `$.rows`, one at a time.
+public fn read_array(move io.reader source, string path = "$"): !reader {
+    reader r = new reader(move source, false);
+    try r.walk(path);
+    return r;
+}
+
+// Reads JSON Lines: one value on each line.
+public fn read_lines(move io.reader source): !reader {
+    reader r = new reader(move source, true);
+    return r;
+}
+
+// Writes JSON one value at a time, so a large export is never built in
+// memory first.
+public resource writer {
+    io.writer target;
+    // Text not written to `target` yet.
+    string pending = "";
+    // 0: any shape (`write`), 1: one array (`write_array`), 2: JSON Lines.
+    int mode;
+    // The open objects and arrays: the innermost one's kind and how many
+    // items or keys it has, and the same for the ones around it.
+    int depth = 0;
+    bool in_object = false;
+    int count = 0;
+    array<bool> outer_kinds = [];
+    array<int> outer_counts = [];
+    bool has_key = false;
+    // A document (`write`) holds one value.
+    bool done = false;
+    bool finished = false;
+
+    construct(move io.writer target, int mode) {
+        this.target = move target;
+        this.mode = mode;
+    }
+
+    // What was written but not flushed still reaches the stream; open
+    // brackets are left open.
+    destruct {
+        if (!this.pending.is_empty()) {
+            !void r = this.target.write_bytes(this.pending.bytes());
+        }
+    }
+
+    // Writes one value of any type `encode` takes.
+    public fn add<T>(T item): !void {
+        string text = try encode(item);
+        try this.before();
+        try this.out(text);
+        try this.after();
+    }
+
+    public fn begin_object(): !void {
+        try this.before();
+        try this.out("\{");
+        this.open(true);
+    }
+
+    public fn begin_array(): !void {
+        try this.before();
+        try this.out("[");
+        this.open(false);
+    }
+
+    // Closes the innermost open object or array.
+    public fn end(): !void {
+        if (this.finished) {
+            return this.order("`end()` after `finish()`");
+        }
+        if (this.depth == 0 || (this.mode == 1 && this.depth == 1)) {
+            return this.order("`end()` with nothing open");
+        }
+        if (this.in_object && this.has_key) {
+            return this.order("`end()` right after `key`, with no value for it");
+        }
+        if (this.in_object) {
+            try this.out("}");
+        } else {
+            try this.out(this.count > 0 ? "\n]" : "]");
+        }
+        ?bool k = this.outer_kinds.pop();
+        ?int n = this.outer_counts.pop();
+        this.in_object = k ?? false;
+        this.count = n ?? 0;
+        this.depth -= 1;
+        try this.after();
+    }
+
+    // The key of the next value, inside an object.
+    public fn key(string name): !void {
+        if (this.finished) {
+            return this.order("`key` after `finish()`");
+        }
+        if (this.depth == 0 || !this.in_object) {
+            return this.order("`key` outside an object");
+        }
+        if (this.has_key) {
+            return this.order("two `key` calls with no value between them");
+        }
+        try this.out((this.count > 0 ? "," : "") + quote(name) + ":");
+        this.count += 1;
+        this.has_key = true;
+    }
+
+    // `key` and `add` together.
+    public fn field<T>(string name, T item): !void {
+        try this.key(name);
+        try this.add(item);
+    }
+
+    // Closes what `write_array` opened, writes what is left, and checks
+    // that nothing is left open.
+    public fn finish(): !void {
+        if (this.finished) {
+            return this.order("`finish()` called twice");
+        }
+        if (this.mode == 1) {
+            if (this.depth != 1) {
+                return this.order("`finish()` with an object or array still open");
+            }
+            try this.out(this.count > 0 ? "\n]\n" : "]\n");
+            this.depth = 0;
+        } else {
+            if (this.depth != 0) {
+                return this.order("`finish()` with an object or array still open");
+            }
+            if (this.mode == 0) {
+                if (!this.done) {
+                    return this.order("`finish()` before any value was written");
+                }
+                try this.out("\n");
+            }
+        }
+        this.finished = true;
+        try this.flush();
+        try this.target.flush();
+    }
+
+    fn order(string what): error {
+        return write_order(message: "json.writer: " + what);
+    }
+
+    fn open(bool object) {
+        this.outer_kinds.push(this.in_object);
+        this.outer_counts.push(this.count);
+        this.in_object = object;
+        this.count = 0;
+        this.depth += 1;
+        this.has_key = false;
+    }
+
+    // Before a value: the comma or line break, or an error when no value
+    // fits here.
+    fn before(): !void {
+        if (this.finished) {
+            return this.order("a value after `finish()`");
+        }
+        if (this.depth == 0) {
+            if (this.mode == 0 && this.done) {
+                return this.order("a document holds one value; open an array or object around them");
+            }
+            return;
+        }
+        if (this.in_object) {
+            if (!this.has_key) {
+                return this.order("a value inside an object needs a `key` first");
+            }
+            this.has_key = false;
+            return;
+        }
+        try this.out(this.count > 0 ? ",\n" : "\n");
+        this.count += 1;
+    }
+
+    fn after(): !void {
+        if (this.depth == 0) {
+            this.done = true;
+            if (this.mode == 2) {
+                try this.out("\n");
+            }
+        }
+    }
+
+    fn out(string text): !void {
+        this.pending = this.pending + text;
+        if (this.pending.length >= chunk_size) {
+            try this.flush();
+        }
+    }
+
+    fn flush(): !void {
+        if (this.pending.is_empty()) {
+            return;
+        }
+        bytes data = this.pending.bytes();
+        this.pending = "";
+        try this.target.write_bytes(data);
+    }
+}
+
+// Writes `[` now, one item on each line with `add`, and `]` at `finish()`.
+public fn write_array(move io.writer target): !writer {
+    writer w = new writer(move target, 1);
+    try w.out("[");
+    w.open(false);
+    return w;
+}
+
+// JSON Lines: each `add` writes one line.
+public fn write_lines(move io.writer target): !writer {
+    return new writer(move target, 2);
+}
+
+// Starts empty, for any shape, built with `begin_object`, `key`, `add`
+// and the rest.
+public fn write(move io.writer target): !writer {
+    return new writer(move target, 0);
+}

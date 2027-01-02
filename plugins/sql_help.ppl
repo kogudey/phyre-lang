@@ -1,0 +1,518 @@
+// The lists and the tips of an `sql` block (sections 14.10 and 14.16 of the
+// specification). The text may be wrong or not finished, so this looks at
+// its words only.
+import protocol.{names, offered, spot, tip, word};
+import std.sql.ddl;
+import std.sql.ddl.{column, key_kind, table};
+import std.sql.parser;
+import std.sql.schema;
+import std.sql.tokens;
+import std.sql.tokens.{dialect, token, token_kind};
+
+// A table that a statement reads or changes, and what it is called there.
+class used {
+    construct(public readonly string name, public readonly ?table of) {}
+}
+
+static readonly map<string, string> DIRECTIVES = ["if" => "%if (condition) \{ … }", "elseif" => "after the } of an %if", "else" => "after the } of an %if", "foreach" => "%foreach (items as i => item) \{ … }", "nocheck" => "the block is not checked"];
+
+public class helper {
+    private array<token> all = [];
+    // How many of them are before the word at the place, and the byte where
+    // that word begins.
+    private int before = 0;
+    private int from = 0;
+    private int at = 0;
+    private bytes b;
+
+    construct(private spot s, private schema.schema tables, private string rows) {
+        this.b = s.text.bytes();
+        this.at = s.text.slice(0, s.at).bytes().length;
+        this.from = this.at;
+        while (this.from > 0 && this.is_letter(this.from - 1)) {
+            this.from--;
+        }
+        this.all = new tokens.tokenizer(s.text, tables.of).tokens.filter(fn(token t) => t.kind != token_kind.end);
+        while (this.before < this.all.length && this.token_at(this.before).lo < this.from) {
+            this.before++;
+        }
+    }
+
+    fn is_letter(int i): bool {
+        int c = int(this.b.get(i) ?? 0);
+        return c >= 97 && c <= 122 || c >= 65 && c <= 90 || c == 95 || c >= 48 && c <= 57 || c >= 128;
+    }
+
+    fn token_at(int i): token {
+        return this.all.get(i) ?? token(kind: token_kind.end, lo: this.b.length, hi: this.b.length, value: "");
+    }
+
+    // What the token says when it is a keyword or a sign.
+    fn low(int i): string {
+        token t = this.token_at(i);
+        return t.kind == token_kind.word ? t.low : (t.kind == token_kind.sign ? t.value : (t.kind == token_kind.quoted ? "a name" : (t.kind == token_kind.end ? "" : "a value")));
+    }
+
+    // Whether the place is in a text or a comment.
+    fn closed(): bool {
+        foreach (new tokens.tokenizer(this.s.text, this.tables.of).comments as c) {
+            if (c.lo < this.at && this.at <= c.hi) {
+                return true;
+            }
+        }
+        foreach (this.all as t) {
+            if (t.lo < this.at && this.at < t.hi && (t.kind == token_kind.text || t.kind == token_kind.blob) || t.kind == token_kind.bad && t.lo < this.at) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Whether the place is in the condition of a directive.
+    fn in_condition(): bool {
+        int deep = 0;
+        for (int i = this.before - 1; i > 0; i--) {
+            string w = this.low(i);
+            if (w == ")") {
+                deep++;
+            } elseif (w == "(") {
+                if (deep == 0) {
+                    string d = this.low(i - 1);
+                    return (d == "if" || d == "elseif" || d == "foreach") && this.low(i - 2) == "%";
+                }
+                deep--;
+            }
+        }
+        return false;
+    }
+
+    // The tokens from `lo` up to `hi` of the select, or of the whole
+    // statement, that token `i` is in.
+    fn around(int i): array<int> {
+        int deep = 0;
+        int lo = 0;
+        for (int k = i - 1; k >= 0; k--) {
+            string w = this.low(k);
+            if (w == ")") {
+                deep++;
+            } elseif (w == "(") {
+                if (deep == 0 && (this.low(k + 1) == "select" || this.low(k + 1) == "with")) {
+                    lo = k + 1;
+                    break;
+                }
+                deep = (deep - 1).max(0);
+            } elseif (deep == 0 && (w == "union" || w == "intersect" || w == "except")) {
+                lo = k + 1;
+                break;
+            }
+        }
+        deep = 0;
+        int hi = lo;
+        while (hi < this.all.length) {
+            string w = this.low(hi);
+            if (w == "(") {
+                deep++;
+            } elseif (w == ")") {
+                deep--;
+                if (deep < 0) {
+                    break;
+                }
+            } elseif (hi > i && deep == 0 && (w == "union" || w == "intersect" || w == "except")) {
+                break;
+            }
+            hi++;
+        }
+        return [lo, hi];
+    }
+
+    fn is_word(int i): bool {
+        token t = this.token_at(i);
+        return t.kind == token_kind.quoted || t.kind == token_kind.word && parser.is_plain_name(t.value, this.tables.of);
+    }
+
+    // The tables of the select that the place is in, and those around it.
+    // `skip` leaves out what stands from that token on.
+    fn sources(int until = 1000000): array<used> {
+        array<used> out = [];
+        int i = this.before;
+        while (true) {
+            array<int> range_ = this.around(i);
+            int lo = range_.get(0) ?? 0;
+            int hi = range_.get(1) ?? 0;
+            int deep = 0;
+            bool list = false;
+            for (int k = lo; k < hi; k++) {
+                string w = this.low(k);
+                if (w == "(" || w == ")") {
+                    deep += w == "(" ? 1 : -1;
+                    continue;
+                }
+                if (deep > 0) {
+                    continue;
+                }
+                if (["where", "set", "on", "group", "order", "having", "limit", "select", "values", "using", "window"].contains(w)) {
+                    list = false;
+                }
+                bool starts = w == "from" || w == "join" || w == "update" || w == "into" || list && w == ",";
+                if (!starts || k >= until) {
+                    continue;
+                }
+                list = list || w == "from" || w == "update";
+                int n = k + 1;
+                if (!this.is_word(n)) {
+                    continue;
+                }
+                if (this.low(n + 1) == "." && this.is_word(n + 2)) {
+                    n += 2;
+                }
+                string name = this.token_at(n).value;
+                int a = this.low(n + 1) == "as" ? n + 2 : n + 1;
+                string alias = this.is_word(a) && this.token_at(a).lo != this.from ? this.token_at(a).value : name;
+                out.push(new used(alias, this.tables.table(name)));
+            }
+            if (lo == 0) {
+                return out;
+            }
+            i = lo - 1;
+        }
+    }
+
+    public fn offer(): offered {
+        if (this.closed()) {
+            return offered();
+        }
+        string p = this.low(this.before - 1);
+        token last = this.token_at(this.before - 1);
+        bool touching = last.hi == this.from;
+        // `:` and the letters after it are one word of SQL.
+        int sign = this.from > 0 ? int(this.b.get(this.from - 1) ?? 0) : 0;
+        int sign2 = this.from > 1 ? int(this.b.get(this.from - 2) ?? 0) : 0;
+        if (sign == 58 && sign2 != 58) {
+            return offered(names: [names(what: "fields", takes: ["any value"])]);
+        }
+        if (sign == 37) {
+            array<word> out = [];
+            foreach (DIRECTIVES as n => about) {
+                out.push(word(label: n, insert: n == "nocheck" ? n + " " : (n == "else" ? "else \{ " : n + " ("), detail: about, kind: "value"));
+            }
+            return offered(words: out);
+        }
+        if (this.in_condition()) {
+            return this.s.typed == "" ? offered(names: [names(what: "fields")]) : offered();
+        }
+        if (this.s.typed != "" && this.s.typed != "." && this.s.typed != " ") {
+            return offered();
+        }
+        if (p == "." && touching) {
+            return offered(words: this.columns_of(this.token_at(this.before - 2).value));
+        }
+        if (p == "from" || p == "join" || p == "update" || p == "into") {
+            return offered(words: this.table_words(p == "join"));
+        }
+        if (p == "on") {
+            array<word> out = this.join_conditions();
+            foreach (this.column_words() as w) {
+                out.push(w);
+            }
+            return offered(words: out);
+        }
+        array<word> cases = this.cases();
+        if (this.s.typed == " ") {
+            // After most words a list would be in the way.
+            return offered(words: cases);
+        }
+        array<word> out = cases;
+        ?table into = this.insert_columns();
+        if (into is table) {
+            foreach (into.__columns() as c) {
+                out.push(shown(c, c.name));
+            }
+            return offered(words: out);
+        }
+        foreach (this.column_words() as w) {
+            out.push(w);
+        }
+        foreach (this.next_words() as w) {
+            out.push(word(label: w, kind: "value"));
+        }
+        return offered(words: out);
+    }
+
+    // The table whose columns `insert into t (…` lists at the place.
+    fn insert_columns(): ?table {
+        int k = this.before - 1;
+        while (k > 0 && (this.low(k) == "," || this.is_word(k))) {
+            k--;
+        }
+        if (this.low(k) == "(" && this.is_word(k - 1) && this.low(k - 2) == "into") {
+            return this.tables.table(this.token_at(k - 1).value);
+        }
+        return null;
+    }
+
+    fn table_words(bool joined): array<word> {
+        array<word> first = [];
+        array<word> out = [];
+        array<used> here = this.sources(this.before - 1);
+        foreach (this.tables.tables() as t) {
+            string how = "";
+            if (joined) {
+                foreach (here as u) {
+                    ?table o = u.of;
+                    if (o is table && this.links(t, t.__name, o, u.name).length > 0) {
+                        how = "goes with " + u.name;
+                    }
+                }
+            }
+            word w = word(label: t.__name, insert: this.written(t.__name), detail: how == "" ? "table" : how, kind: "component");
+            if (how == "") {
+                out.push(w);
+            } else {
+                first.push(w);
+            }
+        }
+        foreach (this.tables.views.to_array() as v) {
+            out.push(word(label: v, insert: this.written(v), detail: "view", kind: "component"));
+        }
+        // Names of a `with`.
+        for (int i = 0; i + 2 < this.all.length; i++) {
+            if (this.is_word(i) && this.low(i + 1) == "as" && this.low(i + 2) == "(" && (this.low(i - 1) == "with" || this.low(i - 1) == "," || this.low(i - 1) == "recursive")) {
+                out.push(word(label: this.token_at(i).value, detail: "of the with", kind: "component"));
+            }
+        }
+        foreach (out as w) {
+            first.push(w);
+        }
+        return first;
+    }
+
+    // A name as SQL takes it.
+    fn written(string name): string {
+        if (parser.is_plain_name(name, this.tables.of)) {
+            return name;
+        }
+        string q = this.tables.of == dialect.mysql ? "`" : "\"";
+        return q + name.replace(q, q + q) + q;
+    }
+
+    // The conditions that the foreign keys between two tables make, with the
+    // side of the key first.
+    fn links(table a, string an, table b_, string bn): array<string> {
+        array<string> out = [];
+        foreach ([true, false] as straight) {
+            table x = straight ? a : b_;
+            table y = straight ? b_ : a;
+            string xn = straight ? an : bn;
+            string yn = straight ? bn : an;
+            foreach (x.__keys as k) {
+                if (k.kind != key_kind.foreign || k.target.lower() != y.__name.lower()) {
+                    continue;
+                }
+                array<string> to = k.target_columns.is_empty() ? y.__primary().map(fn(column c) => c.name) : k.target_columns;
+                array<string> parts = [];
+                foreach (k.columns as i => c) {
+                    parts.push(this.written(xn) + "." + this.written(c) + " = " + this.written(yn) + "." + this.written(to.get(i) ?? ""));
+                }
+                out.push(parts.join(" and "));
+            }
+            if (a.__name == b_.__name) {
+                // Both ways are in the keys of the one table.
+                continue;
+            }
+        }
+        return out;
+    }
+
+    fn join_conditions(): array<word> {
+        array<used> here = this.sources(this.before);
+        ?used last = here.last();
+        array<word> out = [];
+        ?table t = last is used ? last.of : null;
+        if (!(last is used) || !(t is table)) {
+            return out;
+        }
+        array<string> turned = [];
+        for (int i = here.length - 2; i >= 0; i--) {
+            ?used u = here.get(i);
+            ?table o = u is used ? u.of : null;
+            if (u is used && o is table) {
+                foreach (this.links(t, last.name, o, u.name) as l) {
+                    out.push(word(label: l, detail: "join condition", kind: "event"));
+                    array<string> sides = l.split(" = ");
+                    if (sides.length == 2) {
+                        turned.push((sides.get(1) ?? "") + " = " + (sides.get(0) ?? ""));
+                    }
+                }
+            }
+        }
+        foreach (turned as l) {
+            out.push(word(label: l, detail: "join condition", kind: "event"));
+        }
+        return out;
+    }
+
+    fn columns_of(string name): array<word> {
+        foreach (this.sources() as u) {
+            ?table t = u.of;
+            if (t is table && u.name.lower() == name.lower()) {
+                return t.__columns().map(fn(column c) => shown(c, this.written(c.name)));
+            }
+        }
+        return [];
+    }
+
+    // The columns of the tables here, with the table where two have one.
+    fn column_words(): array<word> {
+        array<word> out = [];
+        array<used> here = this.sources();
+        map<string, int> count = [];
+        foreach (here as u) {
+            ?table t = u.of;
+            if (t is table) {
+                foreach (t.__columns() as c) {
+                    count[c.name.lower()] = count.get(c.name.lower(), 0) + 1;
+                }
+            }
+        }
+        foreach (here as u) {
+            ?table t = u.of;
+            if (t is table) {
+                foreach (t.__columns() as c) {
+                    out.push(shown(c, count.get(c.name.lower(), 0) > 1 ? this.written(u.name) + "." + this.written(c.name) : this.written(c.name)));
+                }
+            }
+        }
+        return out;
+    }
+
+    // The values of an enum, after a column that has one and an operator.
+    fn cases(): array<word> {
+        int k = this.before - 1;
+        string o = this.low(k);
+        if (o == "(" && this.low(k - 1) == "in") {
+            k--;
+            o = "in";
+        }
+        if (!["=", "<>", "!=", "in"].contains(o)) {
+            return [];
+        }
+        k -= o == "in" && this.low(k - 1) == "not" ? 2 : 1;
+        ?column c = this.column_at(k);
+        array<word> out = [];
+        if (c is column) {
+            foreach (c.values as v) {
+                out.push(word(label: "'" + v.replace("'", "''") + "'", detail: c.name, kind: "value"));
+            }
+        }
+        return out;
+    }
+
+    // The column that token `i` names.
+    fn column_at(int i): ?column {
+        string name = this.token_at(i).value;
+        string of = this.low(i - 1) == "." ? this.token_at(i - 2).value.lower() : "";
+        foreach (this.sources() as u) {
+            ?table t = u.of;
+            if (t is table && (of == "" || of == u.name.lower())) {
+                ?column c = t.__column(name);
+                if (c is column) {
+                    return c;
+                }
+            }
+        }
+        return null;
+    }
+
+    fn next_words(): array<string> {
+        if (this.before == 0) {
+            return ["select", "insert into", "update", "delete from", "with"];
+        }
+        return ["from", "where", "and", "or", "not", "in", "is null", "is not null", "like", "between", "exists", "join", "inner join", "left join", "on", "as", "group by", "having", "order by", "asc", "desc", "limit", "offset", "distinct", "case", "when", "then", "else", "end", "union", "set", "values", "returning"];
+    }
+
+    // ---- what is there ----
+
+    public fn tip(): ?tip {
+        int i = 0;
+        while (i < this.all.length && this.token_at(i).hi <= this.at) {
+            i++;
+        }
+        token t = this.token_at(i);
+        if (t.lo > this.at || t.kind != token_kind.word && t.kind != token_kind.quoted) {
+            return null;
+        }
+        this.before = i;
+        int from = this.chars_to(t.lo);
+        int to = this.chars_to(t.hi);
+        bool after_dot = this.low(i - 1) == ".";
+        if (!after_dot) {
+            foreach (this.sources() as u) {
+                ?table of = u.of;
+                if (of is table && (u.name.lower() == t.value.lower() || of.__name.lower() == t.value.lower())) {
+                    return tip(head: "table " + of.__name, about: this.about(of), from: from, to: to);
+                }
+            }
+        }
+        ?column c = this.column_at(i);
+        if (c is column) {
+            return tip(head: c.name + " " + c.sql_type, about: this.facts(c), from: from, to: to);
+        }
+        return null;
+    }
+
+    fn chars_to(int bytes_): int {
+        if (s = string.from_utf8(this.b.slice(0, bytes_)) is) {
+            string: return s.length;
+            error: return 0;
+        }
+    }
+
+    fn about(table t): string {
+        array<string> lines = [];
+        foreach (t.__columns() as c) {
+            string f = this.facts(c);
+            lines.push("- `" + c.name + "` " + c.sql_type + (f == "" ? "" : ", " + f));
+        }
+        string says = plain_comment(t.__comment);
+        return (says == "" ? "" : says + "\n\n") + lines.join("\n");
+    }
+
+    fn facts(column c): string {
+        array<string> out = [];
+        if (c.primary) {
+            out.push("primary key");
+        } elseif (!c.nullable) {
+            out.push("not null");
+        }
+        if (c.unique && !c.primary) {
+            out.push("unique");
+        }
+        if (c.generated) {
+            out.push("calculated");
+        }
+        ?string d = c.default_sql;
+        if (d is string) {
+            out.push("default " + d);
+        }
+        ?ddl.reference r = c.references;
+        if (r is ddl.reference) {
+            out.push("→ " + r.table + "." + r.column);
+        }
+        string own = ddl.directive(c.comment, "type");
+        if (own != "") {
+            out.push("a `" + own + "`");
+        }
+        string says = plain_comment(c.comment);
+        return out.join(", ") + (says == "" ? "" : (out.is_empty() ? "" : "; ") + says);
+    }
+}
+
+fn shown(column c, string text): word {
+    string about = c.sql_type + (c.primary ? ", primary key" : (c.nullable ? ", null" : ""));
+    return word(label: text, detail: about, kind: "property");
+}
+
+// A comment without what it says to the plugin.
+fn plain_comment(string s): string {
+    return ddl.directive(s, "type") != "" || ddl.directive(s, "label") != "" || ddl.directive(s, "display") != "" ? "" : s;
+}

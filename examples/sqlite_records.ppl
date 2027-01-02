@@ -1,0 +1,103 @@
+// SQLite rows as records, a transaction, and error handling.
+import std.sql;
+import std.sql.sqlite;
+
+// Each field takes the column with the same name. A field with a
+// default may be missing from the select; a ?T field takes null.
+record account {
+    int id;
+    string owner;
+    int balance;
+    ?string note;           // a null column becomes null
+    bool frozen;            // stored as 0 or 1
+    string currency = "TRY";  // not a column: the default is used
+}
+
+// Code written against sql.connection works with any driver.
+fn total(sql.connection db): !int {
+    ?account sum = try db.fetch_one(sql.raw(account, <:txt
+        select 0 as id, 'all' as owner, sum(balance) as balance, null as note, 0 as frozen
+        from accounts
+        :>));
+    if (sum is account) {
+        return sum.balance;
+    }
+    return 0;
+}
+
+// Moves money between two accounts, all or nothing: a transaction that closes
+// without `commit()`, as at each `return error` here, undoes what it did.
+fn transfer(sqlite.database db, int from, int to, int amount): !void {
+    sql.transaction t = try db.begin();
+    ?account source = try t.fetch_one(sql.raw(account, "select * from accounts where id = ?", [from]));
+    if (source is null) {
+        return error("no account " + from);
+    }
+    if (source.frozen) {
+        return error(source.owner + "'s account is frozen");
+    }
+    if (source.balance < amount) {
+        return error(source.owner + " has only " + source.balance);
+    }
+    discard try t.run(sql.raw(sql.any_row, "update accounts set balance = balance - ? where id = ?", [amount, from]));
+    sql.done got = try t.run(sql.raw(sql.any_row, "update accounts set balance = balance + ? where id = ?", [amount, to]));
+    if (got.affected == 0) {
+        return error("no account " + to);   // the money already left: it comes back here
+    }
+    try t.commit();
+}
+
+fn show(sqlite.database db): !void {
+    foreach (try db.fetch_all(sql.raw(account, "select * from accounts order by id")) as a) {
+        echo "  ", a.id, " ", a.owner.pad_end(6), string(a.balance).pad_start(5), " ", a.currency;
+        if (a.frozen) {
+            echo " (frozen)";
+        }
+        echo " ", a.note ?? "", "\n";
+    }
+    echo "  total ", try total(db), "\n";
+}
+
+fn run(): !void {
+    sqlite.database db = try sqlite.open(":memory:");
+    try db.exec(<:txt
+        create table accounts (
+            id integer primary key,
+            owner text not null,
+            balance integer not null check (balance >= 0),
+            note text,
+            frozen integer not null default 0
+        )
+        :>);
+    discard try db.run(sql.raw(sql.any_row, "insert into accounts (owner, balance, note) values (?, ?, ?)", ["Ayşe", 500, "savings"]));
+    discard try db.run(sql.raw(sql.any_row, "insert into accounts (owner, balance) values (?, ?)", ["Mehmet", 120]));
+    discard try db.run(sql.raw(sql.any_row, "insert into accounts (owner, balance, frozen) values (?, ?, ?)", ["Can", 300, true]));
+    try show(db);
+
+    try transfer(db, 1, 2, 200);
+    echo "after Ayşe sends 200 to Mehmet:\n";
+    try show(db);
+
+    // Each failed transfer rolls back, so no money is lost or made.
+    array<array<int>> bad = [[2, 1, 1000], [3, 1, 10], [1, 99, 50]];
+    foreach (bad as t) {
+        if (r = transfer(db, t.get(0) ?? 0, t.get(1) ?? 0, t.get(2) ?? 0) is) {
+            error: echo "refused: ", r.message, "\n";
+            void: echo "unexpected\n";
+        }
+    }
+    echo "after the refused transfers:\n";
+    try show(db);
+
+    // A database error is a sql.sql_error with the SQL and SQLite's code.
+    if (r = db.run(sql.raw(sql.any_row, "insert into accounts (owner, balance) values (?, ?)", ["Ece", -5])) is) {
+        sql.sql_error: echo "SQLite error ", r.code, ": ", r.message, "\n";
+        error: echo "other error\n";
+        sql.done: echo "unexpected\n";
+    }
+}
+
+if (r = run() is) {
+    error: echo "error: ", r.message, "\n";
+    void: {}
+}

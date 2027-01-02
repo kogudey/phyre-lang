@@ -1,0 +1,1225 @@
+// The name index for editors (section 15.8): after checking, a walk over
+// the syntax tree lists every declaration and links each name to the one it
+// means, using what the checker worked out (the types of expressions and
+// the locals it read).
+//
+// The walk goes twice over the files: first for declarations, so a use can
+// find a parameter list declared in a later file, then for bodies.
+import sema.types;
+import sema.types.{ty};
+import sema.checker;
+import sema.checker.{checker, glob, fnsig, clsinfo, finfo, minfo, recinfo, modvar};
+import sema.body.{bodyck, by_place, in_file, refn, span_key};
+import sema.load.{file};
+import syntax.ast.{node, nk};
+import syntax.made.{made_text};
+import syntax.printer;
+import syntax.token;
+import syntax.token.{str_part, span};
+import syntax.dump.{quote};
+
+// What kind of declaration a name is. The words are for `pplc names`.
+const int D_FN = 0;
+const int D_METHOD = 1;
+const int D_CTOR = 2;
+const int D_FIELD = 3;
+const int D_PARAM = 4;
+const int D_LOCAL = 5;
+const int D_RECORD = 6;
+const int D_CLASS = 7;
+const int D_IFACE = 8;
+const int D_ENUM = 9;
+const int D_CASE = 10;
+const int D_CONST = 11;
+const int D_ALIAS = 12;
+const int D_TPARAM = 13;
+
+static readonly array<string> kind_words = ["Fn", "Method", "Constructor", "Field", "Param", "Local", "Record", "Class", "Interface", "Enum", "Case", "Const", "Alias", "TypeParam"];
+
+// A place in a file.
+record sp {
+    int f = 0;
+    int lo = 0;
+    int hi = 0;
+}
+
+record def {
+    string name;
+    int kind;
+    // The name where it is declared.
+    sp at;
+    // The declaration up to its body, as `fn twice(int x): int`; empty for
+    // locals, which are shown with their type.
+    sp head;
+    // The whole declaration.
+    sp full;
+    // The type of a local or parameter, or -1.
+    int ty = -1;
+    // The class, record, interface or enum it belongs to, or "".
+    string container = "";
+    // Whether it belongs to one.
+    bool member = false;
+    string doc = "";
+    bool has_doc = false;
+    // For a parameter that makes a field: the class with that field.
+    string makes_field_of = "";
+    // Whether a plugin declares it, with its name from the DSL block.
+    bool from_block = false;
+}
+
+// Two places: a use and its declaration, or two methods that must have the
+// same name.
+record link {
+    sp from;
+    sp decl;
+}
+
+record param_at {
+    string name;
+    sp at;
+}
+
+static readonly sp nowhere = sp(f: -1);
+
+fn key(sp s): string {
+    return span_key(s.f, s.lo, s.hi);
+}
+
+class index {
+    array<def> defs = [];
+    array<link> refs = [];
+    // Pairs of methods that must have the same name: one overrides the
+    // other or is its interface's method.
+    array<link> same = [];
+    // The second pass: bodies.
+    bool bodies = false;
+    // Type parameters in scope, innermost last.
+    array<param_at> tparams = [];
+    // The names something can be called with: the parameters of a function
+    // or method, the fields of a record, the parameters of a class's
+    // constructor; by the place of the name of what is called.
+    map<string, array<param_at>> params = [];
+    // Uses already linked, so a name is linked once.
+    set<string> seen = set();
+    checker c;
+    // The file being walked.
+    int f = 0;
+    // The one file whose names are looked up, or -1 for all. Of the others
+    // only the declarations are listed.
+    int only = -1;
+    // Whether the names of file `f` are looked up now.
+    bool here = false;
+
+    // The types of the expressions, at their places in the files themselves.
+    by_place typed;
+
+    // With `file`, only the names in it are looked up. In a quick look for one
+    // file (bodyck.only_file) the bodies of the others were not even checked.
+    construct(public bodyck b, int file = -1) {
+        this.c = b.c;
+        this.typed = b.types_at;
+        this.only = file >= 0 ? file : b.only_file;
+        array<refn> read = [];
+        foreach (b.refs as f => all) {
+            if (this.only < 0 || this.only == f) {
+                foreach (all.refs as r) {
+                    read.push(r);
+                }
+            }
+        }
+        read.sort(fn(refn x, refn y): int => x.nth <=> y.nth);
+        foreach (read as r) {
+            this.refs.push(link(from: sp(f: r.f, lo: r.lo, hi: r.hi), decl: sp(f: r.f, lo: r.dlo, hi: r.dhi)));
+            this.seen.add(span_key(r.f, r.lo, r.hi));
+        }
+        foreach ([false, true] as pass) {
+            this.bodies = pass;
+            foreach (this.c.files as i => x) {
+                this.f = i;
+                this.here = pass && (this.only < 0 || this.only == i);
+                this.c.cur_mod = i;
+                node root = x.t.get(x.t.root);
+                if (this.here) {
+                    this.imports(root.c);
+                }
+                for (int k = 0; k < this.count(root.d); k++) {
+                    node it = this.at(root.d, k);
+                    this.annotations(it.a);
+                    this.item(it);
+                    if (this.here && this.nd(it.c).k == nk.class_decl) {
+                        this.same_names(i, it.c);
+                    }
+                }
+            }
+        }
+        foreach (this.c.files as x) {
+            if (x.code is made_text) {
+                this.in_files();
+                break;
+            }
+        }
+    }
+
+    // Puts what the index says about code from plugins at its place in the
+    // DSL block, and leaves out what has none.
+    fn in_files() {
+        by_place typed = new by_place();
+        foreach (this.b.types_at.files as f => all) {
+            ?file x = this.c.files.get(f);
+            if (x is file && x.code is null || this.only >= 0 && this.only != f) {
+                typed.files.push(all);
+                continue;
+            }
+            typed.files.push(new in_file());
+            foreach (all.places() as k => t) {
+                sp s = sp(f: f, lo: k >> 32, hi: k & 0xffffffff);
+                ?sp at = this.real(s);
+                at = at is sp ? at : this.real_name(s);
+                if (at is sp) {
+                    typed.set(at.f, at.lo, at.hi, t);
+                }
+            }
+        }
+        this.typed = typed;
+        this.defs = this.defs.map(fn(def d) => this.in_block(d)).filter(fn(def d) => this.in_file(d.at));
+        set<string> uses = set();
+        array<link> found = [];
+        foreach (this.refs as r) {
+            ?sp from = this.real(r.from);
+            ?sp decl = this.real(r.decl);
+            if (from is sp && decl is sp && uses.add(key(from))) {
+                found.push(link(from: from, decl: decl));
+            }
+        }
+        this.refs = found;
+        this.same = this.same.filter(fn(link p) => this.in_file(p.from) && this.in_file(p.decl));
+    }
+
+    // A field that a plugin declares under a name from the DSL block, as
+    // the components of a `ui` block, is declared at that name.
+    fn in_block(def d): def {
+        string owner = d.makes_field_of != "" ? d.makes_field_of : d.container;
+        if (owner == "" || d.kind != D_FIELD && d.makes_field_of == "" || this.in_file(d.at)) {
+            return d;
+        }
+        ?sp at = this.real(d.at);
+        if (at is null || this.source(at) != d.name) {
+            return d;
+        }
+        this.c.cur_mod = d.at.f;
+        glob g = this.c.global(owner);
+        finfo none = finfo(cls: -1, index: 0, ty: -1, ro: false, vis: 0);
+        int t = g.k == checker.G_CLASS ? this.c.cls(g.i).fmap.get(d.name, none).ty : -1;
+        return def(name: d.name, kind: D_FIELD, at: at, head: at, full: at, ty: t, container: owner, member: true, from_block: true);
+    }
+
+    // Where the text at `s` is in the file itself, or nothing.
+    fn real(sp s): ?sp {
+        ?file x = this.c.files.get(s.f);
+        ?made_text code = x is file ? x.code : null;
+        if (code is null) {
+            return s;
+        }
+        ?span r = code.real_exact(span(lo: s.lo, hi: s.hi));
+        return r is span ? sp(f: s.f, lo: r.lo, hi: r.hi) : null;
+    }
+
+    // For `this.` from a plugin and then a name of the block: where the name
+    // is.
+    fn real_name(sp s): ?sp {
+        ?file x = this.c.files.get(s.f);
+        ?made_text code = x is file ? x.code : null;
+        ?span r = code is made_text ? code.real_name(span(lo: s.lo, hi: s.hi)) : null;
+        return r is span ? sp(f: s.f, lo: r.lo, hi: r.hi) : null;
+    }
+
+    // Whether a plugin made the class, and it is not in the file.
+    fn is_made(int cl): bool {
+        clsinfo x = this.c.cls(cl);
+        return x.decl >= 0 && !this.in_file(this.id_place(x.file, this.c.nd(x.file, x.decl).a));
+    }
+
+    fn in_file(sp s): bool {
+        ?sp r = this.real(s);
+        return r is sp && r == s;
+    }
+
+    // ------------------------------------------------------------ the tree
+
+    fn nd(int n): node {
+        return this.c.nd(this.f, n);
+    }
+
+    fn count(int l): int {
+        return this.c.count(this.f, l);
+    }
+
+    fn at(int l, int i): node {
+        return this.nd(this.c.item(this.f, l, i));
+    }
+
+    fn place(node n): sp {
+        return sp(f: this.f, lo: n.lo, hi: n.hi);
+    }
+
+    fn named(int id): param_at {
+        node n = this.nd(id);
+        return param_at(name: n.text, at: this.place(n));
+    }
+
+    fn source(sp s): string {
+        ?file x = this.c.files.get(s.f);
+        if (x is null) {
+            return "";
+        }
+        if (t = string.from_utf8(x.src.slice(s.lo, s.hi)) is) {
+            error: return "";
+            string: return t;
+        }
+    }
+
+    fn type_at(sp s): int {
+        return this.b.types_at.get(s.f, s.lo, s.hi, -1);
+    }
+
+    fn unparen(int n): int {
+        int x = n;
+        while (this.nd(x).k == nk.paren) {
+            x = this.nd(x).a;
+        }
+        return x;
+    }
+
+    // ------------------------------------------------------------ the lists
+
+    fn link(sp used, sp decl) {
+        if (decl.f >= 0 && !(decl.lo == 0 && decl.hi == 0) && this.seen.add(key(used))) {
+            this.refs.push(link(from: used, decl: decl));
+        }
+    }
+
+    fn local_ty(sp name): int {
+        return this.b.local_tys.get(name.f, name.lo, name.hi, -1);
+    }
+
+    // Declarations are listed in the first pass; locals and parameters in
+    // the second.
+    fn def(int kind, int id, sp head, sp full, string container, node documented) {
+        if (!this.bodies) {
+            param_at n = this.named(id);
+            this.push_def(kind, n, head, full, container, documented);
+        }
+    }
+
+    fn push_def(int kind, param_at n, sp head, sp full, string container, node documented, string field_of = "") {
+        bool told = (documented.k == nk.item || documented.k == nk.member) && (documented.f & 2) != 0;
+        this.defs.push(def(name: n.name, kind: kind, at: n.at, head: head, full: full, ty: this.local_ty(n.at), container: container, member: container != "", doc: told ? documented.text : "", has_doc: told, makes_field_of: field_of));
+    }
+
+    // From `lo` up to the first `{` after `from`, or to `hi`.
+    fn head_to_brace(int lo, int from, int hi): sp {
+        ?file x = this.c.files.get(this.f);
+        int end = from;
+        while (x is file && end < hi && (x.src.get(end) ?? 123) != 123) {
+            end++;
+        }
+        return sp(f: this.f, lo: lo, hi: end);
+    }
+
+    fn params_of(int l): array<param_at> {
+        array<param_at> out = [];
+        for (int i = 0; i < this.count(l); i++) {
+            node p = this.at(l, i);
+            out.push(this.named(p.k == nk.param ? p.c : p.a));
+        }
+        return out;
+    }
+
+    // Puts type parameters in scope; gives how many there were before.
+    fn scoped(int l): int {
+        int n = this.tparams.length;
+        foreach (this.params_of(l) as p) {
+            this.tparams.push(p);
+        }
+        return n;
+    }
+
+    // ------------------------------------------------------------ declarations
+
+    fn imports(int l) {
+        for (int i = 0; i < this.count(l); i++) {
+            node im = this.at(l, i);
+            if (im.b < 0) {
+                continue;
+            }
+            for (int k = 0; k < this.count(im.b); k++) {
+                node n = this.at(im.b, k);
+                sp t = this.global_place(this.c.global(this.nd(n.b >= 0 ? n.b : n.a).text));
+                this.link(this.place(this.nd(n.a)), t);
+                if (n.b >= 0) {
+                    this.link(this.place(this.nd(n.b)), t);
+                }
+            }
+        }
+    }
+
+    // The class, or with `iface` the interface, that a name in `extends` or
+    // `implements` in file `f` means.
+    fn super_decl(int f, int t, bool iface): ?checker.aliasinfo {
+        node n = this.c.nd(f, t);
+        if (n.k != nk.named) {
+            return null;
+        }
+        int old = this.c.cur_mod;
+        this.c.cur_mod = f;
+        glob g = this.c.global(this.c.qual_parts(f, n.a).join("."));
+        this.c.cur_mod = old;
+        return iface ? this.iface_decl(g) : this.class_decl(g);
+    }
+
+    // The file and node of what a name stands for, when that is a class.
+    fn class_decl(glob g): ?checker.aliasinfo {
+        if (g.k == checker.G_CLASS) {
+            clsinfo x = this.c.cls(g.i);
+            return new checker.aliasinfo(x.file, x.decl, false);
+        } elseif (g.k == checker.G_GCLASS) {
+            checker.genclass x = this.c.gdecl(false, g.i);
+            return new checker.aliasinfo(x.file, x.decl, false);
+        }
+        return null;
+    }
+
+    fn iface_decl(glob g): ?checker.aliasinfo {
+        if (g.k == checker.G_IFACE) {
+            checker.ifaceinfo x = this.c.ifc(g.i);
+            return x.decl < 0 ? null : new checker.aliasinfo(x.file, x.decl, false);
+        } elseif (g.k == checker.G_GIFACE) {
+            checker.genclass x = this.c.gdecl(true, g.i);
+            return new checker.aliasinfo(x.file, x.decl, false);
+        }
+        return null;
+    }
+
+    // Notes which methods of a class, its parents and its interfaces must
+    // keep one name.
+    fn same_names(int f, int decl) {
+        map<string, sp> first = [];
+        set<string> seen = set();
+        ?checker.aliasinfo cur = new checker.aliasinfo(f, decl, false);
+        while (cur is checker.aliasinfo) {
+            int cf = cur.file;
+            node d = this.c.nd(cf, cur.decl);
+            if (!seen.add("{cf} {d.a}")) {
+                return;
+            }
+            first = this.same_among(cf, d.e, first);
+            for (int i = 0; i < this.c.count(cf, d.d); i++) {
+                ?checker.aliasinfo x = this.super_decl(cf, this.c.item(cf, d.d, i), true);
+                if (x is checker.aliasinfo) {
+                    first = this.same_among(x.file, this.c.nd(x.file, x.decl).c, first);
+                }
+            }
+            cur = d.c < 0 ? null : this.super_decl(cf, d.c, false);
+        }
+    }
+
+    fn same_among(int f, int members, map<string, sp> known): map<string, sp> {
+        map<string, sp> first = known;
+        for (int i = 0; i < this.c.count(f, members); i++) {
+            node m = this.c.nd(f, this.c.item(f, members, i));
+            node d = this.c.nd(f, m.c);
+            if (d.k != nk.fn_decl || this.c.has_word(f, m.b, "private") || this.c.has_word(f, m.b, "static")) {
+                continue;
+            }
+            node id = this.c.nd(f, d.a);
+            sp here = sp(f: f, lo: id.lo, hi: id.hi);
+            if (first.has(id.text)) {
+                this.same.push(link(from: first.get(id.text, here), decl: here));
+            } else {
+                first[id.text] = here;
+            }
+        }
+        return first;
+    }
+
+    // The attributes before a declaration (section 4.8).
+    fn annotations(int l) {
+        if (!this.here) {
+            return;
+        }
+        for (int i = 0; i < this.count(l); i++) {
+            node a = this.at(l, i);
+            glob g = this.c.global(this.c.qual_parts(this.f, a.a).join("."));
+            if (g.k != checker.G_RECORD) {
+                continue;
+            }
+            recinfo r = this.c.rec(g.i);
+            if (r.decl < 0 || this.c.nd(r.file, r.decl).f != 2) {
+                continue;
+            }
+            this.link(this.last_of(a.a), this.global_place(g));
+            int t = this.c.t.record_ty(g.i);
+            if (a.b >= 0) {
+                this.field_inits(a.b, t);
+            }
+        }
+    }
+
+    fn field_inits(int l, int t) {
+        for (int i = 0; i < this.count(l); i++) {
+            node x = this.at(l, i);
+            node id = this.nd(x.a);
+            this.link(this.place(id), this.type_member(t, id.text));
+            this.expr(x.b);
+        }
+    }
+
+    // The last name of a dotted one.
+    fn last_of(int q): sp {
+        node n = this.nd(q);
+        int k = this.count(n.a);
+        return this.place(k == 0 ? n : this.at(n.a, k - 1));
+    }
+
+    fn item(node it) {
+        node d = this.nd(it.c);
+        sp full = this.place(d);
+        if (d.k ==) {
+            nk.fn_decl: this.fn_decl(D_FN, it.lo, d, "", it);
+            nk.const_decl: {
+                this.def(D_CONST, d.b, full, full, "", it);
+                this.ty(d.a);
+                this.opt_expr(d.c);
+            }
+            nk.record_decl: {
+                string name = this.nd(d.a).text;
+                this.def(D_RECORD, d.a, this.head_to_brace(it.lo, this.nd(d.a).hi, d.hi), full, "", it);
+                int n = this.scoped(d.b);
+                this.type_params(d.b);
+                array<param_at> fields = [];
+                for (int i = 0; i < this.count(d.c); i++) {
+                    node m = this.at(d.c, i);
+                    if (this.nd(m.c).k == nk.field) {
+                        fields.push(this.named(this.nd(m.c).b));
+                    }
+                    this.member(m, name);
+                }
+                if (!this.bodies) {
+                    this.params[key(this.place(this.nd(d.a)))] = fields;
+                }
+                this.tparams.truncate(n);
+            }
+            nk.class_decl: {
+                // Not the class the checker keeps a module's variables in:
+                // the file's `static` items name those.
+                if (!this.nd(d.a).text.starts_with("module ")) {
+                    this.class_item(it, d);
+                }
+            }
+            nk.interface_decl: {
+                this.def(D_IFACE, d.a, this.head_to_brace(it.lo, this.nd(d.a).hi, d.hi), full, "", it);
+                int n = this.scoped(d.b);
+                this.type_params(d.b);
+                this.members(d.c, this.nd(d.a).text);
+                this.tparams.truncate(n);
+            }
+            nk.fninterface: {
+                this.def(D_ALIAS, d.a, full, full, "", it);
+                int n = this.scoped(d.b);
+                this.param_list(d.c);
+                this.opt_ty(d.d);
+                this.tparams.truncate(n);
+            }
+            nk.enum_decl: {
+                string name = this.nd(d.a).text;
+                this.def(D_ENUM, d.a, this.head_to_brace(it.lo, this.nd(d.a).hi, d.hi), full, "", it);
+                this.opt_ty(d.b);
+                for (int i = 0; i < this.count(d.c); i++) {
+                    node x = this.at(d.c, i);
+                    sp whole = sp(f: this.f, lo: this.nd(x.a).lo, hi: this.nd(x.b >= 0 ? x.b : x.a).hi);
+                    this.def(D_CASE, x.a, whole, whole, name, x);
+                    this.opt_expr(x.b);
+                }
+            }
+            nk.alias: {
+                this.def(D_ALIAS, d.a, full, full, "", it);
+                this.ty(d.b);
+            }
+            nk.extern_block: {
+                for (int i = 0; i < this.count(d.c); i++) {
+                    node x = this.at(d.c, i);
+                    node fd = this.nd(x.a);
+                    this.def(D_FN, fd.a, this.place(x), this.place(x), "", x);
+                    if (!this.bodies) {
+                        this.params[key(this.place(this.nd(fd.a)))] = this.params_of(fd.c);
+                    }
+                    this.param_list(fd.c);
+                    this.opt_ty(fd.d);
+                }
+            }
+            nk.extend_decl: {
+                int n = this.scoped(d.a);
+                this.ty(d.b);
+                this.members(d.c, this.source(this.place(this.nd(d.b))));
+                this.tparams.truncate(n);
+            }
+            nk.test_decl: this.block(d.a);
+            nk.static_item: {
+                node m = this.nd(d.a);
+                node x = this.nd(m.c);
+                this.def(D_FIELD, x.b, this.place(m), this.place(m), "", it);
+                this.ty(x.a);
+                this.opt_expr(x.c);
+            }
+            default: this.stmt(it.c);
+        }
+    }
+
+    fn class_item(node it, node d) {
+        this.def(D_CLASS, d.a, this.head_to_brace(it.lo, this.nd(d.a).hi, d.hi), this.place(d), "", it);
+        int n = this.scoped(d.b);
+        this.type_params(d.b);
+        this.opt_ty(d.c);
+        for (int i = 0; i < this.count(d.d); i++) {
+            this.ty(this.c.item(this.f, d.d, i));
+        }
+        for (int i = 0; i < this.count(d.e); i++) {
+            node m = this.at(d.e, i);
+            node x = this.nd(m.c);
+            if (x.k == nk.construct_m && !this.bodies) {
+                this.params[key(this.place(this.nd(d.a)))] = this.params_of(x.a);
+            }
+            this.member(m, this.nd(d.a).text);
+        }
+        this.tparams.truncate(n);
+    }
+
+    fn type_params(int l) {
+        for (int i = 0; i < this.count(l); i++) {
+            node p = this.at(l, i);
+            sp name = this.place(this.nd(p.a));
+            this.def(D_TPARAM, p.a, name, name, "", p);
+            this.opt_ty(p.b);
+        }
+    }
+
+    fn members(int l, string owner) {
+        for (int i = 0; i < this.count(l); i++) {
+            this.member(this.at(l, i), owner);
+        }
+    }
+
+    fn member(node m, string owner) {
+        this.annotations(m.a);
+        node d = this.nd(m.c);
+        sp full = this.place(m);
+        if (d.k ==) {
+            nk.field: {
+                this.def(D_FIELD, d.b, full, full, owner, m);
+                this.ty(d.a);
+                this.opt_expr(d.c);
+            }
+            nk.construct_m: {
+                ?int at = this.source(full).bytes().find(b"construct");
+                if (at is int && !this.bodies) {
+                    sp name = sp(f: this.f, lo: m.lo + at, hi: m.lo + at + 9);
+                    this.push_def(D_CTOR, param_at(name: "construct", at: name), sp(f: this.f, lo: m.lo, hi: this.nd(d.b).lo), full, owner, m);
+                }
+                this.param_list(d.a, owner);
+                this.block(d.b);
+            }
+            nk.fn_decl: this.fn_decl(D_METHOD, m.lo, d, owner, m);
+            nk.init_m, nk.staticblock, nk.destruct_m: this.block(d.a);
+            nk.const_decl: {
+                this.def(D_CONST, d.b, full, full, owner, m);
+                this.ty(d.a);
+                this.opt_expr(d.c);
+            }
+            default: {}
+        }
+    }
+
+    fn fn_decl(int kind, int lo, node d, string owner, node documented) {
+        sp name = this.place(this.nd(d.a));
+        this.def(kind, d.a, sp(f: this.f, lo: lo, hi: d.e >= 0 ? this.nd(d.e).lo : d.hi), this.place(d), owner, documented);
+        if (!this.bodies) {
+            this.params[key(name)] = this.params_of(d.c);
+        }
+        int n = this.scoped(d.b);
+        this.type_params(d.b);
+        this.param_list(d.c);
+        this.opt_ty(d.d);
+        if (d.e >= 0) {
+            this.block(d.e);
+        }
+        this.tparams.truncate(n);
+    }
+
+    // Those of the constructor of the class `owner` may make fields.
+    fn param_list(int l, string owner = "") {
+        if (!this.bodies) {
+            return;
+        }
+        for (int i = 0; i < this.count(l); i++) {
+            node p = this.at(l, i);
+            this.push_def(D_PARAM, this.named(p.c), this.place(p), this.place(p), "", p, owner != "" && this.makes_field(this.f, p) ? owner : "");
+            this.ty(p.b);
+            this.opt_expr(p.d);
+        }
+    }
+
+    // A local variable, with the statement that declares it.
+    fn local(int id, node full) {
+        if (this.bodies) {
+            this.push_def(D_LOCAL, this.named(id), sp(), this.place(full), "", full);
+        }
+    }
+
+    // ------------------------------------------------------------ types
+
+    fn opt_ty(int t) {
+        if (t >= 0) {
+            this.ty(t);
+        }
+    }
+
+    fn types(int l) {
+        for (int i = 0; i < this.count(l); i++) {
+            this.ty(this.c.item(this.f, l, i));
+        }
+    }
+
+    fn ty(int t) {
+        if (!this.here) {
+            return;
+        }
+        node n = this.nd(t);
+        if (n.k ==) {
+            nk.named: {
+                string name = this.c.qual_parts(this.f, n.a).join(".");
+                sp decl = this.global_place(this.c.global(name));
+                foreach (this.tparams as p) {
+                    if (p.name == name) {
+                        decl = p.at;
+                    }
+                }
+                this.link(this.last_of(n.a), decl);
+                this.types(n.b);
+            }
+            nk.fixed: {
+                this.ty(n.a);
+                if (n.f == 1) {
+                    this.link(this.last_of(n.b), this.global_place(this.c.global(this.c.qual_parts(this.f, n.b).join("."))));
+                }
+            }
+            nk.union_t: this.types(n.a);
+            nk.prefix, nk.tparen: this.ty(n.a);
+            nk.fnty: {
+                this.types(n.a);
+                this.ty(n.b);
+            }
+            default: {}
+        }
+    }
+
+    // ------------------------------------------------------------ what names mean
+
+    fn id_place(int f, int id): sp {
+        node n = this.c.nd(f, id);
+        return sp(f: f, lo: n.lo, hi: n.hi);
+    }
+
+    // Where a top-level declaration's name is, or `nowhere`.
+    fn global_place(glob g): sp {
+        if (g.k == checker.G_FN) {
+            sp s = this.fn_place(g.i);
+            if (s.f >= 0) {
+                return s;
+            }
+            string name = this.c.sig(g.i).name;
+            ?def d = this.defs.find(fn(def x) => x.kind == D_FN && x.name == name);
+            return d is def ? d.at : nowhere;
+        } elseif (g.k == checker.G_RECORD) {
+            recinfo r = this.c.rec(g.i);
+            return r.decl < 0 ? nowhere : this.id_place(r.file, this.c.nd(r.file, r.decl).a);
+        } elseif (g.k == checker.G_GRECORD) {
+            checker.genclass x = this.c.gdecl(false, g.i);
+            return this.id_place(x.file, this.c.nd(x.file, x.decl).a);
+        } elseif (g.k == checker.G_ENUM) {
+            checker.enuminfo e = this.c.rec_enum(g.i);
+            return e.decl < 0 ? nowhere : this.id_place(e.file, this.c.nd(e.file, e.decl).a);
+        } elseif (g.k == checker.G_CONST) {
+            ?checker.constinfo k = this.c.consts.get(g.i);
+            return k is null || k.decl < 0 ? nowhere : this.id_place(k.file, this.c.nd(k.file, k.decl).b);
+        } elseif (g.k == checker.G_ALIAS) {
+            ?checker.aliasinfo a = this.c.aliases.get(g.i);
+            return a is null || a.decl < 0 ? nowhere : this.id_place(a.file, this.c.nd(a.file, a.decl).a);
+        } elseif (g.k == checker.G_GENERIC) {
+            ?checker.genfn x = this.c.generics.get(g.i);
+            return x is null ? nowhere : this.id_place(x.file, this.c.nd(x.file, x.decl).a);
+        } elseif (g.k == checker.G_MODVAR) {
+            ?modvar v = this.c.modvars.get(g.i);
+            if (v is null) {
+                return nowhere;
+            }
+            string name = v.name;
+            clsinfo x = this.c.cls(v.cls);
+            ?checker.fld s = x.statics.find(fn(checker.fld y) => y.name == name);
+            return s is null ? nowhere : sp(f: x.file, lo: s.lo, hi: s.hi);
+        }
+        ?checker.aliasinfo d = this.class_decl(g);
+        if (d is null) {
+            d = this.iface_decl(g);
+        }
+        return d is null ? nowhere : this.id_place(d.file, this.c.nd(d.file, d.decl).a);
+    }
+
+    fn fn_place(int fid): sp {
+        fnsig s = this.c.sig(fid);
+        bool own = s.src == checker.S_PLAIN || s.src == checker.S_METHOD || s.src == checker.S_EXT;
+        return own && s.decl >= 0 ? this.id_place(s.file, this.c.nd(s.file, s.decl).a) : nowhere;
+    }
+
+    // Whether a parameter of a constructor makes a field too.
+    fn makes_field(int f, node p): bool {
+        return this.c.words(f, p.a).any(fn(string w) => w == "public" || w == "protected" || w == "private" || w == "readonly" || w == "private(set)" || w == "protected(set)");
+    }
+
+    // The member `name` among the members `l` of a declaration in file `f`;
+    // `what` says which kinds count: 1 fields, 2 methods, 4 constants, 8
+    // fields made by the constructor's parameters.
+    fn among(int f, int l, string name, int what): sp {
+        for (int i = 0; i < this.c.count(f, l); i++) {
+            node d = this.c.nd(f, this.c.nd(f, this.c.item(f, l, i)).c);
+            int id = -1;
+            if ((d.k == nk.field && (what & 1) != 0) || (d.k == nk.const_decl && (what & 4) != 0)) {
+                id = d.b;
+            } elseif (d.k == nk.fn_decl && (what & 2) != 0) {
+                id = d.a;
+            } elseif (d.k == nk.construct_m && (what & 8) != 0) {
+                for (int k = 0; k < this.c.count(f, d.a); k++) {
+                    node p = this.c.nd(f, this.c.item(f, d.a, k));
+                    if (this.makes_field(f, p) && this.c.text(f, p.c) == name) {
+                        id = p.c;
+                        break;
+                    }
+                }
+            }
+            if (id >= 0 && this.c.text(f, id) == name) {
+                return this.id_place(f, id);
+            }
+        }
+        return nowhere;
+    }
+
+    // A field, static, constant or method named `name` of a class or one it
+    // extends.
+    fn class_member(int cl, string name): sp {
+        clsinfo x = this.c.cls(cl);
+        if (x.methods.has(name)) {
+            sp s = this.fn_place(x.methods.get(name, minfo(fid: -1, owner_k: 0, owner: 0)).fid);
+            if (s.f >= 0) {
+                return s;
+            }
+        }
+        finfo none = finfo(cls: cl, index: 0, ty: 0, ro: false, vis: 0);
+        int cur = x.fmap.get(name, x.smap.get(name, none)).cls;
+        while (cur >= 0) {
+            clsinfo k = this.c.cls(cur);
+            sp s = this.among(k.file, this.c.nd(k.file, k.decl).e, name, 15);
+            if (s.f >= 0) {
+                return s;
+            }
+            cur = k.parent;
+        }
+        return nowhere;
+    }
+
+    fn type_member(int t, string name): sp {
+        ty x = this.c.t.get(t);
+        if (x.k == types.K_CLASS) {
+            return this.class_member(x.a, name);
+        } elseif (x.k == types.K_RECORD) {
+            recinfo r = this.c.rec(x.a);
+            if (r.methods.has(name)) {
+                sp s = this.fn_place(r.methods.get(name, minfo(fid: -1, owner_k: 0, owner: 0)).fid);
+                if (s.f >= 0) {
+                    return s;
+                }
+            }
+            return r.decl < 0 ? nowhere : this.among(r.file, this.c.nd(r.file, r.decl).c, name, 7);
+        } elseif (x.k == types.K_IFACE) {
+            ?checker.aliasinfo d = this.iface_decl(glob(k: checker.G_IFACE, i: x.a));
+            return d is null ? nowhere : this.among(d.file, this.c.nd(d.file, d.decl).c, name, 2);
+        } elseif (x.k == types.K_ENUM) {
+            checker.enuminfo e = this.c.rec_enum(x.a);
+            if (e.decl < 0) {
+                return nowhere;
+            }
+            int l = this.c.nd(e.file, e.decl).c;
+            for (int i = 0; i < this.c.count(e.file, l); i++) {
+                int id = this.c.nd(e.file, this.c.item(e.file, l, i)).a;
+                if (this.c.text(e.file, id) == name) {
+                    return this.id_place(e.file, id);
+                }
+            }
+        }
+        return nowhere;
+    }
+
+    // What `object.name` names: a member of the type `object` names, as in
+    // `role.admin`, or of the value's type. `word` is the object's text when
+    // it is a name, and "" otherwise.
+    fn member_target(string word, sp object, string name): sp {
+        int t = this.type_at(object);
+        if (t >= 0 || word == "") {
+            return t < 0 ? nowhere : this.type_member(t, name);
+        }
+        glob g = this.c.global(word);
+        if (g.k == checker.G_CLASS) {
+            return this.class_member(g.i, name);
+        } elseif (g.k == checker.G_ENUM) {
+            return this.type_member(this.c.t.enum_ty(g.i), name);
+        } elseif (g.k == checker.G_ALIAS) {
+            return this.type_member(this.c.resolve_alias(g.i, object.f, object.lo, object.hi), name);
+        } elseif (g.k == checker.G_RECORD) {
+            recinfo r = this.c.rec(g.i);
+            return r.decl < 0 ? nowhere : this.among(r.file, this.c.nd(r.file, r.decl).c, name, 6);
+        } elseif (g.k == checker.G_GRECORD) {
+            checker.genclass x = this.c.gdecl(false, g.i);
+            return this.among(x.file, this.c.nd(x.file, x.decl).c, name, 6);
+        } elseif (g.k == checker.G_GCLASS) {
+            checker.genclass x = this.c.gdecl(false, g.i);
+            return this.among(x.file, this.c.nd(x.file, x.decl).e, name, 7);
+        }
+        return nowhere;
+    }
+
+    fn member_of(int object, string name): sp {
+        node x = this.nd(this.unparen(object));
+        return this.member_target(x.k == nk.ident ? x.text : "", this.place(x), name);
+    }
+
+    // The place of the name of what a call or `new` calls, for its named
+    // arguments.
+    fn callee_target(int callee): sp {
+        node n = this.nd(this.unparen(callee));
+        if (n.k == nk.ident) {
+            return this.global_place(this.c.global(n.text));
+        } elseif (n.k == nk.member_e) {
+            return this.member_of(n.a, this.nd(n.b).text);
+        }
+        return n.k == nk.generic ? this.callee_target(n.a) : nowhere;
+    }
+
+    fn args(sp target, int l) {
+        array<param_at> names = this.params.get(key(target), []);
+        for (int i = 0; i < this.count(l); i++) {
+            node a = this.at(l, i);
+            if (a.a >= 0) {
+                param_at n = this.named(a.a);
+                foreach (names as p) {
+                    if (p.name == n.name) {
+                        this.link(n.at, p.at);
+                        break;
+                    }
+                }
+            }
+            this.expr(a.b);
+        }
+    }
+
+    // ------------------------------------------------------------ bodies
+
+    fn block(int b) {
+        if (this.here) {
+            this.stmts(this.nd(b).a);
+        }
+    }
+
+    fn stmts(int l) {
+        for (int i = 0; i < this.count(l); i++) {
+            this.stmt(this.c.item(this.f, l, i));
+        }
+    }
+
+    fn exprs(int l) {
+        for (int i = 0; i < this.count(l); i++) {
+            this.expr(this.c.item(this.f, l, i));
+        }
+    }
+
+    fn opt_expr(int e) {
+        if (e >= 0) {
+            this.expr(e);
+        }
+    }
+
+    fn opt_block(int b) {
+        if (b >= 0) {
+            this.block(b);
+        }
+    }
+
+    fn opt_stmt(int s) {
+        if (s >= 0) {
+            this.stmt(s);
+        }
+    }
+
+    fn stmt(int s) {
+        if (!this.here) {
+            return;
+        }
+        node n = this.nd(s);
+        if (n.k ==) {
+            nk.var_s: {
+                this.local(n.b, n);
+                this.opt_ty(n.a);
+                this.opt_expr(n.c);
+            }
+            nk.const_decl: {
+                this.local(n.b, n);
+                this.ty(n.a);
+                this.opt_expr(n.c);
+            }
+            nk.block: this.block(s);
+            nk.if_s: {
+                for (int i = 0; i < this.count(n.a); i++) {
+                    node x = this.at(n.a, i);
+                    this.expr(x.a);
+                    this.block(x.b);
+                }
+                this.opt_block(n.b);
+            }
+            nk.while_s: {
+                this.expr(n.a);
+                this.block(n.b);
+            }
+            nk.do_s: {
+                this.expr(n.b);
+                this.block(n.a);
+            }
+            nk.for_s: {
+                this.opt_stmt(n.a);
+                this.opt_expr(n.b);
+                this.opt_stmt(n.c);
+                this.block(n.d);
+            }
+            nk.foreach_s: {
+                this.expr(n.a);
+                if (n.b >= 0) {
+                    this.local(n.b, this.nd(n.b));
+                }
+                this.local(n.c, this.nd(n.c));
+                this.block(n.d);
+            }
+            nk.return_s, nk.discard_s, nk.sexpr: this.opt_expr(n.a);
+            nk.wrapping_s: this.stmt(n.a);
+            nk.echo_s, nk.wait_s: this.exprs(n.a);
+            nk.assign, nk.discardassign: {
+                this.expr(n.a);
+                this.expr(n.b);
+            }
+            nk.lock_s: this.lock_on(n);
+            nk.select_s: {
+                for (int i = 0; i < this.count(n.a); i++) {
+                    node a = this.at(n.a, i);
+                    node k = this.nd(a.a);
+                    if (k.k == nk.op_arm) {
+                        this.opt_expr(k.a);
+                        this.expr(k.c);
+                        if (k.b >= 0) {
+                            node x = this.nd(k.b);
+                            this.opt_ty(x.a);
+                            this.local(x.b, this.nd(x.b));
+                        }
+                    } elseif (k.k == nk.timeout_arm) {
+                        this.expr(k.a);
+                    }
+                    this.stmt(a.b);
+                }
+            }
+            default: {}
+        }
+    }
+
+    // A `lock` statement or expression.
+    fn lock_on(node n) {
+        node h = this.nd(n.a);
+        this.opt_expr(h.a);
+        this.exprs(h.b);
+        this.block(n.b);
+    }
+
+    fn arms(int l) {
+        for (int i = 0; i < this.count(l); i++) {
+            node a = this.at(l, i);
+            node k = this.nd(a.a);
+            if (k.k == nk.types_label) {
+                this.types(k.a);
+            } elseif (k.k == nk.values_label) {
+                this.exprs(k.a);
+            }
+            this.either(a.b);
+        }
+    }
+
+    // The body of an arm: a statement or an expression.
+    fn either(int n) {
+        if (printer.is_stmt(this.nd(n).k)) {
+            this.stmt(n);
+        } else {
+            this.expr(n);
+        }
+    }
+
+    // A name used as a value, at `at`.
+    fn name_use(string name, sp at) {
+        if (this.seen.has(key(at))) {
+            return;
+        }
+        // `m.x`: only `x` names the declaration.
+        int size = (name.split(".").last() ?? "").bytes().length;
+        this.link(sp(f: at.f, lo: at.lo.max(at.hi - size), hi: at.hi), this.global_place(this.c.global(name)));
+    }
+
+    // `{a.b.c}` in a string.
+    fn interp(str_part p) {
+        ?token.path_name first = p.path.first();
+        if (first is null) {
+            return;
+        }
+        sp whole = sp(f: this.f, lo: first.lo, hi: first.hi);
+        string word = first.name == "this" ? "" : first.name;
+        if (word != "") {
+            this.name_use(word, whole);
+        }
+        foreach (p.path as i => x) {
+            if (i > 0) {
+                this.link(sp(f: this.f, lo: x.lo, hi: x.hi), this.member_target(word, whole, x.name));
+                whole = sp(f: this.f, lo: first.lo, hi: x.hi);
+                word = "";
+            }
+        }
+    }
+
+    fn expr(int e) {
+        if (!this.here) {
+            return;
+        }
+        node n = this.nd(e);
+        if (n.k ==) {
+            nk.ident: this.name_use(n.text, this.place(n));
+            nk.member_e: {
+                this.expr(n.a);
+                this.link(this.place(this.nd(n.b)), this.member_of(n.a, this.nd(n.b).text));
+            }
+            nk.generic: {
+                this.expr(n.a);
+                this.types(n.b);
+            }
+            nk.call, nk.new_e: {
+                this.expr(n.a);
+                this.types(n.b);
+                this.args(this.callee_target(n.a), n.c);
+            }
+            nk.with_e: {
+                this.expr(n.a);
+                int t = this.type_at(this.place(this.nd(this.unparen(n.a))));
+                this.field_inits(n.b, t < 0 ? types.UNKNOWN : t);
+            }
+            nk.array_e: this.exprs(n.a);
+            nk.map_e: {
+                for (int i = 0; i < this.count(n.a); i++) {
+                    node p = this.at(n.a, i);
+                    this.expr(p.a);
+                    this.expr(p.b);
+                }
+            }
+            nk.try_e, nk.optchain: {
+                this.expr(n.a);
+                if (n.b >= 0) {
+                    this.expr(n.b);
+                }
+            }
+            nk.slice_e: {
+                this.expr(n.a);
+                foreach ([n.b, n.c] as bi) {
+                    if (bi >= 0) {
+                        this.expr(this.nd(bi).a);
+                    }
+                }
+            }
+            nk.unary, nk.move_e, nk.waitx, nk.spawn, nk.paren: this.expr(n.a);
+            nk.binary, nk.index_e: {
+                this.expr(n.a);
+                this.expr(n.b);
+                if (n.k == nk.index_e && n.c >= 0) {
+                    this.expr(n.c);
+                }
+            }
+            nk.is_e: {
+                this.expr(n.a);
+                this.ty(n.b);
+            }
+            nk.ternary: {
+                this.expr(n.a);
+                this.expr(n.b);
+                this.expr(n.c);
+            }
+            nk.spawnblock: this.block(n.a);
+            nk.closure: {
+                this.param_list(n.a);
+                this.opt_ty(n.b);
+                this.either(n.c);
+            }
+            nk.match_e: {
+                this.expr(n.a);
+                this.arms(n.b);
+            }
+            nk.check_e: {
+                if (n.a >= 0) {
+                    this.local(n.a, this.nd(n.a));
+                }
+                this.expr(n.b);
+                this.arms(n.c);
+            }
+            nk.lockx: this.lock_on(n);
+            nk.str_e: {
+                ?token.token_extra x = this.b.extra(this.f, this.b.tok(this.f, n.a).extra);
+                if (x is token.token_extra) {
+                    foreach (x.parts as p) {
+                        if (!p.is_text) {
+                            this.interp(p);
+                        }
+                    }
+                }
+            }
+            default: {}
+        }
+    }
+}
+
+// What `pplc names` prints: every declaration, every link and every pair of
+// methods with one name.
+fn dump(bodyck b): array<string> {
+    index x = new index(b);
+    array<string> out = [];
+    foreach (x.defs as d) {
+        string ty = d.ty < 0 ? "-" : quote(b.c.t.show(d.ty));
+        string kind = kind_words.get(d.kind) ?? "";
+        out.push("def {kind} " + quote(d.name) + " " + shown(d.at) + " head " + shown(d.head) + " full " + shown(d.full) + " {ty} " + quote(d.container) + " " + quote(d.doc));
+    }
+    foreach (x.refs as r) {
+        out.push("ref " + shown(r.from) + " -> " + shown(r.decl));
+    }
+    foreach (x.same as r) {
+        out.push("same " + shown(r.from) + " " + shown(r.decl));
+    }
+    return out;
+}
+
+fn shown(sp s): string {
+    return "{s.f}:{s.lo}-{s.hi}";
+}

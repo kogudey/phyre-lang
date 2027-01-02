@@ -1,0 +1,2810 @@
+// std.ui.css_read: reads CSS: sheets, selectors, the rules that start with `@`
+// and values, and says where a mistake is.
+//
+// What is not CSS, a property that std.ui does not have, and a value that a
+// property does not take are mistakes; a browser would pass over them.
+
+import std.fs;
+import std.ui.css;
+import std.ui.css.{at_rule, check, compound, declaration, kind, property, rule, scope, selector, sheet, state, stop, unit, value};
+import std.ui.css_color;
+import std.ui.css_grammar;
+import std.ui.css_math;
+import std.ui.css_media;
+import std.ui.css_table;
+
+// The words after `:` in a selector.
+public const array<string> STATE_WORDS = ["active", "any-link", "checked", "default", "disabled", "empty", "enabled", "first-child", "first-of-type", "focus", "focus-visible", "focus-within", "hover", "in-range", "indeterminate", "invalid", "last-child", "last-of-type", "link", "modal", "only-child", "only-of-type", "open", "optional", "out-of-range", "placeholder-shown", "popover-open", "read-only", "read-write", "required", "root", "scope", "target", "user-invalid", "user-valid", "valid", "visited"];
+
+// Those that are followed by brackets.
+public const array<string> STATE_CALLS = ["is", "where", "not", "has", "nth-child", "nth-last-child", "nth-of-type", "nth-last-of-type", "lang", "dir", "state"];
+
+// Those that a program for the desktop has no use for, and why.
+const map<string, string> NO_USE = [
+    "host" => "std.ui has no shadow trees",
+    "host-context" => "std.ui has no shadow trees",
+    "defined" => "every element is defined when a program is built",
+    "fullscreen" => "std.ui has no full screen mode",
+    "picture-in-picture" => "std.ui shows no videos",
+    "playing" => "std.ui shows no videos",
+    "paused" => "std.ui shows no videos",
+    "autofill" => "std.ui fills no fields by itself",
+];
+
+// A page of the web can send any text, so what could go on for ever or fill the memory
+// has a limit, as in browsers. What goes past it is a mistake.
+
+// How deep brackets are in each other, and rules.
+const int DEEPEST = 100;
+
+// How many steps the selectors of a rule have when those of the rules around it are
+// written in the place of `&`.
+const int MOST_STEPS = 50000;
+
+// How many of such steps in a sheet are written out; the others are an `:is()`, which
+// takes no room.
+const int MOST_WRITTEN = 100000;
+
+// The attributes of HTML whose values are the same in capitals.
+const array<string> ANY_CASE = ["accept", "accept-charset", "align", "alink", "axis", "bgcolor", "charset", "checked", "clear", "codetype", "color", "compact", "declare", "defer", "dir", "direction", "disabled", "enctype", "face", "frame", "hreflang", "http-equiv", "lang", "language", "link", "media", "method", "multiple", "nohref", "noresize", "noshade", "nowrap", "readonly", "rel", "rev", "rules", "scope", "scrolling", "selected", "shape", "target", "text", "type", "valign", "valuetype", "vlink"];
+
+const array<string> FEATURE_KINDS = ["stylistic", "styleset", "character-variant", "swash", "ornaments", "annotation"];
+
+const array<string> PARTS = ["before", "after", "marker", "first-line", "first-letter", "selection", "placeholder", "backdrop"];
+
+public fn sheet_of(string text, bool block, ?string folder): !sheet {
+    reader r = new reader(text, block);
+    r.folder = folder;
+    return r.sheet();
+}
+
+// The same as a browser reads it: what it does not know is left out, and told in
+// `dropped`.
+public fn loose_sheet_of(string text, ?string folder): css.loose_sheet {
+    reader r = new reader(closed(text), false);
+    r.folder = folder;
+    r.loose = true;
+    if (made = r.sheet() is) {
+        error: r.dropped.push(made.message);
+        default: {}
+    }
+    return css.loose_sheet(sheet: r.out, dropped: r.dropped);
+}
+
+// What is open at the end of a sheet ends with it. A `\` that nothing follows stands
+// for U+FFFD, and for nothing in a string.
+fn closed(string text): string {
+    array<string> c = text.chars();
+    fn(int): string at = fn(int i): string => c.get(i) ?? "";
+    array<string> open = [];
+    int i = 0;
+    while (i < c.length) {
+        string x = at(i);
+        if (x == "\\") {
+            if (i + 1 >= c.length) {
+                return text.slice(0, text.length - 1) + "\u{FFFD}" + open.reversed().join("");
+            }
+            i += 2;
+            continue;
+        }
+        if (x == "/" && at(i + 1) == "*") {
+            i += 2;
+            while (i < c.length && !(at(i) == "*" && at(i + 1) == "/")) {
+                i++;
+            }
+            if (i >= c.length) {
+                open.push("*/");
+            }
+            i += 2;
+            continue;
+        }
+        if (x == "\"" || x == "'") {
+            i++;
+            while (i < c.length && at(i) != x && at(i) != "\n") {
+                i += at(i) == "\\" ? 2 : 1;
+            }
+            if (i == c.length + 1) {
+                return text.slice(0, text.length - 1) + x + open.reversed().join("");
+            }
+            if (i >= c.length) {
+                open.push(x);
+            }
+            i++;
+            continue;
+        }
+        if (x == "(" || x == "[" || x == "\{") {
+            open.push(x == "(" ? ")" : (x == "[" ? "]" : "}"));
+        } elseif ((open.last() ?? "") == x) {
+            discard open.pop();
+        }
+        i++;
+    }
+    return open.is_empty() ? text : text + open.reversed().join("");
+}
+
+public fn selectors_of(string text): !array<selector> {
+    reader r = new reader(text, false);
+    array<selector> out = try r.selectors("", false);
+    if (r.at < r.c.length) {
+        return r.fail("unexpected `" + r.ch(r.at) + "` in a selector", r.at);
+    }
+    return out;
+}
+
+public fn value_of(string text): !value {
+    reader r = new reader(text, false);
+    array<value> ps = try r.pieces(0, r.c.length);
+    if (ps.is_empty()) {
+        return r.fail("expected a value", 0);
+    }
+    return css.whole(ps);
+}
+
+// What the rules around one say about it.
+record context {
+    array<value> when = [];
+    string layer = "";
+    array<scope> scopes = [];
+    // The selectors of the rule that this one is in.
+    array<selector> parents = [];
+    // How many steps they have, see `MOST_STEPS`.
+    int steps = 0;
+    bool nested = false;
+    // How many rules are around.
+    int depth = 0;
+    // Inside `@starting-style`.
+    bool starts = false;
+}
+
+class reader {
+    array<string> c;
+    int at = 0;
+    bool block;
+    sheet out = sheet();
+    public ?string folder = null;
+    // Whether it goes on after a mistake, as a browser does, and what it left
+    // out then.
+    public bool loose = false;
+    public array<string> dropped = [];
+    // How many layers without a name there are.
+    int unnamed = 0;
+    // The names in `out.layers`.
+    map<string, bool> layered = [];
+    // The files that take this one in, and itself.
+    array<string> files = [];
+    // How many steps of selectors were written out, see `MOST_WRITTEN`.
+    int written = 0;
+    // How many brackets were in each other at the most when `past` last went past some.
+    int deepest = 0;
+    // Where each piece of the last value starts, and how long it is.
+    array<int> starts = [];
+    array<int> lengths = [];
+    // Where each line starts, once something is wrong.
+    array<int> line_starts = [];
+
+    construct(string text, bool block) {
+        this.c = text.replace("\r\n", "\n").chars();
+        this.block = block;
+    }
+
+    fn ch(int i): string {
+        return this.c.get(i) ?? "";
+    }
+
+    fn fail(string message, int at, int length = 1): error {
+        if (this.line_starts.is_empty()) {
+            this.line_starts.push(0);
+            foreach (this.c as i => x) {
+                if (x == "\n") {
+                    this.line_starts.push(i + 1);
+                }
+            }
+        }
+        int to = at < 0 ? 0 : (at > this.c.length ? this.c.length : at);
+        // The last line that starts there or before it.
+        int line = 1;
+        int after = this.line_starts.length + 1;
+        while (line + 1 < after) {
+            int middle = (line + after) / 2;
+            if ((this.line_starts.get(middle - 1) ?? 0) <= to) {
+                line = middle;
+            } else {
+                after = middle;
+            }
+        }
+        int column = to - (this.line_starts.get(line - 1) ?? 0) + 1;
+        return css.bad_css(message: message, text_line: line, text_column: column, length: length < 1 ? 1 : length);
+    }
+
+    // Skips spaces and comments.
+    fn skip(): !void {
+        while (this.at < this.c.length) {
+            string x = this.ch(this.at);
+            if (is_space(x)) {
+                this.at++;
+            } elseif (x == "/" && this.ch(this.at + 1) == "*") {
+                int start = this.at;
+                this.at += 2;
+                while (this.at < this.c.length && !(this.ch(this.at) == "*" && this.ch(this.at + 1) == "/")) {
+                    this.at++;
+                }
+                if (this.at >= this.c.length) {
+                    return this.fail("a comment that is never closed with `*/`", start, 2);
+                }
+                this.at += 2;
+            } else {
+                return;
+            }
+        }
+    }
+
+    // Where what starts at `i` ends when it is a text, a comment or something
+    // in brackets: the place after it, else `i`.
+    fn past(int i): int {
+        string x = this.ch(i);
+        if (x == "\"" || x == "'") {
+            int j = i + 1;
+            while (j < this.c.length && this.ch(j) != x && this.ch(j) != "\n") {
+                j += this.ch(j) == "\\" ? (is_hex(this.ch(j + 1)) ? this.escape_length(j) : 2) : 1;
+            }
+            return j + 1;
+        }
+        if (x == "/" && this.ch(i + 1) == "*") {
+            int j = i + 2;
+            while (j < this.c.length && !(this.ch(j) == "*" && this.ch(j + 1) == "/")) {
+                j++;
+            }
+            return j + 2;
+        }
+        if (x == "(" || x == "[") {
+            // What closes those that are open, which can be very many.
+            array<string> ends = [x == "(" ? ")" : "]"];
+            this.deepest = 1;
+            int j = i + 1;
+            while (j < this.c.length) {
+                string y = this.ch(j);
+                if (y == (ends.last() ?? "")) {
+                    discard ends.pop();
+                    if (ends.is_empty()) {
+                        return j + 1;
+                    }
+                    j++;
+                } elseif (y == "(" || y == "[") {
+                    ends.push(y == "(" ? ")" : "]");
+                    this.deepest = ends.length > this.deepest ? ends.length : this.deepest;
+                    j++;
+                } else {
+                    int k = this.past(j);
+                    j = k == j ? j + 1 : k;
+                }
+            }
+            return j + 1;
+        }
+        if (x == "\\") {
+            return i + 2;
+        }
+        return i;
+    }
+
+    // The first of `;`, `{` or `}` from here, ignoring those in strings,
+    // brackets and comments; "" at the end.
+    fn next_mark(): string {
+        int i = this.at;
+        while (i < this.c.length) {
+            string x = this.ch(i);
+            if (x == ";" || x == "\{" || x == "}") {
+                return x;
+            }
+            int k = this.past(i);
+            i = k == i ? i + 1 : k;
+        }
+        return "";
+    }
+
+    // The place of the first of the characters `ends` from here, or the end.
+    fn until(string ends): int {
+        int i = this.at;
+        while (i < this.c.length && !ends.contains(this.ch(i))) {
+            int k = this.past(i);
+            i = k == i ? i + 1 : k;
+        }
+        return i < this.c.length ? i : this.c.length;
+    }
+
+    fn sheet(): !sheet {
+        try this.rules(context(), -1);
+        return this.out;
+    }
+
+    // What is between two braces, or in all of the sheet when `open` is below
+    // 0: rules, and declarations for the element or the rule around.
+    fn rules(context around, int open): !void {
+        array<declaration> own = [];
+        while (true) {
+            try this.skip();
+            if (this.at >= this.c.length) {
+                if (open >= 0 && !this.loose) {
+                    return this.fail("a rule that is never closed with `}`", open);
+                }
+                this.keep(around, own);
+                return;
+            }
+            string x = this.ch(this.at);
+            if (x == "}" && open < 0 && this.loose) {
+                this.at++;
+                continue;
+            }
+            if (x == "}") {
+                if (open < 0) {
+                    return this.fail("a `}` without a `\{` before it", this.at);
+                }
+                this.at++;
+                this.keep(around, own);
+                return;
+            }
+            if (open < 0 && this.loose && (this.text(this.at, 4) == "<!--" || this.text(this.at, 3) == "-->")) {
+                this.at += x == "<" ? 4 : 3;
+                continue;
+            }
+            if (x == ";" && !(open < 0 && this.loose)) {
+                this.at++;
+                continue;
+            }
+            if (x == "@") {
+                this.keep(around, own);
+                own = [];
+                int from = this.at;
+                if (done = this.at_rule(around) is) {
+                    error: try this.leave_out(done, from, true);
+                    default: {}
+                }
+                continue;
+            }
+            bool custom = x == "-" && this.ch(this.at + 1) == "-" && this.is_custom();
+            if (!custom && (this.next_mark() == "\{" || x == ";")) {
+                this.keep(around, own);
+                own = [];
+                int from = this.at;
+                if (done = this.rule(around) is) {
+                    error: try this.leave_out(done, from, true);
+                    default: {}
+                }
+            } else {
+                int from = this.at;
+                if (done = this.declaration() is) {
+                    error: try this.leave_out(done, from, false);
+                    default: own.push(...done);
+                }
+            }
+        }
+    }
+
+    // Goes on after something that is wrong, or fails with it.
+    private fn leave_out(error wrong, int from, bool rule): !void {
+        if (!this.loose) {
+            return wrong;
+        }
+        this.dropped.push(wrong.message);
+        this.at = from;
+        if (rule && (this.ch(from) != "@" || !this.starts_name(from + 1))) {
+            this.at = this.closing(this.until("\{"));
+        } elseif (rule) {
+            int to = this.until("\{;");
+            this.at = this.ch(to) == "\{" ? this.closing(to) : to + 1;
+        } else {
+            int to = this.until(";}");
+            this.at = this.ch(to) == ";" ? to + 1 : to;
+        }
+    }
+
+    // `--name:` starts a declaration, whatever its value has in it.
+    fn is_custom(): bool {
+        int i = this.at + this.word_length(this.at);
+        while (is_space(this.ch(i))) {
+            i++;
+        }
+        return this.ch(i) == ":";
+    }
+
+    fn keep(context around, array<declaration> own) {
+        if (own.is_empty()) {
+            return;
+        }
+        if (around.nested || !around.when.is_empty() || around.layer != "" || !around.scopes.is_empty() || around.starts) {
+            // Outside any rule, but in an `@media`: for the element that holds
+            // the sheet.
+            array<selector> to = around.parents.is_empty() ? [selector(parts: [compound(tests: [check(what: "scope")])], specificity: 0)] : around.parents;
+            this.out.rules.push(rule(selectors: to, declarations: own, when: around.when, layer: around.layer, scopes: around.scopes, starts: around.starts));
+        } else {
+            this.out.own.push(...own);
+        }
+    }
+
+    fn word_length(int from): int {
+        int i = from;
+        while (i < this.c.length && (is_name_char(this.ch(i)) || this.ch(i) == "\\" && this.ch(i + 1) != "\n" && i + 1 < this.c.length)) {
+            i += this.ch(i) == "\\" ? this.escape_length(i) : 1;
+        }
+        return i - from;
+    }
+
+    // Whether a name can start there: not with a digit, nor `-` and a digit.
+    fn starts_name(int i): bool {
+        string x = this.ch(i) == "-" ? this.ch(i + 1) : this.ch(i);
+        return is_name_start(x) || x == "\\" && this.ch(i + (this.ch(i) == "-" ? 2 : 1)) != "\n" || x == "-" && this.ch(i) == "-";
+    }
+
+    // `\` with the number of a character, or with the character. Before the end of a
+    // line it is neither, and no part of a name.
+    fn escape_length(int i): int {
+        int n = 0;
+        while (n < 6 && is_hex(this.ch(i + 1 + n))) {
+            n++;
+        }
+        return n == 0 ? 2 : n + 1 + (is_space(this.ch(i + 1 + n)) ? 1 : 0);
+    }
+
+    fn text(int from, int n): string {
+        return this.c.slice(from, from + n).join("");
+    }
+
+    // The same with what `\` stands for.
+    fn plain(int from, int n): string {
+        string s = this.text(from, n);
+        if (!s.contains("\\")) {
+            return s;
+        }
+        string out = "";
+        int i = from;
+        while (i < from + n) {
+            if (this.ch(i) != "\\") {
+                out += this.ch(i);
+                i++;
+                continue;
+            }
+            int k = this.escape_length(i);
+            if (is_hex(this.ch(i + 1))) {
+                int code = 0;
+                foreach (this.text(i + 1, k - 1).trim().chars() as x) {
+                    code = code * 16 + ("0123456789abcdef".find(x.lower()) ?? 0);
+                }
+                out += letter(code);
+            } elseif (this.ch(i + 1) != "\n") {
+                out += this.ch(i + 1);
+            }
+            i += k;
+        }
+        return out;
+    }
+
+    // ---- rules ----
+
+    fn rule(context around): !void {
+        array<selector> own = try this.selectors("\{", around.nested);
+        int open = this.at;
+        this.at++;
+        context inner = around;
+        inner.steps = 0;
+        foreach (own as s) {
+            inner.steps += steps_of(s, around.nested ? around.steps : 0);
+        }
+        inner.depth++;
+        if (inner.depth > DEEPEST) {
+            return this.fail("more than " + DEEPEST + " rules in each other", open);
+        }
+        if (around.nested && inner.steps > MOST_STEPS) {
+            return this.fail("too many selectors, with those of the rules around", open);
+        }
+        inner.parents = around.nested ? this.nested(own, around, inner.steps) : own;
+        inner.nested = true;
+        int before = this.out.rules.length;
+        try this.rules(inner, open);
+        if (this.out.rules.length == before) {
+            // A rule without declarations still counts, as before.
+            this.out.rules.push(rule(selectors: inner.parents, declarations: [], when: around.when, layer: around.layer, scopes: around.scopes, starts: around.starts));
+        }
+    }
+
+    // The selectors of a rule in `around`, which have `steps` steps then.
+    fn nested(array<selector> own, context around, int steps): array<selector> {
+        bool writes = this.written + steps <= MOST_WRITTEN;
+        this.written += writes ? steps : 0;
+        css.selector_weight weight = heaviest(around.parents);
+        // One selector or some that count the same can be written out, which is
+        // faster than `:is()`.
+        bool even = writes && around.parents.all(fn(selector p) => p.specificity == weight && p.part == "");
+        array<selector> all = [];
+        foreach (own as s) {
+            all.push(...within(s, around.parents, weight, even));
+        }
+        return all;
+    }
+
+    // A list of selectors up to `end`, which stays there ("" for the end of
+    // the text). With `nested` each may start with a sign, as in `> a`.
+    fn selectors(string end, bool nested): !array<selector> {
+        array<selector> out = [];
+        while (true) {
+            try this.skip();
+            out.push(try this.selector(end, nested));
+            try this.skip();
+            string x = this.ch(this.at);
+            if (x == ",") {
+                this.at++;
+                continue;
+            }
+            if (x == end) {
+                return out;
+            }
+            if (x == "" && end == "") {
+                return out;
+            }
+            return this.fail(end == "\{" ? "expected `,` or `\{` after a selector" : "unexpected `{x}` in a selector", this.at);
+        }
+    }
+
+    fn selector(string end, bool relative): !selector {
+        selector out = selector(parts: []);
+        array<string> links = [];
+        string next = "";
+        string first = this.ch(this.at);
+        if (relative && (first == ">" || first == "+" || first == "~")) {
+            out.lead = first;
+            this.at++;
+            try this.skip();
+        }
+        while (true) {
+            int start = this.at;
+            compound part = compound();
+            bool any = false;
+            string x = this.ch(this.at);
+            if (x == "*") {
+                this.at++;
+                any = true;
+                if (this.ch(this.at) == "|") {
+                    // `*|name`: of any namespace, and there is only one.
+                    this.at++;
+                    any = false;
+                    if (this.ch(this.at) == "*") {
+                        this.at++;
+                        any = true;
+                    }
+                }
+            }
+            if (is_name_start(this.ch(this.at)) || this.ch(this.at) == "\\" && this.word_length(this.at) > 0) {
+                int n = this.word_length(this.at);
+                part.tag = this.plain(this.at, n).lower();
+                this.at += n;
+                out.specificity = css.heavier(out.specificity, css.ONE_TAG);
+                any = true;
+            }
+            while (true) {
+                x = this.ch(this.at);
+                if (out.part != "" && ["#", ".", "[", "&", ":"].contains(x)) {
+                    return this.fail("`::" + out.part + "` is the last of a selector here", this.at);
+                }
+                if (x == "#" || x == ".") {
+                    int n = this.word_length(this.at + 1);
+                    if (n == 0) {
+                        return this.fail("expected a name after `{x}`", this.at);
+                    }
+                    string name = this.plain(this.at + 1, n);
+                    if (this.loose && !this.starts_name(this.at + 1)) {
+                        return this.fail("a name does not start with a digit", this.at, n + 1);
+                    }
+                    if (x == "#") {
+                        if (part.id != "" && part.id != name) {
+                            part.tests.push(check(what: "[", name: "id", how: "=", text: name));
+                        }
+                        part.id = name;
+                        out.specificity = css.heavier(out.specificity, css.ONE_ID);
+                    } else {
+                        part.classes.push(name);
+                        out.specificity = css.heavier(out.specificity, css.ONE_CLASS);
+                    }
+                    this.at += n + 1;
+                } elseif (x == "[") {
+                    part.tests.push(try this.attribute());
+                    out.specificity = css.heavier(out.specificity, css.ONE_CLASS);
+                } elseif (x == "&") {
+                    // The rule around: its selectors come in this place.
+                    this.at++;
+                    part.tests.push(check(what: "&"));
+                } elseif (x == ":") {
+                    if (this.ch(this.at + 1) == ":" || this.is_old_part()) {
+                        out.part = try this.part_name();
+                        out.specificity = css.heavier(out.specificity, css.ONE_TAG);
+                    } else {
+                        judged one = try this.pseudo();
+                        ?state simple = one.simple;
+                        if (simple is state) {
+                            part.states.push(simple);
+                        } else {
+                            part.tests.push(one.asks);
+                        }
+                        out.specificity = css.heavier(out.specificity, one.weight);
+                    }
+                } else {
+                    break;
+                }
+                any = true;
+            }
+            if (!any) {
+                return this.fail("expected a selector", start, this.word_length(start));
+            }
+            if (!out.parts.is_empty()) {
+                out.child.push(next == ">");
+                links.push(next);
+            }
+            out.parts.push(part);
+            int before = this.at;
+            try this.skip();
+            x = this.ch(this.at);
+            if (out.part != "" && x != "," && x != end && x != "" && x != ")") {
+                return this.fail("`::" + out.part + "` is the last of a selector here", before);
+            }
+            if (x == ">" || x == "+" || x == "~") {
+                this.at++;
+                try this.skip();
+                next = x;
+                continue;
+            }
+            if (x == "," || x == end || x == "" || x == ")") {
+                if (links.contains("+") || links.contains("~")) {
+                    out.links = links;
+                }
+                return out;
+            }
+            if (this.at == before) {
+                return this.fail("unexpected `{x}` in a selector", this.at);
+            }
+            next = "";
+        }
+    }
+
+    // `:before` and the others that had one `:` once.
+    fn is_old_part(): bool {
+        return ["before", "after", "first-line", "first-letter"].contains(this.text(this.at + 1, this.word_length(this.at + 1)).lower());
+    }
+
+    fn part_name(): !string {
+        int from = this.at;
+        this.at += this.ch(this.at + 1) == ":" ? 2 : 1;
+        int n = this.word_length(this.at);
+        string name = this.text(this.at, n).lower();
+        this.at += n;
+        if (!PARTS.contains(name) || !css.PARTS_READY.contains(name)) {
+            if (this.ch(this.at) == "(") {
+                this.at = this.past(this.at);
+            }
+            return this.fail("`::{name}` is not supported" + (PARTS.contains(name) ? " yet" : "") + (css.PARTS_READY.is_empty() ? "" : "; the parts of an element are ::" + css.PARTS_READY.join(", ::")), from, this.at - from);
+        }
+        return name;
+    }
+
+    // `[name="value" i]`
+    fn attribute(): !check {
+        int open = this.at;
+        this.at++;
+        try this.skip();
+        if (this.ch(this.at) == "*" && this.ch(this.at + 1) == "|") {
+            this.at += 2;
+        }
+        int n = this.word_length(this.at);
+        if (n == 0 || !this.starts_name(this.at)) {
+            return this.fail("expected the name of an attribute after `[`", open);
+        }
+        check out = check(what: "[", name: this.plain(this.at, n).lower());
+        this.at += n;
+        try this.skip();
+        string x = this.ch(this.at);
+        if (x == "]") {
+            this.at++;
+            return out;
+        }
+        if (x == "=") {
+            out.how = "=";
+            this.at++;
+        } elseif ("~|^$*".contains(x) && x != "" && this.ch(this.at + 1) == "=") {
+            out.how = x + "=";
+            this.at += 2;
+        } else {
+            return this.fail("expected `]` or one of `=`, `~=`, `|=`, `^=`, `$=` and `*=` after an attribute's name", this.at);
+        }
+        try this.skip();
+        x = this.ch(this.at);
+        if (x == "\"" || x == "'") {
+            int to = this.past(this.at);
+            out.text = this.plain(this.at + 1, to - this.at - 2);
+            this.at = to;
+        } else {
+            int k = this.word_length(this.at);
+            if (k == 0) {
+                return this.fail("expected the value of an attribute", this.at);
+            }
+            out.text = this.plain(this.at, k);
+            this.at += k;
+        }
+        try this.skip();
+        x = this.ch(this.at).lower();
+        if (x != "i" && x != "s" && ANY_CASE.contains(out.name)) {
+            out.how += "i";
+        }
+        if (x == "i" || x == "s") {
+            out.how += x == "i" ? "i" : "";
+            this.at++;
+            try this.skip();
+        }
+        if (this.ch(this.at) != "]") {
+            return this.fail("an attribute that is never closed with `]`", open);
+        }
+        this.at++;
+        return out;
+    }
+
+    // `:hover`, `:not(…)`: what the element has to meet, and what that counts.
+    fn pseudo(): !judged {
+        int from = this.at;
+        int n = this.word_length(this.at + 1);
+        string said = this.text(this.at + 1, n);
+        // Only letters of ASCII are the same in capitals: a sign of Kelvin is no `k`.
+        string name = said.bytes().length == said.length ? said.lower() : said;
+        this.at += n + 1;
+        if (this.ch(this.at) != "(") {
+            ?state simple = css.state_of(name);
+            if (simple is state) {
+                return judged(simple: simple, weight: css.ONE_CLASS);
+            }
+            if (STATE_WORDS.contains(name)) {
+                return judged(asks: check(what: name), weight: css.ONE_CLASS);
+            }
+            string why = NO_USE.get(name, "");
+            return this.fail("`:{name}` is not supported" + (why != "" ? ": " + why : (STATE_CALLS.contains(name) ? " without brackets, as `:" + name + "(…)`" : "; the states are :" + STATE_WORDS.join(", :"))), from, n + 1);
+        }
+        int open = this.at;
+        int end = this.past(open) - 1;
+        if (this.ch(end) != ")") {
+            return this.fail("`:{name}(` is never closed with `)`", from, n + 2);
+        }
+        if (this.deepest > DEEPEST) {
+            return this.fail("more than " + DEEPEST + " brackets in each other", from, n + 2);
+        }
+        if (!STATE_CALLS.contains(name)) {
+            string why = NO_USE.get(name, "");
+            return this.fail("`:{name}()` is not supported" + (why != "" ? ": " + why : "; there are :" + STATE_CALLS.map(fn(string s) => s + "()").join(", :")), from, n + 1);
+        }
+        this.at++;
+        if (name == "is" || name == "where" || name == "not" || name == "has") {
+            array<selector> of = try this.selectors(")", name == "has");
+            this.at++;
+            css.selector_weight most = 0;
+            foreach (of as s) {
+                most = s.specificity > most ? s.specificity : most;
+                if (s.part != "") {
+                    return this.fail("`::" + s.part + "` cannot be in `:" + name + "()`", from, n + 1);
+                }
+            }
+            return judged(asks: check(what: name, of: of), weight: name == "where" ? 0 : most);
+        }
+        if (name.starts_with("nth-")) {
+            return try this.nth(name, from, end);
+        }
+        string raw = this.text(this.at, end - this.at).trim();
+        this.at = end + 1;
+        if (name == "dir" && raw.lower() != "ltr" && raw.lower() != "rtl") {
+            return this.fail(":dir() takes ltr or rtl", from, end + 1 - from);
+        }
+        if (raw == "") {
+            return this.fail("`:{name}()` takes a name", from, end + 1 - from);
+        }
+        if (name == "lang") {
+            raw = raw.split(",").map(fn(string x) => x.trim().replace("\"", "").replace("'", "").lower()).join(",");
+        }
+        return judged(asks: check(what: name, text: name == "state" ? raw : raw.lower()), weight: css.ONE_CLASS);
+    }
+
+    // `2n + 1 of .row`, up to the `)` at `end`.
+    fn nth(string name, int from, int end): !judged {
+        string low = this.text(this.at, end - this.at).lower();
+        ?int of_at = null;
+        for (int i = 0; i + 2 < low.length; i++) {
+            // `of` as a word of its own, with a blank, a mark or a comment after it.
+            string next = low.slice(i + 3, i + 4);
+            if (low.slice(i, i + 3) == " of" && next != "" && !(next >= "a" && next <= "z" || next == "-" || next >= "0" && next <= "9" || next == "_")) {
+                of_at = i;
+                break;
+            }
+        }
+        check out = check(what: name);
+        css.selector_weight weight = css.ONE_CLASS;
+        string raw = of_at is int ? low.slice(0, of_at) : low;
+        raw = raw.replace(" ", "").replace("\n", "").replace("\t", "");
+        string wrong = ":" + name + "() takes odd, even, a number or `an + b`, as `3n + 1`";
+        if (raw == "odd" || raw == "even") {
+            out.a = 2;
+            out.b = raw == "odd" ? 1 : 0;
+        } else {
+            ?int cut = raw.find("n");
+            string b = cut is int ? raw.slice(cut + 1) : raw;
+            if (cut is int) {
+                string a = raw.slice(0, cut);
+                a = a.starts_with("+") ? a.slice(1) : a;
+                if (k = int.parse(a == "" || a == "-" ? a + "1" : a) is) {
+                    error: return this.fail(wrong, this.at, end - this.at);
+                    int: out.a = k;
+                }
+            }
+            if (b != "" || cut is null) {
+                b = b.starts_with("+") ? b.slice(1) : b;
+                if (k = int.parse(b) is) {
+                    error: return this.fail(wrong, this.at, end - this.at);
+                    int: out.b = k;
+                }
+            }
+        }
+        if (of_at is int) {
+            if (name != "nth-child" && name != "nth-last-child") {
+                return this.fail("`:" + name + "()` has no `of`", from, end + 1 - from);
+            }
+            this.at += of_at + 3;
+            out.of = try this.selectors(")", false);
+            css.selector_weight most = 0;
+            foreach (out.of as s) {
+                most = s.specificity > most ? s.specificity : most;
+            }
+            weight = css.heavier(weight, most);
+        }
+        this.at = end + 1;
+        return judged(asks: out, weight: weight);
+    }
+
+    // ---- rules with `@` ----
+
+    fn at_rule(context around): !void {
+        int from = this.at;
+        int n = this.word_length(this.at + 1);
+        string name = this.text(this.at + 1, n).lower();
+        this.at += n + 1;
+        int start = this.at;
+        int end = this.until(";\{}");
+        string mark = this.ch(end);
+        string about = css_media.without_comments(this.text(start, end - start)).trim();
+        bool opens = mark == "\{";
+        if (name ==) {
+            "media", "container", "supports", "layer", "scope", "starting-style": {}
+            "charset": {
+                this.at = end + 1;
+                return;
+            }
+            "import": {
+                try this.take_in(around, from, start, end, n + 1);
+                return;
+            }
+            "font-face", "counter-style", "property", "font-palette-values", "position-try": {
+                if (!css.AT_READY.contains(name)) {
+                    return this.fail("@{name} is not supported yet", from, n + 1);
+                }
+                try this.described(name, about, from, end);
+                return;
+            }
+            "keyframes", "-webkit-keyframes": {
+                try this.keyframes(around, about, start, from, end);
+                return;
+            }
+            "view-transition": return this.fail("@{name} is not supported: a window has no pages to go between", from, n + 1);
+            "page": return this.fail("@page is not supported: a window has no pages", from, n + 1);
+            "namespace": return this.fail("@namespace is not supported: the elements of std.ui have no namespaces", from, n + 1);
+            "font-feature-values": {
+                if (!opens || about == "") {
+                    return this.fail("@font-feature-values takes the name of a font and `\{`", from, n + 1);
+                }
+                try this.feature_names(about, end);
+                return;
+            }
+            default: return this.fail("`@{name}` is not a rule of CSS that std.ui knows; there are @media, @container, @supports, @layer, @scope, @starting-style, @keyframes and @property", from, n + 1);
+        }
+        context inner = around;
+        inner.depth++;
+        if (inner.depth > DEEPEST) {
+            return this.fail("more than " + DEEPEST + " rules in each other", from, n + 1);
+        }
+        if (name == "layer") {
+            array<string> names = about == "" ? [] : about.split(",").map(fn(string x) => x.trim());
+            foreach (names as one) {
+                if (one == "" || one.split(".").any(fn(string x) => x == "" || !is_name_start(x.slice(0, 1)))) {
+                    return this.fail("@layer takes names, as `base` or `theme.dark`", start, end - start);
+                }
+                if (one.split(".").length > DEEPEST) {
+                    return this.fail("a layer in more than " + DEEPEST + " others", start, end - start);
+                }
+            }
+            string before = around.layer == "" ? "" : around.layer + ".";
+            if (!opens) {
+                if (names.is_empty() || around.nested) {
+                    return this.fail("@layer takes names, or rules in braces", from, n + 1);
+                }
+                foreach (names as one) {
+                    this.add_layer(before + one);
+                }
+                this.at = end + 1;
+                return;
+            }
+            if (names.length > 1) {
+                return this.fail("@layer with rules in braces takes one name", start, end - start);
+            }
+            if (names.is_empty()) {
+                this.unnamed++;
+                inner.layer = before + "(" + this.unnamed + ")";
+            } else {
+                inner.layer = before + (names.first() ?? "");
+            }
+            this.add_layer(inner.layer);
+        }
+        if (!opens) {
+            return this.fail("expected `\{` after `@{name}`", from, n + 1);
+        }
+        bool holds = true;
+        if (name == "media" || name == "container") {
+            css_media.condition_reader q = new css_media.condition_reader(try this.within_pieces(start, end));
+            if (made = (name == "media" ? q.media() : q.container()) is) {
+                string: return this.fail(made, start, end - start);
+                value: inner.when.push(made);
+            }
+        } elseif (name == "supports") {
+            if (made = css_media.supported(about) is) {
+                string: return this.fail(made, start, end - start);
+                bool: holds = made;
+            }
+        } elseif (name == "starting-style") {
+            if (about != "") {
+                return this.fail("@starting-style takes nothing before its `\{`", start, end - start);
+            }
+            inner.starts = true;
+        } elseif (name == "scope") {
+            inner.scopes.push(try this.scope_of(start, end, around));
+            inner.parents = [];
+            inner.nested = false;
+        }
+        this.at = end + 1;
+        if (!holds) {
+            // What std.ui does not have may be anything.
+            this.at = this.closing(end);
+            return;
+        }
+        try this.rules(inner, end);
+    }
+
+    // The place after the brace that closes the one at `open`.
+    fn closing(int open): int {
+        int depth = 0;
+        int i = open;
+        while (i < this.c.length) {
+            string x = this.ch(i);
+            if (x == "\{") {
+                depth++;
+            } elseif (x == "}") {
+                depth--;
+                if (depth == 0) {
+                    return i + 1;
+                }
+            }
+            int k = this.past(i);
+            i = k == i ? i + 1 : k;
+        }
+        return i;
+    }
+
+    fn within_pieces(int from, int to): !array<value> {
+        return try this.pieces(from, to, true);
+    }
+
+    // `a.b` also names `a`, before it.
+    fn add_layer(string name) {
+        string path = "";
+        foreach (name.split(".") as one) {
+            path = path == "" ? one : path + "." + one;
+            if (!this.layered.has(path)) {
+                this.layered[path] = true;
+                this.out.layers.push(path);
+            }
+        }
+    }
+
+    // `(.card) to (.content)`
+    fn scope_of(int start, int end, context around): !scope {
+        this.at = start;
+        try this.skip();
+        scope out = scope();
+        foreach (["from", "to"] as which) {
+            if (which == "to") {
+                int n = this.word_length(this.at);
+                if (this.at >= end) {
+                    break;
+                }
+                if (this.text(this.at, n).lower() != "to") {
+                    return this.fail("@scope takes a selector in brackets, and one after `to`", this.at, n);
+                }
+                this.at += n;
+                try this.skip();
+            }
+            if (this.ch(this.at) != "(") {
+                if (which == "from" && (this.at >= end || this.text(this.at, 2).lower() == "to")) {
+                    continue;
+                }
+                return this.fail("@scope takes a selector in brackets, as `@scope (.card)`", this.at);
+            }
+            this.at++;
+            array<selector> all = try this.selectors(")", which == "to");
+            this.at++;
+            if (which == "from") {
+                if (around.nested) {
+                    int steps = 0;
+                    foreach (all as s) {
+                        steps += steps_of(s, around.steps);
+                    }
+                    if (steps > MOST_STEPS) {
+                        return this.fail("too many selectors, with those of the rules around", start);
+                    }
+                    all = this.nested(all, around, steps);
+                }
+                out.from = all;
+            } else {
+                out.to = all;
+            }
+            try this.skip();
+        }
+        if (out.from.is_empty() && around.nested) {
+            out.from = around.parents;
+        }
+        return out;
+    }
+
+    // `@import "other.css" layer(base) screen;`
+    fn take_in(context around, int from, int start, int end, int n): !void {
+        ?string folder = this.folder;
+        if (folder is null) {
+            return this.fail("@import works in a file that `css.load` reads; join sheets with `css.join`", from, n);
+        }
+        array<value> ps = try this.pieces(start, end, true);
+        value file = ps.first() ?? css.word("");
+        if (file.kind != kind.text && file.kind != kind.url || this.ch(end) == "\{") {
+            return this.fail("@import takes a file, as `@import \"colors.css\";`", from, n);
+        }
+        if (file.word.contains("://")) {
+            return this.fail("@import takes a file beside this one, and nothing from the web", from, n);
+        }
+        array<value> rest = ps.slice(1);
+        context inner = around;
+        value next = rest.first() ?? css.word("");
+        if (next.kind == kind.word && next.word.lower() == "layer") {
+            this.unnamed++;
+            inner.layer = "(" + this.unnamed + ")";
+            this.add_layer(inner.layer);
+            rest = rest.slice(1);
+        } elseif (next.kind == kind.call && next.word == "layer") {
+            inner.layer = css.written(css.whole(next.parts)).replace(" ", "");
+            this.add_layer(inner.layer);
+            rest = rest.slice(1);
+        }
+        next = rest.first() ?? css.word("");
+        if (next.kind == kind.call && next.word == "supports") {
+            string asked = css.written(css.whole(next.parts));
+            if (made = css_media.supported("(" + asked + ")") is) {
+                string: return this.fail(made, start, end - start);
+                bool: {
+                    if (!made) {
+                        this.at = end + 1;
+                        return;
+                    }
+                }
+            }
+            rest = rest.slice(1);
+        }
+        if (!rest.is_empty()) {
+            css_media.condition_reader q = new css_media.condition_reader(rest);
+            if (made = q.media() is) {
+                string: return this.fail(made, start, end - start);
+                value: inner.when.push(made);
+            }
+        }
+        string path = file.word.starts_with("/") ? file.word : folder + "/" + file.word;
+        if (this.files.contains(path) || this.files.length >= DEEPEST) {
+            return this.fail("`" + path + "` takes itself in", start, end - start);
+        }
+        string text = "";
+        if (got = fs.read_text(path) is) {
+            error: return this.fail("cannot read `" + path + "`: " + got.message, start, end - start);
+            string: text = got;
+        }
+        reader r = new reader(text, false);
+        r.folder = path.slice(0, path.find_last("/") ?? 0);
+        r.unnamed = this.unnamed + 1000;
+        r.files = css_table.chain(this.files, [path]);
+        if (e = r.rules(inner, -1) is) {
+            css.bad_css: return this.fail(path + ":" + e.text_line + ":" + e.text_column + ": " + e.message, start, end - start);
+            error: return e;
+            default: {}
+        }
+        foreach (r.out.layers as l) {
+            this.add_layer(l);
+        }
+        if (inner.layer == "" && inner.when.is_empty()) {
+            this.out.own.push(...r.out.own);
+        }
+        this.out.rules.push(...r.out.rules);
+        this.out.others.push(...r.out.others);
+        this.at = end + 1;
+    }
+
+    // `@font-feature-values Family { @styleset { name: 1 2; } }`: each name is a
+    // declaration `styleset/name`.
+    fn feature_names(string about, int end): !void {
+        at_rule out = at_rule(name: "font-feature-values", about: css.word(about.replace("\"", "").replace("'", "").lower()));
+        this.at = end + 1;
+        string of = "";
+        while (true) {
+            try this.skip();
+            string x = this.ch(this.at);
+            if (x == "") {
+                return this.fail("a rule that is never closed with `}`", end);
+            }
+            int start = this.at;
+            if (x == "}") {
+                this.at++;
+                if (of == "") {
+                    break;
+                }
+                of = "";
+                continue;
+            }
+            if (x == ";") {
+                this.at++;
+                continue;
+            }
+            bool group = x == "@";
+            if (group) {
+                this.at++;
+            }
+            int n = this.word_length(this.at);
+            string key = this.text(this.at, n);
+            this.at += n;
+            try this.skip();
+            if (group) {
+                if (!FEATURE_KINDS.contains(key.lower()) || this.ch(this.at) != "\{" || of != "") {
+                    return this.fail("@font-feature-values has " + FEATURE_KINDS.map(fn(string k) => "@" + k).join(", ") + " in it", start, n + 1);
+                }
+                of = key.lower();
+                this.at++;
+                continue;
+            }
+            if (n == 0 || of == "" || this.ch(this.at) != ":") {
+                return this.fail("expected a name and `:`", start, n);
+            }
+            this.at++;
+            int to = this.until(";}");
+            array<value> ps = try this.pieces(this.at, to);
+            if (ps.is_empty() || ps.any(fn(value v) => v.kind != css.kind.length || v.unit != css.unit.number || v.number < 0.0)) {
+                return this.fail("`{key}` takes the numbers of features", this.at, to - this.at);
+            }
+            out.declarations.push(css.declaration(property: css.property.color, name: of + "/" + key, value: css.list(ps)));
+            this.at = to;
+        }
+        this.out.others.push(out);
+    }
+
+    // `@keyframes name { from { … } 50% { … } to { … } }`
+    private fn keyframes(context around, string about, int start, int from, int end): !void {
+        if (this.ch(end) != "\{") {
+            return this.fail("expected `\{` after `@keyframes`", from, 10);
+        }
+        array<value> named = try this.pieces(start, end);
+        value name = named.first() ?? css.word("");
+        if (named.length != 1 || name.word == "" || name.kind != kind.text && (name.kind != kind.word || name.word.lower() == "none" || name.word.lower() == "default" || css_grammar.WIDE.contains(name.word.lower()))) {
+            return this.fail("@keyframes takes a name", from, 10);
+        }
+        this.at = end + 1;
+        at_rule out = at_rule(name: "keyframes", about: css.word(name.word), when: around.when, layer: around.layer);
+        while (true) {
+            try this.skip();
+            string x = this.ch(this.at);
+            if (x == "") {
+                return this.fail("a rule that is never closed with `}`", end);
+            }
+            if (x == "}") {
+                this.at++;
+                break;
+            }
+            int here = this.at;
+            if (f = this.frames_at() is) {
+                error: try this.leave_out(f, here, true);
+                default: out.frames.push(...f);
+            }
+        }
+        this.out.others.push(out);
+    }
+
+    // `0%, 50% { … }`: the same for each of its moments.
+    private fn frames_at(): !array<css.key_frame> {
+        int start = this.at;
+        int open = this.until("\{;}");
+        array<float> when = [];
+        foreach (css_math.arguments(css.call("", try this.pieces(start, open))) as one) {
+            value p = one.first() ?? css.word("");
+            string w = p.kind == kind.word ? p.word.lower() : "";
+            float at = w == "from" ? 0.0 : (w == "to" ? 1.0 : (p.kind == kind.length && p.unit == unit.percent ? p.number / 100.0 : -1.0));
+            if (one.length != 1 || at < 0.0 || at > 1.0) {
+                return this.fail("a step of @keyframes is `from`, `to` or a percentage from 0% to 100%", start, open - start);
+            }
+            when.push(at);
+        }
+        if (when.is_empty() || this.ch(open) != "\{") {
+            return this.fail("expected `from`, `to` or a percentage, and `\{`", start);
+        }
+        this.at = open + 1;
+        array<declaration> says = [];
+        while (true) {
+            try this.skip();
+            string x = this.ch(this.at);
+            if (x == "") {
+                return this.fail("a rule that is never closed with `}`", open);
+            }
+            if (x == "}") {
+                this.at++;
+                break;
+            }
+            if (x == ";") {
+                this.at++;
+                continue;
+            }
+            int here = this.at;
+            if (d = this.declaration() is) {
+                error: try this.leave_out(d, here, false);
+                default: {
+                    // One that is `!important` counts for nothing there.
+                    says.push(...d.filter(fn(declaration q) => !q.important));
+                }
+            }
+        }
+        return when.map(fn(float at) => css.key_frame(at: at, declarations: says));
+    }
+
+    // `@property --x { … }` and the others that are for no element.
+    fn described(string name, string about, int from, int end): !void {
+        if (this.ch(end) != "\{") {
+            return this.fail("expected `\{` after `@{name}`", from, name.length + 1);
+        }
+        bool named = name != "font-face";
+        if (named && (about == "" || about.contains(" ") || name != "counter-style" && !about.starts_with("--"))) {
+            return this.fail(name == "counter-style" ? "@counter-style takes a name" : "@{name} takes a name that starts with `--`", from, name.length + 1);
+        }
+        this.at = end + 1;
+        at_rule out = at_rule(name: name, about: css.word(about));
+        map<string, string> takes = css_media.DESCRIPTORS.get(name, []);
+        while (true) {
+            try this.skip();
+            string x = this.ch(this.at);
+            if (x == "") {
+                return this.fail("a rule that is never closed with `}`", end);
+            }
+            if (x == "}") {
+                this.at++;
+                break;
+            }
+            if (x == ";") {
+                this.at++;
+                continue;
+            }
+            if (name == "position-try") {
+                out.declarations.push(...try this.declaration());
+                continue;
+            }
+            int from_here = this.at;
+            if (d = this.descriptor(name, takes) is) {
+                error: {
+                    if (!this.loose) {
+                        return d;
+                    }
+                    this.dropped.push(d.message);
+                    this.at = this.until(";}");
+                    if (this.at == from_here) {
+                        this.at++;
+                    }
+                }
+                default: out.declarations.push(d);
+            }
+        }
+        foreach (css_media.NEEDED.get(name, []) as key) {
+            if (!out.declarations.any(fn(declaration d) => d.name == key)) {
+                return this.fail("@{name} needs `{key}`", from, name.length + 1);
+            }
+        }
+        this.out.others.push(out);
+    }
+
+    // One thing that such a rule says.
+    private fn descriptor(string name, map<string, string> takes): !declaration {
+        int start = this.at;
+        int n = this.word_length(this.at);
+        string key = this.text(this.at, n).lower();
+        this.at += n;
+        try this.skip();
+        if (n == 0 || this.ch(this.at) != ":") {
+            return this.fail("expected a name and `:`", start, n);
+        }
+        if (!takes.has(key)) {
+            return this.fail("`{key}` is nothing that @{name} has; there are " + takes.keys().join(", "), start, n);
+        }
+        this.at++;
+        int to = this.until(";}");
+        if (key == "unicode-range") {
+            // `U+4??` is no value as others are.
+            string says = css_media.without_comments(this.text(this.at, to - this.at)).lower().trim();
+            if (!says.split(",").all(fn(string one) => is_range(one.trim()))) {
+                return this.fail("`unicode-range` takes characters, as `U+26, U+30-39, U+4??`", this.at, to - this.at);
+            }
+            this.at = to;
+            return declaration(property: property.custom, name: key, value: css.word(says));
+        }
+        array<value> ps = try this.pieces(this.at, to);
+        string syntax = takes.get(key, "");
+        if (syntax != "" && !css_grammar.holds(syntax, ps) || ps.is_empty()) {
+            return this.fail("`{key}` takes " + syntax, this.at, to - this.at);
+        }
+        if (name == "property" && key == "syntax" && !css_grammar.is_syntax((ps.first() ?? css.word("")).word)) {
+            return this.fail("`syntax` takes `*`, or kinds and words with `|` between them, as `\"<length> | auto\"`", this.at, to - this.at);
+        }
+        this.at = to;
+        return declaration(property: property.custom, name: key, value: css.whole(ps));
+    }
+
+    // ---- declarations ----
+
+    // One declaration, `name: value;`, as the longhands it sets.
+    fn declaration(): !array<declaration> {
+        int start = this.at;
+        bool custom = this.ch(this.at) == "-" && this.ch(this.at + 1) == "-";
+        int n = this.word_length(this.at);
+        if (n == 0 || custom && n == 2) {
+            return this.fail("expected a property name", this.at);
+        }
+        string name = this.plain(this.at, n);
+        this.at += n;
+        try this.skip();
+        if (this.ch(this.at) != ":") {
+            return this.fail("expected `:` after `{name}`", this.at);
+        }
+        this.at++;
+        int vstart = this.at;
+        // The value goes to `;`, or to the `}` that ends the rule. That of a
+        // custom property may have braces in it.
+        int vend = this.until(custom ? ";\{}" : ";}\{");
+        this.at = vend;
+        if (this.ch(this.at) == ";") {
+            this.at++;
+        }
+        // `!important` at its end.
+        int to = vend;
+        while (to > vstart && is_space(this.ch(to - 1))) {
+            to--;
+        }
+        bool important = false;
+        string tail = this.text(to - 9 < vstart ? vstart : to - 9, 9).lower();
+        if (tail == "important") {
+            int k = to - 10;
+            while (k > vstart && is_space(this.ch(k))) {
+                k--;
+            }
+            if (this.ch(k) == "!") {
+                important = true;
+                to = k;
+            }
+        }
+        array<value> ps = try this.pieces(vstart, to);
+        if (ps.is_empty() && !custom) {
+            return this.fail("`{name}` has no value", start, n);
+        }
+        array<declaration> out = [];
+        if (custom) {
+            out = [declaration(property: property.custom, name: name.slice(2), value: ps.is_empty() ? css.list([]) : one(ps))];
+        } else {
+            name = css_table.plain_name(name.lower());
+            if (!css_table.has(name) || css.is_later(name)) {
+                return this.fail(css_table.has(name) ? "`{name}` is not supported yet" : (is_moving(name) ? "`{name}` is not supported; there are `transition` and `animation`" : "`{name}` is not a supported property"), start, n);
+            }
+            ?array<declaration> made = longhands(name, ps);
+            if (made is array<declaration>) {
+                out = made;
+            } else {
+                return this.explained(name, ps, vstart);
+            }
+        }
+        if (important) {
+            foreach (out as i => d) {
+                out[i] = d with { important: true };
+            }
+        }
+        return out;
+    }
+
+    // Why the pieces are no value of the property.
+    fn explained(string name, array<value> ps, int vstart): error {
+        int first = this.starts.first() ?? vstart;
+        int last = (this.starts.last() ?? vstart) + (this.lengths.last() ?? 1);
+        string syntax = css_table.syntax_of(name);
+        foreach (ps as i => p) {
+            int at = this.starts.get(i) ?? first;
+            int length = this.lengths.get(i) ?? 1;
+            if (p.kind == kind.call && css_math.is_function(p.word)) {
+                if (r = css_math.read(p) is) {
+                    string: return this.fail(r, at, length);
+                    value: {}
+                }
+            }
+            if (p.kind == kind.length && p.unit == unit.number && p.number != 0.0 && !css_grammar.takes(syntax, "number") && !css_grammar.takes(syntax, "integer") && (css_grammar.takes(syntax, "length") || css_grammar.takes(syntax, "length-percentage"))) {
+                return this.fail("a length needs a unit, as `" + css.shown(p.number) + "px`", at, length);
+            }
+            if (css_grammar.takes(syntax, "color") && (p.kind == kind.word || p.kind == kind.call) && !css_grammar.words(syntax).contains(p.kind == kind.call ? p.word + "(" : p.word.lower())) {
+                string bad = css_color.trouble(p);
+                if (bad != "" && (p.kind == kind.word || css_color.function_names().contains(p.word))) {
+                    return this.fail(bad, at, length);
+                }
+            }
+        }
+        array<string> words = css.words_of(name);
+        string takes = syntax;
+        if (css_grammar.holds(syntax, [css.px(1.0)]) && words.is_empty()) {
+            takes = "a length, as `4px` or `1.5em`";
+        } elseif (syntax.length > 160) {
+            takes = words.is_empty() ? "another value" : words.join(", ");
+        }
+        return this.fail("`{name}` takes {takes}", first, last - first);
+    }
+
+    // ---- pieces ----
+
+    // Splits a value into pieces. With `open`, as for a question of `@media`,
+    // `:`, `<`, `>` and `=` are signs too.
+    fn pieces(int from, int to, bool open = false): !array<value> {
+        this.starts = [];
+        this.lengths = [];
+        piece_reader r = new piece_reader(this, to, open);
+        r.i = from;
+        array<value> out = [];
+        while (true) {
+            r.space();
+            if (r.i >= to) {
+                return out;
+            }
+            int start = r.i;
+            out.push(try r.next());
+            this.starts.push(start);
+            this.lengths.push(r.i - start);
+        }
+    }
+}
+
+// Takes pieces from the text of a reader, up to `to`.
+class piece_reader {
+    public int i = 0;
+
+    construct(reader r, int to, bool open) {
+        this.r = r;
+        this.to = to;
+        this.open = open;
+    }
+
+    reader r;
+    int to;
+    bool open;
+
+    fn space() {
+        while (this.i < this.to) {
+            if (is_space(this.r.ch(this.i))) {
+                this.i++;
+            } elseif (this.r.ch(this.i) == "/" && this.r.ch(this.i + 1) == "*") {
+                this.i = this.r.past(this.i);
+            } else {
+                return;
+            }
+        }
+    }
+
+    fn next(): !value {
+        reader r = this.r;
+        int i = this.i;
+        string x = r.ch(i);
+        if (x == "," || x == "/" || x == "*") {
+            this.i++;
+            return css.mark(x);
+        }
+        if ((x == "+" || x == "-") && (is_space(r.ch(i + 1)) || r.ch(i + 1) == "(")) {
+            this.i++;
+            return css.mark(x);
+        }
+        if (this.open && (x == ":" || x == "<" || x == ">" || x == "=")) {
+            this.i += (x == "<" || x == ">") && r.ch(i + 1) == "=" ? 2 : 1;
+            return css.mark(r.text(i, this.i - i));
+        }
+        if (x == "#") {
+            int n = r.word_length(i + 1);
+            this.i += n + 1;
+            ?int c = css.hex_color(r.text(i + 1, n));
+            if (c is null) {
+                return r.fail("`#" + r.text(i + 1, n) + "` is not a color; write #rgb, #rrggbb or #rrggbbaa", i, n + 1);
+            }
+            return css.argb(c);
+        }
+        if (x == "$") {
+            int n = r.word_length(i + 1);
+            while (r.ch(i + 1 + n) == "." && is_name_start(r.ch(i + 2 + n))) {
+                n += 1 + r.word_length(i + 2 + n);
+            }
+            if (n == 0) {
+                return r.fail("expected a variable's name after `$`", i);
+            }
+            if (!r.block) {
+                return r.fail("`$` takes a PPL variable, which only a <:css block can do", i, n + 1);
+            }
+            this.i += n + 1;
+            return value(kind: kind.ppl, word: r.text(i + 1, n));
+        }
+        if (x == "\"" || x == "'") {
+            int end = r.past(i);
+            if (end > this.to || r.ch(end - 1) != x) {
+                return r.fail("a string that is never closed", i);
+            }
+            this.i = end;
+            return css.text(r.plain(i + 1, end - i - 2));
+        }
+        if (x == "[") {
+            int end = r.past(i);
+            if (end > this.to) {
+                return r.fail("`[` is never closed with `]`", i);
+            }
+            array<string> names = [];
+            this.i++;
+            while (true) {
+                this.space();
+                if (this.i >= end - 1) {
+                    break;
+                }
+                int n = r.word_length(this.i);
+                if (n == 0) {
+                    return r.fail("expected a name", this.i);
+                }
+                names.push(r.plain(this.i, n));
+                this.i += n;
+            }
+            this.i = end;
+            return css.names(names);
+        }
+        if (is_digit(x) || (x == "-" || x == "+" || x == ".") && (is_digit(r.ch(i + 1)) || x != "." && r.ch(i + 1) == "." && is_digit(r.ch(i + 2)))) {
+            return try this.number();
+        }
+        if (x == "(") {
+            return try this.call("", i);
+        }
+        int n = is_name_start(x) || x == "-" || x == "\\" ? r.word_length(i) : 0;
+        if (n > 0) {
+            string w = r.plain(i, n);
+            this.i += n;
+            if (r.ch(this.i) == "(") {
+                return try this.call(w, i);
+            }
+            return css.word(w);
+        }
+        return r.fail("unexpected `{x}` in a value", i);
+    }
+
+    fn number(): !value {
+        reader r = this.r;
+        int from = this.i;
+        int j = from + 1;
+        while (j < this.to && (is_digit(r.ch(j)) || r.ch(j) == "." && is_digit(r.ch(j + 1)))) {
+            j++;
+        }
+        string e = r.ch(j).lower();
+        if (e == "e" && (is_digit(r.ch(j + 1)) || (r.ch(j + 1) == "-" || r.ch(j + 1) == "+") && is_digit(r.ch(j + 2)))) {
+            j += 2;
+            while (j < this.to && is_digit(r.ch(j))) {
+                j++;
+            }
+        }
+        string num = r.text(from, j - from);
+        num = num.starts_with("+") ? num.slice(1) : num;
+        num = num.starts_with(".") ? "0" + num : (num.starts_with("-.") ? "-0" + num.slice(1) : num);
+        float v = 0.0;
+        if (f = float.parse(num) is) {
+            error: return r.fail("`{num}` is not a number", from, j - from);
+            default: v = f;
+        }
+        int k = j;
+        if (r.ch(k) == "%") {
+            k++;
+        } else {
+            while (k < this.to && is_letter(r.ch(k))) {
+                k++;
+            }
+        }
+        this.i = k;
+        string u = r.text(j, k - j).lower();
+        ?value made = css_math.with_unit(v, u);
+        if (made is null) {
+            return r.fail("`{u}` is not a unit", from, k - from);
+        }
+        return made;
+    }
+
+    // What is in the brackets after a function's name.
+    fn call(string written, int start): !value {
+        reader r = this.r;
+        string name = written.lower();
+        int end = r.past(this.i);
+        if (end > this.to) {
+            return r.fail("`{written}(` is never closed with `)`", start, written.length + 1);
+        }
+        if (r.deepest > DEEPEST) {
+            return r.fail("more than " + DEEPEST + " brackets in each other", start);
+        }
+        if (name == "type" && [">", "*"].any(fn(string x) => r.text(this.i, end - this.i).contains(x)) || name == "type" && !["\"", "'"].any(fn(string x) => r.text(this.i, end - this.i).contains(x))) {
+            // What `attr()` is to read: a syntax as that of `@property`.
+            string syntax = r.text(this.i + 1, end - this.i - 2).trim();
+            if (!css_grammar.is_syntax(syntax)) {
+                return r.fail("`type()` takes `*`, or kinds and words with `|` between them, as `type(<length> | auto)`", start, end - start);
+            }
+            this.i = end;
+            return css.call("type", [css.text(syntax)]);
+        }
+        if (name == "url" || name == "src") {
+            int a = this.i + 1;
+            while (is_space(r.ch(a))) {
+                a++;
+            }
+            if (r.ch(a) != "\"" && r.ch(a) != "'") {
+                // An address may have anything in it, but no `)`.
+                int z = this.i + 1;
+                while (z < this.to && r.ch(z) != ")") {
+                    if (r.ch(z) == "\\" && r.ch(z + 1) == "\n") {
+                        return r.fail("an address ends on the line where it starts", z);
+                    }
+                    z += r.ch(z) == "\\" ? 2 : 1;
+                }
+                z = z < this.to ? z : this.to;
+                this.i = z + 1;
+                return css.url(r.plain(a, z - a).trim());
+            }
+        }
+        piece_reader inner = new piece_reader(r, end - 1, this.open && name != "url" || name == "if" || name == "style");
+        inner.i = this.i + 1;
+        array<value> parts = [];
+        while (true) {
+            inner.space();
+            if (inner.i >= end - 1) {
+                break;
+            }
+            parts.push(try inner.next());
+        }
+        this.i = end;
+        if (name == "url" || name == "src") {
+            value v = parts.first() ?? css.text("");
+            return css.url(v.word);
+        }
+        if (name == "var") {
+            value v = parts.first() ?? css.word("");
+            value comma = parts.get(1) ?? css.mark(",");
+            if (v.kind != kind.word || !v.word.starts_with("--") || v.word.length < 3 || comma.word != ",") {
+                return r.fail("expected var(--name) or var(--name, otherwise)", start, end - start);
+            }
+            return css.variable(v.word.slice(2), parts.length < 2 ? null : parts.slice(2));
+        }
+        if (name == "env") {
+            // The edges of a phone's screen; a window has none.
+            value v = parts.first() ?? css.word("");
+            if (v.word.starts_with("safe-area-") || v.word.starts_with("keyboard-") || v.word.starts_with("titlebar-area-")) {
+                return css.px(0.0);
+            }
+            if (parts.length < 3) {
+                return r.fail("std.ui does not know `env(" + v.word + ")`", start, end - start);
+            }
+            return css.whole(parts.slice(2));
+        }
+        if (name == "image" && parts.length == 1) {
+            // A color all over, as a picture without a size.
+            return css.call("linear-gradient", [parts.first() ?? css.word(""), css.mark(","), parts.first() ?? css.word("")]);
+        }
+        value made = css.call(name, parts);
+        if (css_math.is_function(name) && !has_open(made)) {
+            if (v = css_math.read(made) is) {
+                // A mistake is told where the property is known.
+                string: return made;
+                value: return v;
+            }
+        }
+        return made;
+    }
+}
+
+// Whether a value has a variable in it, so that it is not known yet.
+fn has_open(value v): bool {
+    return v.kind == kind.variable || v.kind == kind.ppl || v.kind == kind.call && v.word == "attr" || v.parts.any(fn(value p) => has_open(p));
+}
+
+record judged {
+    ?state simple = null;
+    check asks = check(what: "");
+    css.selector_weight weight = 0;
+}
+
+fn is_moving(string name): bool {
+    return name.starts_with("animation") || name.starts_with("transition") || name.starts_with("view-transition") || name.contains("-timeline") || name.starts_with("timeline-");
+}
+
+// ---- nesting ----
+
+fn has_and(selector s): bool {
+    return s.parts.any(fn(compound c) => c.tests.any(fn(check t) => t.what == "&" || t.of.any(fn(selector o) => has_and(o))));
+}
+
+// How many steps a selector has when `&`, or what it is inside of, has `around`; 0 for
+// one that is in no other rule.
+fn steps_of(selector s, int around): int {
+    return steps_in(s, around) + (around > 0 && !has_and(s) ? around : 0);
+}
+
+fn steps_in(selector s, int around): int {
+    int out = s.parts.length;
+    foreach (s.parts as c) {
+        foreach (c.tests as t) {
+            out += t.what == "&" ? around : 0;
+            foreach (t.of as o) {
+                out += steps_in(o, around);
+            }
+        }
+    }
+    return out;
+}
+
+fn heaviest(array<selector> all): css.selector_weight {
+    css.selector_weight out = 0;
+    foreach (all as s) {
+        out = s.specificity > out ? s.specificity : out;
+    }
+    return out;
+}
+
+// A selector in a rule with the selectors `parents`: `&` stands for what they
+// match, and without one it is for what is inside that. `weight` is what the heaviest of
+// them counts, and with `even` they are written out.
+fn within(selector s, array<selector> parents, css.selector_weight weight, bool even): array<selector> {
+    if (!has_and(s)) {
+        if (even) {
+            return parents.map(fn(selector p) => joined(p, s, s.lead));
+        }
+        return [joined(selector(parts: [compound(tests: [check(what: "is", of: parents)])], specificity: weight), s, s.lead)];
+    }
+    compound first = s.parts.first() ?? compound();
+    int ands = 0;
+    foreach (s.parts as c) {
+        ands += c.tests.filter(fn(check t) => t.what == "&").length;
+    }
+    if (even && s.lead == "" && ands == 1 && first.tests.any(fn(check t) => t.what == "&") && !s.parts.any(fn(compound c) => c.tests.any(fn(check t) => t.of.any(fn(selector o) => has_and(o))))) {
+        bool fits = first.tag == "" && first.id == "" || parents.all(fn(selector p) => (p.parts.last() ?? compound()).tag == "" && (p.parts.last() ?? compound()).id == "");
+        if (fits) {
+            compound rest = first;
+            rest.tests = first.tests.filter(fn(check t) => t.what != "&");
+            return parents.map(fn(selector p) => merged(p, rest, s));
+        }
+    }
+    selector out = replaced(s, parents, weight);
+    if (out.lead != "") {
+        out = joined(selector(parts: [compound(tests: [check(what: "is", of: parents)])], specificity: weight), out, out.lead);
+    }
+    return [out];
+}
+
+fn links_of(selector s): array<string> {
+    return s.links.is_empty() ? s.child.map(fn(bool c) => c ? ">" : "") : s.links;
+}
+
+fn linked(selector s, array<string> links): selector {
+    selector out = s;
+    out.child = links.map(fn(string l) => l == ">");
+    out.links = links.contains("+") || links.contains("~") ? links : [];
+    return out;
+}
+
+fn joined(selector a, selector b, string link): selector {
+    selector out = selector(parts: css_table.chain(a.parts, b.parts), specificity: css.heavier(a.specificity, b.specificity), part: b.part, lead: a.lead);
+    return linked(out, css_table.chain(links_of(a), [link], links_of(b)));
+}
+
+// `b`, whose first step is `rest` and the last step of `a` together.
+fn merged(selector a, compound rest, selector b): selector {
+    compound last = a.parts.last() ?? compound();
+    last.tag = last.tag == "" ? rest.tag : last.tag;
+    last.id = last.id == "" ? rest.id : last.id;
+    last.classes.push(...rest.classes);
+    last.states.push(...rest.states);
+    last.tests.push(...rest.tests);
+    selector out = selector(parts: css_table.chain(a.parts.slice(0, a.parts.length - 1), [last], b.parts.slice(1)), specificity: css.heavier(a.specificity, b.specificity), part: b.part, lead: a.lead);
+    return linked(out, css_table.chain(links_of(a), links_of(b)));
+}
+
+// With `:is()` in the place of each `&`.
+fn replaced(selector s, array<selector> parents, css.selector_weight weight): selector {
+    selector out = s;
+    foreach (s.parts as i => c) {
+        compound made = c;
+        foreach (c.tests as k => t) {
+            if (t.what == "&") {
+                discard made.tests[k] = check(what: "is", of: parents);
+                out.specificity = css.heavier(out.specificity, weight);
+            } elseif (!t.of.is_empty()) {
+                check inner = t;
+                inner.of = t.of.map(fn(selector o) => replaced(o, parents, weight));
+                discard made.tests[k] = inner;
+                if (t.what != "where") {
+                    // The heaviest one in it counts, which may be another one now.
+                    out.specificity = css.heavier(css.lighter(out.specificity, heaviest(t.of)), heaviest(inner.of));
+                }
+            }
+        }
+        discard out.parts[i] = made;
+    }
+    return out;
+}
+
+// ---- values ----
+
+// The value of a custom property: of one piece where it can be, a shadow when
+// it reads as one, and else its pieces.
+public fn one(array<value> ps): value {
+    if (ps.length == 1) {
+        value p = ps.first() ?? css.word("");
+        if (p.kind == kind.word && !p.word.starts_with("-")) {
+            ?int c = css_color.named(p.word.lower());
+            return c is int ? css.argb(c) : p;
+        }
+        if (p.kind == kind.call && !css.has_variable(p)) {
+            ?value g = simple_gradient(p);
+            if (g is value) {
+                return g;
+            }
+            if (css_color.function_names().contains(p.word) && css_color.trouble(p) == "" && css_color.is_fixed(p)) {
+                return css_color.exact(p, new css_color.around()) ?? p;
+            }
+        }
+        return p;
+    }
+    ?value s = simple_shadow(ps);
+    return s is value ? s : css.list(ps);
+}
+
+// `linear-gradient(top, …, bottom)` of colors that are known, without lengths:
+// the kind that is painted the fastest. Else null.
+fn simple_gradient(value v): ?value {
+    if (v.word != "linear-gradient") {
+        return null;
+    }
+    array<array<value>> args = css_math.arguments(v);
+    array<value> first = args.first() ?? [];
+    if (first.length == 2 && (first.get(0) ?? css.word("")).word.lower() == "to" && (first.get(1) ?? css.word("")).word.lower() == "bottom") {
+        args = args.slice(1);
+    }
+    if (args.length < 2) {
+        return null;
+    }
+    array<stop> stops = [];
+    bool plain = args.length == 2;
+    foreach (args as i => a) {
+        value color = a.first() ?? css.word("");
+        if (a.length > 2 || a.is_empty() || css_color.trouble(color) != "" || !css_color.is_fixed(color)) {
+            return null;
+        }
+        if (css_color.is_newer(css_color.exact(color, new css_color.around()) ?? color)) {
+            return null;
+        }
+        float at = float(i) / float(args.length - 1);
+        ?value place = a.get(1);
+        if (place is value) {
+            if (place.kind != kind.length || place.unit != unit.percent && !(place.number == 0.0 && place.unit.value <= unit.number.value) || place.number < 0.0 || place.number > 100.0) {
+                return null;
+            }
+            at = place.number / 100.0;
+            plain = false;
+        } elseif (!plain && i > 0 && i < args.length - 1 && args.any(fn(array<value> b) => b.length > 1)) {
+            // One without a place stands between its neighbours.
+            return null;
+        }
+        float before = (stops.last() ?? stop(at: 0.0, color: 0)).at;
+        stops.push(stop(at: at < before ? before : at, color: css_color.color_of(color, new css_color.around()) ?? 0));
+    }
+    int top = (stops.first() ?? stop(at: 0.0, color: 0)).color;
+    int bottom = (stops.last() ?? stop(at: 0.0, color: 0)).color;
+    return css.gradient(top, bottom, plain ? [] : stops);
+}
+
+// The shadows of a list whose lengths are in pixels and whose colors are known
+// or a custom property; else null.
+fn simple_shadow(array<value> ps): ?value {
+    ?value out = null;
+    foreach (css_math.arguments(css.call("", ps)) as each) {
+        array<float> lens = [];
+        bool inset = false;
+        int color = 0x55000000;
+        string name = "";
+        int colors = 0;
+        foreach (each as p) {
+            if (p.kind == kind.length && (p.unit == unit.px || p.unit == unit.number && p.number == 0.0)) {
+                lens.push(p.number);
+            } elseif (p.kind == kind.word && p.word.lower() == "inset" && !inset) {
+                inset = true;
+            } elseif (p.kind == kind.variable && p.number == 0.0) {
+                name = p.word;
+                colors++;
+            } elseif (css_color.trouble(p) == "" && css_color.is_fixed(p)) {
+                color = css_color.color_of(p, new css_color.around()) ?? 0;
+                colors++;
+            } else {
+                return null;
+            }
+        }
+        if (lens.length < 2 || lens.length > 4 || colors != 1 || (lens.get(2) ?? 0.0) < 0.0) {
+            return null;
+        }
+        value s = css.shadow(lens.get(0) ?? 0.0, lens.get(1) ?? 0.0, lens.get(2) ?? 0.0, lens.get(3) ?? 0.0, color, name, inset);
+        if (out is value) {
+            value all = out;
+            all.others.push(css.shade(x: s.x, y: s.y, blur: s.blur, spread: s.spread, color: s.color, inset: s.inset, word: s.word));
+            out = all;
+        } else {
+            out = s;
+        }
+    }
+    return out;
+}
+
+// ---- what a declaration sets ----
+
+const array<string> SIDES = ["top", "right", "bottom", "left"];
+
+fn set(string name, value v, string from = ""): declaration {
+    return declaration(property: css.property_of(name) ?? property.custom, value: v, name: from);
+}
+
+// The longhands that a declaration of any property sets, given its value in
+// pieces; null when that is no value of it.
+public fn longhands(string name, array<value> ps): ?array<declaration> {
+    array<string> sets = css_table.sets_of(name);
+    value first = ps.first() ?? css.word("");
+    if (ps.length == 1) {
+        if (first.kind == kind.word && css_grammar.WIDE.contains(first.word.lower())) {
+            value w = css.word(first.word.lower());
+            if (name == "all") {
+                return css_table.names().filter(fn(string n) => css.property_of(n) is property && n != "direction" && n != "unicode-bidi" && !css.is_later(n)).map(fn(string n) => set(n, w));
+            }
+            return sets.is_empty() ? [set(name, w)] : sets.filter(fn(string n) => !css.is_later(n)).map(fn(string n) => set(n, w));
+        }
+        // A whole value that is a variable sets every longhand to it.
+        if (first.kind == kind.variable && first.number == 0.0 || first.kind == kind.ppl) {
+            if (OLD_SETS.has(name)) {
+                return OLD_SETS.get(name, []).map(fn(string n) => set(n, first, first.kind == kind.variable ? name : ""));
+            }
+            if (sets.is_empty()) {
+                return [set(name, first)];
+            }
+        }
+    }
+    if (ps.any(fn(value p) => has_open(p) && !(p.kind == kind.ppl))) {
+        ?value typed = name == "box-shadow" ? simple_shadow(ps) : null;
+        if (typed is value) {
+            return [set(name, typed)];
+        }
+        return [declaration(property: property.pending, name: name, value: css.list(ps))];
+    }
+    if (!css_grammar.accepts(name, ps)) {
+        return null;
+    }
+    if (sets.is_empty()) {
+        return [set(name, typed(name, ps), name == "background-color" ? name : "")];
+    }
+    return spread(name, ps);
+}
+
+// The shorthands that `$name` and `var(--name)` set as a whole: what they set.
+const map<string, array<string>> OLD_SETS = [
+    "margin" => ["margin-top", "margin-right", "margin-bottom", "margin-left"],
+    "padding" => ["padding-top", "padding-right", "padding-bottom", "padding-left"],
+    "border-width" => ["border-top-width", "border-right-width", "border-bottom-width", "border-left-width"],
+    "border-color" => ["border-top-color", "border-right-color", "border-bottom-color", "border-left-color"],
+    "border-radius" => ["border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius"],
+    "background" => ["background"],
+    "gap" => ["gap"],
+    "overflow" => ["overflow"],
+];
+
+// The value of a longhand, in the simplest form.
+fn typed(string name, array<value> ps): value {
+    if (name == "font-family") {
+        // The families with a comma between them.
+        array<string> all = [];
+        foreach (css_math.arguments(css.call("", ps)) as f) {
+            all.push(f.map(fn(value p) => p.word).join(" "));
+        }
+        return css.word(all.join(", "));
+    }
+    if (name == "box-shadow") {
+        if (ps.length == 1 && (ps.first() ?? css.word("")).word.lower() == "none") {
+            return css.shadow(0.0, 0.0, 0.0, 0.0, 0);
+        }
+        ?value s = simple_shadow(ps);
+        return s is value ? s : css.list(neat(name, ps));
+    }
+    if (ps.length > 1) {
+        return css.list(neat(name, ps));
+    }
+    value v = neat(name, ps).first() ?? css.word("");
+    int k = (css.property_of(name) ?? property.custom).value;
+    if (k < property.custom.value) {
+        if (v.kind == kind.word) {
+            if (v.word == "auto" && (k < 26 || name == "flex-basis")) {
+                return css.automatic();
+            }
+            if (v.word == "none" && k < 26) {
+                return css.none();
+            }
+            if (name == "font-weight" && (v.word == "normal" || v.word == "bold")) {
+                return css.number(v.word == "bold" ? 700.0 : 400.0);
+            }
+            if (name.ends_with("-width") && name.starts_with("border") && v.word != "medium") {
+                return css.px(v.word == "thin" ? 1.0 : 5.0);
+            }
+        }
+        if (v.kind == kind.length && v.unit == unit.number && (k < 26 || name == "flex-basis" || name == "font-size" || name == "gap")) {
+            return css.px(0.0);
+        }
+        if (name == "opacity" && v.kind == kind.length && v.unit == unit.percent) {
+            return css.number(v.number / 100.0);
+        }
+    }
+    return v;
+}
+
+// The pieces with the words that the property knows in small letters, and the
+// colors that are known as colors.
+fn neat(string name, array<value> ps): array<value> {
+    string syntax = css_table.syntax_of(name);
+    array<string> words = css_grammar.words(syntax);
+    bool colored = css_grammar.takes(syntax, "color");
+    return ps.map(fn(value p) => neat_one(p, words, colored));
+}
+
+fn neat_one(value p, array<string> words, bool colored): value {
+    if (p.kind == kind.word) {
+        string low = p.word.lower();
+        if (words.contains(low)) {
+            return css.word(low);
+        }
+        if (colored && css_color.trouble(p) == "") {
+            ?int c = css_color.named(low);
+            return c is int ? css.argb(c) : css.word(low);
+        }
+        return p;
+    }
+    if (p.kind == kind.call && css_color.function_names().contains(p.word) && css_color.trouble(p) == "" && css_color.is_fixed(p)) {
+        return css.argb(css_color.color_of(p, new css_color.around()) ?? 0);
+    }
+    if (p.parts.is_empty() || p.kind == kind.names || p.kind == kind.variable) {
+        return p;
+    }
+    value out = p;
+    bool inner = colored || p.word.contains("gradient") || p.word == "drop-shadow";
+    bool mixes = p.word.contains("gradient");
+    out.parts = p.parts.map(fn(value q): value {
+        if (mixes && q.kind == kind.call && css_color.function_names().contains(q.word) && css_color.trouble(q) == "" && css_color.is_fixed(q)) {
+            return css_color.exact(q, new css_color.around()) ?? q;
+        }
+        return neat_one(q, words, inner);
+    } using (mixes, words, inner));
+    return out;
+}
+
+// One to four values for the sides or corners, as in CSS.
+fn four(array<value> ps): array<value> {
+    value a = ps.get(0) ?? css.px(0.0);
+    value b = ps.get(1) ?? a;
+    value c = ps.get(2) ?? a;
+    return [a, b, c, ps.get(3) ?? b];
+}
+
+public fn first_of(string name): value {
+    if (v = value_of(css_table.initial_of(name)) is) {
+        error: return css.word("");
+        value: return typed(name, css.pieces(v));
+    }
+}
+
+fn spread(string name, array<value> ps): ?array<declaration> {
+    array<string> sets = css_table.sets_of(name);
+    value first = ps.first() ?? css.word("");
+    if (name ==) {
+        "margin", "padding", "border-width", "border-style", "border-color", "inset", "scroll-margin", "scroll-padding": {
+            array<value> vs = four(ps);
+            array<declaration> out = [];
+            foreach (sets as i => n) {
+                out.push(set(n, typed(n, [vs.get(i) ?? first])));
+            }
+            if (name == "border-style" && vs.all(fn(value v) => v.word == first.word)) {
+                // One style for all sides, as before there were others.
+                string w = first.word.lower();
+                if (css.is_later("border-top-style")) {
+                    return w == "none" || w == "hidden" ? SIDES.map(fn(string s) => set("border-" + s + "-width", css.px(0.0))) : (w == "solid" ? [] : null);
+                }
+            }
+            return out;
+        }
+        "border-radius": {
+            int cut = -1;
+            foreach (ps as i => p) {
+                cut = p.kind == kind.mark && p.word == "/" ? i : cut;
+            }
+            array<value> across = four(cut < 0 ? ps : ps.slice(0, cut));
+            array<value> down = cut < 0 ? across : four(ps.slice(cut + 1));
+            array<declaration> out = [];
+            foreach (sets as i => n) {
+                value a = typed(n, [across.get(i) ?? first]);
+                value b = typed(n, [down.get(i) ?? first]);
+                out.push(set(n, a == b ? a : css.list([a, b])));
+            }
+            return out;
+        }
+        "border", "border-top", "border-right", "border-bottom", "border-left": return border(name, ps);
+        "border-block", "border-inline", "border-block-start", "border-block-end", "border-inline-start", "border-inline-end", "column-rule": {
+            array<string> one = [name, name];
+            if (name == "border-block" || name == "border-inline") {
+                one = [name + "-start", name + "-end"];
+            } else {
+                one = [name];
+            }
+            array<declaration> out = [];
+            line_parts l = line_of(ps);
+            foreach (one as n) {
+                out.push(set(n + "-width", l.width ?? css.word("medium")), set(n + "-style", css.word(l.style == "" ? "none" : l.style)), set(n + "-color", l.color ?? css.word("currentcolor")));
+            }
+            return out.filter(fn(declaration d) => !css.is_later(css.name_of(d.property)));
+        }
+        "background": return background(ps);
+        "background-position": {
+            array<array<value>> x = [];
+            array<array<value>> y = [];
+            foreach (css_math.arguments(css.call("", ps)) as one) {
+                array<array<value>> both = place_of(one);
+                x.push(both.get(0) ?? []);
+                y.push(both.get(1) ?? []);
+            }
+            return [set("background-position-x", commas(x)), set("background-position-y", commas(y))];
+        }
+        "mask": return mask(ps);
+        "flex": {
+            if (ps.length == 1 && first.kind == kind.word) {
+                string w = first.word.lower();
+                if (w == "none") {
+                    return [set("flex-grow", css.number(0.0)), set("flex-shrink", css.number(0.0)), set("flex-basis", css.automatic())];
+                }
+                if (w == "auto") {
+                    return [set("flex-grow", css.number(1.0)), set("flex-shrink", css.number(1.0)), set("flex-basis", css.automatic())];
+                }
+            }
+            array<value> numbers = [];
+            ?value basis = null;
+            foreach (ps as i => p) {
+                bool is_number = css_math.is_amount(p) && css_math.type_of(p) == "number";
+                if (is_number && numbers.length < 2 && (numbers.is_empty() || basis is null)) {
+                    numbers.push(p);
+                } elseif (is_number && p.number != 0.0) {
+                    // A length needs its unit.
+                    return null;
+                } else {
+                    basis = p;
+                }
+            }
+            return [set("flex-grow", numbers.get(0) ?? css.number(1.0)), set("flex-shrink", numbers.get(1) ?? css.number(1.0)), set("flex-basis", basis is value ? typed("flex-basis", [basis]) : css.px(0.0))];
+        }
+        "gap", "grid-gap": {
+            if (ps.length == 1) {
+                if (first.kind == kind.length && first.unit == unit.percent) {
+                    return [set("row-gap", first), set("column-gap", first)];
+                }
+                return [set("gap", typed("row-gap", ps).word == "normal" ? css.word("normal") : (first.kind == kind.length && first.unit == unit.number ? css.px(0.0) : first))];
+            }
+            return [set("row-gap", typed("row-gap", [first])), set("column-gap", typed("column-gap", [ps.get(1) ?? first]))];
+        }
+        "overflow": {
+            // `overlay` is the old name of `auto`.
+            fn(value): string how = fn(value v) => v.word.lower() == "overlay" ? "auto" : v.word.lower();
+            string w = how(first);
+            if (ps.length == 1 && w != "clip") {
+                return [set("overflow", css.word(w))];
+            }
+            return [set("overflow-x", css.word(w)), set("overflow-y", css.word(how(ps.get(1) ?? first)))];
+        }
+        "overscroll-behavior", "contain-intrinsic-size", "border-block-width", "border-block-style", "border-block-color", "border-inline-width", "border-inline-style", "border-inline-color", "margin-block", "margin-inline", "padding-block", "padding-inline", "inset-block", "inset-inline", "scroll-margin-block", "scroll-margin-inline", "scroll-padding-block", "scroll-padding-inline", "place-content", "place-items", "place-self": {
+            string a = sets.get(0) ?? "";
+            string b = sets.get(1) ?? "";
+            int end = css_grammar.longest(css_table.syntax_of(a), ps, 0);
+            // The longest first value that leaves one for the second.
+            for (int i = end; i > 0; i--) {
+                if (css_grammar.accepts(a, ps.slice(0, i)) && (i == ps.length || css_grammar.accepts(b, ps.slice(i)))) {
+                    value one = typed(a, ps.slice(0, i));
+                    value two = i == ps.length ? one : typed(b, ps.slice(i));
+                    if (i == ps.length && name == "place-content" && one.word.contains("baseline")) {
+                        two = css.word("start");
+                    }
+                    return [set(a, one), set(b, two)];
+                }
+            }
+            return null;
+        }
+        "grid-row", "grid-column", "grid-area": return grid_lines(sets, ps);
+        "grid-template", "grid": return css_media.grid(name, ps);
+        "container": {
+            int cut = -1;
+            foreach (ps as i => p) {
+                cut = p.kind == kind.mark ? i : cut;
+            }
+            return [set("container-name", typed("container-name", cut < 0 ? ps : ps.slice(0, cut))), set("container-type", cut < 0 ? css.word("normal") : typed("container-type", ps.slice(cut + 1)))];
+        }
+        "white-space": {
+            string w = first.word.lower();
+            if (ps.length == 1 && ["normal", "nowrap", "pre", "pre-wrap", "pre-line", "break-spaces"].contains(w)) {
+                return [set("white-space", css.word(w))];
+            }
+        }
+        "font": return font(ps);
+        "font-variant": {
+            array<declaration> out = sets.map(fn(string n) => set(n, css.word("normal")));
+            if (ps.length == 1 && (first.word.lower() == "normal" || first.word.lower() == "none")) {
+                discard out[0] = set("font-variant-ligatures", css.word(first.word.lower()));
+                return out;
+            }
+        }
+        "font-synthesis": {
+            array<string> words = ps.map(fn(value p) => p.word.lower());
+            return [set("font-synthesis-weight", css.word(words.contains("weight") ? "auto" : "none")), set("font-synthesis-style", css.word(words.contains("style") ? "auto" : (words.contains("oblique-only") ? "oblique-only" : "none"))), set("font-synthesis-small-caps", css.word(words.contains("small-caps") ? "auto" : "none"))];
+        }
+        "text-box": {
+            if (ps.length == 1 && first.word.lower() == "normal") {
+                return [set("text-box-trim", css.word("none")), set("text-box-edge", css.word("auto"))];
+            }
+            ?map<string, array<value>> m = css_grammar.split(sets, ps);
+            if (m is map<string, array<value>>) {
+                return [set("text-box-trim", m.has("text-box-trim") ? typed("text-box-trim", m.get("text-box-trim", [])) : css.word("trim-both")), set("text-box-edge", m.has("text-box-edge") ? typed("text-box-edge", m.get("text-box-edge", [])) : css.word("auto"))];
+            }
+        }
+        "list-style": {
+            // `none` is for the image or the type, whichever is not there.
+            array<value> rest = ps.filter(fn(value p) => p.word.lower() != "none");
+            int nones = ps.length - rest.length;
+            if (nones > 0) {
+                ?map<string, array<value>> m = rest.is_empty() ? [] : css_grammar.split(sets, rest);
+                if (m is map<string, array<value>>) {
+                    return [set("list-style-position", m.has("list-style-position") ? typed("list-style-position", m.get("list-style-position", [])) : css.word("outside")), set("list-style-image", m.has("list-style-image") ? typed("list-style-image", m.get("list-style-image", [])) : css.word("none")), set("list-style-type", m.has("list-style-type") ? typed("list-style-type", m.get("list-style-type", [])) : css.word("none"))];
+                }
+            }
+        }
+        "offset": return offset(ps);
+        "transition", "animation": return each_part(name, ps);
+        "border-image": return border_image(ps);
+        "page-break-before", "page-break-after": return [set(sets.first() ?? "", css.word(first.word.lower() == "always" ? "page" : first.word.lower()))];
+        "position-try": {
+            int end = css_grammar.longest(css_table.syntax_of("position-try-order"), ps, 0);
+            bool ordered = end > 0 && end < ps.length;
+            return [set("position-try-order", ordered ? typed("position-try-order", ps.slice(0, end)) : css.word("normal")), set("position-try-fallbacks", typed("position-try-fallbacks", ordered ? ps.slice(end) : ps))];
+        }
+        default: {}
+    }
+    // The others are their longhands in any order; one that is left out gets
+    // its first value.
+    ?map<string, array<value>> parts = css_grammar.split(sets, ps);
+    if (parts is null) {
+        return null;
+    }
+    array<declaration> out = [];
+    foreach (sets as n) {
+        out.push(set(n, parts.has(n) ? typed(n, parts.get(n, [])) : first_of(n)));
+    }
+    return out;
+}
+
+record line_parts {
+    ?value width = null;
+    string style = "";
+    ?value color = null;
+}
+
+fn line_of(array<value> ps): line_parts {
+    line_parts out = line_parts();
+    foreach (ps as p) {
+        string w = p.word.lower();
+        if (css_math.is_amount(p) || p.kind == kind.word && (w == "thin" || w == "medium" || w == "thick")) {
+            out.width = typed("border-top-width", [p]);
+        } elseif (p.kind == kind.word && ["none", "hidden", "dotted", "dashed", "solid", "double", "groove", "ridge", "inset", "outset"].contains(w)) {
+            out.style = w;
+        } else {
+            out.color = typed("border-top-color", [p]);
+        }
+    }
+    return out;
+}
+
+// `border` and that of one side. A border is a solid line unless it says
+// something else; the declaration of the width says how the shorthand was
+// written, so that what it leaves out can be set back, see `beside`.
+fn border(string name, array<value> ps): ?array<declaration> {
+    line_parts l = line_of(ps);
+    if (l.style == "none" || l.style == "hidden") {
+        l.width = css.px(0.0);
+    }
+    bool solid = l.style == "" || l.style == "solid" || l.style == "none" || l.style == "hidden";
+    if (!solid && css.is_later("border-top-style")) {
+        return null;
+    }
+    array<string> which = name == "border" ? SIDES : [name.slice(7)];
+    array<declaration> out = [];
+    foreach (which as s) {
+        value w = l.width ?? css.px(1.0);
+        w = w.kind == kind.word ? css.px(3.0) : w;
+        out.push(set("border-" + s + "-width", w, (name == "border" ? "border" : "side") + (l.style == "" ? "" : " " + l.style) + (l.color is null ? " plain" : "") + (l.width is null ? " unsaid" : "")));
+        if (!solid) {
+            out.push(set("border-" + s + "-style", css.word(l.style)));
+        }
+        ?value color = l.color;
+        if (color is value) {
+            out.push(set("border-" + s + "-color", color));
+        }
+    }
+    return out;
+}
+
+// What a shorthand sets back, that its declarations do not say. `web` is for
+// styles that go by the specifications in all things.
+public fn beside(declaration d, bool web): array<declaration> {
+    array<declaration> out = [];
+    int k = d.property.value;
+    if (k >= property.border_top_width.value && k <= property.border_left_width.value && (d.name.starts_with("border") || d.name.starts_with("side"))) {
+        array<string> words = d.name.split(" ");
+        bool unsaid = words.contains("unsaid");
+        words = words.filter(fn(string w) => w != "unsaid");
+        string side = SIDES.get(k - property.border_top_width.value) ?? "top";
+        if (!css.is_later("border-top-style")) {
+            string style = "";
+            foreach (words.slice(1) as w) {
+                style = w != "plain" ? w : style;
+            }
+            if (style == "" || style == "solid" || style == "none" || style == "hidden") {
+                out.push(set("border-" + side + "-style", css.word(style == "" ? (web ? "none" : "solid") : style)));
+            }
+        }
+        if (web && unsaid && !words.contains("none") && !words.contains("hidden")) {
+            // Without a width it is `medium`.
+            out.push(set("border-" + side + "-width", css.px(3.0)));
+        }
+        if (web && words.contains("plain")) {
+            out.push(set("border-" + side + "-color", css.word("currentcolor")));
+        }
+        if (d.name.starts_with("border") && side == "top" && !css.is_later("border-image-source")) {
+            foreach (css_table.sets_of("border-image") as n) {
+                out.push(set(n, first_of(n)));
+            }
+        }
+    }
+    if (d.property == property.white_space && d.value.kind == kind.word) {
+        string w = d.value.word;
+        if (css_grammar.WIDE.contains(w)) {
+            out.push(set("white-space-collapse", d.value), set("text-wrap-mode", d.value));
+        } else {
+            out.push(set("white-space-collapse", css.word(w == "pre" || w == "pre-wrap" ? "preserve" : (w == "pre-line" ? "preserve-breaks" : (w == "break-spaces" ? w : "collapse")))));
+            out.push(set("text-wrap-mode", css.word(w == "nowrap" || w == "pre" ? "nowrap" : "wrap")));
+        }
+    }
+    if (d.property == property.overflow) {
+        value w = d.value.word == "visible" || css_grammar.WIDE.contains(d.value.word) ? d.value : css.word(d.value.word);
+        out.push(set("overflow-x", w), set("overflow-y", w));
+    }
+    if (d.property == property.gap) {
+        out.push(set("row-gap", d.value), set("column-gap", d.value));
+    }
+    if (d.property == property.background && d.name == "" && !css.is_later("background-image")) {
+        foreach (css_table.sets_of("background") as n) {
+            if (n != "background-color") {
+                out.push(set(n, first_of(n)));
+            }
+        }
+    }
+    return out;
+}
+
+// `transition` and `animation`: parts with commas between them, each with some of the
+// longhands in any order. Of two times the first is how long it takes.
+fn each_part(string name, array<value> ps): ?array<declaration> {
+    // What may be a word of another one is tried last.
+    array<string> order = name == "transition" ? ["duration", "timing-function", "delay", "behavior", "property"] : ["duration", "timing-function", "delay", "iteration-count", "direction", "fill-mode", "play-state", "name"];
+    order = order.map(fn(string n) => name + "-" + n);
+    string which = order.last() ?? "";
+    array<string> sets = css_table.sets_of(name);
+    map<string, array<array<value>>> out = [];
+    array<array<value>> all = css_math.arguments(css.call("", ps));
+    foreach (all as one) {
+        ?map<string, array<value>> parts = css_grammar.split(order, one);
+        if (parts is null || parts.has(name + "-delay") && !parts.has(name + "-duration")) {
+            return null;
+        }
+        if (name == "transition" && all.length > 1 && (parts.get(which, []).first() ?? css.word("")).word.lower() == "none") {
+            return null;
+        }
+        foreach (sets as n) {
+            array<array<value>> now = out.get(n, []);
+            now.push(parts.has(n) ? neat(n, parts.get(n, [])) : [first_of(n)]);
+            out[n] = now;
+        }
+    }
+    return sets.map(fn(string n) => set(n, commas(out.get(n, []))));
+}
+
+fn commas(array<array<value>> each): value {
+    array<value> out = [];
+    foreach (each as i => one) {
+        if (i > 0) {
+            out.push(css.mark(","));
+        }
+        out.push(...one);
+    }
+    return css.whole(out);
+}
+
+// A position as one across and one down.
+public fn place_of(array<value> ps): array<array<value>> {
+    array<value> x = [];
+    array<value> y = [];
+    array<value> free = [];
+    int i = 0;
+    while (i < ps.length) {
+        value p = ps.get(i) ?? css.word("");
+        string w = p.kind == kind.word ? p.word.lower() : "";
+        ?value next = ps.get(i + 1);
+        bool more = next is value && next.kind != kind.word && ps.length > 2;
+        if (w == "left" || w == "right" || w == "top" || w == "bottom") {
+            array<value> one = [css.word(w)];
+            if (more && next is value) {
+                one.push(next);
+                i++;
+            }
+            if (w == "left" || w == "right") {
+                x = one;
+            } else {
+                y = one;
+            }
+        } else {
+            free.push(w == "center" ? css.word("center") : p);
+        }
+        i++;
+    }
+    foreach (free as f) {
+        // The first one that is free is across, unless that is known.
+        if (x.is_empty()) {
+            x = [f];
+        } else {
+            y = [f];
+        }
+    }
+    return [x.is_empty() ? [css.word("center")] : x, y.is_empty() ? [css.word("center")] : y];
+}
+
+fn background(array<value> ps): ?array<declaration> {
+    value first = ps.first() ?? css.word("");
+    if (ps.length == 1) {
+        if (first.kind == kind.word && first.word.lower() == "none") {
+            return [set("background", css.argb(0))];
+        }
+        if (css_color.trouble(first) == "") {
+            return [set("background", typed("background-color", ps))];
+        }
+        ?value g = first.kind == kind.call ? simple_gradient(first) : null;
+        if (g is value) {
+            return [set("background", g)];
+        }
+    }
+    if (css.is_later("background-image")) {
+        return null;
+    }
+    return layers(ps);
+}
+
+fn layers(array<value> ps): ?array<declaration> {
+    map<string, array<array<value>>> out = [];
+    value color = css.argb(0);
+    array<string> names = ["background-image", "background-position", "background-repeat", "background-attachment", "background-origin", "background-clip", "background-color"];
+    foreach (css_math.arguments(css.call("", ps)) as layer) {
+        // The size comes after the position, with a `/`.
+        array<value> size = [];
+        array<value> rest = [];
+        int i = 0;
+        while (i < layer.length) {
+            value p = layer.get(i) ?? css.word("");
+            if (p.kind == kind.mark && p.word == "/") {
+                int end = css_grammar.longest("<bg-size>", layer, i + 1);
+                size = layer.slice(i + 1, end);
+                i = end;
+                continue;
+            }
+            rest.push(p);
+            i++;
+        }
+        ?map<string, array<value>> parts = css_grammar.split(names, rest);
+        if (parts is null) {
+            return null;
+        }
+        if (parts.has("background-color")) {
+            color = typed("background-color", parts.get("background-color", []));
+        }
+        array<array<value>> place = parts.has("background-position") ? place_of(parts.get("background-position", [])) : [[css.percent(0.0)], [css.percent(0.0)]];
+        // One box is both what the image starts in and what it is cut to.
+        array<value> origin = parts.get("background-origin", [css.word("padding-box")]);
+        array<value> clip = parts.get("background-clip", parts.has("background-origin") ? origin : [css.word("border-box")]);
+        if (!parts.has("background-origin") && parts.has("background-clip") && css_grammar.holds("<visual-box>", clip)) {
+            origin = clip;
+        }
+        map<string, array<value>> made = [
+            "background-image" => parts.get("background-image", [css.word("none")]),
+            "background-position-x" => place.get(0) ?? [],
+            "background-position-y" => place.get(1) ?? [],
+            "background-size" => size.is_empty() ? [css.word("auto")] : size,
+            "background-repeat" => parts.get("background-repeat", [css.word("repeat")]),
+            "background-attachment" => parts.get("background-attachment", [css.word("scroll")]),
+            "background-origin" => origin,
+            "background-clip" => clip,
+        ];
+        foreach (made as n => v) {
+            array<array<value>> all = out.get(n, []);
+            all.push(neat(n, v));
+            out[n] = all;
+        }
+    }
+    array<declaration> all = [set("background", color, "background-color")];
+    foreach (out as n => v) {
+        all.push(set(n, commas(v)));
+    }
+    return all;
+}
+
+fn mask(array<value> ps): ?array<declaration> {
+    map<string, array<array<value>>> out = [];
+    array<string> names = ["mask-image", "mask-position", "mask-repeat", "mask-origin", "mask-clip", "mask-composite", "mask-mode"];
+    foreach (css_math.arguments(css.call("", ps)) as layer) {
+        array<value> size = [];
+        array<value> rest = [];
+        int i = 0;
+        while (i < layer.length) {
+            value p = layer.get(i) ?? css.word("");
+            if (p.kind == kind.mark && p.word == "/") {
+                int end = css_grammar.longest("<bg-size>", layer, i + 1);
+                size = layer.slice(i + 1, end);
+                i = end;
+                continue;
+            }
+            rest.push(p);
+            i++;
+        }
+        ?map<string, array<value>> parts = css_grammar.split(names, rest);
+        if (parts is null) {
+            return null;
+        }
+        array<value> origin = parts.get("mask-origin", [css.word("border-box")]);
+        foreach (names as n) {
+            array<value> v = parts.has(n) ? parts.get(n, []) : (n == "mask-clip" ? origin : css.pieces(first_of(n)));
+            array<array<value>> all = out.get(n, []);
+            all.push(neat(n, v));
+            out[n] = all;
+        }
+        array<array<value>> sizes = out.get("mask-size", []);
+        sizes.push(size.is_empty() ? [css.word("auto")] : neat("mask-size", size));
+        out["mask-size"] = sizes;
+    }
+    array<declaration> all = [];
+    foreach (out as n => v) {
+        all.push(set(n, commas(v)));
+    }
+    return all;
+}
+
+fn slashed(array<value> ps): array<array<value>> {
+    array<array<value>> out = [];
+    array<value> now = [];
+    foreach (ps as p) {
+        if (p.kind == kind.mark && p.word == "/") {
+            out.push(now);
+            now = [];
+        } else {
+            now.push(p);
+        }
+    }
+    out.push(now);
+    return out;
+}
+
+fn border_image(array<value> ps): ?array<declaration> {
+    array<array<value>> parts = slashed(ps);
+    array<value> first = parts.first() ?? [];
+    array<value> width = parts.get(1) ?? [];
+    array<value> outset = parts.get(2) ?? [];
+    // What comes after the last `/` ends where the next part starts.
+    array<value> last = parts.length == 1 ? [] : parts.last() ?? [];
+    string name = parts.length == 2 ? "border-image-width" : "border-image-outset";
+    array<value> rest = [];
+    if (parts.length > 1) {
+        int end = css_grammar.longest(css_table.syntax_of(name), last, 0);
+        end = end < 0 ? 0 : end;
+        rest = last.slice(end);
+        if (parts.length == 2) {
+            width = last.slice(0, end);
+        } else {
+            outset = last.slice(0, end);
+        }
+    }
+    ?map<string, array<value>> m = css_grammar.split(["border-image-source", "border-image-slice", "border-image-repeat"], css_table.chain(first, rest));
+    if (m is null) {
+        return null;
+    }
+    array<declaration> out = [];
+    foreach (css_table.sets_of("border-image") as n) {
+        array<value> v = m.get(n, n == "border-image-width" ? width : (n == "border-image-outset" ? outset : []));
+        out.push(set(n, v.is_empty() ? first_of(n) : typed(n, v)));
+    }
+    return out;
+}
+
+fn grid_lines(array<string> sets, array<value> ps): array<declaration> {
+    array<value> lines = slashed(ps).map(fn(array<value> l) => css.whole(neat("grid-row-start", l)));
+    array<declaration> out = [];
+    foreach (sets as i => n) {
+        value v = lines.get(i) ?? css.word("");
+        if (i >= lines.length) {
+            // Left out: the name of the line it belongs to, or `auto`.
+            int from = sets.length == 2 ? 0 : (i == 3 && lines.length > 1 ? 1 : 0);
+            value of = lines.get(from) ?? css.word("auto");
+            v = of.kind == kind.word && of.word != "auto" ? of : css.word("auto");
+        }
+        out.push(set(n, v));
+    }
+    return out;
+}
+
+fn offset(array<value> ps): ?array<declaration> {
+    array<array<value>> parts = slashed(ps);
+    array<value> main = parts.first() ?? [];
+    map<string, array<value>> made = [];
+    int at = css_grammar.longest(css_table.syntax_of("offset-position"), main, 0);
+    // `none` and a path are not a position.
+    if (at > 0) {
+        made["offset-position"] = main.slice(0, at);
+        main = main.slice(at);
+    }
+    int end = css_grammar.longest(css_table.syntax_of("offset-path"), main, 0);
+    if (end > 0) {
+        made["offset-path"] = main.slice(0, end);
+        main = main.slice(end);
+    }
+    if (!main.is_empty()) {
+        ?map<string, array<value>> m = css_grammar.split(["offset-distance", "offset-rotate"], main);
+        if (m is null) {
+            return null;
+        }
+        foreach (m as n => v) {
+            made[n] = v;
+        }
+    }
+    if (parts.length > 1) {
+        made["offset-anchor"] = parts.get(1) ?? [];
+    }
+    return css_table.sets_of("offset").map(fn(string n) => set(n, made.has(n) ? typed(n, made.get(n, [])) : first_of(n)));
+}
+
+fn font(array<value> ps): ?array<declaration> {
+    value first = ps.first() ?? css.word("");
+    map<string, value> made = [];
+    if (ps.length == 1 && first.kind == kind.word) {
+        // The font of the system for a part of a window is that of the theme.
+        made["font-size"] = css.rem(first.word.lower() == "small-caption" ? 0.85 : 1.0);
+        made["font-family"] = css.word("system-ui");
+    } else {
+        int i = 0;
+        // Up to the size, which is the first length.
+        while (i < ps.length && !css_grammar.accepts("font-size", [ps.get(i) ?? css.word("")]) || (ps.get(i) ?? css.word("")).kind == kind.length && (ps.get(i) ?? css.word("")).unit == unit.number) {
+            value p = ps.get(i) ?? css.word("");
+            string w = p.word.lower();
+            if (w == "normal") {
+                i++;
+                continue;
+            }
+            if (css_grammar.accepts("font-weight", [p])) {
+                made["font-weight"] = typed("font-weight", [p]);
+            } elseif (w == "small-caps") {
+                made["font-variant-caps"] = css.word(w);
+            } elseif (w == "oblique" && css_math.is_amount(ps.get(i + 1) ?? css.word("")) && css_math.type_of(ps.get(i + 1) ?? css.word("")) == "angle") {
+                made["font-style"] = typed("font-style", ps.slice(i, i + 2));
+                i++;
+            } elseif (css_grammar.accepts("font-style", [p])) {
+                made["font-style"] = typed("font-style", [p]);
+            } else {
+                made["font-stretch"] = typed("font-stretch", [p]);
+            }
+            i++;
+        }
+        made["font-size"] = typed("font-size", [ps.get(i) ?? css.word("medium")]);
+        i++;
+        if ((ps.get(i) ?? css.word("")).word == "/") {
+            made["line-height"] = typed("line-height", [ps.get(i + 1) ?? css.word("normal")]);
+            i += 2;
+        }
+        made["font-family"] = typed("font-family", ps.slice(i));
+    }
+    return css_table.sets_of("font").filter(fn(string n) => !css.is_later(n)).map(fn(string n) => set(n, made.has(n) ? made.get(n, css.word("")) : (n == "font-weight" ? css.number(400.0) : first_of(n))));
+}
+
+// ---- characters ----
+
+fn letter(int code): string {
+    if (made = string.from_code_point(code == 0 ? 0xFFFD : code) is) {
+        error: return "\u{FFFD}";
+        string: return made;
+    }
+}
+
+fn is_space(string x): bool {
+    return x == " " || x == "\n" || x == "\t" || x == "\r" || x == "\u{C}";
+}
+
+fn is_digit(string x): bool {
+    return x >= "0" && x <= "9" && x.length == 1;
+}
+
+fn is_letter(string x): bool {
+    return x.length == 1 && (x >= "a" && x <= "z" || x >= "A" && x <= "Z");
+}
+
+fn is_hex(string x): bool {
+    return is_digit(x) || x.length == 1 && (x >= "a" && x <= "f" || x >= "A" && x <= "F");
+}
+
+fn is_name_start(string x): bool {
+    return is_letter(x) || x == "_" || x.length == 1 && x >= "\u{80}";
+}
+
+fn is_name_char(string x): bool {
+    return is_name_start(x) || is_digit(x) || x == "-";
+}
+
+// Whether a text is `u+26`, `u+30-39` or `u+4??`.
+fn is_range(string s): bool {
+    if (!s.starts_with("u+")) {
+        return false;
+    }
+    array<string> ends = s.slice(2).split("-");
+    fn(string): bool digits = fn(string t): bool {
+        for (int i = 0; i < t.length; i++) {
+            if (!"0123456789abcdef".contains(t.slice(i, i + 1))) {
+                return false;
+            }
+        }
+        return t != "" && t.length <= 6;
+    };
+    if (ends.length == 2) {
+        return ends.all(digits);
+    }
+    string one = ends.first() ?? "";
+    string known = one;
+    while (known.ends_with("?")) {
+        known = known.slice(0, known.length - 1);
+    }
+    return ends.length == 1 && one.length <= 6 && one != "" && (known == "" || digits(known));
+}

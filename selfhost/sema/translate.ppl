@@ -1,0 +1,1070 @@
+// `__()` (section 19.26): the texts of a program that a translation can
+// take the place of. This file finds them in the syntax trees, reads the
+// `.po` files, checks the one against the other, and writes the `.pot`
+// file and the module of the translations that go into the program.
+// `sema.body` checks the calls.
+import std.fs;
+import std.path;
+import cli.host;
+import cli.paths.{shown};
+import sema.load.{file, parse_one};
+import sema.plurals;
+import sema.plurals.{rule};
+import syntax.ast.{tree, node, nk};
+import syntax.made.{made_line, made_text};
+import syntax.token.{diag, path_name, token, token_extra};
+
+// The module of the standard library that `__()` calls, the one with the
+// translations, which `table` writes, and the public name.
+const string HOME = "std.translate";
+const string TABLE = "std.translate.table";
+
+// What stands between the context and the text, and between the forms of a
+// plural, as in the files of gettext.
+const string AFTER_CONTEXT = "\u{4}";
+const string AFTER_FORM = "\u{0}";
+
+// What stands between a text and its translation, and between two of them,
+// in the module that `table` writes.
+const string AFTER_KEY = "\u{1}";
+const string AFTER_ENTRY = "\u{2}";
+
+// A build's own wishes: the folder with `po`, "" for a build without
+// translations, as that of the tests, and whether links are refused.
+record wishes {
+    string folder = "";
+    bool strict = false;
+}
+
+// A text as a literal has it, with `{a.b}` for each value in it, and the
+// names of these.
+record pattern {
+    string text = "";
+    array<string> names = [];
+    // A brace that is only a brace has this name after it, which is also
+    // that of a value.
+    string twice = "";
+}
+
+// One call of `__()`.
+record mark {
+    // Its place, and the module's file as it is written into the .pot file.
+    int file = 0;
+    int lo = 0;
+    int hi = 0;
+    string where = "";
+    // From the standard library, or from a library with a folder `po`, which is this one: both
+    // have translations of their own.
+    bool library = false;
+    string home = "";
+    pattern one = pattern();
+    // Of a call with three arguments.
+    bool counted = false;
+    pattern many = pattern();
+    // The name of the number, when it is one.
+    string count = "";
+    string context = "";
+    // What the program says to the translators.
+    string note = "";
+}
+
+// The arguments of a call, by their nodes, or what is wrong and where.
+record given {
+    int one = -1;
+    int many = -1;
+    int count = -1;
+    mark said = mark();
+    string wrong = "";
+    int at = -1;
+}
+
+fn key_of(string context, string text): string {
+    return context == "" ? text : context + AFTER_CONTEXT + text;
+}
+
+fn unparen(tree t, int n): int {
+    int at = n;
+    while (at >= 0 && t.get(at).k == nk.paren && t.get(at).b < 0) {
+        at = t.get(at).a;
+    }
+    return at;
+}
+
+// The text that node `n` writes out, or null when it is no literal.
+fn pattern_of(file f, int n): ?pattern {
+    node e = f.t.get(unparen(f.t, n));
+    if (e.k != nk.str_e && e.k != nk.raw) {
+        return null;
+    }
+    ?token tk = f.lx.tokens.get(e.a);
+    if (tk is null) {
+        return null;
+    }
+    ?token_extra more = tk.extra < 0 ? null : f.lx.extras.get(tk.extra);
+    pattern out = pattern();
+    if (more is null) {
+        out.text = tk.text;
+        return out;
+    }
+    string plain = "";
+    foreach (more.parts as p) {
+        if (p.is_text) {
+            out.text += p.text;
+            plain += p.text + "\u{0}";
+            continue;
+        }
+        string name = p.path.map(fn(path_name x) => x.name).join(".");
+        out.text += "\{" + name + "}";
+        if (!out.names.contains(name)) {
+            out.names.push(name);
+        }
+    }
+    foreach (out.names as name) {
+        if (plain.contains("\{" + name + "}")) {
+            out.twice = name;
+        }
+    }
+    return out;
+}
+
+// The names of the values in the literal at node `n`, one for each place
+// where it has one.
+fn order_of(file f, int n): array<string> {
+    array<string> out = [];
+    node e = f.t.get(unparen(f.t, n));
+    ?token tk = f.lx.tokens.get(e.a);
+    ?token_extra more = tk is token && tk.extra >= 0 ? f.lx.extras.get(tk.extra) : null;
+    if (more is token_extra) {
+        foreach (more.parts as p) {
+            if (!p.is_text) {
+                out.push(p.path.map(fn(path_name x) => x.name).join("."));
+            }
+        }
+    }
+    return out;
+}
+
+// The name `a.b` that node `n` spells, or "".
+fn path_of(tree t, int n): string {
+    node e = t.get(unparen(t, n));
+    if (e.k == nk.ident) {
+        return e.text;
+    } elseif (e.k == nk.this_e) {
+        return "this";
+    } elseif (e.k == nk.member_e) {
+        string before = path_of(t, e.a);
+        return before == "" ? "" : before + "." + t.get(e.b).text;
+    }
+    return "";
+}
+
+// Reads the arguments of a call of `__()`, the list `args`.
+fn read_call(file f, int args): given {
+    given out = given();
+    tree t = f.t;
+    array<int> plain = [];
+    for (int i = 0; i < t.count(args); i++) {
+        node a = t.get(t.item(args, i));
+        if (a.f != 0) {
+            out.wrong = "`__()` takes no `move` and no `...`";
+            out.at = t.item(args, i);
+            return out;
+        }
+        if (a.a < 0) {
+            plain.push(a.b);
+            continue;
+        }
+        if (t.get(a.a).text != "context") {
+            out.wrong = "`__()` has no parameter `" + t.get(a.a).text + "`; the only one with a name is `context:` (section 19.26)";
+            out.at = t.item(args, i);
+            return out;
+        }
+        ?pattern c = pattern_of(f, a.b);
+        if (c is null || !c.names.is_empty() || c.text == "") {
+            out.wrong = "the context of `__()` is a plain string literal (section 19.26)";
+            out.at = a.b;
+            return out;
+        }
+        out.said.context = c.text;
+    }
+    if (plain.length != 1 && plain.length != 3) {
+        out.wrong = "`__()` takes a text, as in `__(\"Save\")`, or a text for one, a text for more and the number, as in `__(\"\{n} file\", \"\{n} files\", n)` (section 19.26)";
+        return out;
+    }
+    for (int i = 0; i < plain.length && i < 2; i++) {
+        int at = plain.get(i) ?? -1;
+        ?pattern p = pattern_of(f, at);
+        if (p is null) {
+            out.wrong = "the text of `__()` is written out in the call, since the compiler lists the texts for the translators; for one of several texts, write a call for each (section 19.26)";
+            out.at = at;
+            return out;
+        }
+        if (p.text == "") {
+            out.wrong = "the text of `__()` is empty (section 19.26)";
+            out.at = at;
+            return out;
+        }
+        if (p.twice != "") {
+            out.wrong = "a translator could not tell the value `\{" + p.twice + "}` from the braces that this text writes itself; join the two with `+` (section 19.26)";
+            out.at = at;
+            return out;
+        }
+        if (i == 0) {
+            out.one = at;
+            out.said.one = p;
+        } else {
+            out.many = at;
+            out.said.many = p;
+            out.said.counted = true;
+        }
+    }
+    if (plain.length == 3) {
+        out.count = plain.get(2) ?? -1;
+        out.said.count = path_of(t, out.count);
+    }
+    return out;
+}
+
+// Whether a file has a `__` of its own, by a declaration or an import; then
+// it is no call of this one.
+fn has_own(file f): bool {
+    tree t = f.t;
+    node root = t.get(t.root);
+    for (int i = 0; i < t.count(root.c); i++) {
+        node im = t.get(t.item(root.c, i));
+        for (int k = 0; im.b >= 0 && k < t.count(im.b); k++) {
+            node name = t.get(t.item(im.b, k));
+            if (t.get(name.b >= 0 ? name.b : name.a).text == "__") {
+                return true;
+            }
+        }
+    }
+    for (int i = 0; i < t.count(root.d); i++) {
+        node d = t.get(t.get(t.item(root.d, i)).c);
+        if (d.k == nk.exportc) {
+            d = t.get(d.a);
+        }
+        if (d.k == nk.static_item) {
+            node m = t.get(t.get(d.a).c);
+            if (m.k == nk.field && t.get(m.b).text == "__") {
+                return true;
+            }
+        } elseif (d.k == nk.extern_block) {
+            for (int k = 0; k < t.count(d.c); k++) {
+                if (t.get(t.get(t.get(t.item(d.c, k)).a).a).text == "__") {
+                    return true;
+                }
+            }
+        } elseif ((d.k == nk.fn_decl || d.k == nk.record_decl || d.k == nk.class_decl || d.k == nk.alias) && t.get(d.a).text == "__") {
+            return true;
+        } elseif (d.k == nk.const_decl && t.get(d.b).text == "__") {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The text of line `n` of a file, from 0.
+fn line_text(file f, int n): string {
+    if (n < 0 || n >= f.line_starts.length) {
+        return "";
+    }
+    int from = f.line_starts.get(n) ?? 0;
+    int to = f.line_starts.get(n + 1) ?? f.src.length;
+    if (s = string.from_utf8(f.src.slice(from, to)) is) {
+        string: return s.trim();
+        default: return "";
+    }
+}
+
+// What the comment right above line `line` says to the translators: from
+// `translators:` on.
+fn note_above(file f, int line): string {
+    array<string> out = [];
+    for (int n = line - 1; n >= 0; n--) {
+        string l = line_text(f, n);
+        if (!l.starts_with("//")) {
+            return "";
+        }
+        string said = l.starts_with("///") ? l.slice(3).trim() : l.slice(2).trim();
+        if (said.lower().starts_with("translators:")) {
+            out.insert(0, said.slice(12).trim());
+            return out.join("\n");
+        }
+        out.insert(0, said);
+    }
+    return "";
+}
+
+// The calls of `__()` in file number `number`, but those in its tests.
+fn marks_in(file f, int number): array<mark> {
+    array<mark> out = [];
+    bool any = f.src.contains(b"__");
+    ?made_text made = f.code;
+    if (!any && made is made_text) {
+        any = made.lines.any(fn(made_line l) => l.code.contains("__("));
+    }
+    if (!any || has_own(f)) {
+        return out;
+    }
+    tree t = f.t;
+    array<node> tests = [];
+    node root = t.get(t.root);
+    for (int i = 0; i < t.count(root.d); i++) {
+        node it = t.get(t.item(root.d, i));
+        if (t.get(it.c).k == nk.test_decl) {
+            tests.push(it);
+        }
+    }
+    bool library = f.module.starts_with("std.");
+    string where = (library ? f.module.slice(4) : f.module).replace(".", "/") + ".ppl";
+    set<int> seen = set();
+    foreach (t.nodes as n) {
+        if (n.k != nk.call || n.a < 0 || !seen.add(n.lo)) {
+            continue;
+        }
+        node callee = t.get(unparen(t, n.a));
+        if (callee.k != nk.ident || callee.text != "__") {
+            // Another call may start at the same place, as `__("a").upper()`.
+            discard seen.remove(n.lo);
+            continue;
+        }
+        int lo = n.lo;
+        if (tests.any(fn(node x) => x.lo <= lo && lo < x.hi)) {
+            continue;
+        }
+        given g = read_call(f, n.c);
+        if (g.wrong != "") {
+            // The checker says so.
+            continue;
+        }
+        mark m = g.said;
+        m.file = number;
+        m.lo = n.lo;
+        m.hi = n.hi;
+        m.where = where;
+        m.library = library;
+        m.note = note_above(f, f.line_at(n.lo));
+        out.push(m);
+    }
+    out.sort(fn(mark a, mark b): int => f.line_at(a.lo) != f.line_at(b.lo) ? f.line_at(a.lo) <=> f.line_at(b.lo) : a.lo <=> b.lo);
+    return out;
+}
+
+// ------------------------------------------------------------ .po files
+
+// A text of a .po file and where it stands.
+record said_text {
+    string text = "";
+    int lo = 0;
+    int hi = 0;
+}
+
+record entry {
+    string context = "";
+    said_text id = said_text();
+    ?said_text many = null;
+    array<said_text> forms = [];
+    bool fuzzy = false;
+    // The `#.` lines.
+    string note = "";
+}
+
+// A .po or .pot file.
+class po {
+    array<entry> entries = [];
+    array<diag> errors = [];
+    array<diag> warnings = [];
+    // Its text as a file of the program, for the messages.
+    public file f;
+    // `tr` of `tr.po`.
+    public string language = "";
+    rule plural = rule();
+    construct(string shown, bytes src) {
+        this.f = parse_one(shown, "", b"", false);
+        this.f.src = src;
+        this.f.line_starts = [0];
+        for (int i = 0; i < src.length; i++) {
+            if (src[i] == 10) {
+                this.f.line_starts.push(i + 1);
+            }
+        }
+    }
+
+    // The value of a line `Name: value` in the header.
+    fn header(string name): string {
+        foreach (this.entries as e) {
+            if (e.id.text == "" && e.context == "") {
+                foreach ((e.forms.first() ?? said_text()).text.split("\n") as l) {
+                    if (l.lower().starts_with(name.lower() + ":")) {
+                        return l.slice(name.length + 1).trim();
+                    }
+                }
+            }
+        }
+        return "";
+    }
+
+    fn header_place(): said_text {
+        foreach (this.entries as e) {
+            if (e.id.text == "" && e.context == "") {
+                return said_text(lo: e.id.lo, hi: e.id.hi);
+            }
+        }
+        return said_text();
+    }
+}
+
+// Reads the string literal that starts at `at`; its text and where it ends.
+fn literal(bytes b, int at, int end, po out): said_text {
+    array<byte> text = [];
+    int i = at + 1;
+    while (i < end) {
+        int c = int(b[i]);
+        if (c == 34) {
+            string s = "";
+            if (t = string.from_utf8(bytes.of(text)) is) {
+                string: s = t;
+                error: out.errors.push(diag(lo: at, hi: i + 1, message: "this text is not UTF-8"));
+            }
+            return said_text(text: s, lo: at, hi: i + 1);
+        }
+        if (c != 92) {
+            text.push(b[i]);
+            i++;
+            continue;
+        }
+        int e = i + 1 < end ? int(b[i + 1]) : 0;
+        i += 2;
+        int one = e == 110 ? 10 : (e == 116 ? 9 : (e == 114 ? 13 : (e == 34 || e == 92 ? e : (e == 97 ? 7 : (e == 98 ? 8 : (e == 102 ? 12 : (e == 118 ? 11 : -1)))))));
+        if (one >= 0) {
+            text.push(byte(one));
+        } else {
+            out.errors.push(diag(lo: i - 2, hi: i, message: "a `\\` starts no escape that .po files have; write `\\\\` for the sign itself"));
+        }
+    }
+    out.errors.push(diag(lo: at, hi: end, message: "this text has no closing quote"));
+    return said_text(lo: at, hi: end);
+}
+
+fn blank(int c): bool {
+    return c == 32 || c == 9 || c == 13;
+}
+
+// Reads a .po file. What is wrong with it is in `errors`.
+fn read_po(string shown, bytes given_src): po {
+    bytes b = given_src.starts_with(b"\xef\xbb\xbf") ? given_src.slice(3) : given_src;
+    po out = new po(shown, b);
+    entry now = entry();
+    // 0 nothing yet, 1 msgctxt, 2 msgid, 3 msgid_plural, 4 msgstr.
+    int part = 0;
+    bool open = false;
+    set<string> seen = set();
+    int lines = out.f.line_starts.length;
+    for (int n = 0; n <= lines; n++) {
+        int at = n < lines ? out.f.line_starts.get(n) ?? 0 : b.length;
+        int end = n + 1 < lines ? (out.f.line_starts.get(n + 1) ?? b.length) - 1 : b.length;
+        while (end > at && blank(int(b[end - 1]))) {
+            end--;
+        }
+        while (at < end && blank(int(b[at]))) {
+            at++;
+        }
+        bool last = n == lines;
+        int c = at < end ? int(b[at]) : 0;
+        string word = "";
+        if (c != 34 && c != 35 && c != 0) {
+            int w = at;
+            while (w < end && int(b[w]) != 34 && !blank(int(b[w]))) {
+                w++;
+            }
+            word = text_of(b.slice(at, w));
+            c = 1;
+            // What follows is the text.
+            int from = w;
+            while (from < end && blank(int(b[from]))) {
+                from++;
+            }
+            if (word != "msgctxt" && word != "msgid" && word != "msgid_plural" && !word.starts_with("msgstr")) {
+                out.errors.push(diag(lo: at, hi: w, message: "`{word}` is nothing that a .po file has; it has `msgid`, `msgid_plural`, `msgstr` and `msgctxt`"));
+                return out;
+            }
+            if (from >= end || int(b[from]) != 34) {
+                out.errors.push(diag(lo: at, hi: end, message: "a text in quotes comes after `{word}`"));
+                return out;
+            }
+        }
+        // The entry before ends at the next one, at a comment and at the end.
+        bool starts = last || part == 4 && (c == 35 || word == "msgctxt" || word == "msgid");
+        if (starts && open) {
+            if (now.forms.is_empty()) {
+                out.errors.push(diag(lo: now.id.lo, hi: now.id.hi, message: "this text has no `msgstr`"));
+                return out;
+            }
+            string key = key_of(now.context, now.id.text);
+            if (!seen.add(key)) {
+                out.warnings.push(diag(lo: now.id.lo, hi: now.id.hi, message: "this text is in the file more than once; the first one counts"));
+            } else {
+                out.entries.push(now);
+            }
+            now = entry();
+            part = 0;
+            open = false;
+        }
+        if (last || c == 0) {
+            continue;
+        }
+        if (c == 35) {
+            string l = text_of(b.slice(at, end));
+            if (l.starts_with("#,") && l.contains("fuzzy")) {
+                now.fuzzy = true;
+            } elseif (l.starts_with("#.")) {
+                now.note += (now.note == "" ? "" : "\n") + l.slice(2).trim();
+            }
+            // `#~` is an entry that is no longer used, `#|` what it was.
+            continue;
+        }
+        if (c == 34) {
+            // More of the text before.
+            said_text more = literal(b, at, end, out);
+            if (part == 0) {
+                out.errors.push(diag(lo: at, hi: end, message: "this text comes after no `msgid`"));
+                return out;
+            }
+            if (part == 1) {
+                now.context += more.text;
+            } elseif (part == 2) {
+                now.id.text += more.text;
+            } elseif (part == 3) {
+                said_text m = now.many ?? said_text();
+                m.text += more.text;
+                now.many = m;
+            } else {
+                said_text f = now.forms.pop() ?? said_text();
+                f.text += more.text;
+                now.forms.push(f);
+            }
+            if (more.hi < end) {
+                out.errors.push(diag(lo: more.hi, hi: end, message: "there is more after the text"));
+                return out;
+            }
+            continue;
+        }
+        int q = at;
+        while (int(b[q]) != 34) {
+            q++;
+        }
+        said_text s = literal(b, q, end, out);
+        if (s.hi < end) {
+            out.errors.push(diag(lo: s.hi, hi: end, message: "there is more after the text"));
+            return out;
+        }
+        if (word == "msgctxt" && part == 0) {
+            now.context = s.text;
+            part = 1;
+        } elseif (word == "msgid" && part < 2) {
+            now.id = s;
+            open = true;
+            part = 2;
+        } elseif (word == "msgid_plural" && part == 2) {
+            now.many = s;
+            part = 3;
+        } elseif (word == "msgstr" && part == 2 || word == "msgstr[" + now.forms.length + "]" && (part == 3 || part == 4 && now.many is said_text)) {
+            now.forms.push(s);
+            part = 4;
+        } else {
+            out.errors.push(diag(lo: at, hi: end, message: "`{word}` is not expected here"));
+            return out;
+        }
+    }
+    return out;
+}
+
+fn text_of(bytes b): string {
+    if (s = string.from_utf8(b) is) {
+        string: return s;
+        default: return "";
+    }
+}
+
+// The names in braces of a translation.
+fn braces(string s): array<string> {
+    array<string> out = [];
+    array<string> parts = s.split("\{");
+    foreach (parts.slice(1) as p) {
+        ?int end = p.find("}");
+        if (end is int) {
+            string name = p.slice(0, end);
+            if (!out.contains(name)) {
+                out.push(name);
+            }
+        }
+    }
+    return out;
+}
+
+// What a mark needs of a translation, by its key.
+record wanted {
+    bool plain = false;
+    bool counted = false;
+    mark first = mark();
+}
+
+// Reads the header: the plural forms, and that the file is UTF-8.
+fn read_header(po p) {
+    string kind = p.header("Content-Type").lower();
+    ?int set_at = kind.find("charset=");
+    if (set_at is int) {
+        string name = kind.slice(set_at + 8).trim();
+        if (name != "utf-8" && name != "utf8" && name != "ascii" && name != "us-ascii" && name != "charset") {
+            said_text at = p.header_place();
+            p.errors.push(diag(lo: at.lo, hi: at.hi, message: "the file is in `{name}`, and pplc reads .po files in UTF-8; `msgconv -t UTF-8` or Poedit changes it"));
+            return;
+        }
+    }
+    string forms = p.header("Plural-Forms");
+    if (forms == "" || forms.contains("INTEGER") || forms.contains("EXPRESSION")) {
+        // Not filled in: two forms, as in English and Turkish.
+        p.plural = plurals.usual();
+        return;
+    }
+    if (r = plurals.read(forms) is) {
+        error: {
+            said_text at = p.header_place();
+            p.warnings.push(diag(lo: at.lo, hi: at.hi, message: "`Plural-Forms` in the header: " + r.message + "; `nplurals=2; plural=(n != 1);` is taken in its place"));
+            p.plural = plurals.usual();
+        }
+        rule: p.plural = r;
+    }
+}
+
+// The checks of one translation against its text (section 19.26).
+fn check(po p, entry e, wanted w) {
+    mark m = w.first;
+    // Also names that the program puts in later, as the html plugin does for `\{name}`.
+    array<string> written = m.one.names;
+    foreach (braces(m.one.text) as n) {
+        if (is_name(n) && !written.contains(n)) {
+            written.push(n);
+        }
+    }
+    array<string> needs = written;
+    array<string> all = written;
+    if (m.counted) {
+        needs = needs.filter(fn(string n) => m.many.names.contains(n));
+        foreach (m.many.names as n) {
+            if (!all.contains(n)) {
+                all.push(n);
+            }
+        }
+    }
+    foreach (e.forms as i => f) {
+        if (f.text == "") {
+            continue;
+        }
+        array<string> has = braces(f.text);
+        // A form for one number only may write it as a word.
+        bool single = e.forms.length > 1 && p.plural.is_single(i);
+        foreach (e.many is null ? written : needs as n) {
+            if (!has.contains(n) && !(single && n == m.count)) {
+                p.warnings.push(diag(lo: f.lo, hi: f.hi, message: "the translation has lost `\{{n}}`"));
+            }
+        }
+        foreach (has as n) {
+            if (!all.contains(n) && !m.one.text.contains("\{" + n + "}") && !m.many.text.contains("\{" + n + "}")) {
+                p.warnings.push(diag(lo: f.lo, hi: f.hi, message: "the translation has `\{{n}}`, which the text does not have, so it would show as it stands here"));
+            }
+        }
+    }
+}
+
+// Whether an entry says anything: at least one form.
+fn is_done(entry e): bool {
+    return !e.fuzzy && e.forms.any(fn(said_text f) => f.text != "");
+}
+
+// What the marks need, by key.
+fn needs_of(array<mark> marks, bool library): map<string, wanted> {
+    map<string, wanted> out = [];
+    foreach (marks as m) {
+        if (m.library != library) {
+            continue;
+        }
+        string key = key_of(m.context, m.one.text);
+        wanted w = out.get(key, wanted(first: m));
+        if (m.counted) {
+            if (!w.counted && !w.first.counted) {
+                w.first = m;
+            }
+            w.counted = true;
+        } else {
+            w.plain = true;
+        }
+        out[key] = w;
+    }
+    return out;
+}
+
+// The translations of one file for the texts that `needs` has, as the
+// module of the translations keeps them: texts and what they become, one
+// after another. `all` gets the texts.
+// Those in `done` have one already, and get no other.
+fn packed(po p, map<string, wanted> needs, known all, bool of_library, set<string> done = set()): string {
+    array<string> out = [];
+    foreach (p.entries as e) {
+        string key = key_of(e.context, e.id.text);
+        if (key == "" || !needs.has(key) || done.has(key)) {
+            continue;
+        }
+        wanted w = needs.get(key, wanted());
+        if (!is_done(e)) {
+            continue;
+        }
+        discard done.add(key);
+        check(p, e, w);
+        string first = (e.forms.first() ?? said_text()).text;
+        if (w.plain && first != "") {
+            out.push(key + AFTER_KEY + first);
+            all.add(of_library, key);
+        }
+        if (w.counted) {
+            if (e.many is null) {
+                p.warnings.push(diag(lo: e.id.lo, hi: e.id.hi, message: "this text has a plural in the program, and none here: copy it again from the .pot file, or let `msgmerge` or Poedit do it"));
+                continue;
+            }
+            if (e.forms.length != p.plural.forms) {
+                string have = e.forms.length == 1 ? "1 form" : string(e.forms.length) + " forms";
+                p.warnings.push(diag(lo: e.id.lo, hi: e.id.hi, message: "this text has {have} here, and `Plural-Forms` in the header says {p.plural.forms}"));
+            }
+            out.push(key + AFTER_FORM + AFTER_KEY + e.forms.map(fn(said_text f) => f.text).join(AFTER_FORM));
+            all.add(of_library, key + AFTER_FORM);
+        }
+    }
+    return out.join(AFTER_ENTRY);
+}
+
+// What a build knows of its translations.
+class known {
+    // The texts of the program, and those of the standard library, that some
+    // language has; the others stay what they are, at no cost.
+    set<string> own = set();
+    set<string> library = set();
+    // The files with something to say about them, and what stopped the build.
+    array<po> files = [];
+    array<string> errors = [];
+    // The source of the module `TABLE`, or "".
+    string table = "";
+    construct() {}
+
+    fn add(bool of_library, string key) {
+        if (of_library) {
+            discard this.library.add(key);
+        } else {
+            discard this.own.add(key);
+        }
+    }
+
+    fn has(bool of_library, string key): bool {
+        return of_library ? this.library.has(key) : this.own.has(key);
+    }
+}
+
+fn is_language(string s): bool {
+    if (s == "") {
+        return false;
+    }
+    bytes all = s.bytes();
+    for (int i = 0; i < all.length; i++) {
+        int b = int(all[i]);
+        if (!((b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95 || b == 64)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn quoted(string s): string {
+    return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\{", "\\\{").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t").replace("\u{0}", "\\u\{0}").replace("\u{1}", "\\u\{1}").replace("\u{2}", "\\u\{2}").replace("\u{4}", "\\u\{4}") + "\"";
+}
+
+// Reads the .po files of `w.folder` for these marks. `library_po` gives the
+// file of the standard library for a language, or null.
+fn read_all(wishes w, array<mark> marks, fn(string): ?string library_po): known {
+    known out = new known();
+    string dir = path.join(w.folder, "po");
+    if (w.folder == "" || marks.is_empty() || !is_dir(dir)) {
+        return out;
+    }
+    if (w.strict && is_link(dir)) {
+        out.errors.push("{dir} is a link, which may lead outside the project (section 19.26)");
+        return out;
+    }
+    array<string> names = [];
+    if (l = fs.list(dir) is) {
+        error: {
+            out.errors.push("cannot read {dir}: " + l.message);
+            return out;
+        }
+        default: names = l;
+    }
+    names.sort();
+    map<string, wanted> own = needs_of(marks, false);
+    // By the folder of a library: what it needs.
+    map<string, map<string, wanted>> others = [];
+    foreach (marks as m) {
+        if (m.home != "" && !others.has(m.home)) {
+            string home = m.home;
+            others[home] = needs_of(marks.filter(fn(mark x) => x.home == home), false);
+        }
+    }
+    map<string, wanted> library = needs_of(marks, true);
+    array<string> languages = [];
+    // For each language the translations and the plurals, first of the
+    // program, then of the library.
+    array<string> texts = [];
+    array<string> forms = [];
+    foreach (names as n) {
+        if (!n.ends_with(".po") || n.starts_with(".")) {
+            continue;
+        }
+        string file_name = path.join(dir, n);
+        string language = n.slice(0, n.length - 3);
+        if (!is_language(language)) {
+            out.errors.push("{file_name}: a .po file has the name of its language, as `tr.po` or `pt_BR.po` (section 19.26)");
+            continue;
+        }
+        if (w.strict && is_link(file_name)) {
+            out.errors.push("{file_name} is a link, which may lead outside the project (section 19.26)");
+            continue;
+        }
+        bytes src = b"";
+        if (d = fs.read_bytes(file_name) is) {
+            error: {
+                out.errors.push("cannot read {file_name}: " + d.message);
+                continue;
+            }
+            bytes: src = d;
+        }
+        po p = read_po(shown(file_name), src);
+        p.language = language;
+        if (p.errors.is_empty()) {
+            read_header(p);
+        }
+        languages.push(language);
+        set<string> done = set();
+        array<string> all = [p.errors.is_empty() ? packed(p, own, out, false, done) : ""];
+        foreach (others as home => needs) {
+            ?po l = library_file(home, language);
+            if (l is po) {
+                // The program's own words for a text go before those of the library.
+                all.push(packed(l, needs, out, false, done));
+                if (!l.errors.is_empty() || !l.warnings.is_empty()) {
+                    out.files.push(l);
+                }
+            }
+        }
+        texts.push(all.filter(fn(string t) => t != "").join(AFTER_ENTRY));
+        forms.push(p.plural.code("n"));
+        if (!p.errors.is_empty() || !p.warnings.is_empty()) {
+            out.files.push(p);
+        }
+        // The library's texts in the languages that the program has.
+        string of_library = "";
+        rule its = plurals.usual();
+        ?string text = library_po(language);
+        if (text is null && language.contains("_")) {
+            text = library_po(language.split("_").first() ?? "");
+        }
+        if (text is string) {
+            po l = read_po(language + ".po", text.bytes());
+            if (l.errors.is_empty()) {
+                read_header(l);
+                of_library = packed(l, library, out, true);
+                its = l.plural;
+            }
+        }
+        texts.push(of_library);
+        forms.push(its.code("n"));
+    }
+    if (out.own.is_empty() && out.library.is_empty()) {
+        return out;
+    }
+    string made = "// The translations of this program (section 19.26), from its .po files and\n// from those of the standard library. pplc writes this module.\n\npublic const array<string> LANGUAGES = [" + languages.map(fn(string l) => quoted(l)).join(", ") + "];\n\npublic fn texts(int at): string \{\n    if (at ==) \{\n";
+    foreach (texts as i => t) {
+        if (t != "") {
+            made += "        {i}: return " + quoted(t) + ";\n";
+        }
+    }
+    made += "        default: return \"\";\n    }\n}\n\npublic fn form(int at, int n): int \{\n    if (at ==) \{\n";
+    foreach (forms as i => c) {
+        if ((texts.get(i) ?? "") != "") {
+            made += "        {i}: return {c};\n";
+        }
+    }
+    made += "        default: return 0;\n    }\n}\n";
+    out.table = made;
+    return out;
+}
+
+// The translations of a library into a language, or null.
+fn library_file(string home, string language): ?po {
+    foreach ([language, language.split("_").first() ?? ""] as l) {
+        string name = path.join(path.join(home, "po"), l + ".po");
+        if (d = fs.read_bytes(name) is) {
+            error: {}
+            bytes: {
+                po p = read_po(shown(name), d);
+                p.language = language;
+                if (p.errors.is_empty()) {
+                    read_header(p);
+                }
+                return p;
+            }
+        }
+    }
+    return null;
+}
+
+// Whether a library translates its own texts.
+fn has_texts(string home): bool {
+    return home != "" && is_dir(path.join(home, "po"));
+}
+
+fn is_name(string s): bool {
+    return s != "" && !(s[..1] >= "0" && s[..1] <= "9") && s.chars().all(fn(string c) => c == "_" || c >= "a" && c <= "z" || c >= "A" && c <= "Z" || c >= "0" && c <= "9");
+}
+
+fn is_dir(string p): bool {
+    if (i = fs.info(p) is) {
+        error: return false;
+        fs.file_info: return i.is_dir;
+    }
+}
+
+fn is_link(string p): bool {
+    if (a = host.access_of(p) is) {
+        host.access: return a.link;
+        default: return false;
+    }
+}
+
+// ------------------------------------------------------------ .pot files
+
+// `name` and the text as lines of a .po file.
+fn po_text(string name, string text): string {
+    string s = text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\t", "\\t").replace("\r", "\\r");
+    array<string> lines = s.split("\n");
+    if (lines.length < 2 || lines.length == 2 && (lines.last() ?? "") == "") {
+        return name + " \"" + s.replace("\n", "\\n") + "\"\n";
+    }
+    string out = name + " \"\"\n";
+    foreach (lines as i => l) {
+        bool last = i == lines.length - 1;
+        if (!last || l != "") {
+            out += "\"" + l + (last ? "" : "\\n") + "\"\n";
+        }
+    }
+    return out;
+}
+
+// One text of a .pot file.
+record listed {
+    mark m;
+    array<string> where = [];
+    array<string> notes = [];
+}
+
+fn listed_of(array<mark> marks): map<string, listed> {
+    map<string, listed> all = [];
+    foreach (marks as m) {
+        string key = key_of(m.context, m.one.text);
+        listed l = all.get(key, listed(m: m));
+        if (m.counted && !l.m.counted) {
+            l.m = m;
+        }
+        if (!l.where.contains(m.where)) {
+            l.where.push(m.where);
+        }
+        if (m.note != "" && !l.notes.contains(m.note)) {
+            l.notes.push(m.note);
+        }
+        all[key] = l;
+    }
+    return all;
+}
+
+// The .pot file of the marks of the program, or of the library.
+fn pot_text(string name, array<mark> marks): string {
+    map<string, listed> all = listed_of(marks);
+    string out = "# The texts of {name}. pplc writes this file: copy it to the name of a\n# language, such as tr.po, and fill in each msgstr there.\nmsgid \"\"\nmsgstr \"\"\n\"Project-Id-Version: {name}\\n\"\n\"Language: \\n\"\n\"MIME-Version: 1.0\\n\"\n\"Content-Type: text/plain; charset=UTF-8\\n\"\n\"Content-Transfer-Encoding: 8bit\\n\"\n";
+    if (marks.any(fn(mark m) => m.counted)) {
+        out += "\"Plural-Forms: nplurals=2; plural=(n != 1);\\n\"\n";
+    }
+    foreach (all as key => l) {
+        out += "\n";
+        foreach (l.notes as n) {
+            foreach (n.split("\n") as line) {
+                out += "#. {line}\n";
+            }
+        }
+        foreach (l.where as w) {
+            out += "#: {w}\n";
+        }
+        if (l.m.context != "") {
+            out += po_text("msgctxt", l.m.context);
+        }
+        out += po_text("msgid", l.m.one.text);
+        if (l.m.counted) {
+            out += po_text("msgid_plural", l.m.many.text) + "msgstr[0] \"\"\nmsgstr[1] \"\"\n";
+        } else {
+            out += "msgstr \"\"\n";
+        }
+    }
+    return out;
+}
+
+// A text with all that makes it another one for a translator, and nothing
+// that changes when lines move.
+fn sign(string context, string one, string many, string note): string {
+    return context + "\u{0}" + one + "\u{0}" + many + "\u{0}" + note;
+}
+
+// Writes the .pot file `name` into the folder `dir` when there is one and
+// the file does not have the same texts already. What to tell the user, ""
+// for nothing.
+fn write_pot(string dir, string name, array<mark> marks): !string {
+    if (!is_dir(dir)) {
+        return "";
+    }
+    string at = path.join(dir, name + ".pot");
+    set<string> now = set();
+    foreach (listed_of(marks) as key => l) {
+        discard now.add(sign(l.m.context, l.m.one.text, l.m.counted ? l.m.many.text : "", l.notes.join("\n")));
+    }
+    bool there = fs.exists(at);
+    if (!there && now.is_empty()) {
+        return "";
+    }
+    set<string> before = set();
+    if (there) {
+        po old = read_po(at, try fs.read_bytes(at));
+        foreach (old.entries as e) {
+            if (e.id.text != "") {
+                discard before.add(sign(e.context, e.id.text, (e.many ?? said_text()).text, e.note));
+            }
+        }
+        if (old.errors.is_empty() && before == now) {
+            return "";
+        }
+    }
+    try fs.write_text(at, pot_text(name, marks));
+    int more = 0;
+    foreach (now as s) {
+        more += before.has(s) ? 0 : 1;
+    }
+    int gone = 0;
+    foreach (before as s) {
+        gone += now.has(s) ? 0 : 1;
+    }
+    return shown(at) + ": " + (more == 1 ? "1 new text" : "{more} new texts") + (gone > 0 ? ", {gone} gone" : "");
+}

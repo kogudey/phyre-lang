@@ -1,0 +1,375 @@
+// Threads, `shared` values, locks, atomics, channels and `select`
+// (section 11).
+//
+// - A `thread<T>` is a `ppl_thread *`: a block holding the thread, its
+//   arguments and its result. A thread local is counted as "managed" so
+//   that leaving its scope early (by `return` or `try`) waits for it; the
+//   joining rule makes sure every other path has waited already. Reading a
+//   thread local hands the thread over and empties the local.
+// - A `shared T` local points to a box with a reader-writer lock and the
+//   value; inside `lock` the value is read and written through it.
+// - An `atomic<T>` local points to the value on the heap, which the
+//   methods change with the compiler's atomic operations.
+// - A `channel<T>` points to the runtime's ring of values.
+//
+// The scope that makes a `shared` value, an atomic or a channel frees it
+// when it ends; functions and threads only borrow the pointer.
+import sema.types;
+import sema.types.{ty};
+import sema.hir.{hx, sx, selx, SEL_RECEIVE, SEL_SEND, SEL_TIMEOUT, SEL_DEFAULT};
+import cgen.gen.{gen, opnds, two, named, cleanup, text, ct, ct_known, with_pre, conv_o, CL_CODE};
+import cgen.mem.{managed, rl_fn, rl_code, pool_var, take, cond};
+import cgen.expr.{expr, owned_to, operands, operands_first, written_order};
+import cgen.coll.{null_of};
+import cgen.resource.{close_code, own_local};
+import cgen.stmt.{emit, block, close_scope};
+
+const string SEQ = "__ATOMIC_SEQ_CST";
+
+// The C type of a thread's result, or "" for a thread that gives nothing.
+fn result_c(gen g, int t): string {
+    string c = ct(g, t);
+    return c == "void" ? "" : c;
+}
+
+// Reading a thread local, or an array of threads, hands it over: the local
+// is empty afterwards.
+fn take_thread_local(gen g, int l): string {
+    named x = g.local(l);
+    string c = ct(g, x.ty);
+    string v = g.tmp();
+    return "(\{ {c} {v} = {x.name}; {x.name} = ({c})\{0}; {v}; })";
+}
+
+// The struct (a) and the start function (b) for threads that run `f`.
+fn thread_fn(gen g, int f): two {
+    string s = "ppl_th_" + g.fn_number(f);
+    string run = "ppl_run_" + g.fn_number(f);
+    if (!g.first(s)) {
+        return two(a: s, b: run);
+    }
+    string def = "typedef struct \{\n    ppl_thread h;\n";
+    array<string> args = [];
+    foreach (g.fun(f).params as i => p) {
+        if (g.voidish(p.ty)) {
+            args.push("((uint8_t)0)");
+            continue;
+        }
+        string c = ct(g, p.ty);
+        def += "    {c} a{i};\n";
+        args.push("x->a{i}");
+    }
+    string ret = result_c(g, g.fun(f).ret);
+    if (ret != "") {
+        def += "    {ret} r;\n";
+    }
+    def += "} {s};\n\n";
+    string call = g.fn_c_name(f) + "(" + args.join(", ") + ")";
+    string body = ret != "" ? "x->r = {call};" : "{call};";
+    def += "PPL_UNUSED static void *{run}(void *p) \{\n    {s} *x = p;\n    {body}\n    ppl_thread_end();\n    return NULL;\n}\n\n";
+    g.helper(def);
+    return two(a: s, b: run);
+}
+
+// `spawn f(args)`: the arguments run first, in the order written; the
+// thread holds them, as a call would.
+fn spawn_code(gen g, hx e, int line): string {
+    int f = e.iv;
+    opnds o = operands_first(g, e.xs, written_order(g, e.xs, e));
+    two names = thread_fn(g, f);
+    string s = names.a;
+    string run = names.b;
+    int ret = g.fun(f).ret;
+    string x = g.tmp();
+    string code = "{s} *{x} = ppl_alloc(sizeof *{x}); ";
+    foreach (o.v as i => c) {
+        if (i >= g.fun(f).params.length) {
+            break;
+        }
+        code += g.voidish(g.param(f, i).ty) ? "(void)({c}); " : "{x}->a{i} = {c}; ";
+    }
+    string roff = "0";
+    string rl = "NULL";
+    if (result_c(g, ret) != "") {
+        roff = "offsetof({s}, r)";
+        rl = rl_fn(g, ret);
+    }
+    code += "{x}->h.roff = {roff}; {x}->h.rl = {rl}; ppl_thread_start(&{x}->h, {run}, {line}); (ppl_thread *){x};";
+    return "(\{ " + o.pre + code + " })";
+}
+
+// `wait t`: the thread's result, which the code now holds; or, for an
+// array of threads, the array of their results.
+fn wait_code(gen g, int l, int t): string {
+    named x = g.local(l);
+    ty lt = g.t.get(x.ty);
+    if (lt.k == types.K_ARRAY) {
+        string rc = result_c(g, g.t.handle_inner(lt.a));
+        string es = rc != "" ? "sizeof({rc})" : "0";
+        string call = "ppl_wait_all(&{x.name}, {es})";
+        return result_c(g, t) != "" ? call : "((void){call})";
+    }
+    int r = g.t.handle_inner(x.ty);
+    string h = g.tmp();
+    string c = result_c(g, r);
+    if (c != "") {
+        string v = g.tmp();
+        return "(\{ ppl_thread *{h} = {x.name}; {x.name} = NULL; {c} {v} = *({c} *)ppl_thread_join({h}); ppl_free({h}); {v}; })";
+    }
+    return "(\{ ppl_thread *{h} = {x.name}; {x.name} = NULL; ppl_thread_join({h}); ppl_free({h}); })";
+}
+
+// The value inside a `shared` local, as an lvalue.
+fn deref(gen g, int l): string {
+    named x = g.local(l);
+    string c = ct_known(g, g.t.handle_inner(x.ty));
+    return "(*({c} *){x.name}->data)";
+}
+
+// The locks of a `lock`: the array's name, the code that declares it, the
+// code that takes them and the code that lets go.
+record locks_of {
+    string arr;
+    string decl;
+    string take;
+    string free;
+}
+
+fn lock_head(gen g, array<int> targets, bool read, int line): locks_of {
+    string arr = g.tmp();
+    string names = targets.map(fn(int l) => g.c.locks_itself(g.local(l).ty) ? "PPL_LOCK_IN(" + g.local(l).name + ")" : g.local(l).name).join(", ");
+    int n = targets.length;
+    return locks_of(arr: arr, decl: "ppl_shared *{arr}[] = \{ {names} }; ", take: "ppl_lock_n({arr}, {n}, {read}, {line}); ", free: "ppl_unlock_n({arr}, {n}); ");
+}
+
+// A block that runs while locks are held: `unlock` runs when it ends and
+// on any `return`, `break`, `continue` or `try` that leaves it.
+fn locked_block(gen g, int b, string unlock, text out) {
+    g.open_scope();
+    g.until_end(cleanup(k: CL_CODE, s: unlock));
+    block(g, b, out);
+    emit(g, out, unlock.trim_end());
+    discard g.scopes.pop();
+}
+
+fn lock_stmt(gen g, sx s, int line, text out) {
+    locks_of k = lock_head(g, s.xs, s.b == 1, line);
+    emit(g, out, "\{ " + k.decl + k.take.trim_end());
+    g.indent += 1;
+    locked_block(g, s.a, k.free, out);
+    g.indent -= 1;
+    emit(g, out, "}");
+}
+
+// `lock nowait … \{ }`: the body runs only when every lock was taken.
+fn lock_try(gen g, hx e, int line): string {
+    string to = "INT64_C(-1)";
+    if (e.a >= 0) {
+        string c = expr(g, e.a);
+        to = "(int64_t)({c})";
+    }
+    bool read = e.iv == 1;
+    locks_of k = lock_head(g, e.xs, read, line);
+    string r = g.tmp();
+    int n = e.xs.length;
+    int saved = g.indent;
+    g.indent = 0;
+    text out = new text();
+    locked_block(g, e.b, k.free, out);
+    g.indent = saved;
+    string inner = out.s.replace("\n", " ");
+    return "(\{ {k.decl}int32_t {r} = ppl_trylock_n({k.arr}, {n}, {read}, {to}); if ({r} == 0) \{ {inner} } {r}; })";
+}
+
+// A method of an atomic or a channel, or making a channel.
+fn sync(gen g, hx e, int line): string {
+    string op = e.s;
+    int x0 = e.xs.get(0) ?? -1;
+    int x1 = e.xs.get(1) ?? -1;
+    if (op == "new_channel") {
+        int inner = g.t.handle_inner(e.ty);
+        string c = ct(g, inner);
+        string rl = rl_fn(g, inner);
+        string cap = expr(g, x0);
+        return "ppl_chan_new(sizeof({c}), (int64_t)({cap}), {rl}, {line})";
+    }
+    int inner = g.t.handle_inner(g.h(x0).ty);
+    string ic = ct(g, inner);
+    if (op == "send") {
+        string ch = expr(g, x0);
+        two p = pool_var(g, owned_to(g, x1, inner), inner);
+        string v = take(g, p.b, inner);
+        string t = g.tmp();
+        return "(\{ {p.a}; {ic} {t} = {v}; ppl_chan_send({ch}, &{t}, {line}); })";
+    } elseif (op == "receive") {
+        string ch = expr(g, x0);
+        string t = g.tmp();
+        string got = conv_o(g, t, inner, e.ty);
+        string none = null_of(g, e.ty);
+        return "(\{ {ic} {t} = \{0}; ppl_chan_recv({ch}, &{t}) ? {got} : {none}; })";
+    } elseif (op == "close") {
+        string ch = expr(g, x0);
+        return "ppl_chan_close({ch})";
+    }
+    opnds o = operands(g, e.xs);
+    string a = o.v.get(0) ?? "";
+    string b = o.v.get(1) ?? "";
+    string code = "";
+    if (op == "load") {
+        code = "__atomic_load_n({a}, {SEQ})";
+    } elseif (op == "store") {
+        code = "__atomic_store_n({a}, {b}, {SEQ})";
+    } elseif (op == "compare_exchange") {
+        string x = g.tmp();
+        string c = o.v.get(2) ?? "";
+        code = "(\{ {ic} {x} = {b}; __atomic_compare_exchange_n({a}, &{x}, {c}, false, {SEQ}, {SEQ}); })";
+    } else {
+        string p = g.tmp();
+        string d = g.tmp();
+        string x = g.tmp();
+        string n = g.tmp();
+        code = "(\{ {ic} *{p} = {a}; {ic} {d} = {b}; {ic} {x} = __atomic_load_n({p}, {SEQ}), {n}; do \{ if (__builtin_add_overflow({x}, {d}, &{n})) ppl_panic_c({line}, \"integer overflow in atomic add\"); } while (!__atomic_compare_exchange_n({p}, &{x}, {n}, false, {SEQ}, {SEQ})); {n}; })";
+    }
+    return with_pre(o.pre, code);
+}
+
+// The declaration of a `shared` value or an atomic: a new box holding the
+// value `first`, or zero for -1.
+fn let_boxed(gen g, int l, int first, text out) {
+    named x = g.local(l);
+    emit(g, out, box_code(g, x.name, x.ty, first));
+    own_local(g, l);
+}
+
+// A statement that gives the lvalue `name` a box of the type `t` with the value
+// of `first`, or zeros when that is -1.
+fn box_code(gen g, string name, int t, int first): string {
+    named x = named(name: name, ty: t);
+    int inner = g.t.handle_inner(x.ty);
+    string ic = ct(g, inner);
+    string v = g.tmp();
+    string val = first >= 0 ? owned_to(g, first, inner) : "({ic})\{0}";
+    string make = "{x.name} = ppl_atomic_new(sizeof({ic})); *{x.name} = {v};";
+    if (g.t.handle_kind(x.ty) == types.H_SHARED) {
+        string rl = shared_end_fn(g, inner);
+        make = "{x.name} = ppl_shared_new(sizeof({ic}), {rl}); *({ic} *){x.name}->data = {v};";
+    }
+    return "\{ {ic} {v} = {val}; {make} }";
+}
+
+// What ends a `shared` value of type `t` when its scope does: a resource
+// is closed (section 11.4), and the rest is let go of.
+fn shared_end_fn(gen g, int t): string {
+    if (!g.t.holds_resource(t)) {
+        return rl_fn(g, t);
+    }
+    string name = "ppl_shared_end_" + g.tid(t);
+    if (g.first(name)) {
+        string c = ct(g, t);
+        string code = close_code(g, "(*x)", t);
+        code += rl_code(g, "(*x)", t);
+        g.proto("PPL_UNUSED static void {name}(void *p)");
+        code = code.trim_end();
+        g.helper("PPL_UNUSED static void {name}(void *p) \{\n    {c} *x = p;\n    {code}\n}\n\n");
+    }
+    return name;
+}
+
+// What an arm that sends or receives waits with: its place among those
+// arms, the variable for its value, and the value's type; `k` -1 for a
+// `timeout` or `default` arm.
+record waits {
+    int k = -1;
+    string name = "";
+    int ty = 0;
+}
+
+// `select` (section 11.8).
+fn select_code(gen g, array<int> ids, int line, text out) {
+    array<selx> arms = [];
+    int ops = 0;
+    foreach (ids as i) {
+        ?selx a = g.b.sels.get(i);
+        if (a is selx) {
+            arms.push(a);
+            ops += a.k == SEL_RECEIVE || a.k == SEL_SEND ? 1 : 0;
+        }
+    }
+    string s = g.tmp();
+    string to = g.tmp();
+    emit(g, out, "\{");
+    g.indent += 1;
+    int room = ops < 1 ? 1 : ops;
+    emit(g, out, "ppl_sel {s}[{room}] = \{\{0}};");
+    emit(g, out, "int64_t {to} = INT64_C(-1);");
+    // Guards, channels and values, top to bottom.
+    array<waits> info = [];
+    int k = 0;
+    foreach (arms as a) {
+        if (a.k == SEL_TIMEOUT) {
+            string c = expr(g, a.value);
+            emit(g, out, "{to} = (int64_t)({c}); if ({to} < 0) {to} = 0;");
+            info.push(waits());
+        } elseif (a.k == SEL_DEFAULT) {
+            emit(g, out, "{to} = INT64_C(-2);");
+            info.push(waits());
+        } else {
+            bool send = a.k == SEL_SEND;
+            int inner = g.t.handle_inner(g.h(a.chan).ty);
+            string ic = ct(g, inner);
+            string v = g.tmp();
+            emit(g, out, "{ic} {v} = \{0};");
+            string guard = a.guard >= 0 ? cond(g, a.guard) : "true";
+            emit(g, out, "if ({guard}) \{");
+            g.indent += 1;
+            string ch = expr(g, a.chan);
+            if (send) {
+                string c = owned_to(g, a.value, inner);
+                emit(g, out, "{v} = {c};");
+            }
+            emit(g, out, "{s}[{k}].c = {ch}; {s}[{k}].v = &{v}; {s}[{k}].send = {send};");
+            g.indent -= 1;
+            emit(g, out, "}");
+            info.push(waits(k: k, name: v, ty: inner));
+            k++;
+        }
+    }
+    string w = g.tmp();
+    emit(g, out, "int {w} = ppl_select({s}, {ops}, {to}, {line});");
+    // A value that was not sent goes back to whoever made it.
+    foreach (arms as i => a) {
+        waits op = info.get(i) ?? waits();
+        if (a.k == SEL_SEND && managed(g, op.ty)) {
+            string rl = rl_code(g, op.name, op.ty);
+            emit(g, out, "if ({w} != {op.k} && {s}[{op.k}].c) \{ {rl}}");
+        }
+    }
+    string pre = "";
+    foreach (arms as i => a) {
+        waits op = info.get(i) ?? waits();
+        string test_ = op.k >= 0 ? "{w} == {op.k}" : "{w} < 0";
+        emit(g, out, "{pre}if ({test_}) \{");
+        pre = "else ";
+        g.indent += 1;
+        g.open_scope();
+        if (a.k == SEL_RECEIVE) {
+            string ok = "{s}[{op.k}].ok";
+            if (a.bind >= 0) {
+                named b = g.local(a.bind);
+                string got = conv_o(g, op.name, op.ty, b.ty);
+                string none = null_of(g, b.ty);
+                emit(g, out, "{b.name} = {ok} ? {got} : {none};");
+                own_local(g, a.bind);
+            } elseif (managed(g, op.ty)) {
+                string rl = rl_code(g, op.name, op.ty);
+                emit(g, out, "if ({ok}) \{ {rl}}");
+            }
+        }
+        block(g, a.b, out);
+        close_scope(g, out);
+        g.indent -= 1;
+        emit(g, out, "}");
+    }
+    g.indent -= 1;
+    emit(g, out, "}");
+}

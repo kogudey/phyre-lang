@@ -1,0 +1,363 @@
+// The places inside DSL blocks (section 14.10): what the block's plugin says
+// fits there, or is there, and the names of the program that it asks for.
+//
+// The plugin sees the text as it is now, but the names come from the last
+// check, so a list does not wait for the program to be checked again.
+import std.fs;
+import sema.types;
+import sema.types.{ty};
+import sema.body;
+import sema.checker;
+import sema.checker.{fnsig, glob, clsinfo};
+import sema.index;
+import sema.index.{def};
+import sema.load;
+import syntax.made;
+import syntax.made.{blk};
+import cli.dsl;
+import cli.host;
+import cli.paths;
+import lsp.analysis;
+import lsp.analysis.{analysis as checked};
+import lsp.features;
+import lsp.json;
+import lsp.json.{jv};
+import lsp.pos;
+import lsp.server.{server};
+
+// A place in a block that has a plugin which helps.
+class where {
+    construct(public blk b, public string key, public bytes text, public int off, public dsl.plugins plugins) {}
+}
+
+fn where_at(server s, jv params): ?where {
+    ?string path = pos.uri_path(params.at("textDocument.uri").str() ?? "");
+    ?int line = params.at("position.line").int_of();
+    ?int character = params.at("position.character").int_of();
+    if (path is null || line is null || character is null) {
+        return null;
+    }
+    string k = paths.file_key(path);
+    string text = s.docs.get(k, analysis.no_doc).text;
+    if (!s.docs.has(k)) {
+        if (t = fs.read_text(path) is) {
+            error: return null;
+            string: text = t;
+        }
+    }
+    if (!text.contains("<:")) {
+        return null;
+    }
+    bytes src = text.bytes();
+    int off = (new pos.lines(src)).offset(line, character, s.utf8);
+    load.file f = load.parse_one(path, "", src, false);
+    blk|null b = f.blocks.find(fn(blk x) => x.d.text_lo <= off && off <= x.d.text_hi && !x.d.modes.contains("src"));
+    if (b is null) {
+        return null;
+    }
+    dsl.plugins all = analysis.plugins_for(s.unit_for(k).u, s.plugins);
+    return all.knows(b.d.name) ? new where(b, k, src, off, all) : null;
+}
+
+// Asks the plugin about the place; null when it has no answer.
+fn asked(where w, string what, string typed = ""): ?jv {
+    int lo = w.b.d.text_lo;
+    array<string> lines = host.text_of(w.text.slice(lo, w.off)).split("\n");
+    return w.plugins.help(w.b, what, lines.length, (lines.last() ?? "").length + 1, typed);
+}
+
+// What the block's plugin says is there, for a tip.
+fn tip(server s, jv params): ?jv {
+    ?where w = where_at(s, params);
+    ?jv a = w is where ? asked(w, "tip") : null;
+    if (w is null || a is null) {
+        return null;
+    }
+    string head = a.get("head").str() ?? "";
+    if (head == "") {
+        return null;
+    }
+    string about = a.get("about").str() ?? "";
+    int lo = place_of(w, a.get("line").int_of() ?? 1, a.get("column").int_of() ?? 1);
+    int hi = place_of(w, a.get("line").int_of() ?? 1, (a.get("column").int_of() ?? 1) + (a.get("length").int_of() ?? 1));
+    return json.obj().set("contents", features.markdown("```ppl\n{head}\n```" + (about == "" ? "" : "\n\n" + about))).set("range", (new pos.lines(w.text)).range(lo, hi, s.utf8));
+}
+
+fn place_of(where w, int line, int column): int {
+    int at = made.place_in(w.b, line, column);
+    return at < 0 ? w.off : at;
+}
+
+// A word of the list.
+record offer {
+    string label;
+    string insert;
+    string detail;
+    int kind;
+}
+
+// The list for the place, or null when the plugin has none, or when what
+// follows a dot there is known by the types.
+fn words(server s, where w, string typed): ?jv {
+    ?jv a = asked(w, "offer", typed);
+    if (a is null) {
+        return null;
+    }
+    array<offer> first = [];
+    array<offer> last = [];
+    foreach (a.get("names").items as n) {
+        if ((n.get("what").str() ?? "") == "members") {
+            return null;
+        }
+        jv early = n.get("first");
+        foreach (names(s, w, n) as x) {
+            if (early.k == json.J_BOOL && early.flag) {
+                first.push(x);
+            } else {
+                last.push(x);
+            }
+        }
+    }
+    foreach (a.get("words").items as x) {
+        string label = x.get("label").str() ?? "";
+        string insert = x.get("insert").str() ?? "";
+        first.push(offer(label: label, insert: insert == "" ? label : insert, detail: x.get("detail").str() ?? "", kind: KINDS.get(x.get("kind").str() ?? "", 1)));
+    }
+    foreach (last as x) {
+        first.push(x);
+    }
+    int from = features.word_start(w.text, w.off);
+    int back = a.get("back").int_of() ?? -1;
+    if (back >= 0) {
+        array<string> before = host.text_of(w.text.slice(w.b.d.text_lo, w.off)).chars();
+        from = w.off - before.slice((before.length - back).max(0)).join("").bytes().length;
+    }
+    jv range = (new pos.lines(w.text)).range(from, w.off, s.utf8);
+    array<jv> items = [];
+    // An editor that knows this field puts the one word in without asking.
+    jv once = a.get("at_once");
+    bool at_once = once.k == json.J_BOOL && once.flag && first.length == 1;
+    foreach (first as i => x) {
+        // A `$` before a name is not typed to find it.
+        string sought = x.label.starts_with("$") ? x.label.slice(1) : x.label;
+        jv item = json.obj().set("label", json.text(x.label)).set("kind", json.num(x.kind)).set("detail", json.text(x.detail)).set("sortText", json.text(body.pad(i, 5))).set("filterText", json.text(sought)).set("textEdit", json.obj().set("range", range).set("newText", json.text(x.insert)));
+        items.push(at_once ? item.set("pplcAtOnce", json.flag(true)) : item);
+    }
+    return json.obj().set("isIncomplete", json.flag(false)).set("items", json.list(items));
+}
+
+// What the protocol calls the kinds of words.
+static readonly map<string, int> KINDS = ["component" => 7, "property" => 10, "event" => 23, "value" => 12, "name" => 6];
+
+// The names of the program that the plugin asks for.
+fn names(server s, where w, jv n): array<offer> {
+    checked a = s.last_analysis(w.key);
+    int file = a.file_of(w.key);
+    ?body.bodyck program = a.program;
+    ?index.index all = a.all_names();
+    if (file < 0 || program is null || all is null) {
+        return [];
+    }
+    finder f = new finder(a, program, all, file, w, n.get("before").str() ?? "", n.get("after").str() ?? "");
+    string what = n.get("what").str() ?? "";
+    if (what ==) {
+        "methods": f.methods(n.get("takes").items.map(fn(jv x) => x.str() ?? ""));
+        "fields": {
+            string of = n.get("of").str() ?? "";
+            if (of == "") {
+                f.fields(n.get("takes").items.map(fn(jv x) => x.str() ?? ""));
+            } else {
+                f.fields_of(of);
+            }
+        }
+        "classes": f.classes(n.get("of").str() ?? "");
+        "parameters": f.parameters(n.get("of").str() ?? "");
+        default: {}
+    }
+    return f.out;
+}
+
+class finder {
+    array<offer> out = [];
+    set<string> seen = set();
+    checker.checker c;
+    construct(public checked a, public body.bodyck b, public index.index names, public int file, public where w, public string before, public string after) {
+        this.c = b.c;
+        this.c.cur_mod = file;
+    }
+
+    fn add(string name, string detail, int kind) {
+        if (this.seen.add(name)) {
+            this.out.push(offer(label: this.before + name, insert: this.before + name + this.after, detail: detail, kind: kind));
+        }
+    }
+
+    // The class that the block stands in, and those of the program that it
+    // extends, by their numbers.
+    fn owners(): array<int> {
+        array<int> all = [];
+        glob g = this.c.global(this.w.b.members_of);
+        int k = g.k == checker.G_CLASS ? g.i : -1;
+        while (k >= 0 && !this.a.is_std(this.c.cls(k).file)) {
+            all.push(k);
+            k = this.c.cls(k).parent;
+        }
+        return all;
+    }
+
+    // The number of a class by its full name, or -1.
+    fn class_named(string full): int {
+        array<string> parts = full.split(".");
+        string name = parts.last() ?? "";
+        string module = parts.slice(0, parts.length - 1).join(".");
+        foreach (this.c.classes as i => x) {
+            if (x.name == name && this.c.md(x.file).name == module) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    // Whether a function takes these: the handler of an event gets it as the
+    // class that it is, or as one that this extends.
+    fn takes(int fid, array<int> given): bool {
+        fnsig g = this.c.sig(fid);
+        if (g.params.length != given.length) {
+            return false;
+        }
+        foreach (g.params as i => p) {
+            ty t = this.c.t.get(p.ty);
+            int k = given.get(i) ?? -1;
+            if (k >= 0 && !(t.k == types.K_CLASS && this.c.t.is_subclass(k, t.a))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    fn methods(array<string> takes) {
+        array<int> given = takes.map(fn(string x) => this.class_named(x));
+        if (this.w.b.members_of == "") {
+            this.scope(true, []);
+            return;
+        }
+        foreach (this.owners() as k) {
+            clsinfo x = this.c.cls(k);
+            foreach (x.methods as name => m) {
+                if (!m.is_static && m.owner == k && this.takes(m.fid, given)) {
+                    this.add(name, "method", 2);
+                }
+            }
+        }
+    }
+
+    // Those of the types `takes`, or all without any.
+    fn fields(array<string> takes) {
+        if (this.w.b.members_of == "") {
+            this.scope(false, takes);
+            return;
+        }
+        foreach (this.owners() as k) {
+            clsinfo x = this.c.cls(k);
+            foreach (x.fields as f) {
+                string name = f.name;
+                // The block's own components are no values for it.
+                string type_name = features.written_type(this.names, f.ty);
+                if ((takes.is_empty() || takes.contains(type_name)) && !this.names.defs.any(fn(def d) => d.from_block && d.name == name && d.container == x.name)) {
+                    this.add(name, type_name, 5);
+                }
+            }
+        }
+    }
+
+    // The fields that an element of the program has, by the name of its class here: not those
+    // of the library.
+    fn fields_of(string of) {
+        glob g = this.c.global(of);
+        int k = g.k == checker.G_CLASS ? g.i : -1;
+        while (k >= 0 && !this.a.is_std(this.c.cls(k).file)) {
+            foreach (this.c.cls(k).fields as x) {
+                if (this.is_value(x.ty, false)) {
+                    this.add(x.name, features.written_type(this.names, x.ty), 5);
+                }
+            }
+            k = this.c.cls(k).parent;
+        }
+    }
+
+    // Whether type `t` is one that a text or a database has: a number, a
+    // text, a date and the like, an enum with such values, one of these
+    // with `null`, or an array of them.
+    fn is_value(int t, bool listed): bool {
+        if (t < 0) {
+            return false;
+        }
+        types.types all = this.c.t;
+        types.ty x = all.get(all.base_of(t));
+        if (x.k == types.K_UNION) {
+            return x.list.all(fn(int m) => m == types.NULL || this.is_value(m, listed));
+        }
+        if (x.k == types.K_ARRAY) {
+            return listed && this.is_value(x.a, false);
+        }
+        if (x.k == types.K_RECORD) {
+            int f = this.c.rec(x.a).file;
+            return f >= 0 && this.c.md(f).name == "std.time";
+        }
+        if (x.k == types.K_ENUM) {
+            return this.c.rec_enum(x.a).backing >= 0;
+        }
+        return [types.K_INT, types.K_FLOAT, types.K_DECIMAL, types.K_STRING, types.K_BYTES, types.K_BOOL].contains(x.k);
+    }
+
+    // The variables around a block that is a value, and functions.
+    fn scope(bool called, array<string> takes) {
+        array<def> funcs = this.names.defs.filter(fn(def d) => d.at.f == this.file && (d.kind == index.D_FN || d.kind == index.D_METHOD || d.kind == index.D_CTOR));
+        ?def around = null;
+        foreach (funcs as d) {
+            if (d.full.lo <= this.w.b.lo && this.w.b.lo <= d.full.hi && (around is null || d.full.hi - d.full.lo < around.full.hi - around.full.lo)) {
+                around = d;
+            }
+        }
+        foreach (this.names.defs as d) {
+            index.sp place = d.at;
+            if ((d.kind == index.D_LOCAL || d.kind == index.D_PARAM) && place.f == this.file && place.hi <= this.w.b.lo && !(d.full.lo <= this.w.b.lo && this.w.b.lo <= d.full.hi) && (around is def ? features.holds(around.full, place) : !funcs.any(fn(def f) => features.holds(f.full, place)))) {
+                bool runs = d.ty >= 0 && this.c.t.get(d.ty).k == types.K_FUNC;
+                string type_name = d.ty >= 0 ? this.b.show(d.ty) : "";
+                if (runs == called && (takes.is_empty() || takes.contains(type_name) || takes.contains("any value") && this.is_value(d.ty, true))) {
+                    this.add(d.name, type_name, 6);
+                }
+            }
+        }
+        foreach (funcs as d) {
+            if (called && d.kind == index.D_FN) {
+                this.add(d.name, "function", 3);
+            }
+        }
+    }
+
+    // The classes that extend `base` and have a name in the file, but not
+    // the one that the block is in.
+    fn classes(string base) {
+        int of = this.class_named(base);
+        checker.modscope m = this.c.md(this.file);
+        foreach ([m.own, m.imported] as known) {
+            foreach (known.keys().sorted() as name) {
+                glob g = known.get(name, glob(k: checker.G_NONE));
+                if (g.k == checker.G_CLASS && name != this.w.b.members_of && !this.c.cls(g.i).is_abstract && !this.names.is_made(g.i) && g.i != of && this.c.t.is_subclass(g.i, of)) {
+                    this.add(name, "class", 7);
+                }
+            }
+        }
+    }
+
+    // What the constructor of a class takes.
+    fn parameters(string of) {
+        glob g = this.c.global(of);
+        if (g.k == checker.G_CLASS && this.c.cls(g.i).ctor >= 0) {
+            foreach (this.c.sig(this.c.cls(g.i).ctor).params as p) {
+                this.add(p.name, this.b.show(p.ty), 10);
+            }
+        }
+    }
+}

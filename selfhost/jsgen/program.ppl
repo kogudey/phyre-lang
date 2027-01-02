@@ -1,0 +1,221 @@
+// The whole script: the runtime functions that the program uses, its
+// classes, functions and variables, and the start.
+import sema.types;
+import sema.types.{ty};
+import sema.checker.{clsinfo, ifaceinfo};
+import sema.hir.{fnbody};
+import jsgen.gen;
+import jsgen.gen.{gen, conv, cls_js, fn_js, const_js, static_js, obj_field_js};
+import jsgen.names.{js_str};
+import jsgen.stmt.{function, main_fn, close_code};
+
+// The runtime is written in parts, each after a line `//# name …` with the
+// names it defines, so a program gets the parts it uses and what they use.
+class runtime {
+    array<string> parts = [];
+    map<string, int> part_of = [];
+    set<string> natives = set();
+    set<string> waiting = set();
+
+    construct(string source) {
+        string part = "";
+        array<string> names = [];
+        foreach (source.lines() as l) {
+            if (l.starts_with("//# ")) {
+                this.add(part, names);
+                part = "";
+                names = l.slice(4).split(" ");
+                continue;
+            } elseif (l.trim_start().starts_with("//")) {
+                continue;
+            }
+            part += l + "\n";
+        }
+        this.add(part, names);
+    }
+
+    fn add(string text, array<string> names) {
+        int n = this.parts.length;
+        this.parts.push(text);
+        foreach (names as x) {
+            this.part_of[x] = n;
+            if (x.starts_with("pplx_")) {
+                discard this.natives.add(x);
+                if (text.contains("function* " + x + "(")) {
+                    discard this.waiting.add(x);
+                }
+            }
+        }
+    }
+
+    // The parts that `code` uses, in the order of the source.
+    fn used(string code): string {
+        set<int> take = set(0);
+        array<string> todo = [code, this.parts.get(0) ?? ""];
+        while (!todo.is_empty()) {
+            foreach (words(todo.pop() ?? "") as w) {
+                int n = this.part_of.get(w, -1);
+                if (n >= 0 && take.add(n)) {
+                    todo.push(this.parts.get(n) ?? "");
+                }
+            }
+        }
+        string out = "";
+        foreach (this.parts as i => p) {
+            if (take.has(i)) {
+                out += p.trim_end() + "\n";
+            }
+        }
+        return out;
+    }
+}
+
+// The names in `code` that start with `$` or `pplx_`.
+fn words(string code): set<string> {
+    set<string> out = set();
+    bytes b = code.bytes();
+    int i = 0;
+    while (i < b.length) {
+        int ch = int(b.get(i) ?? 0);
+        if (ch == 36 || ch == 112 && int(b.get(i + 1) ?? 0) == 112 && int(b.get(i + 2) ?? 0) == 108 && int(b.get(i + 3) ?? 0) == 120) {
+            int from = i;
+            i++;
+            while (i < b.length && word(int(b.get(i) ?? 0))) {
+                i++;
+            }
+            if (s = string.from_utf8(b.slice(from, i)) is) {
+                string: discard out.add(s);
+                default: {}
+            }
+            continue;
+        }
+        i++;
+    }
+    return out;
+}
+
+fn word(int ch): bool {
+    return (ch >= 97 && ch <= 122) || (ch >= 65 && ch <= 90) || (ch >= 48 && ch <= 57) || ch == 95 || ch == 36;
+}
+
+// The script of a checked program. `then` is code to write after the
+// functions, in place of the start.
+fn generate(gen g, runtime rt): string {
+    string fns = "";
+    string main = main_fn(g);
+    foreach (g.r.order as f) {
+        fnbody body = g.b.fun(f);
+        if (g.c.extern_c.has(f) || body.no_body || body.block < 0) {
+            continue;
+        }
+        fns += function(g, f);
+    }
+    string tables = methods(g);
+    string vars = "";
+    array<string> names = [];
+    foreach (g.c.consts as i => k) {
+        if (g.r.consts.has(i)) {
+            names.push(const_js(g, i));
+        }
+    }
+    foreach (g.c.classes as ci => c) {
+        if (g.r.static_classes.has(ci)) {
+            foreach (c.statics as i => f) {
+                names.push(static_js(g, ci, i));
+            }
+        }
+    }
+    if (!names.is_empty()) {
+        vars = "let " + names.join(", ") + ";\n";
+    }
+    string files = "$files = [" + g.files.map(fn(string s) => js_str(s)).join(", ") + "];\n";
+    string start = "$start(main);\n";
+    string code = files + vars + g.helpers + tables + fns + main + start;
+    return "// Made by ppljs. Do not edit: it is written again on every build.\n(() => \{\n\"use strict\";\n" + rt.used(code) + code + "})();\n";
+}
+
+// What the classes that the program makes objects of have in common: the
+// methods that are called through a table, and how a resource closes.
+fn methods(gen g): string {
+    string out = "";
+    foreach (g.r.classes as ci) {
+        clsinfo c = g.cls(ci);
+        string name = cls_js(g, ci);
+        foreach (c.vtable as slot => f) {
+            int root = c.slot_decl.get(slot) ?? -1;
+            if (f >= 0 && g.r.roots.has(root)) {
+                out += "{name}.prototype.v{root} = " + entry(g, f, g.b.fun(root).ret, g.r.slot_node(root)) + ";\n";
+            }
+        }
+        for (int up = ci; up >= 0; up = g.cls(up).parent) {
+            clsinfo u = g.cls(up);
+            foreach (u.itab_i as n => i) {
+                if (g.first("impl {ci} {i}")) {
+                    out += "{name}.prototype.$i{i} = 1;\n";
+                    foreach (u.itab_f.get(n) ?? [] as k => f) {
+                        if (f >= 0 && g.r.iface_calls.has(g.r.iface_key(i, k))) {
+                            out += "{name}.prototype.i{i}_{k} = " + entry(g, f, iface_ret(g, i, k), g.r.iface_node(i, k)) + ";\n";
+                        }
+                    }
+                }
+            }
+        }
+        if (c.is_res) {
+            string own = end_fields(g, ci);
+            string up = c.parent < 0 ? "" : cls_js(g, c.parent) + ".prototype.$end.call(this); ";
+            string b = c.parent < 0 ? "" : "const $n = Object.getPrototypeOf(this); ";
+            if (c.dtor >= 0) {
+                if (g.r.waits.has(c.dtor)) {
+                    g.refuse(c.file, g.b.fun(c.dtor).lo, g.b.fun(c.dtor).hi, "a `destruct` cannot wait in a browser");
+                }
+                b += fn_js(g, c.dtor) + "(this); ";
+            }
+            if (up != "") {
+                // The parent's part ends as an object of the parent.
+                up = "Object.setPrototypeOf(this, " + cls_js(g, c.parent) + ".prototype); {up}Object.setPrototypeOf(this, $n); ";
+            }
+            out += "{name}.prototype.$end = function() \{ {b}{own}{up}};\n";
+            if (g.b.fun(c.ctor).ret != types.VOID) {
+                // After its constructor failed (section 9.6).
+                out += "{name}.prototype.$undo{ci} = function() \{ {own}" + (up == "" ? "" : "if (!this.$gone) \{ const $n = Object.getPrototypeOf(this); {up}}") + "};\n";
+            }
+        }
+    }
+    return out;
+}
+
+// The code that closes the resource fields which class `ci` itself declares.
+fn end_fields(gen g, int ci): string {
+    clsinfo c = g.cls(ci);
+    string b = "";
+    for (int i = c.fields.length - 1; i >= 0; i--) {
+        int ft = g.cls_field(ci, i).ty;
+        if (g.t.holds_resource(ft) && !g.cls_field(ci, i).lent) {
+            b += close_code(g, "this." + obj_field_js(g, ci, i), ft) + " ";
+        }
+    }
+    return b;
+}
+
+fn iface_ret(gen g, int i, int k): int {
+    ifaceinfo x = g.c.ifaces.get(i) ?? g.c.no_iface;
+    if (s = x.sigs.get(k) is) {
+        null: return 0;
+        default: return s.ret;
+    }
+}
+
+// Function `f` as an entry of a table whose calls give a `ret` and wait
+// when node `n` does.
+fn entry(gen g, int f, int ret, int n): string {
+    string name = fn_js(g, f);
+    fnbody b = g.b.fun(f);
+    string c = conv(g, "x", b.ret, ret);
+    bool star = g.r.waits.has(n);
+    bool waits = g.r.waits.has(f);
+    if (c == "x" && star == waits) {
+        return name;
+    }
+    string call = (waits ? "yield* " : "") + "{name}(...a)";
+    return "function" + (star ? "*" : "") + "(...a) \{ const x = {call}; return {c}; }";
+}

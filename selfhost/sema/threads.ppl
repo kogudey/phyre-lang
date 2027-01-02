@@ -1,0 +1,598 @@
+// Threads, locks, atomics and channels (section 11), as the Rust
+// checker's `threads.rs`.
+//
+// A `thread<T>`, the box behind a `shared` variable, an `atomic<T>` and a
+// `channel<T>` are each a pointer to something the runtime keeps. The
+// scope that declares a `shared` variable, an atomic or a channel owns it
+// and frees it when the scope ends; parameters and the captures of a
+// `spawn` block borrow it. Whether each thread is waited for is checked
+// afterwards, in `sema.joins`.
+import sema.checker.{finfo};
+import sema.items;
+import sema.setup.{static_name};
+import sema.types;
+import sema.types.{ty};
+import sema.trust;
+import sema.body.{bodyck, bcx, pres, slot, flowst};
+import sema.hir.{hx, sx, plc, selx, X_CALL, X_CLOSURE, X_SPAWN, X_WAIT, X_DEREF, X_LOCKTRY, X_STATIC, X_SYNC, X_INT, P_DEREF, S_EXPR, S_LET, S_LOCK, S_SELECT, SEL_RECEIVE, SEL_SEND, SEL_TIMEOUT, SEL_DEFAULT};
+import syntax.ast.{node, nk};
+
+fn unknown_at(bodyck b, bcx cx, int n): int {
+    node x = b.nd(cx, n);
+    return b.unknown(cx.f, x.lo, x.hi);
+}
+
+// ---------------------------------------------------------------- spawn
+
+// `spawn f(args)` (section 11.1).
+fn spawn_call(bodyck b, bcx cx, int n): int {
+    node e = b.nd(cx, n);
+    if (b.nd(cx, b.unparen(cx, e.a)).k != nk.call) {
+        b.err(cx, e.a, "`spawn` takes a call, as in `spawn work(x)`, or a block, as in `spawn \{ … } using (x)` (section 11.1)");
+        discard b.expr(cx, e.a, -1);
+        return unknown_at(b, cx, n);
+    }
+    hx x = b.h(b.expr(cx, e.a, -1));
+    if (x.k != X_CALL) {
+        if (x.ty != types.UNKNOWN) {
+            b.err(cx, e.a, "`spawn` can start a call of a named function or method; start this one inside a block, as in `spawn \{ … } using (…)` (section 11.1)");
+        }
+        return unknown_at(b, cx, n);
+    }
+    if (b.c.c_imports.has(x.iv)) {
+        b.err(cx, e.a, "`spawn` cannot start a C function; call it inside a block, as in `spawn \{ … } using (…)`");
+        return unknown_at(b, cx, n);
+    }
+    foreach (x.xs as a) {
+        thread_arg(b, a);
+    }
+    int t = b.c.t.handle(types.H_THREAD, x.ty == types.NEVER ? types.VOID : x.ty);
+    return b.put(hx(k: X_SPAWN, ty: t, f: cx.f, lo: e.lo, hi: e.hi, iv: x.iv, xs: x.xs));
+}
+
+// What may cross into a new thread (section 11.1).
+fn thread_arg(bodyck b, int a) {
+    if (b.c.t.joins(b.ty_of(a))) {
+        b.err_x(a, "a thread cannot be handed to another thread; wait for it where it was started (section 11.3)");
+    }
+}
+
+// `spawn { body } using (captures)`: the block is lifted into a function,
+// as a closure is, and its captures are its arguments.
+fn spawn_block(bodyck b, bcx cx, int n): int {
+    node e = b.nd(cx, n);
+    hx x = b.h(b.closure_of(cx, n, node(k: nk.closure, lo: e.lo, hi: e.hi, c: e.a, d: e.b), -1, true));
+    if (x.k != X_CLOSURE) {
+        return unknown_at(b, cx, n);
+    }
+    foreach (x.xs as a) {
+        thread_arg(b, a);
+    }
+    int t = b.c.t.handle(types.H_THREAD, types.VOID);
+    return b.put(hx(k: X_SPAWN, ty: t, f: cx.f, lo: e.lo, hi: e.hi, iv: x.iv, xs: x.xs));
+}
+
+// A closure that is not a `spawn` block cannot keep a pointer to something
+// its scope frees.
+fn captures_ok(bodyck b, array<int> captures) {
+    types.types t = b.c.t;
+    foreach (captures as c) {
+        int ct = b.ty_of(c);
+        int h = t.handle_kind(ct);
+        if (h == types.H_SHARED || h == types.H_ATOMIC || t.joins(ct)) {
+            string s = t.show(ct);
+            b.err_x(c, "a closure cannot capture `{s}`; only a `spawn` block can (section 11.1)");
+        }
+    }
+}
+
+// ----------------------------------------------------------------- wait
+
+// `wait t`: the thread's result, or an array of results for an array of
+// threads (section 11.2). `operand` is `t`, and `n` the whole.
+fn wait_expr(bodyck b, bcx cx, int operand, int n): int {
+    types.types t = b.c.t;
+    node e = b.nd(cx, n);
+    int inner = b.unparen(cx, operand);
+    node v = b.nd(cx, inner);
+    int l = v.k == nk.ident ? cx.lookup(v.text) : -1;
+    if (l < 0) {
+        int x = b.expr(cx, inner, -1);
+        if (b.ty_of(x) != types.UNKNOWN) {
+            b.err(cx, inner, "`wait` takes a variable that holds a thread or an array of threads (section 11.2)");
+        }
+        return unknown_at(b, cx, n);
+    }
+    int x = b.read_local(cx, l, cx.f, v.lo, v.hi);
+    int lt = cx.declared_ty(l);
+    if (lt == types.UNKNOWN) {
+        return unknown_at(b, cx, n);
+    }
+    int ret = types.UNKNOWN;
+    ty d = t.get(lt);
+    if (t.handle_kind(lt) == types.H_THREAD) {
+        ret = t.handle_inner(lt);
+    } elseif (d.k == types.K_ARRAY && t.handle_kind(d.a) == types.H_THREAD) {
+        int r = t.handle_inner(d.a);
+        ret = r == types.VOID ? r : t.array_t(r);
+    }
+    if (ret == types.UNKNOWN) {
+        string s = t.show(b.ty_of(x));
+        b.err(cx, inner, "`wait` takes a thread or an array of threads, but this is `{s}` (section 11.2)");
+        return unknown_at(b, cx, n);
+    }
+    return b.put(hx(k: X_WAIT, ty: ret, f: cx.f, lo: e.lo, hi: e.hi, iv: l));
+}
+
+// `wait a, b;`: only for threads with no result (section 11.2).
+fn wait_stmt(bodyck b, bcx cx, int list) {
+    for (int i = 0; i < b.count(cx, list); i++) {
+        int e = b.item(cx, list, i);
+        int x = wait_expr(b, cx, e, e);
+        int t = b.ty_of(x);
+        if (t != types.VOID && t != types.UNKNOWN) {
+            string s = b.c.t.show(t);
+            if (b.c.t.has_error(t)) {
+                b.err(cx, e, "this thread's result may be an error (`{s}`) and cannot be ignored; use it or write `discard wait …;` (section 11.2)");
+            } else {
+                b.err(cx, e, "this thread gives a `{s}`; use it, or write `discard wait …;` (section 11.2)");
+            }
+        }
+        node en = b.nd(cx, e);
+        b.emit(cx, sx(k: S_EXPR, f: cx.f, lo: en.lo, hi: en.hi, a: x));
+    }
+}
+
+// --------------------------------------------------------------- shared
+
+// A `shared` local named in an expression: its data inside a `lock` that
+// names it, and an error elsewhere.
+fn shared_read(bodyck b, bcx cx, int l, int f, int lo, int hi): int {
+    int x = b.read_local(cx, l, f, lo, hi);
+    int xt = b.ty_of(x);
+    if (b.c.t.handle_kind(xt) != types.H_SHARED) {
+        return x;
+    }
+    if (cx.locks.contains(l)) {
+        return b.put(hx(k: X_DEREF, ty: b.c.t.handle_inner(xt), f: f, lo: lo, hi: hi, iv: l));
+    }
+    string n = cx.local(l).name;
+    b.err_span(f, lo, hi, "`{n}` is `shared`, so it can only be used inside `lock {n} \{ … }` (section 11.4)");
+    return b.unknown(f, lo, hi);
+}
+
+// A `shared` local as a place to write: inside a `lock` that names it and
+// is not `lock read`.
+fn shared_place(bodyck b, bcx cx, int l, int n): pres {
+    node e = b.nd(cx, n);
+    discard cx.used.add(l);
+    b.note_local(cx, l, cx.f, e.lo, e.hi);
+    string name = cx.local(l).name;
+    if (!cx.locks.contains(l)) {
+        b.err(cx, n, "`{name}` is `shared`, so it can only be changed inside `lock {name} \{ … }` (section 11.4)");
+    } elseif (cx.lock_read) {
+        b.err(cx, n, "`{name}` is locked with `lock read`, so it cannot be changed here (section 11.4)");
+    } else {
+        int t = b.c.t.handle_inner(cx.declared_ty(l));
+        return pres(ok: true, p: b.add_place(plc(k: P_DEREF, a: l, elem: t)), ty: t);
+    }
+    return pres(ok: false);
+}
+
+fn static_key(finfo fi): int {
+    return (fi.cls << 24) | fi.index;
+}
+
+// A `static shared` property named in an expression: its data inside a `lock`
+// that names it, and an error elsewhere (section 11.4).
+fn shared_static(bodyck b, bcx cx, finfo fi, string name, int f, int lo, int hi): int {
+    int l = cx.locked_statics.get(static_key(fi), -1);
+    if (l >= 0) {
+        return b.put(hx(k: X_DEREF, ty: b.c.t.handle_inner(fi.ty), f: f, lo: lo, hi: hi, iv: l));
+    }
+    b.err_span(f, lo, hi, "`{name}` is `static shared`, so it can only be used inside a `lock` that names it (section 11.4)");
+    return b.unknown(f, lo, hi);
+}
+
+fn shared_static_place(bodyck b, bcx cx, finfo fi, string name, int lo, int hi): pres {
+    int l = cx.locked_statics.get(static_key(fi), -1);
+    if (l < 0) {
+        b.err_span(cx.f, lo, hi, "`{name}` is `static shared`, so it can only be changed inside a `lock` that names it (section 11.4)");
+        return pres(ok: false);
+    }
+    if (cx.lock_read) {
+        b.err_span(cx.f, lo, hi, "`{name}` is locked with `lock read`, so it cannot be changed here (section 11.4)");
+        return pres(ok: false);
+    }
+    int t = b.c.t.handle_inner(fi.ty);
+    return pres(ok: true, p: b.add_place(plc(k: P_DEREF, a: l, elem: t)), ty: t);
+}
+
+// The `static shared` property that `n` names, itself and not its data; -1
+// when it names something else.
+fn static_itself(bodyck b, bcx cx, int n): int {
+    bool before = cx.static_itself;
+    int errors = b.c.diags.length;
+    cx.static_itself = true;
+    int peek = b.peek_now(cx, n);
+    if (peek != types.UNKNOWN && b.c.t.handle_kind(peek) != types.H_SHARED) {
+        cx.static_itself = before;
+        return -1;
+    }
+    int x = b.expr(cx, n, -1);
+    cx.static_itself = before;
+    hx e = b.h(x);
+    if (e.k == X_STATIC && b.c.t.handle_kind(e.ty) == types.H_SHARED) {
+        return x;
+    }
+    b.c.diags.truncate(errors);
+    return -1;
+}
+
+// The `shared` locals a `lock` names, and whether they can be locked.
+record targets_of {
+    bool ok;
+    array<int> ls = [];
+}
+
+fn lock_targets(bodyck b, bcx cx, int head): targets_of {
+    node h = b.nd(cx, head);
+    targets_of out = targets_of(ok: true);
+    for (int i = 0; i < b.count(cx, h.b); i++) {
+        int tn = b.item(cx, h.b, i);
+        node x = b.nd(cx, tn);
+        node v = b.nd(cx, b.unparen(cx, tn));
+        if (v.k == nk.member_e || (v.k == nk.ident && cx.lookup(v.text) < 0)) {
+            int s = static_itself(b, cx, b.unparen(cx, tn));
+            if (s >= 0) {
+                // A hidden variable stands for it in the body.
+                hx e = b.h(s);
+                int key = (e.b << 24) | e.iv;
+                if (cx.locked_statics.has(key)) {
+                    b.err(cx, tn, "this is locked twice");
+                    out.ok = false;
+                    continue;
+                }
+                int l = items.lent_local(b, cx, e.ty, static_name(b.c, e.b, e.iv), cx.f, x.lo, x.hi);
+                b.emit(cx, sx(k: S_LET, f: cx.f, lo: x.lo, hi: x.hi, a: l, b: s));
+                cx.locked_statics[key] = l;
+                out.ls.push(l);
+                continue;
+            }
+        }
+        if (v.k != nk.ident) {
+            b.err(cx, tn, "`lock` names `shared` variables and `static shared` properties (section 11.4)");
+            out.ok = false;
+            continue;
+        }
+        string name = v.text;
+        int l = cx.lookup(name);
+        if (l < 0) {
+            bool known = b.peek_now(cx, tn) != types.UNKNOWN;
+            b.err(cx, tn, known ? "`lock` takes what is `shared`, and `{name}` is not (section 11.4)" : "unknown name `{name}`");
+            out.ok = false;
+            continue;
+        }
+        discard b.read_local(cx, l, cx.f, x.lo, x.hi);
+        int t = cx.declared_ty(l);
+        if (b.c.all_lock_themselves(t)) {
+            int now = b.ty_of(b.read_local(cx, l, cx.f, x.lo, x.hi));
+            string shown = b.c.t.show(now);
+            if (!b.c.locks_itself(now)) {
+                b.err(cx, tn, "`{name}` may be `null` here; test it with `is` before the `lock` (section 7.1)");
+                out.ok = false;
+            } elseif ((h.f & 2) != 0) {
+                b.err(cx, head, "`lock read` is for `shared` variables; the methods of a `shared class` may change it, so write `lock {name}` (section 11.11)");
+                out.ok = false;
+            } elseif (now != t) {
+                b.err(cx, tn, "`lock` takes a variable of the type itself: put `{name}` into one first, as in `shared {shown} s = {name};`");
+                out.ok = false;
+            } elseif (out.ls.contains(l)) {
+                b.err(cx, tn, "`{name}` is locked twice");
+            } else {
+                out.ls.push(l);
+            }
+            continue;
+        }
+        if (b.c.t.handle_kind(t) != types.H_SHARED) {
+            if (t != types.UNKNOWN) {
+                b.err(cx, tn, "`lock` takes `shared` variables, and `{name}` is not `shared` (section 11.4)");
+            }
+            out.ok = false;
+        } elseif (out.ls.contains(l)) {
+            b.err(cx, tn, "`{name}` is locked twice");
+        } else {
+            out.ls.push(l);
+        }
+    }
+    if (!cx.locks.is_empty()) {
+        b.err(cx, head, "a `lock` inside another `lock` could deadlock; take every lock you need at once with `lock (a, b) \{ … }` (section 11.4)");
+        out.ok = false;
+    }
+    return out;
+}
+
+// The body of a lock, with its targets held.
+fn locked_body(bodyck b, bcx cx, targets_of t, bool read, int body): int {
+    array<int> ls = t.ok ? t.ls : [];
+    array<int> before = cx.locks;
+    bool was_read = cx.lock_read;
+    foreach (ls as l) {
+        cx.locks.push(l);
+    }
+    // A lock inside another is an error already.
+    if (!ls.is_empty()) {
+        cx.lock_read = read;
+    }
+    node n = b.nd(cx, body);
+    trust.locks(cx, cx.f, n.lo, n.hi);
+    int out = b.block_in_scope(cx, body);
+    trust.locks(cx, cx.f, n.lo, n.hi);
+    cx.locks = before;
+    cx.lock_read = was_read;
+    foreach (ls as l) {
+        // Other threads may change it from here on.
+        b.forget_local(cx, l);
+    }
+    return out;
+}
+
+// `lock … { }` as a statement (section 11.4).
+fn lock_stmt(bodyck b, bcx cx, int s) {
+    map<int, int> statics = cx.locked_statics;
+    lock_here(b, cx, s);
+    cx.locked_statics = statics;
+}
+
+fn lock_here(bodyck b, bcx cx, int s) {
+    node x = b.nd(cx, s);
+    node h = b.nd(cx, x.a);
+    if ((h.f & 1) != 0) {
+        b.err(cx, x.a, "`lock nowait` and `lock wait` give a `lockresult` that must be used, so a skipped body is never silent (section 11.5)");
+    } elseif (h.a >= 0) {
+        b.err(cx, h.a, "a timeout goes with `lock wait` (section 11.5)");
+    }
+    bool read = (h.f & 2) != 0;
+    targets_of t = lock_targets(b, cx, x.a);
+    int body = locked_body(b, cx, t, read, x.b);
+    if (t.ok) {
+        b.emit(cx, sx(k: S_LOCK, f: cx.f, lo: x.lo, hi: x.hi, a: body, b: read ? 1 : 0, xs: t.ls));
+    }
+}
+
+// `lock nowait|wait d … { }`, a `lockresult` (section 11.5).
+fn lock_try(bodyck b, bcx cx, int n): int {
+    node x = b.nd(cx, n);
+    node h = b.nd(cx, x.a);
+    if ((h.f & 1) == 0) {
+        b.err(cx, x.a, "`lock` gives no value; write `lock nowait … \{ }` for a `lockresult` (section 11.5)");
+    }
+    int timeout = -1;
+    if (h.a >= 0) {
+        timeout = b.coerce(b.expr(cx, h.a, types.DURATION), types.DURATION);
+    }
+    bool read = (h.f & 2) != 0;
+    map<int, int> statics = cx.locked_statics;
+    targets_of t = lock_targets(b, cx, x.a);
+    // The body may be skipped, so what it does happens on some paths.
+    flowst before = cx.flow;
+    int body = locked_body(b, cx, t, read, x.b);
+    cx.locked_statics = statics;
+    cx.flow = b.join(cx.flow, before);
+    if (!t.ok) {
+        return unknown_at(b, cx, n);
+    }
+    return b.put(hx(k: X_LOCKTRY, ty: b.c.t.enum_ty(b.c.lockresult), f: cx.f, lo: x.lo, hi: x.hi, a: timeout, b: body, iv: read ? 1 : 0, xs: t.ls));
+}
+
+// ------------------------------------------------- atomics and channels
+
+// `channel<T>(capacity: n)` (section 11.7).
+fn new_channel(bodyck b, bcx cx, int targs, int args, int n): int {
+    node e = b.nd(cx, n);
+    int t = types.UNKNOWN;
+    if (b.count(cx, targs) == 0) {
+        b.err(cx, n, "write the type it carries: `channel<T>(…)`");
+    } else {
+        t = b.c.handle_ty(cx.f, "channel", targs, e);
+        if (t != types.UNKNOWN && b.c.t.has_handle(t)) {
+            b.err(cx, n, "a channel cannot carry `" + b.c.t.show(b.c.t.handle_inner(t)) + "`, which is marked `@rule.resource_only` (section 9.6)");
+        }
+    }
+    if (b.count(cx, args) == 0) {
+        b.err(cx, n, "a channel needs its capacity: `channel<T>(capacity: n)` (section 11.7)");
+        return unknown_at(b, cx, n);
+    }
+    array<int> xs = b.bind_args(cx, "channel", [slot(name: "capacity", ty: types.INT)], args, [], true, cx.f, e.lo, e.hi);
+    int cap = xs.get(0) ?? -1;
+    if (cap < 0) {
+        return unknown_at(b, cx, n);
+    }
+    hx c = b.h(cap);
+    if (c.k == X_INT && c.iv < 1) {
+        b.err_x(cap, "a channel's capacity is at least 1 (section 11.7)");
+    }
+    if (t == types.UNKNOWN) {
+        return unknown_at(b, cx, n);
+    }
+    return b.put(hx(k: X_SYNC, ty: t, f: cx.f, lo: e.lo, hi: e.hi, s: "new_channel", xs: [cap]));
+}
+
+// The methods of `atomic<T>` and `channel<T>`.
+fn sync_method(bodyck b, bcx cx, int object, int idn, int args, int f, int lo, int hi): int {
+    types.types t = b.c.t;
+    int o = b.expr(cx, object, -1);
+    int ot = b.ty_of(o);
+    int h = t.handle_kind(ot);
+    int inner = t.handle_inner(ot);
+    if (h < 0) {
+        return b.unknown(f, lo, hi);
+    }
+    string m = b.nd(cx, idn).text;
+    bool atomic = h == types.H_ATOMIC;
+    array<slot> slots = [];
+    string op = m;
+    int ret = types.VOID;
+    if (atomic && m == "add" && inner != types.BOOL) {
+        slots = [slot(name: "value", ty: inner)];
+        ret = inner;
+    } elseif (atomic && m == "load") {
+        ret = inner;
+    } elseif ((atomic && m == "store") || (h == types.H_CHANNEL && m == "send")) {
+        slots = [slot(name: "value", ty: inner)];
+    } elseif (atomic && m == "compare_exchange") {
+        slots = [slot(name: "old", ty: inner), slot(name: "new", ty: inner)];
+        ret = types.BOOL;
+    } elseif (h == types.H_CHANNEL && m == "receive") {
+        ret = t.union([inner, types.NULL]);
+    } elseif (h != types.H_CHANNEL || m != "close") {
+        b.err(cx, idn, "`" + t.show(ot) + "` has no method `{m}`");
+        b.eval_args(cx, args);
+        return b.unknown(f, lo, hi);
+    }
+    array<int> given = b.bind_args(cx, m, slots, args, [], true, f, lo, hi);
+    if (given.contains(-1)) {
+        return b.unknown(f, lo, hi);
+    }
+    array<int> xs = [o];
+    foreach (given as g) {
+        xs.push(g);
+    }
+    return b.put(hx(k: X_SYNC, ty: ret, f: f, lo: lo, hi: hi, s: op, xs: xs));
+}
+
+// --------------------------------------------------------------- select
+
+// The writes a `select` arm makes before the `select` waits.
+fn head_writes(bodyck b, bcx cx, int head) {
+    node h = b.nd(cx, head);
+    if (h.k == nk.op_arm) {
+        b.expr_writes(cx, h.a, []);
+        b.expr_writes(cx, h.c, []);
+    } elseif (h.k == nk.timeout_arm) {
+        b.expr_writes(cx, h.a, []);
+    }
+}
+
+// `select { … }` (section 11.8).
+fn select_stmt(bodyck b, bcx cx, int s) {
+    node x = b.nd(cx, s);
+    int arms = b.count(cx, x.a);
+    int extra = 0;
+    int ops = 0;
+    array<int> out = [];
+    array<flowst> ends = [];
+    // Every arm's channel, value and timeout is worked out before the
+    // `select` waits, so what they write is written in every arm.
+    b.wout = [];
+    for (int i = 0; i < arms; i++) {
+        head_writes(b, cx, b.nd(cx, b.item(cx, x.a, i)).a);
+    }
+    b.forget_writes(cx, b.wout);
+    int heads = trust.begin_loop(cx);
+    flowst start = cx.flow;
+    for (int i = 0; i < arms; i++) {
+        node arm = b.nd(cx, b.item(cx, x.a, i));
+        node h = b.nd(cx, arm.a);
+        cx.flow = start;
+        cx.push_scope();
+        selx sel = selx(k: -1);
+        if (h.k == nk.timeout_arm) {
+            extra++;
+            sel = selx(k: SEL_TIMEOUT, value: b.coerce(b.expr(cx, h.a, types.DURATION), types.DURATION));
+        } elseif (h.k == nk.default_arm) {
+            extra++;
+            sel = selx(k: SEL_DEFAULT);
+        } else {
+            ops++;
+            sel = select_op(b, cx, h);
+        }
+        array<int> saved = cx.out;
+        cx.out = [];
+        b.stmt(cx, arm.b);
+        sel.b = b.add_block(cx.out);
+        cx.out = saved;
+        cx.pop_scope();
+        ends.push(cx.flow);
+        if (sel.k >= 0) {
+            b.sels.push(sel);
+            out.push(b.sels.length - 1);
+        }
+    }
+    if (extra > 1) {
+        b.err(cx, s, "a `select` may have one `timeout` or one `default` arm, not more (section 11.8)");
+    }
+    if (ops == 0) {
+        b.err(cx, s, "a `select` needs at least one `receive` or `send` arm (section 11.8)");
+    }
+    flowst flow = ends.pop() ?? start;
+    foreach (ends as e) {
+        flow = b.join(e, flow);
+    }
+    cx.flow = flow;
+    trust.end_loop(cx, heads);
+    if (out.length == arms) {
+        b.emit(cx, sx(k: S_SELECT, f: cx.f, lo: x.lo, hi: x.hi, xs: out));
+    }
+}
+
+// An arm that receives or sends; `k` -1 when it is wrong.
+fn select_op(bodyck b, bcx cx, node arm): selx {
+    types.types t = b.c.t;
+    selx none = selx(k: -1);
+    int guard = -1;
+    if (arm.a >= 0) {
+        guard = b.coerce(b.expr(cx, arm.a, types.BOOL), types.BOOL);
+    }
+    node call = b.nd(cx, b.unparen(cx, arm.c));
+    node callee = b.nd(cx, call.k == nk.call ? b.unparen(cx, call.a) : -1);
+    if (call.k != nk.call || callee.k != nk.member_e) {
+        b.err(cx, arm.c, "a `select` arm is `ch.receive()` or `ch.send(value)` (section 11.8)");
+        return none;
+    }
+    int chan = b.expr(cx, callee.a, -1);
+    int ct = b.ty_of(chan);
+    if (t.handle_kind(ct) != types.H_CHANNEL) {
+        if (ct != types.UNKNOWN) {
+            string s = t.show(ct);
+            b.err(cx, callee.a, "a `select` arm needs a channel, and this is `{s}` (section 11.8)");
+        }
+        return none;
+    }
+    int elem = t.handle_inner(ct);
+    string m = b.nd(cx, callee.b).text;
+    int nargs = b.count(cx, call.c);
+    if (m == "receive") {
+        if (nargs > 0) {
+            b.err(cx, arm.c, "`receive` takes no arguments");
+        }
+        int got = t.union([elem, types.NULL]);
+        int l = -1;
+        if (arm.b >= 0) {
+            node bind = b.nd(cx, arm.b);
+            int lt = got;
+            if (bind.a >= 0) {
+                lt = b.c.resolve_ty(cx.f, bind.a);
+                if (lt != types.UNKNOWN && lt != got) {
+                    string s = t.show(got);
+                    b.err(cx, bind.b, "this arm receives `{s}`; write that type or `auto` (section 11.8)");
+                }
+            }
+            l = b.declare_local(cx, bind.b, lt);
+            discard cx.flow.assigned.add(l);
+        }
+        return selx(k: SEL_RECEIVE, guard: guard, chan: chan, bind: l);
+    } elseif (m == "send") {
+        if (arm.b >= 0) {
+            b.err(cx, b.nd(cx, arm.b).b, "a `send` arm gives no value to name");
+        }
+        if (nargs != 1) {
+            b.err(cx, arm.c, "`send` takes one value");
+            return none;
+        }
+        int v = b.expr(cx, b.nd(cx, b.item(cx, call.c, 0)).b, elem);
+        return selx(k: SEL_SEND, guard: guard, chan: chan, value: b.coerce(v, elem));
+    }
+    b.err(cx, callee.b, "a `select` arm is `ch.receive()` or `ch.send(value)` (section 11.8)");
+    return none;
+}

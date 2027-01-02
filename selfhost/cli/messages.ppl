@@ -1,0 +1,151 @@
+// Printing the compiler's messages with the source line they are about.
+import cli.progress;
+import std.fs;
+import std.io;
+import std.process;
+import sema.load.{file, chars_in};
+import sema.checker.{checker, cdiag};
+import sema.decls;
+import sema.translate;
+
+// One line on standard error.
+fn say(string text) {
+    progress.clear();
+    // What was printed before comes first, also when both go to one place.
+    discard io.stdout.flush();
+    discard io.stderr.write(text + "\n");
+}
+
+// The line a place is at, from 1.
+fn line_of(file f, int at): int {
+    return f.line_at(at) + 1;
+}
+
+// The column a place is at, from 1. Code from a plugin is where the part of
+// the block is that it came from.
+fn column_of(file f, int at): int {
+    return chars_in(f.src, f.line_starts.get(f.line_at(at)) ?? 0, f.real_at(at)) + 1;
+}
+
+fn line_col(file f, int at): string {
+    return string(line_of(f, at)) + ":" + column_of(f, at);
+}
+
+// `file:line:col: error: message`, then the source line with a caret.
+fn render(file f, cdiag d): string {
+    if (d.in_file != "") {
+        if (src = fs.read_bytes(d.in_file) is) {
+            bytes: return render_in(src, d) + "    note: the block that reads this file is at " + f.shown + ":" + line_col(f, d.lo) + "\n";
+            error: {}
+        }
+    }
+    int line = f.line_at(d.lo);
+    int start = f.line_starts.get(line) ?? 0;
+    int col = chars_in(f.src, start, d.lo);
+    int end = f.line_starts.get(line + 1) ?? f.src.length;
+    while (end > start && ((f.src.get(end - 1) ?? 0) == 10 || (f.src.get(end - 1) ?? 0) == 13)) {
+        end--;
+    }
+    string text = "";
+    if (s = string.from_utf8(f.src.slice(start, end)) is) {
+        string: text = s;
+        default: text = "";
+    }
+    int width = 1;
+    if (f.line_at(d.hi) == line) {
+        width = chars_in(f.src, d.lo, d.hi).max(1);
+    }
+    string pad = "";
+    foreach (text.chars() as i => c) {
+        if (i >= col) {
+            break;
+        }
+        pad += c == "\t" ? "\t" : " ";
+    }
+    string out = f.shown + ":" + (line + 1) + ":" + (col + 1) + ": " + (d.warning ? "warning" : "error") + ": " + d.message + "\n    " + text + "\n    " + pad + "^".repeat(width) + "\n";
+    foreach (d.notes as n) {
+        out += "    note: {n}\n";
+    }
+    return out;
+}
+
+// The same for a place in the file that a `src` block names (section 14.10).
+fn render_in(bytes src, cdiag d): string {
+    int lo = d.in_lo.min(src.length);
+    int start = lo;
+    while (start > 0 && src[start - 1] != 10) {
+        start--;
+    }
+    int end = lo;
+    while (end < src.length && src[end] != 10 && src[end] != 13) {
+        end++;
+    }
+    int line = 1;
+    for (int i = 0; i < start; i++) {
+        line += src[i] == 10 ? 1 : 0;
+    }
+    int col = chars_in(src, start, lo);
+    string text = "";
+    if (s = string.from_utf8(src.slice(start, end)) is) {
+        string: text = s;
+        default: text = "";
+    }
+    string here = process.current_dir() + "/";
+    string shown = d.in_file.starts_with(here) ? d.in_file.slice(here.length) : d.in_file;
+    string pad = text.slice(0, col).chars().map(fn(string c): string => c == "\t" ? "\t" : " ").join("");
+    int width = chars_in(src, lo, d.in_hi.min(end)).max(1);
+    return shown + ":" + line + ":" + (col + 1) + ": " + (d.warning ? "warning" : "error") + ": " + d.message + "\n    " + text + "\n    " + pad + "^".repeat(width) + "\n";
+}
+
+// Prints the messages of reading and parsing; whether there were any.
+fn report_parse(array<file> files): bool {
+    bool bad = false;
+    foreach (files as i => f) {
+        foreach (f.diags as d) {
+            discard io.stderr.write(render(f, cdiag(file: i, lo: d.lo, hi: d.hi, message: d.message, notes: d.notes)));
+            bad = true;
+        }
+    }
+    return bad;
+}
+
+// Prints what is wrong with the .po files (section 19.26); whether one of
+// them cannot be used.
+fn report_po(array<translate.po> files): bool {
+    bool bad = false;
+    foreach (files as p) {
+        foreach (p.warnings as d) {
+            discard io.stderr.write(render(p.f, cdiag(file: 0, lo: d.lo, hi: d.hi, message: d.message, warning: true)));
+        }
+        foreach (p.errors as d) {
+            discard io.stderr.write(render(p.f, cdiag(file: 0, lo: d.lo, hi: d.hi, message: d.message)));
+            bad = true;
+        }
+    }
+    return bad;
+}
+
+// Prints the checker's messages, with `quiet` only the errors; whether one of
+// them is an error.
+fn report(checker c, bool quiet = false): bool {
+    bool bad = false;
+    // A mistake in a controller is told at its place in the program. The
+    // code that the compiler wrote to call the controller then has the
+    // same mistake once more, which is not told a second time.
+    bool own = false;
+    foreach (decls.sorted(c) as d) {
+        ?file f = c.files.get(d.file);
+        own = own || (!d.warning && f is file && !f.module.starts_with("std."));
+    }
+    foreach (decls.sorted(c) as d) {
+        ?file f = c.files.get(d.file);
+        if (f is file && own && f.module.starts_with("std.http.calls")) {
+            continue;
+        }
+        if (f is file && !(quiet && d.warning)) {
+            discard io.stderr.write(render(f, d));
+        }
+        bad = bad || !d.warning;
+    }
+    return bad;
+}

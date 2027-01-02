@@ -1,0 +1,1830 @@
+// C output for PPL: turns a checked program into C, either one file or
+// one file per module that share a header (section 15.9). It gives exactly
+// what the Rust compiler's `ppl_codegen_c` gives.
+//
+// The C starts with the runtime (`ppl_rt.c`), then the types, helper
+// functions and the program itself. It needs GCC or Clang, because
+// expressions that need temporaries use statement expressions `(\{ … })`.
+//
+// How values look in C:
+// - integers, floats and `bool` are the C types of the same size;
+// - `string` and `bytes` are `ppl_str`, a pointer and a byte length;
+// - `duration` is an `int64_t` count of nanoseconds;
+// - `null` and `undefined` are a `uint8_t` that is always 0;
+// - a record is a struct; an error record starts with `ppl_err_head`;
+// - an enum is its case number; a backed enum has a table of values;
+// - `error` is a pointer to an error record copied to the heap;
+// - a union is a struct with a `tag` and a C union of its members. The tag
+//   is the member's type number; for an error it is the error's own type
+//   number, so `x is not_found` is one comparison even when `x` holds
+//   `error`.
+import cli.installed;
+import embed;
+import sema.types;
+import sema.types.{ty};
+import sema.checker.{checker, fld, recinfo, enuminfo, constinfo, clsinfo, ifaceinfo, isig, fnsig};
+import sema.load.{file};
+import sema.body.{debug_float};
+import sema.body.{bodyck, cval};
+import sema.hir.{hx, show_int, min_int, fnbody, fparam, X_CALL};
+import sema.walk.{param_use};
+import cgen.needs;
+import cgen.plan;
+import cgen.plan.{no_plan};
+import cgen.mem;
+import cgen.mem.{managed, rt_val, rl_code, pool, err_fns};
+import cgen.objects;
+import cgen.objects.{obj_test, class_forward, class_statics, class_tables};
+import cgen.coll.{ensure_fixed, seq_view, map_desc, eqp_fn};
+import cgen.stmt.{function, main_fn};
+import cgen.expr.{not_null};
+import cgen.tests.{test_main};
+import cgen.resource.{close_fns};
+import cgen.cinterop.{c_imports_decls, c_exports_code};
+
+// Text being made, shared by the functions that add to it.
+class text {
+    string s = "";
+    construct() {}
+
+    fn add(string t) {
+        this.s += t;
+    }
+}
+
+// C code for a value, and whether the code holds the value (a fresh value
+// such as a call's result) or only borrows it from a place.
+record code {
+    string c;
+    bool own = false;
+}
+
+// Operands: the code that works them out first, and each one's code.
+record opnds {
+    string pre;
+    array<string> v;
+}
+
+record two {
+    string a;
+    string b;
+}
+
+// Something to let go of when a block ends or is left early.
+//
+//   CL_LOCAL   local l: a resource is closed, a counted value released
+//   CL_TEMP    pool temporary s of type t, holding a fresh value
+//   CL_CODE    code s to run, such as letting go of the locks of a `lock`
+//   CL_PIN     pool temporary s naming a resource used through an object
+//              that refers to it; until the statement ends it must not be
+//              closed
+//   CL_HELD    parameter l, which holds something counted but lends its
+//              resource, if any: released, never closed
+const int CL_LOCAL = 0;
+const int CL_TEMP = 1;
+const int CL_CODE = 2;
+const int CL_PIN = 3;
+const int CL_HELD = 4;
+
+record cleanup {
+    int k;
+    int l = -1;
+    int t = 0;
+    string s = "";
+}
+
+// What to let go of when one open block ends.
+class scope {
+    array<cleanup> xs = [];
+    construct() {}
+}
+
+record named {
+    string name;
+    int ty;
+}
+
+// One source file's functions.
+class unit {
+    // The text of each function, with what was made for it.
+    array<string> fns = [];
+    construct(public int file) {}
+}
+
+// What `run` makes: the shared part, the functions of each source file,
+// and the definitions that go with `main`.
+// Numbers for C names, counted in each file, as `std__time_5` for the sixth
+// of std.time, and those that were added while checking apart, as
+// `std__time_x5`. The file is in them by the name of its module and not by
+// its place in the program, so that a module has the same names in every
+// program (section 15.10).
+class numbered {
+    public array<string> names = [];
+    map<string, int> counts = [];
+    construct() {}
+
+    // The key of each name that has one, and the names that are taken.
+    public map<string, string> keys = [];
+
+    fn add(string module) {
+        string file = module + "_";
+        int n = this.counts.get(file, 0);
+        this.counts[file] = n + 1;
+        this.names.push("{file}{n}");
+    }
+
+    // For what the compiler adds to a module, such as a function made from
+    // a generic one: `x` and letters that come from `key`, which says what
+    // it is. A count would depend on the order in which a program came to
+    // them, and the C of a module would change with it (section 15.10).
+    fn add_keyed(string module, string key) {
+        int n = 0;
+        while (true) {
+            // Two with the same letters are one in a million million
+            // million; the second gets other letters, from the key and a
+            // count.
+            string name = module + "_x" + letters(n == 0 ? key : key + "#" + n);
+            if (!this.keys.has(name)) {
+                this.keys[name] = key;
+                this.names.push(name);
+                return;
+            }
+            n += 1;
+        }
+    }
+}
+
+// Twelve letters and digits that come from `key`: 60 bits of two hashes.
+fn letters(string key): string {
+    bytes text = key.bytes();
+    int a = 7;
+    int b = 11;
+    for (int i = 0; i < text.length; i++) {
+        a = (a * 1000003 + int(text[i])) % 1073741789;
+        b = (b * 8191 + int(text[i]) + 1) % 1073741783;
+    }
+    string digits = "0123456789abcdefghijklmnopqrstuv";
+    string out = "";
+    int v = (a << 30) | b;
+    for (int i = 0; i < 12; i++) {
+        int d = v & 31;
+        out += digits.slice(d, d + 1);
+        v = v >> 5;
+    }
+    return out;
+}
+
+class parts {
+    // The runtime, with what the program sets for it, and the program's
+    // own declarations.
+    string runtime = "";
+    string header = "";
+    array<unit> units = [];
+    string main = "";
+    construct() {}
+}
+
+// The first number of a type that is not fixed, and the bit that the numbers
+// of error records have; with it they still fit in 31 bits.
+const int FIRST_TID = 256;
+const int ERROR_BIT = 1073741824;
+
+class gen {
+    map<int, string> file_names = [];
+    map<int, int> tids = [];
+    map<int, int> tid_of = [];
+    map<int, string> tkeys = [];
+    map<string, int> tkey_of = [];
+    checker c;
+    types.types t;
+    map<int, int> record_ty = [];
+    // Type definitions, each after the types it uses.
+    string types_out = "";
+    // Conversion and equality functions.
+    string helpers_out = "";
+    set<string> done = set();
+    int tmp_n = 0;
+    int label = 0;
+    // The function being generated.
+    array<named> locals = [];
+    string fn_name = "";
+    int ret = types.VOID;
+    bool is_main = false;
+    // Whether the C is as for a program with threads in any case, so that
+    // modules have the same C in every program (section 15.10).
+    bool threaded = false;
+    // What `polls` found: 0 not asked yet, 1 yes, 2 no.
+    int polled = 0;
+    array<int> loops = [];
+    // For each open block, what to let go of when it ends: locals that
+    // own a resource or hold something counted, and pool temporaries.
+    array<scope> scopes = [];
+    // Data of this many bytes or more, as `@embed` gives, is not written
+    // into the C but kept in `blobs`, each a file of its own that the build
+    // links in as it is (section 13.1). 0: all of it is in the C.
+    int apart = 0;
+    array<bytes> blobs = [];
+    // Declarations of generated functions, before any of them.
+    string protos_out = "";
+    // Those of the helpers that are being written, until one is declared.
+    set<string> making = set();
+    // Pool temporaries: a counter for names, and those of the function
+    // being generated.
+    int pool_n = 0;
+    array<named> pool_decls = [];
+    // Buffers on the stack for the text of numbers: a
+    // declaration each, made with the pool temporaries.
+    array<string> scratch_decls = [];
+    // Functions made of runs of statements (`part.ppl`): a counter for
+    // names, and those of the function being generated.
+    int part_n = 0;
+    // The numbers in the names of functions, classes, records and constants.
+    numbered fn_names = new numbered();
+    numbered cls_names = new numbered();
+    numbered rec_names = new numbered();
+    numbered const_names = new numbered();
+    numbered enum_names = new numbered();
+    map<int, int> spots = [];
+    map<int, string> fn_keys = [];
+    map<int, int> iids = [];
+    map<int, int> iid_of = [];
+    map<int, int> fids = [];
+    map<int, int> fid_of = [];
+    // The function being made, or -1 for `main`.
+    int now = -1;
+    string parts_out = "";
+    // For each loop, how many blocks were open when it began.
+    array<int> loop_scopes = [];
+    int indent = 0;
+    // Set while a thread local is only looked at (its length), so reading
+    // it does not hand the thread over.
+    bool peek_threads = false;
+    param_use uses;
+    // The function's locals whose value never leaves them.
+    set<int> kept = set();
+    // The `filter` or `slice` whose result a kept local takes next, so
+    // that it may share its source's items; or -1.
+    int lend_args = -1;
+    // For a function value in a C variable, the C locals that hold its
+    // captured values, read once before a loop that calls it.
+    map<string, array<string>> hoisted = [];
+    // Built as a C library: no `main`; the start file's statements run
+    // once, before the first exported function.
+    bool lib_mode = false;
+    // A site library, which its host (ocak) keeps while it runs.
+    bool site = false;
+    // In a library: the C name of the function that sets its allocator.
+    string set_allocator = "";
+    // And that of the one that ends it.
+    string end_name = "";
+    // Whether the program calls `process.on_stop`: -1 not yet known.
+    int stop_calls = -1;
+    // The library's functions that set the hook for panics, and tell
+    // whether a call of this thread panicked (section 8.5).
+    string panic_hook = "";
+    string panicked = "";
+    // `--cycle-pass`: how many bytes of cycle candidates start a check
+    // (section 12.3), or -1 for the runtime's own limit.
+    int cycle_pass = -1;
+    // `--profile`: each function says that it runs (section 15.12).
+    bool profile = false;
+    // How each object is freed (section 12.2).
+    plan.plan plan = no_plan();
+    // The number of the function being generated; the start file comes
+    // after all functions.
+    int fn_no = -1;
+    // Its parameters that refer to a resource which a closure captured, and
+    // its variables that are lent an item of a list or map of resources.
+    set<int> refs = set();
+    set<int> lent = set();
+    // The iterators of its `foreach`es that may be resources.
+    set<int> iters = set();
+    // Inside a part of a long block (`part.ppl`), which has copies of the
+    // function's locals.
+    bool in_part = false;
+    // Where the statement being generated is.
+    int at_line = 0;
+    // What `managed` and `holds_obj` found for each type.
+    map<int, bool> managed_memo = [];
+    map<int, bool> shares_memo = [];
+    map<int, bool> holds_memo = [];
+    map<int, bool> plain_memo = [];
+
+    // `split`: one C file per module, so functions and shared data are
+    // not `static`. `runtime`: the text of the C runtime.
+    construct(public bodyck b, public bool split, public string runtime) {
+        this.c = b.c;
+        this.t = b.c.t;
+        foreach (b.c.t.all() as i) {
+            ty x = b.c.t.get(i);
+            if (x.k == types.K_RECORD) {
+                this.record_ty[x.a] = i;
+            }
+        }
+        this.uses = new param_use(b);
+    }
+
+    fn h(int x): hx {
+        return this.b.h(x);
+    }
+
+    // Starts function `f`, or `main` (-1). Its names are counted from 1, so
+    // its C does not change when another function does.
+    fn begin(int f) {
+        this.now = f;
+        this.tmp_n = 0;
+        this.pool_n = 0;
+        this.part_n = 0;
+        this.label = 0;
+        this.spots = [];
+        // By names of the function before.
+        this.hoisted = [];
+    }
+
+    // The number, in the function being written, of what expression `x`
+    // keeps on the stack; counted from 1 like the other names.
+    fn spot(int x): int {
+        int have = this.spots.get(x, 0);
+        if (have == 0) {
+            have = this.spots.length + 1;
+            this.spots[x] = have;
+        }
+        return have;
+    }
+
+    fn tmp(): string {
+        this.tmp_n += 1;
+        return "_t{this.tmp_n}";
+    }
+
+    // A function that compares or hashes is called while it is still being
+    // written: a record can hold others of its own kind in an array or a map.
+    // Then it is declared first.
+    fn called(string name, string decl) {
+        if (this.making.remove(name)) {
+            this.protos_out += decl;
+        }
+    }
+
+    // Whether the name is new: then its definition is still to be written.
+    fn first(string name): bool {
+        return this.done.add(name);
+    }
+
+    fn local(int l): named {
+        return this.locals.get(l) ?? named(name: "", ty: 0);
+    }
+
+    fn rec(int r): recinfo {
+        return this.c.records.get(r) ?? this.c.no_record;
+    }
+
+    fn field(int r, int i): fld {
+        return this.rec(r).fields.get(i) ?? fld(name: "", ty: 0);
+    }
+
+    fn cls(int c): clsinfo {
+        return this.c.classes.get(c) ?? this.c.no_class;
+    }
+
+    fn cls_field(int c, int i): fld {
+        return this.cls(c).fields.get(i) ?? fld(name: "", ty: 0);
+    }
+
+    fn cls_static(int c, int i): fld {
+        return this.cls(c).statics.get(i) ?? fld(name: "", ty: 0);
+    }
+
+    fn iface_sig(int i, int k): isig {
+        ifaceinfo x = this.c.ifaces.get(i) ?? this.c.no_iface;
+        return x.sigs.get(k) ?? isig(name: "", params: [], ret: 0);
+    }
+
+    fn fun(int f): fnbody {
+        return this.b.fun(f);
+    }
+
+    fn param(int f, int j): fparam {
+        return this.b.fun(f).params.get(j) ?? fparam(name: "", ty: 0, local: -1);
+    }
+
+    fn is_import(int f): bool {
+        return this.c.c_imports.has(f);
+    }
+
+    fn kind(int t): int {
+        return this.t.kind(t);
+    }
+
+    // Where byte `lo` of file `f` is, as the runtime takes it: the file's
+    // number in the top 32 bits and the 1-based line below them.
+    fn line(int f, int lo): int {
+        // From 1 on, so that each is above all other plain numbers in the C.
+        return (this.fid(f) << 32) | this.c.line_of(f, lo);
+    }
+
+    fn const_name(int c): string {
+        string n = (this.c.consts.get(c) ?? new constinfo("", -1, -1)).name;
+        return "k" + this.const_number(c) + "_" + ident(n);
+    }
+
+    // The numbers of functions, classes, records and constants in C names:
+    // the name of the file's module and a count in it, so that the names of
+    // a module are the same in every program (section 15.10). What closures and uses
+    // of generic code add is counted apart, after `x`.
+    fn fn_number(int f): string {
+        for (int i = this.fn_names.names.length; i < this.c.sigs.length; i++) {
+            fnsig s = this.c.sig(i);
+            int file = s.file;
+            if (file < 0 && s.owner >= 0) {
+                // A constructor that no file writes out goes with the file
+                // of its class or record, apart from what that declares.
+                file = s.owner_k == 1 ? this.rec(s.owner).file : this.cls(s.owner).file;
+                this.fn_names.add_keyed(this.place_of(file), this.fn_key(i));
+            } elseif (i >= this.c.declared) {
+                this.fn_names.add_keyed(this.place_of(file), this.fn_key(i));
+            } else {
+                this.fn_names.add(this.place_of(file));
+            }
+        }
+        return this.fn_names.names.get(f) ?? "{f}";
+    }
+
+    // What an added function is, in words that do not depend on the
+    // program around it: a closure by the function it is written in and its
+    // place among that one's closures, any other by its name, which has the
+    // types it was made for, and the types it takes and gives.
+    fn fn_key(int f): string {
+        string have = this.fn_keys.get(f, "");
+        if (have != "") {
+            return have;
+        }
+        fnsig s = this.c.sig(f);
+        string key = "";
+        int outer = this.uses.outer.get(f, -1);
+        if (outer >= 0 && outer != f) {
+            key = (outer >= this.c.sigs.length ? "main" : this.fn_key(outer)) + "/" + this.uses.nth.get(f, 0);
+        } else {
+            array<string> ps = [];
+            foreach (s.params as p) {
+                ps.push(this.tkey(p.ty));
+            }
+            key = this.place_of(s.file) + "." + s.name + "(" + ps.join(",") + "):" + this.tkey(s.ret);
+            if (s.owner >= 0) {
+                key += s.owner_k == 1 ? "@" + this.tkey(this.rec_ty(s.owner)) : "@" + this.cls_key(s.owner);
+            }
+            if (this.b.inst_targs.has(f)) {
+                array<string> args = [];
+                foreach (this.b.inst_targs.get(f, []) as a) {
+                    args.push(this.tkey(a));
+                }
+                key += "<" + args.join(",") + ">";
+            }
+        }
+        this.fn_keys[f] = key;
+        return key;
+    }
+
+    // The table of a backed enum's values.
+    fn enum_values(int e): string {
+        for (int i = this.enum_names.names.length; i < this.c.enums.length; i++) {
+            this.enum_names.add(this.place_of((this.c.enums.get(i) ?? new enuminfo("", -1, -1)).file));
+        }
+        return "e" + (this.enum_names.names.get(e) ?? "{e}") + "_values";
+    }
+
+    // The number of a file in the places of the generated C, from its name
+    // and not from its place in the program (section 15.10); never 0.
+    fn fid(int f): int {
+        int have = this.fids.get(f, -1);
+        if (have >= 0) {
+            return have;
+        }
+        ?file at = this.c.files.get(f);
+        string key = at is file ? at.at_run() : "";
+        int n = 0;
+        while (true) {
+            int h = 7;
+            bytes text = (n == 0 ? key : key + "#" + n).bytes();
+            for (int i = 0; i < text.length; i++) {
+                h = (h * 1000003 + int(text[i])) % 1073741789;
+            }
+            h += 1;
+            if (!this.fid_of.has(h)) {
+                this.fid_of[h] = f;
+                this.fids[f] = h;
+                return h;
+            }
+            n += 1;
+        }
+    }
+
+    fn cls_number(int c): string {
+        for (int i = this.cls_names.names.length; i < this.c.classes.length; i++) {
+            clsinfo k = this.cls(i);
+            if (i >= this.c.declared_classes) {
+                this.cls_names.add_keyed(this.place_of(k.file), this.cls_key(i));
+            } else {
+                this.cls_names.add(this.place_of(k.file));
+            }
+        }
+        return this.cls_names.names.get(c) ?? "{c}";
+    }
+
+    // What a class is: for a use of a generic class its name has the types
+    // as they are shown, and two types may be shown alike.
+    fn cls_key(int c): string {
+        clsinfo k = this.cls(c);
+        array<string> args = [];
+        foreach (k.inst_args as a) {
+            args.push(this.tkey(a));
+        }
+        return this.place_of(k.file) + "." + k.name + (args.is_empty() ? "" : "<" + args.join(",") + ">");
+    }
+
+    fn rec_number(int r): string {
+        for (int i = this.rec_names.names.length; i < this.c.records.length; i++) {
+            recinfo k = this.rec(i);
+            if (i >= this.c.declared_records) {
+                array<string> fields = [];
+                foreach (k.fields as f) {
+                    fields.push(f.name + ":" + this.tkey(f.ty));
+                }
+                foreach (k.inst_args as a) {
+                    fields.push(this.tkey(a));
+                }
+                this.rec_names.add_keyed(this.place_of(k.file), k.name + "\{" + fields.join(",") + "}");
+            } else {
+                this.rec_names.add(this.place_of(k.file));
+            }
+        }
+        return this.rec_names.names.get(r) ?? "{r}";
+    }
+
+    fn const_number(int c): string {
+        foreach (this.c.consts as i => k) {
+            if (i >= this.const_names.names.length) {
+                this.const_names.add(this.place_of(k.file));
+            }
+        }
+        return this.const_names.names.get(c) ?? "{c}";
+    }
+
+    // The number that the generated C has for a type: in the names of what
+    // is made for it, as the tag of a member of a union and as the type of
+    // an error record. It comes from what the type is and not from when the
+    // checker first met it, so it is the same in every program
+    // (section 15.10). Those of error records have ERROR_BIT, which is all
+    // that `ppl_is_error_tag` asks.
+    fn tid(int t): int {
+        if (t < this.t.fixed_count) {
+            return t;
+        }
+        int have = this.tids.get(t, -1);
+        if (have >= 0) {
+            return have;
+        }
+        string key = this.tkey(t);
+        bool is_err = this.t.is_error_member(t);
+        int n = 0;
+        while (true) {
+            // Another type with the same number is one in a thousand
+            // million; it gets the next that is free, in this program.
+            int h = 7;
+            bytes text = (n == 0 ? key : key + "#" + n).bytes();
+            for (int i = 0; i < text.length; i++) {
+                h = (h * 1000003 + int(text[i])) % 1073741789;
+            }
+            h = FIRST_TID + h % (ERROR_BIT - FIRST_TID);
+            if (is_err) {
+                h |= ERROR_BIT;
+            }
+            if (!this.tid_of.has(h)) {
+                this.tid_of[h] = t;
+                this.tids[t] = h;
+                return h;
+            }
+            n += 1;
+        }
+    }
+
+    // The number that the tables of a class have for an interface, from the
+    // interface's name (section 15.10); never 0.
+    fn iid(int iface): int {
+        int have = this.iids.get(iface, -1);
+        if (have >= 0) {
+            return have;
+        }
+        ifaceinfo info = this.c.ifaces.get(iface) ?? this.c.no_iface;
+        string key = this.place_of(info.file) + "." + info.name;
+        int n = 0;
+        while (true) {
+            int h = 11;
+            bytes text = (n == 0 ? key : key + "#" + n).bytes();
+            for (int i = 0; i < text.length; i++) {
+                h = (h * 1000003 + int(text[i])) % 1073741789;
+            }
+            h += 1;
+            if (!this.iid_of.has(h)) {
+                this.iid_of[h] = iface;
+                this.iids[iface] = h;
+                return h;
+            }
+            n += 1;
+        }
+    }
+
+    // What a type is, in words that do not depend on the program around it.
+    fn tkey(int t): string {
+        string have = this.tkeys.get(t, "");
+        if (have != "") {
+            return have;
+        }
+        string key = this.tkey_new(t);
+        // Two types that are told apart only by what they are made for.
+        int n = 1;
+        string k = key;
+        while (this.tkey_of.get(k, t) != t) {
+            n += 1;
+            k = key + "'" + n;
+        }
+        this.tkey_of[k] = t;
+        this.tkeys[t] = k;
+        return k;
+    }
+
+    fn tkey_new(int t): string {
+        int ruled = this.t.rule_of(t);
+        if (ruled >= 0) {
+            types.rule r = this.t.rule(ruled);
+            return "R:" + this.place_of(r.file) + "." + r.name + ":" + this.tkey(r.base);
+        }
+        ty x = this.t.get(t);
+        int k = x.k;
+        if (k == types.K_RECORD) {
+            return "r:" + this.place_of(this.rec(x.a).file) + "." + this.rec(x.a).name;
+        } elseif (k == types.K_CLASS) {
+            return "c:" + this.place_of(this.cls(x.a).file) + "." + this.cls(x.a).name;
+        } elseif (k == types.K_ENUM) {
+            enuminfo e = this.c.enums.get(x.a) ?? new enuminfo("", -1, -1);
+            return "e:" + this.place_of(e.file) + "." + e.name;
+        } elseif (k == types.K_IFACE) {
+            ifaceinfo i = this.c.ifaces.get(x.a) ?? this.c.no_iface;
+            return "i:" + this.place_of(i.file) + "." + i.name;
+        } elseif (k == types.K_ARRAY) {
+            return "a<" + this.tkey(x.a) + ">";
+        } elseif (k == types.K_MAP) {
+            return "m<" + this.tkey(x.a) + "," + this.tkey(x.b) + ">";
+        } elseif (k == types.K_SET) {
+            return "s<" + this.tkey(x.a) + ">";
+        } elseif (k == types.K_FIXED) {
+            return "x<" + this.tkey(x.a) + ">" + x.n;
+        } elseif (k == types.K_TYPEOF) {
+            return "t<" + this.tkey(x.a) + ">";
+        } elseif (k == types.K_HANDLE) {
+            return "h" + x.a + "<" + this.tkey(x.b) + ">";
+        } elseif (k == types.K_FUNC || k == types.K_UNION) {
+            array<string> parts = [];
+            foreach (x.list as m) {
+                parts.push(this.tkey(m));
+            }
+            if (k == types.K_UNION) {
+                // The checker has the members in the order of its numbers.
+                parts.sort();
+                return "u(" + parts.join("|") + ")";
+            }
+            return "f(" + parts.join(",") + (x.flag ? "..." : "") + "):" + this.tkey(x.b);
+        }
+        // An integer or a float of another width, `decimal`, and what the
+        // checker shows by a name.
+        return "p" + k + ":" + x.a + ":" + this.t.show(t);
+    }
+
+    // The name of a file's module as a part of a C name: `std__time` for
+    // std.time, and `n` for what no file declares.
+    fn place_of(int f): string {
+        if (f < 0) {
+            return "n";
+        }
+        string have = this.file_names.get(f, "");
+        if (have == "") {
+            string name = this.c.md(f).name;
+            have = name == "" ? "main" : ident(name.replace(".", "__"));
+            this.file_names[f] = have;
+        }
+        return have;
+    }
+
+    // A function as a profile names it (section 15.12): its module, the
+    // class or record of a method, and its name.
+    fn fn_shown(int f): string {
+        fnsig s = this.c.sig(f);
+        int file = this.fun(f).f;
+        string at = file < 0 ? "" : this.c.md(file).name;
+        string owner = s.owner < 0 ? "" : s.owner_k == 0 ? this.cls(s.owner).name : this.rec(s.owner).name;
+        if (owner != "" && s.name.starts_with(owner + ".")) {
+            owner = "";
+        }
+        return (at == "" ? "" : at + ".") + (owner == "" ? "" : owner + ".") + s.name;
+    }
+
+    fn fn_c_name(int f): string {
+        return "f" + this.fn_number(f) + "_" + ident(this.c.sig(f).name);
+    }
+
+    fn rec_name(int r): string {
+        return "r" + this.rec_number(r) + "_" + ident(this.rec(r).name);
+    }
+
+    fn rec_ty(int r): int {
+        return this.record_ty.get(r, 0);
+    }
+
+    // The C member that holds field `i` of record `r`.
+    fn field_c(int r, int i): string {
+        recinfo rec = this.rec(r);
+        if (rec.is_error && i < 5) {
+            return ["h.message", "cause", "h.file", "h.line", "h.function"].get(i) ?? "";
+        }
+        return "f{i}_" + ident((rec.fields.get(i) ?? fld(name: "", ty: 0)).name);
+    }
+
+    // `PPL_UNUSED static ` for a function in one file; nothing when split,
+    // so other files can call it.
+    fn linkage(): string {
+        return this.split ? "" : "PPL_UNUSED static ";
+    }
+
+    // Whether the program uses threads, shared values, atomics or
+    // channels: the runtime then counts with atomic operations.
+    fn uses_threads(): bool {
+        // C may call an exported function from any thread (section 15.6).
+        if (this.lib_mode || !this.c.c_exports.is_empty()) {
+            return true;
+        }
+        if (this.t.all().any(fn(int i) => this.t.get(i).k == types.K_HANDLE) || this.c.classes.any(fn(clsinfo c) => c.is_shared)) {
+            return true;
+        }
+        // `process.on_stop` runs its handler on a thread of the runtime.
+        if (this.stop_calls < 0) {
+            this.stop_calls = 0;
+            foreach (this.b.hs as e) {
+                if (e.k == X_CALL && this.calls_on_stop(e.iv)) {
+                    this.stop_calls = 1;
+                    break;
+                }
+            }
+        }
+        return this.stop_calls == 1;
+    }
+
+    fn calls_on_stop(int f): bool {
+        fnsig s = this.c.sig(f);
+        if (s.name != "on_stop" || s.file < 0) {
+            return false;
+        }
+        ?file at = this.c.files.get(s.file);
+        return at is file && at.module == "std.process";
+    }
+
+    // Whether the code has safe points, at the start of each function and
+    // of each turn of a loop: in a program with threads. A thread stops
+    // there for the cycle check (section 12.3), and a light thread that has
+    // used up its slice gives way there (section 11.10).
+    fn polls(): bool {
+        if (this.polled == 0) {
+            this.polled = this.threaded || this.uses_threads() ? 1 : 2;
+        }
+        return this.polled == 1;
+    }
+
+    // Whether the cycle check looks at objects of class `c`.
+    fn in_cycle(int c): bool {
+        return !this.cls(c).is_res && (!this.plan.on() || this.plan.in_cycles.has(c)) && mem.cyclic(this, c);
+    }
+
+    // Declares a generated function before any of them is defined, so
+    // functions for types that contain each other can call each other.
+    fn proto(string decl) {
+        this.protos_out += decl;
+        this.protos_out += ";\n";
+    }
+
+    fn helper(string s) {
+        this.helpers_out += s;
+    }
+
+    fn is_unit(int t): bool {
+        int k = this.t.kind(t);
+        return k == types.K_NULL || k == types.K_UNDEFINED || k == types.K_VOID;
+    }
+
+    // Types with no C value.
+    fn voidish(int t): bool {
+        int k = this.t.kind(t);
+        return k == types.K_VOID || k == types.K_NEVER || k == types.K_UNKNOWN;
+    }
+
+    // ------------------------------------------------------------ scopes
+
+    // Notes something to let go of when the innermost block ends.
+    fn until_end(cleanup c) {
+        ?scope s = this.scopes.last();
+        if (s is scope) {
+            s.xs.push(c);
+        }
+    }
+
+    fn open_scope() {
+        this.scopes.push(new scope());
+    }
+
+    // Where the innermost block's cleanups end now.
+    fn mark(): int {
+        ?scope s = this.scopes.last();
+        return s is scope ? s.xs.length : 0;
+    }
+}
+
+static readonly array<string> int_cs = ["int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t", "ppl_i128", "ppl_u128"];
+static readonly array<string> int_ss = ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "i128", "u128"];
+
+fn int_c(int i): string {
+    return int_cs.get(i) ?? "";
+}
+
+// The suffix of the runtime's checked operations for an integer type.
+fn int_s(int i): string {
+    return int_ss.get(i) ?? "";
+}
+
+// A PPL name made safe for C; generated names add a number in front, so
+// they never clash with C keywords or with each other.
+fn ident(string s): string {
+    bytes b = s.bytes();
+    bool plain = true;
+    for (int i = 0; i < b.length; i++) {
+        plain = plain && c_letter(int(b[i]));
+    }
+    if (plain) {
+        return s;
+    }
+    string out = "";
+    foreach (s as ch) {
+        bytes cb = ch.bytes();
+        out += cb.length == 1 && c_letter(int(cb.get(0) ?? byte(0))) ? ch : "_";
+    }
+    return out;
+}
+
+fn c_letter(int c): bool {
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95;
+}
+
+// How a C string literal writes each byte.
+static readonly array<string> c_codes = make_c_codes();
+
+fn make_c_codes(): array<string> {
+    array<string> out = [];
+    for (int c = 0; c < 256; c++) {
+        if (c == 34) {
+            out.push("\\\"");
+        } elseif (c == 92) {
+            out.push("\\\\");
+        } elseif (c == 63) {
+            out.push("\\?");
+        } elseif (c == 10) {
+            out.push("\\n");
+        } elseif (c == 9) {
+            out.push("\\t");
+        } elseif (c >= 32 && c <= 126) {
+            if (s = string.from_code_point(c) is) {
+                string: out.push(s);
+                error: out.push("");
+            }
+        } else {
+            out.push("\\" + c.to_base(8).pad_start(3, "0"));
+        }
+    }
+    return out;
+}
+
+// A C string literal holding exactly these bytes.
+fn c_bytes(bytes b): string {
+    string s = "\"";
+    for (int i = 0; i < b.length; i++) {
+        s += c_codes.get(int(b[i])) ?? "";
+    }
+    s += "\"";
+    return s;
+}
+
+fn c_text(string s): string {
+    return c_bytes(s.bytes());
+}
+
+// The constant for data that may be large: a literal, or one of `blobs`.
+fn data_lit(gen g, bytes b): string {
+    if (g.apart == 0 || b.length < g.apart) {
+        return lit(b);
+    }
+    int at = -1;
+    foreach (g.blobs as i => have) {
+        if (have.length == b.length && have == b) {
+            at = i;
+            break;
+        }
+    }
+    if (at < 0) {
+        at = g.blobs.length;
+        g.blobs.push(b);
+    }
+    return "PPL_LIT(ppl_blob_{at}, " + b.length + ")";
+}
+
+// The C declarations of `blobs`.
+fn blob_decls(gen g): string {
+    string out = "";
+    foreach (g.blobs as i => b) {
+        out += "extern const char ppl_blob_{i}[] __attribute__((visibility(\"hidden\")));\n";
+    }
+    return out;
+}
+
+// The file that `blob_file` reads blob `i` from.
+fn blob_name(int i): string {
+    return "0_data_{i}.bin";
+}
+
+// A C file that takes the data of `blobs` from the files beside it. A zero
+// follows each, as it does a literal.
+fn blob_file(gen g): string {
+    string out = "#if defined(__APPLE__)\n#define BLOB(n, f) __asm__(\".section __TEXT,__const\\n.private_extern _ppl_blob_\" #n \"\\n_ppl_blob_\" #n \":\\n.incbin \\\"\" f \"\\\"\\n.byte 0\\n.text\\n\");\n";
+    out += "#elif defined(_WIN32)\n#define BLOB(n, f) __asm__(\".section .rdata,\\\"dr\\\"\\n.globl ppl_blob_\" #n \"\\nppl_blob_\" #n \":\\n.incbin \\\"\" f \"\\\"\\n.byte 0\\n.text\\n\");\n";
+    out += "#else\n#define BLOB(n, f) __asm__(\".pushsection .rodata\\n.globl ppl_blob_\" #n \"\\n.hidden ppl_blob_\" #n \"\\nppl_blob_\" #n \":\\n.incbin \\\"\" f \"\\\"\\n.byte 0\\n.popsection\\n\");\n#endif\n";
+    foreach (g.blobs as i => b) {
+        out += "BLOB({i}, \"" + blob_name(i) + "\")\n";
+    }
+    return out;
+}
+
+// A `ppl_str` constant.
+fn lit(bytes b): string {
+    return "PPL_LIT(" + c_bytes(b) + ", " + b.length + ")";
+}
+
+fn lit_s(string s): string {
+    return lit(s.bytes());
+}
+
+fn i64_lit(int n): string {
+    return n == min_int ? "INT64_MIN" : "INT64_C({n})";
+}
+
+// Wraps code in a statement expression when temporaries come first.
+fn with_pre(string pre, string c): string {
+    return pre == "" ? c : "(\{ " + pre + c + "; })";
+}
+
+// The C program for a checked PPL program, as one file.
+fn generate(gen g): string {
+    parts p = run(g);
+    string out = p.runtime + p.header;
+    foreach (p.units as u) {
+        foreach (u.fns as f) {
+            out += f;
+        }
+    }
+    out += p.main;
+    return out;
+}
+
+// One generated C file.
+record cfile {
+    string name;
+    string text;
+    // Whether it has the program's state and `main`.
+    bool main = false;
+    // Whether its module names a header of a C library, which the file
+    // then includes.
+    bool headers = false;
+    // The source file of its module, or -1.
+    int module = -1;
+}
+
+// Leaves in the program which pplc built it, where C compilers leave their
+// own version (`readelf -p .comment`). cli/installed.ppl reads it.
+fn built_by(): string {
+    string mark = "\\n.asciz \\\"" + installed.MARK + embed.BUILD + "\\\"\\n";
+    return "#ifdef __ELF__\n__asm__(\".pushsection .comment,\\\"MS\\\",%progbits,1" + mark + ".popsection\");\n#elif defined _WIN32\n__asm__(\".section .rdata$ppl,\\\"dr\\\"" + mark + ".text\");\n#endif\n\n";
+}
+
+// The C program as one C file for each module, and the start module's file
+// with `main`. `names` names the C file of each source file, without the
+// `.c`; `files` has their numbers. The first is the start file. Each file
+// can be compiled on its own, in parallel: it has the runtime from one
+// header, and the declarations it needs of the program's, which the start
+// file has all of, from another. A module with more text than `piece`,
+// unless that is 0, gets several files: `name.c`, `name__2.c` and so on; no
+// module has such a name, since a name starts with a letter.
+fn generate_split(gen g, array<int> files, array<string> names, int piece): array<cfile> {
+    parts p = run(g);
+    string header = blob_decls(g) + p.header;
+    map<string, array<string>> headers = [];
+    foreach (g.c.c_headers as h) {
+        headers[h] = g.c.c_header_fns.get(h, []);
+    }
+    needs.decls all = new needs.decls(header, p.runtime, headers);
+    map<int, array<string>> bodies = [];
+    foreach (p.units as u) {
+        bodies[u.file] = u.fns;
+    }
+    array<cfile> out = [
+        cfile(name: "ppl_runtime.h", text: "#ifndef PPL_RUNTIME_H\n#define PPL_RUNTIME_H\n#define PPL_TABLE\n#ifdef PPL_MAIN_TU\n#define PPL_STATE\n#define PPL_INIT(x) = x\n#else\n#define PPL_STATE extern\n#define PPL_INIT(x)\n#endif\n" + p.runtime + "\n#endif\n"),
+        cfile(name: "ppl_program.h", text: "#ifndef PPL_PROGRAM_H\n#define PPL_PROGRAM_H\n#include \"ppl_runtime.h\"\n" + header + "\n#endif\n"),
+    ];
+    foreach (names as i => name) {
+        // The text of each file of the module.
+        array<string> texts = [];
+        text x = new text();
+        foreach (bodies.get(files.get(i) ?? -1, []) as f) {
+            if (piece > 0 && x.s != "" && x.s.length + f.length > piece) {
+                texts.push(x.s);
+                x = new text();
+            }
+            x.add(f);
+        }
+        texts.push(x.s);
+        foreach (texts as n => body) {
+            string file = n == 0 ? name : "{name}__" + (n + 1);
+            string start = "/* Generated by pplc: module file {file}.c. Do not edit: it is written again on every build. */\n\n";
+            if (i == 0 && n == 0) {
+                // `main` goes with the file that holds the program's state.
+                out.push(cfile(name: "{file}.c", text: start + "#define PPL_MAIN_TU 1\n#include \"ppl_program.h\"\n\n" + built_by() + body + p.main, main: true));
+            } else {
+                string decls = all.needed(body, g.c.c_headers_of.get(files.get(i) ?? -1, []));
+                out.push(cfile(name: "{file}.c", text: start + "#include \"ppl_runtime.h\"\n\n" + decls + "\n" + body, headers: all.took_header, module: files.get(i) ?? -1));
+            }
+        }
+    }
+    return out;
+}
+
+fn run(gen g): parts {
+    checker c = g.c;
+    // Constants, initialized at program start in dependency order.
+    string const_decls = "";
+    string const_defs = "";
+    foreach (c.consts as i => k) {
+        string t = ct(g, k.ty);
+        string name = g.const_name(i);
+        if (g.split) {
+            const_decls += "extern {t} {name};\n";
+            const_defs += "{t} {name};\n";
+        } else {
+            const_decls += "static {t} {name};\n";
+        }
+    }
+    // Backed enum values.
+    string enum_tables = "";
+    foreach (c.enums as i => e) {
+        if (e.backing < 0) {
+            continue;
+        }
+        string bt = ct(g, e.backing);
+        array<string> vals = [];
+        foreach (g.b.enum_vals.get(i, []) as v) {
+            vals.push(const_value(g, v, e.backing));
+        }
+        enum_tables += "PPL_UNUSED static const {bt} " + g.enum_values(i) + "[] = \{ " + vals.join(", ") + " };\n";
+    }
+    // Functions, grouped by the source file they come from.
+    parts out = new parts();
+    string protos = "";
+    for (int i = 0; i < c.sigs.length; i++) {
+        fnbody f = g.fun(i);
+        if (f.no_body || f.block < 0) {
+            continue;
+        }
+        g.begin(i);
+        two x = function(g, i, f);
+        string body = g.parts_out + x.b;
+        g.parts_out = "";
+        protos += x.a + ";\n";
+        unit u = new unit(f.f);
+        bool found = false;
+        foreach (out.units as y) {
+            if (y.file == f.f) {
+                u = y;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            out.units.push(u);
+        }
+        u.fns.push(body + "\n");
+    }
+    g.begin(-1);
+    string main = c.test_mode ? test_main(g) : main_fn(g);
+    main = g.parts_out + main;
+    g.parts_out = "";
+    two close = close_fns(g);
+    string c_decls = c_imports_decls(g);
+    protos += close.a;
+    two exports = c_exports_code(g);
+    protos += exports.a;
+    two statics = class_statics(g);
+    string tables = class_tables(g);
+    string forward = class_forward(g);
+
+    // The numbers of error records have a bit of their own (`gen.tid`), so
+    // this needs no list of those that the program has.
+    string errs = "PPL_UNUSED static bool ppl_is_error_tag(uint32_t t) \{\n    return t == " + types.ERROR + " || (t & " + ERROR_BIT + "u) != 0;\n}\n\n";
+    string err_tables = err_fns(g);
+    if (!g.split) {
+        errs += err_tables;
+    }
+
+    // The names of the source files, for panics and error records, each
+    // with its number in the places (`gen.fid`).
+    string files = "static const ppl_file_name ppl_file_table[] = \{ ";
+    foreach (c.order as f) {
+        ?file at = c.files.get(f);
+        files += "\{ " + g.fid(f) + ", " + c_text(at is file ? at.at_run() : "") + " }, ";
+    }
+    files += "\{ 0, NULL } };\n";
+
+    ?file start = c.files.first();
+    string s = "/* Generated by pplc" + (start is file && !g.split ? " from " + start.shown.replace("*/", "*_/") : "") + ". Do not edit: it is written again on every build. */\n\n";
+    if (g.polls()) {
+        s += "#define PPL_THREADS 1\n";
+        if (g.threaded) {
+            s += "#define PPL_MAYBE_ALONE 1\n";
+        }
+        if (g.lib_mode) {
+            s += "#define PPL_LIB 1\n";
+            if (g.site) {
+                s += "#define PPL_LIB_STAYS 1\n";
+            }
+        }
+    }
+    if (g.plan.mode == plan.M_CHECK) {
+        s += "#define PPL_CHECK 1\n";
+    }
+    if (g.cycle_pass >= 0) {
+        s += "#define PPL_CC_LIMIT INT64_C(" + g.cycle_pass.max(1) + ")\n";
+    }
+    if (g.profile) {
+        s += "#define PPL_PROFILE 1\n";
+    }
+    s += g.runtime;
+    s += "\n";
+    out.runtime = s;
+    s = c_decls;
+    s += "\nPPL_UNUSED static bool ppl_is_error_tag(uint32_t t);\n\n/* Types */\n\n";
+    s += g.types_out;
+    s += "/* Enum values and constants */\n\n";
+    s += enum_tables;
+    s += const_decls;
+    s += statics.a;
+    s += forward;
+    s += "\n/* Functions */\n\n";
+    s += protos;
+    s += "\n";
+    s += "PPL_TABLE void ppl_err_trace(ppl_err_head *e, ppl_visit v);\n";
+    s += g.protos_out;
+    s += "\n";
+    s += g.helpers_out;
+    s += "\n";
+    s += errs;
+    s += "\n";
+
+    if (g.split) {
+        // What goes with `main`: in the start module's file when split. The
+        // functions that list the error records of the whole program are
+        // there too, so that no other file changes with the program.
+        out.main = const_defs + statics.b + files + tables + "\n" + close.b + err_tables + main + exports.b;
+    } else {
+        // One file: the tables come before the functions that use them.
+        s += const_defs + files + tables + "\n";
+        out.main = close.b + main + exports.b;
+    }
+    if (g.threaded) {
+        out.main = "int ppl_many = " + (g.uses_threads() ? "1" : "0") + ";\n" + out.main;
+    }
+    out.header = s;
+    return out;
+}
+
+// ------------------------------------------------------------------ types
+
+// The C type of a PPL type, defining it first when needed.
+fn ct(gen g, int t0): string {
+    // An array of a type with a rule is the array of its base in C.
+    int t = g.t.based(t0);
+    ty x = g.t.get(t);
+    int k = x.k;
+    if (k == types.K_RECORD) {
+        ensure_record(g, x.a);
+    } elseif (k == types.K_UNION) {
+        ensure_union(g, t, x.list);
+    } elseif (k == types.K_ARRAY) {
+        discard ct(g, x.a);
+    } elseif (k == types.K_FIXED) {
+        return ensure_fixed(g, t, x.a, x.n);
+    } elseif (k == types.K_HANDLE) {
+        discard ct(g, x.b);
+    }
+    return ct_known(g, t);
+}
+
+// The C type of a type whose definition was already made by `ct`.
+fn ct_known(gen g, int t0): string {
+    int t = g.t.based(t0);
+    ty x = g.t.get(t);
+    int k = x.k;
+    if (k == types.K_UNKNOWN || k == types.K_NEVER || k == types.K_VOID) {
+        return "void";
+    } elseif (k == types.K_BOOL) {
+        return "bool";
+    } elseif (k == types.K_INT) {
+        return int_c(x.a);
+    } elseif (k == types.K_FLOAT) {
+        return x.a == types.F64 ? "double" : "float";
+    } elseif (k == types.K_STRING || k == types.K_BYTES) {
+        return "ppl_str";
+    } elseif (k == types.K_DURATION) {
+        return "int64_t";
+    } elseif (k == types.K_DECIMAL) {
+        return "ppl_dec";
+    } elseif (k == types.K_COMPLEX) {
+        return x.a == types.F64 ? "ppl_c64" : "ppl_c32";
+    } elseif (k == types.K_TYPEOF) {
+        // The number of the class.
+        return "int32_t";
+    } elseif (k == types.K_NULL || k == types.K_UNDEFINED) {
+        return "uint8_t";
+    } elseif (k == types.K_ERROR) {
+        return "ppl_err_head *";
+    } elseif (k == types.K_CSTR) {
+        return "char *";
+    } elseif (k == types.K_CPTR) {
+        return "void *";
+    } elseif (k == types.K_RECORD) {
+        return g.rec_name(x.a);
+    } elseif (k == types.K_ENUM) {
+        return "int32_t";
+    } elseif (k == types.K_UNION) {
+        return nil_object(g, t) >= 0 ? "ppl_obj *" : "u" + g.tid(t) + "";
+    } elseif (k == types.K_ARRAY) {
+        return "ppl_vec";
+    } elseif (k == types.K_MAP || k == types.K_SET) {
+        return "ppl_map";
+    } elseif (k == types.K_FIXED) {
+        return "x" + g.tid(t) + "";
+    } elseif (k == types.K_CLASS || k == types.K_IFACE) {
+        return "ppl_obj *";
+    } elseif (k == types.K_HANDLE) {
+        if (x.a == types.H_THREAD) {
+            return "ppl_thread *";
+        } elseif (x.a == types.H_SHARED) {
+            return "ppl_shared *";
+        } elseif (x.a == types.H_ATOMIC) {
+            return ct_known(g, x.b) + " *";
+        }
+        return "ppl_chan *";
+    } elseif (k == types.K_FUNC) {
+        return "ppl_fn";
+    }
+    panic("a type with type parameters in checked code");
+}
+
+fn ensure_record(gen g, int r) {
+    if (!g.first("r{r}")) {
+        return;
+    }
+    recinfo rec = g.rec(r);
+    string body = "";
+    if (rec.is_error) {
+        body += "    ppl_err_head h;\n";
+    }
+    foreach (rec.fields as i => f) {
+        if (rec.is_error && i < 5 && i != 1) {
+            continue;
+        }
+        body += "    " + ct(g, f.ty) + " " + g.field_c(r, i) + ";\n";
+    }
+    if (body == "") {
+        body = "    char _none;\n";
+    }
+    g.types_out += "/* record {rec.name} */\ntypedef struct \{\n" + body + "} " + g.rec_name(r) + ";\n\n";
+}
+
+// The object in the union `t` when it is one object or `null`, such as `?element`; else -1.
+// In C such a union is a pointer to the object, `NULL` for `null`, and has no tag.
+fn nil_object(gen g, int t): int {
+    ty x = g.t.get(t);
+    if (x.k != types.K_UNION || x.list.length != 2 || !x.list.contains(types.NULL)) {
+        return -1;
+    }
+    int m = not_null(g, t);
+    return g.t.is_object(m) ? m : -1;
+}
+
+// The tag of the union value `c` of type `t`, read more than once.
+fn tag_of(gen g, string c, int t): string {
+    int o = nil_object(g, t);
+    return o >= 0 ? "(({c}) ? " + g.tid(o) + " : " + g.tid(types.NULL) + ")" : "({c}).tag";
+}
+
+// Whether the union value `c` of type `t` holds its member `m`, as a C condition.
+fn has_member(gen g, string c, int t, int m): string {
+    if (nil_object(g, t) >= 0) {
+        return "({c}) " + (m == types.NULL ? "==" : "!=") + " NULL";
+    }
+    return "({c}).tag == " + g.tid(m);
+}
+
+// Where the union value `c` of type `t` has its member `m`, which holds something.
+fn member_c(gen g, string c, int t, int m): string {
+    return nil_object(g, t) >= 0 ? "({c})" : "({c}).u.m" + g.tid(m);
+}
+
+fn ensure_union(gen g, int t, array<int> ms) {
+    if (nil_object(g, t) >= 0 || !g.first("u{t}")) {
+        return;
+    }
+    string body = "";
+    bool has_err = false;
+    foreach (ms as m) {
+        if (g.t.is_error_member(m)) {
+            has_err = true;
+        } elseif (!g.is_unit(m)) {
+            body += "        " + ct(g, m) + " m" + g.tid(m) + ";\n";
+        }
+    }
+    if (has_err) {
+        body += "        ppl_err_head *err;\n";
+    }
+    if (body == "") {
+        body = "        char _none;\n";
+    }
+    g.types_out += "/* " + g.t.show(t).replace("*/", "*_/") + " */\ntypedef struct \{\n    uint32_t tag;\n    union \{\n" + body + "    } u;\n} u" + g.tid(t) + ";\n\n";
+}
+
+// The value of a constant expression, as a C constant.
+fn const_value(gen g, int x, int t): string {
+    if (x < 0) {
+        return "0";
+    }
+    cval v = g.b.fold(x);
+    if (v.k == 0) {
+        return int_lit(g, v.iv, v.big, t);
+    } elseif (v.k == 1) {
+        return float_lit(g, v.fv, t);
+    } elseif (v.k == 2) {
+        return string(v.bv);
+    } elseif (v.k == 3) {
+        return lit_s(v.s);
+    }
+    return "0";
+}
+
+fn int_lit(gen g, int v, bool big, int t): string {
+    ty x = g.t.get(t);
+    if (x.k == types.K_DURATION || (x.k == types.K_INT && x.a == types.I64)) {
+        return "(" + i64_lit(v) + ")";
+    } elseif (x.k == types.K_INT && x.a == types.U64) {
+        return "UINT64_C(" + show_int(v, big) + ")";
+    } elseif (x.k == types.K_INT && types.int_bits(x.a) == 128) {
+        // One of up to 64 bits; a larger one is `wide_lit`.
+        return "((" + int_c(x.a) + ")" + (big ? "UINT64_C(" + show_int(v, big) + ")" : i64_lit(v)) + ")";
+    } elseif (x.k == types.K_INT) {
+        return "((" + int_c(x.a) + "){v})";
+    } elseif (x.k == types.K_FLOAT) {
+        return float_lit(g, float(v), t);
+    }
+    return show_int(v, big);
+}
+
+fn float_lit(gen g, float f, int t): string {
+    string s = "";
+    if (f.is_nan()) {
+        s = "NAN";
+    } elseif (!f.is_finite()) {
+        s = f > 0.0 ? "INFINITY" : "(-INFINITY)";
+    } else {
+        s = "(" + debug_float(f) + ")";
+    }
+    ty x = g.t.get(t);
+    return x.k == types.K_FLOAT && x.a == types.F32 ? "((float){s})" : s;
+}
+
+// ------------------------------------------------------------ conversions
+
+// `c` of type `from` as a value of type `to`: a widening, entering a
+// union, or narrowing a union to what the checker proved it holds.
+fn conv(gen g, string c, int from, int to): string {
+    types.types t = g.t;
+    if (from == to || to == types.UNKNOWN || from == types.UNKNOWN) {
+        return c;
+    }
+    if (from == types.NEVER) {
+        if (g.voidish(to)) {
+            return c;
+        }
+        return "(\{ {c}; (" + ct(g, to) + ")\{0}; })";
+    }
+    bool tu = t.is_union(to);
+    if (!t.is_union(from)) {
+        return tu ? enter_union(g, c, from, to) : conv_single(g, c, from, to);
+    }
+    if (!tu && (t.contains(from, to) || (t.is_error_record(to) && t.contains(from, types.ERROR)))) {
+        return read_member(g, c, to, from);
+    }
+    return union_conv_fn(g, from, to) + "({c})";
+}
+
+// Whether converting makes a new error box from an error record.
+fn boxes(gen g, int from, int to): bool {
+    return from != to && !g.t.is_union(from) && g.t.is_error_record(from) && (to == types.ERROR || g.t.is_union(to));
+}
+
+// Whether converting copies an error record out of its box.
+fn unboxes(gen g, int from, int to): bool {
+    return from != to && g.t.is_error_record(to) && (from == types.ERROR || g.t.is_union(from));
+}
+
+// `conv` of a value the code only borrows, giving a value it borrows.
+fn conv_b(gen g, string c, int from, int to): string {
+    if (boxes(g, from, to)) {
+        string held = rt_val(g, c, from);
+        return pool(g, conv(g, held, from, to), to);
+    }
+    return conv(g, c, from, to);
+}
+
+// `conv` of a value the code holds, giving a value it holds.
+fn conv_o(gen g, string c, int from, int to): string {
+    if (unboxes(g, from, to) && managed(g, from)) {
+        string fc = ct(g, from);
+        string tc = ct(g, to);
+        string s = g.tmp();
+        string r = g.tmp();
+        string v = rt_val(g, conv(g, s, from, to), to);
+        string rl = rl_code(g, s, from);
+        return "(\{ {fc} {s} = {c}; {tc} {r} = {v}; {rl}{r}; })";
+    }
+    return conv(g, c, from, to);
+}
+
+// A value of the union `t` read as its member `m`.
+fn read_member(gen g, string c, int m, int t): string {
+    if (m == types.ERROR) {
+        return "({c}).u.err";
+    } elseif (g.t.is_error_record(m)) {
+        return "(*(" + ct(g, m) + " *)({c}).u.err)";
+    } elseif (m == types.VOID) {
+        return "(void)({c})";
+    } elseif (g.is_unit(m)) {
+        return "((void)({c}), (uint8_t)0)";
+    }
+    return member_c(g, c, t, m);
+}
+
+// Between two types that are not unions.
+fn conv_single(gen g, string c, int from, int to): string {
+    if (from == to || g.t.based(from) == g.t.based(to)) {
+        // A type with a rule and its base are one type in C.
+        return c;
+    }
+    if (to == types.ERROR && g.t.is_error_record(from)) {
+        string fc = ct(g, from);
+        string t = g.tmp();
+        return "(\{ {fc} {t} = {c}; ppl_box(&{t}, sizeof {t}); })";
+    }
+    if (from == types.ERROR && g.t.is_error_record(to)) {
+        return "(*(" + ct(g, to) + " *)({c}))";
+    }
+    if (to == types.VOID) {
+        return "(void)({c})";
+    }
+    if (g.t.is_collection(to) || g.kind(to) == types.K_FIXED) {
+        // Only an empty literal reaches here; its C type is the same.
+        return c;
+    }
+    return "((" + ct(g, to) + ")({c}))";
+}
+
+// The member of `to` that a `from` goes into, or -1.
+fn member_for(gen g, int from, array<int> ms): int {
+    if (ms.contains(from)) {
+        return from;
+    }
+    foreach (ms as n) {
+        if (g.t.member_fits(from, n)) {
+            return n;
+        }
+    }
+    return -1;
+}
+
+fn enter_union(gen g, string c, int from, int to): string {
+    string uc = ct(g, to);
+    if (g.t.is_error_member(from)) {
+        string ptr = conv_single(g, c, from, types.ERROR);
+        string t = g.tmp();
+        return "(\{ ppl_err_head *{t} = {ptr}; ({uc})\{ .tag = {t}->type, .u.err = {t} }; })";
+    }
+    int n = member_for(g, from, g.t.members(to));
+    if (n < 0 && g.t.is_object(from)) {
+        return object_conv_fn(g, from, to) + "({c})";
+    }
+    if (nil_object(g, to) >= 0) {
+        return n == types.NULL ? "((void)({c}), (ppl_obj *)NULL)" : conv_single(g, c, from, n);
+    }
+    if (g.is_unit(n)) {
+        return "(\{ (void)({c}); ({uc})\{ .tag = " + g.tid(n) + " }; })";
+    }
+    string v = conv_single(g, c, from, n);
+    return "(({uc})\{ .tag = " + g.tid(n) + ", .u.m" + g.tid(n) + " = {v} })";
+}
+
+// A function converting an object to a union of its subclasses or interfaces,
+// which the checker proved it to be: in `if (x is left || x is right)` the `x`
+// of a base class is `left|right`. Which one is tested at run time.
+fn object_conv_fn(gen g, int from, int to): string {
+    string name = "ppl_cv_" + g.tid(from) + "_" + g.tid(to) + "";
+    if (!g.first(name)) {
+        return name;
+    }
+    string uc = ct(g, to);
+    string b = "PPL_UNUSED static {uc} {name}(" + ct(g, from) + " x) \{\n";
+    bool nil = nil_object(g, to) >= 0;
+    foreach (g.t.members(to) as m) {
+        if (g.t.is_object(m)) {
+            string v = conv_single(g, "x", from, m);
+            b += "    if (" + obj_test(g, "x", m) + ") return " + (nil ? v : "({uc})\{ .tag = " + g.tid(m) + ", .u.m" + g.tid(m) + " = {v} }") + ";\n";
+        }
+    }
+    b += "    ppl_unreachable();\n}\n\n";
+    g.helper(b);
+    return name;
+}
+
+// A function converting from a union, to a union or to one type.
+fn union_conv_fn(gen g, int from, int to): string {
+    string name = "ppl_cv_" + g.tid(from) + "_" + g.tid(to) + "";
+    if (!g.first(name)) {
+        return name;
+    }
+    types.types t = g.t;
+    string fc = ct(g, from);
+    string tc = ct(g, to);
+    bool tu = t.is_union(to);
+    string b = "PPL_UNUSED static {tc} {name}({fc} x) \{\n";
+    if (tu) {
+        // Zeroed, so a member with no value, such as `null`, never returns
+        // bytes that were not written.
+        b += "    {tc} r = \{0};\n";
+    }
+    if (t.has_error(from) && t.has_error(to)) {
+        if (tu) {
+            b += "    if (ppl_is_error_tag(x.tag)) \{ r.tag = x.tag; r.u.err = x.u.err; return r; }\n";
+        } elseif (to == types.ERROR) {
+            b += "    if (ppl_is_error_tag(x.tag)) return x.u.err;\n";
+        } else {
+            string c = ct(g, to);
+            b += "    if (x.tag == " + g.tid(to) + ") return *({c} *)x.u.err;\n";
+        }
+    }
+    b += "    switch (" + tag_of(g, "x", from) + ") \{\n";
+    array<int> targets = t.members(to);
+    // What gives back the member `m` of `to`, with the value `v` or none.
+    bool nil = nil_object(g, to) >= 0;
+    fn(int, string): string gives = fn(int m, string v): string {
+        if (nil) {
+            return "return " + (v == "" ? "NULL" : v) + ";";
+        }
+        return "r.tag = " + g.tid(m) + "; " + (v == "" ? "" : "r.u.m" + g.tid(m) + " = {v}; ") + "return r;";
+    } using (nil, g);
+    foreach (t.members(from) as m) {
+        if (t.is_error_member(m)) {
+            continue;
+        }
+        int n = -1;
+        if (tu) {
+            n = member_for(g, m, targets);
+        } elseif (t.member_fits(m, to)) {
+            n = to;
+        }
+        string v = member_c(g, "x", from, m);
+        if (n < 0 && t.is_object(m)) {
+            // An object narrowed to a subclass or an interface: test which
+            // target it is at run time.
+            array<int> objs = [];
+            if (tu) {
+                objs = targets.filter(fn(int o) => t.is_object(o));
+            } elseif (t.is_object(to)) {
+                objs = [to];
+            }
+            if (objs.is_empty()) {
+                continue;
+            }
+            b += "    case " + g.tid(m) + ":\n";
+            foreach (objs as o) {
+                string test_ = obj_test(g, v, o);
+                if (tu) {
+                    b += "        if ({test_}) \{ " + gives(o, v) + " }\n";
+                } else {
+                    b += "        if ({test_}) return {v};\n";
+                }
+            }
+            b += "        ppl_unreachable();\n";
+            continue;
+        }
+        if (n < 0) {
+            continue;
+        }
+        if (tu) {
+            if (g.is_unit(n)) {
+                b += "    case " + g.tid(m) + ": " + gives(n, "") + "\n";
+            } else {
+                string c = conv_single(g, v, m, n);
+                b += "    case " + g.tid(m) + ": " + gives(n, c) + "\n";
+            }
+        } elseif (to == types.VOID) {
+            b += "    case " + g.tid(m) + ": return;\n";
+        } elseif (g.is_unit(to)) {
+            b += "    case " + g.tid(m) + ": return 0;\n";
+        } else {
+            string c = conv_single(g, v, m, to);
+            b += "    case " + g.tid(m) + ": return {c};\n";
+        }
+    }
+    b += "    default: ppl_unreachable();\n    }\n}\n\n";
+    g.helper(b);
+    return name;
+}
+
+// ------------------------------------------------------ equality and text
+
+fn eq(gen g, string a, string b, int t): string {
+    int k = g.kind(t);
+    if (k == types.K_STRING || k == types.K_BYTES) {
+        return "ppl_str_eq({a}, {b})";
+    } elseif (k == types.K_NULL || k == types.K_UNDEFINED) {
+        return "((void)({a}), (void)({b}), true)";
+    } elseif (k == types.K_RECORD || k == types.K_UNION || k == types.K_ARRAY || k == types.K_MAP || k == types.K_SET || k == types.K_FIXED) {
+        return eq_fn(g, t) + "({a}, {b})";
+    } elseif (k == types.K_CLASS || k == types.K_IFACE) {
+        return "ppl_same({a}, {b})";
+    } elseif (k == types.K_DECIMAL) {
+        return "ppl_dec_eq({a}, {b})";
+    }
+    return "(({a}) == ({b}))";
+}
+
+fn eq_fn(gen g, int t): string {
+    string name = "ppl_eq_" + g.tid(t) + "";
+    string c = ct(g, t);
+    if (!g.first(name)) {
+        g.called(name, "PPL_UNUSED static bool {name}({c} a, {c} b);\n");
+        return name;
+    }
+    g.making.add(name);
+    string b = "PPL_UNUSED static bool {name}({c} a, {c} b) \{\n";
+    ty x = g.t.get(t);
+    if (x.k == types.K_RECORD) {
+        array<string> ps = [];
+        foreach (g.rec(x.a).fields as i => f) {
+            string fc = g.field_c(x.a, i);
+            ps.push(eq(g, "a.{fc}", "b.{fc}", f.ty));
+        }
+        if (ps.is_empty()) {
+            ps.push("true");
+        }
+        b += "    return " + ps.join("\n        && ") + ";\n";
+    } elseif (nil_object(g, t) >= 0) {
+        b += "    return a && b ? ppl_same(a, b) : a == b;\n";
+    } elseif (x.k == types.K_UNION) {
+        b += "    if (a.tag != b.tag) return false;\n";
+        if (x.list.any(fn(int m) => g.t.is_error_member(m))) {
+            b += "    if (ppl_is_error_tag(a.tag)) return a.u.err == b.u.err;\n";
+        }
+        b += "    switch (a.tag) \{\n";
+        foreach (x.list as m) {
+            if (g.t.is_error_member(m) || g.is_unit(m)) {
+                continue;
+            }
+            b += "    case " + g.tid(m) + ": return " + eq(g, "a.u.m" + g.tid(m) + "", "b.u.m" + g.tid(m) + "", m) + ";\n";
+        }
+        b += "    default: return true;\n    }\n";
+    } elseif (x.k == types.K_ARRAY || x.k == types.K_FIXED) {
+        string ec = ct(g, x.a);
+        two va = seq_view(g, "a", t);
+        two vb = seq_view(g, "b", t);
+        string e = eq(g, "((const {ec} *){va.a})[i]", "((const {ec} *){vb.a})[i]", x.a);
+        b += "    int64_t n = {va.b};\n";
+        if (x.k == types.K_ARRAY) {
+            b += "    if (n != ppl_vec_len(b)) return false;\n";
+        }
+        b += "    for (int64_t i = 0; i < n; i++)\n        if (!{e}) return false;\n    return true;\n";
+    } elseif (x.k == types.K_MAP) {
+        string d = map_desc(g, t);
+        string veq = eqp_fn(g, x.b);
+        b += "    return ppl_map_eq(a, b, &{d}, {veq});\n";
+    } else {
+        string d = map_desc(g, t);
+        b += "    return ppl_map_eq(a, b, &{d}, NULL);\n";
+    }
+    b += "}\n\n";
+    discard g.making.remove(name);
+    g.helper(b);
+    return name;
+}
+
+// The text form of a printable value (sections 3.2 and 6.5).
+fn text_code(gen g, string c, int t): string {
+    ty x = g.t.get(t);
+    if (x.k == types.K_STRING || x.k == types.K_BYTES) {
+        return c;
+    } elseif (x.k == types.K_INT && types.int_bits(x.a) == 128) {
+        return "ppl_str_from_" + int_s(x.a) + "({c})";
+    } elseif (x.k == types.K_INT && types.int_signed(x.a)) {
+        return "ppl_str_from_i64((int64_t)({c}))";
+    } elseif (x.k == types.K_INT) {
+        return "ppl_str_from_u64((uint64_t)({c}))";
+    } elseif (x.k == types.K_BOOL) {
+        return "ppl_str_from_bool({c})";
+    } elseif (x.k == types.K_FLOAT) {
+        return x.a == types.F64 ? "ppl_str_from_f64({c})" : "ppl_str_from_f32({c})";
+    } elseif (x.k == types.K_DURATION) {
+        return "ppl_str_from_duration({c})";
+    } elseif (x.k == types.K_DECIMAL) {
+        return "ppl_str_from_dec({c})";
+    } elseif (x.k == types.K_COMPLEX) {
+        return x.a == types.F64 ? "ppl_str_from_c64({c})" : "ppl_str_from_c32({c})";
+    }
+    panic("the checker lets only primitives be printed");
+}
+
+// `x is test` for a value already in a variable or otherwise free to read
+// more than once.
+fn is_cond(gen g, string c, int from, int tst): string {
+    types.types t = g.t;
+    array<int> tests = t.members(tst);
+    array<string> conds = [];
+    if (!t.is_union(from)) {
+        if (from == types.ERROR) {
+            if (tests.contains(types.ERROR)) {
+                return "true";
+            }
+            foreach (tests as n) {
+                if (t.is_error_record(n)) {
+                    conds.push("({c})->type == " + g.tid(n) + "");
+                }
+            }
+            return conds.is_empty() ? "false" : "(" + conds.join(" || ") + ")";
+        }
+        bool yes = tests.contains(from) || (t.is_error_record(from) && tests.contains(types.ERROR));
+        if (!yes && t.is_object(from)) {
+            if (tests.any(fn(int n) => t.object_fits(from, n))) {
+                return "true";
+            }
+            foreach (tests as n) {
+                if (t.is_object(n)) {
+                    conds.push(obj_test(g, c, n));
+                }
+            }
+            return conds.is_empty() ? "false" : "(" + conds.join(" || ") + ")";
+        }
+        return string(yes);
+    }
+    foreach (tests as n) {
+        if (n == types.ERROR) {
+            conds.push("ppl_is_error_tag(({c}).tag)");
+        } elseif (t.is_object(n)) {
+            // An object member may hold a subclass or a class that
+            // implements an interface.
+            foreach (t.members(from) as m) {
+                if (!t.is_object(m)) {
+                    continue;
+                }
+                if (t.object_fits(m, n)) {
+                    conds.push(has_member(g, c, from, m));
+                } else {
+                    string o = obj_test(g, member_c(g, c, from, m), n);
+                    conds.push("(" + has_member(g, c, from, m) + " && {o})");
+                }
+            }
+        } elseif (nil_object(g, from) < 0 || n == types.NULL) {
+            conds.push(has_member(g, c, from, n));
+        }
+    }
+    if (conds.is_empty()) {
+        conds.push("false");
+    }
+    return "(" + conds.join(" || ") + ")";
+}

@@ -1,0 +1,1150 @@
+@hosting_safe;
+
+// std.sql.pgsql (section 19.9): PostgreSQL servers from version 10 on, through their
+// own protocol (version 3) over std.net. No client library of PostgreSQL is used.
+//
+// With `tls`, the connection is encrypted and the server's certificate is checked
+// (std.tls); a program that imports this module therefore links OpenSSL, as one that
+// imports std.tls does.
+//
+// A `database` is a `sql.connection`. `exec` sends its SQL as text and may hold several
+// statements. Every other call sends one statement, and the server refuses a text with
+// more. A block with `prep` is prepared on the server and gets its values apart from the
+// SQL; the connection keeps up to 64 of those.
+//
+// `numeric` is read as a `decimal`, dates and times as those of std.time, `bytea` as
+// `bytes`, and what has no type of its own here, such as `uuid`, `json` and arrays, as
+// the text that PostgreSQL writes for it.
+
+import std.encoding;
+import std.hash;
+import std.math;
+import std.net;
+import std.random;
+import std.sql;
+import std.sql.link;
+import std.sql.tokens;
+import std.time;
+import std.tls;
+
+// Where the server is, and who asks. With `socket`, the Unix socket at that path is used,
+// or the one in that folder for `port`, as in `/var/run/postgresql`; `host` is not then.
+public record options {
+    string user;
+    string password = "";
+    // Without a name, the one that is called as the user.
+    string database = "";
+    string host = "127.0.0.1";
+    net.port port = 5432;
+    string socket = "";
+    // How long connecting and each answer of the server may take.
+    duration timeout = 30s;
+    // Whether the connection is encrypted with TLS. The server's certificate must be for
+    // `host` and from an authority the system trusts, or from one in the file `tls_ca`
+    // (PEM).
+    bool tls = false;
+    string tls_ca = "";
+    // What the server's lists of connections call this program.
+    string application = "";
+}
+
+// Codes of PostgreSQL for trouble that the server did not say itself.
+const string CANNOT_CONNECT = "08001";
+const string LOST = "08006";
+const string MALFORMED = "08P01";
+const string NO_SIGN_IN = "28000";
+const string BAD_VALUES = "07001";
+const string UNTRANSLATABLE = "22P05";
+const string ABORTED = "25P02";
+
+// The numbers of the types that are read as more than text.
+const int T_BOOL = 16;
+const int T_BYTEA = 17;
+const int T_INT8 = 20;
+const int T_INT2 = 21;
+const int T_INT4 = 23;
+const int T_OID = 26;
+const int T_FLOAT4 = 700;
+const int T_FLOAT8 = 701;
+const int T_DATE = 1082;
+const int T_TIME = 1083;
+const int T_TIMESTAMP = 1114;
+const int T_TIMESTAMPTZ = 1184;
+const int T_NUMERIC = 1700;
+
+// How many prepared statements a connection keeps.
+const int CACHE_SIZE = 64;
+// How many rows of a cursor the server sends at a time.
+const int PORTION = 1000;
+// The most rounds that a server may ask of a password's hash: each costs time here.
+const int MOST_ROUNDS = 10000000;
+
+// ------------------------------------------------------------ bytes
+
+fn u8(int n): bytes {
+    return bytes.of([byte(n & 255)]);
+}
+
+fn i16(int n): bytes {
+    return bytes.of([byte((n >> 8) & 255), byte(n & 255)]);
+}
+
+fn i32(int n): bytes {
+    return bytes.of([byte((n >> 24) & 255), byte((n >> 16) & 255), byte((n >> 8) & 255), byte(n & 255)]);
+}
+
+fn text0(string s): bytes {
+    return s.bytes() + b"\0";
+}
+
+// A message: its letter, its length with that of the length, and its body.
+fn message_of(string letter, bytes body): bytes {
+    return letter.bytes() + i32(body.length + 4) + body;
+}
+
+fn loose(bytes b): string {
+    if (s = string.from_utf8(b) is) {
+        string: return s;
+        default: return "?";
+    }
+}
+
+// Reads the parts of a message; `short` when it had less than was asked for.
+class reader {
+    public int at = 0;
+    public bool short = false;
+
+    construct(private bytes b) {}
+
+    fn uint(int size): int {
+        int n = 0;
+        foreach (this.take(size) as c) {
+            n = n << 8 | int(c);
+        }
+        return n;
+    }
+
+    fn i32(): int {
+        int n = this.uint(4);
+        return n >= 2147483648 ? n - 4294967296 : n;
+    }
+
+    fn take(int size): bytes {
+        if (size < 0 || size > this.b.length - this.at) {
+            this.short = true;
+            this.at = this.b.length;
+            return b"";
+        }
+        this.at += size;
+        return this.b.slice(this.at - size, this.at);
+    }
+
+    fn text(): string {
+        ?int end = this.b.find(b"\0", this.at);
+        if (end is null) {
+            this.short = true;
+            return "";
+        }
+        string s = loose(this.b.slice(this.at, end));
+        this.at = end + 1;
+        return s;
+    }
+
+    fn rest(): bytes {
+        return this.take(this.b.length - this.at);
+    }
+}
+
+record message {
+    string kind;
+    bytes body;
+}
+
+fn read_message(?net.connection plain, ?tls.connection secure): !message {
+    reader head = new reader(try link.link_read(plain, secure, 5));
+    string kind = loose(head.take(1));
+    int size = head.i32() - 4;
+    if (size < 0 || size > 1073741824) {
+        return error("the server sent a message of an impossible length");
+    }
+    return message(kind: kind, body: size == 0 ? b"" : try link.link_read(plain, secure, size));
+}
+
+// ------------------------------------------------------------ values
+
+record column {
+    string name;
+    int of;
+}
+
+// What the text of a value means, by the type of its column. A value that has no place
+// in PPL's type stays the text, as `infinity` does, a date before Christ, or a `numeric`
+// with more than 38 digits.
+fn value_of(column c, bytes raw): sql.value|error {
+    if (c.of == T_BYTEA && raw.starts_with(b"\\x")) {
+        return try encoding.from_hex(loose(raw.slice(2)));
+    }
+    string|error said = string.from_utf8(raw);
+    if (said is error) {
+        return error("the text in column `{c.name}` is not UTF-8");
+    }
+    if (c.of ==) {
+        T_BOOL: return said == "t";
+        T_INT2, T_INT4, T_INT8, T_OID: return try int.parse(said);
+        T_FLOAT4, T_FLOAT8: return float_of(said);
+        T_NUMERIC: return decimal.parse(said) is error ? said : try decimal.parse(said);
+        T_DATE: return time.parse_date(said) is error ? said : try time.parse_date(said);
+        T_TIME: return time.parse_clock(said) is error ? said : try time.parse_clock(said);
+        T_TIMESTAMP: return time.parse_datetime(said) is error ? said : try time.parse_datetime(said);
+        T_TIMESTAMPTZ: return instant_of(said);
+        default: return said;
+    }
+}
+
+fn float_of(string s): sql.value|error {
+    if (s ==) {
+        "NaN": return 0.0 / 0.0;
+        "Infinity": return 1.0 / 0.0;
+        "-Infinity": return -1.0 / 0.0;
+        default: return try float.parse(s);
+    }
+}
+
+// `2026-12-24 10:15:00.5+00`, or with `+05:30` after another `set time zone`.
+fn instant_of(string s): sql.value {
+    ?int plus = s.find("+", 10);
+    ?int sign = plus is null ? s.find("-", 10) : plus;
+    if (sign is null || s.length < 19) {
+        return s;
+    }
+    string zone = s.slice(sign);
+    string full = s.slice(0, sign).replace(" ", "T") + zone + (zone.length == 3 ? ":00" : "");
+    if (t = time.parse_instant(full) is) {
+        time.instant: return t;
+        default: return s;
+    }
+}
+
+// A value as the server reads it from a parameter; null for null.
+fn parameter(sql.value v): ?bytes {
+    if (v is null) {
+        return null;
+    }
+    if (v is bytes) {
+        return v;
+    }
+    if (v is bool) {
+        return v ? b"t" : b"f";
+    }
+    if (v is float && !v.is_finite()) {
+        return odd_float(v).bytes();
+    }
+    return (moment(v) ?? sql.written(v) ?? sql.text(v)).bytes();
+}
+
+fn odd_float(float v): string {
+    return v.is_nan() ? "NaN" : (v > 0.0 ? "Infinity" : "-Infinity");
+}
+
+// A moment has its zone with it, whatever the connection's is.
+fn moment(sql.value v): ?string {
+    return v is time.instant ? (sql.written(v) ?? "") + "+00" : null;
+}
+
+// ------------------------------------------------------------ passwords
+
+// MD5 (RFC 1321), which only servers with old passwords ask for.
+fn md5(bytes data): string {
+    array<uint32> k = [];
+    for (int i = 1; i <= 64; i++) {
+        k.push(uint32(int((math.sin(float(i)).abs() * 4294967296.0).floor())));
+    }
+    const array<int> TURNS = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
+    int size = data.length;
+    array<byte> tail = [];
+    for (int i = 0; i < 8; i++) {
+        tail.push(byte((size * 8 >> (i * 8)) & 255));
+    }
+    bytes all = data + b"\x80" + b"\0".repeat((119 - size % 64) % 64) + bytes.of(tail);
+    uint32 h0 = 0x67452301;
+    uint32 h1 = 0xefcdab89;
+    uint32 h2 = 0x98badcfe;
+    uint32 h3 = 0x10325476;
+    for (int from = 0; from < all.length; from += 64) {
+        array<uint32> m = [];
+        for (int i = 0; i < 16; i++) {
+            int at = from + i * 4;
+            int word = 0;
+            for (int b = 3; b >= 0; b--) {
+                word = word << 8 | int(all.get(at + b) ?? 0);
+            }
+            m.push(uint32(word));
+        }
+        uint32 a = h0;
+        uint32 b = h1;
+        uint32 c = h2;
+        uint32 d = h3;
+        for (int i = 0; i < 64; i++) {
+            int round = i / 16;
+            uint32 f = round == 0 ? b & c | ~b & d : (round == 1 ? d & b | ~d & c : (round == 2 ? b ^ c ^ d : c ^ (b | ~d)));
+            int g = round == 0 ? i : (round == 1 ? (5 * i + 1) % 16 : (round == 2 ? (3 * i + 5) % 16 : 7 * i % 16));
+            int turn = TURNS.get(round * 4 + i % 4) ?? 0;
+            @wrapping {
+                uint32 sum = f + a + (k.get(i) ?? 0) + (m.get(g) ?? 0);
+                a = d;
+                d = c;
+                c = b;
+                b = b + (sum << turn | sum >> (32 - turn));
+            }
+        }
+        @wrapping {
+            h0 += a;
+            h1 += b;
+            h2 += c;
+            h3 += d;
+        }
+    }
+    array<byte> out = [];
+    foreach ([h0, h1, h2, h3] as word) {
+        for (int i = 0; i < 4; i++) {
+            out.push(byte(int(word >> (i * 8)) & 255));
+        }
+    }
+    return encoding.hex(bytes.of(out));
+}
+
+fn xor(bytes a, bytes b): bytes {
+    array<byte> out = [];
+    foreach (a as i => x) {
+        out.push(x ^ (b.get(i) ?? byte(0)));
+    }
+    return bytes.of(out);
+}
+
+// SCRAM-SHA-256 (RFC 5802 and 7677): both sides prove that they know the password, and
+// neither sends it.
+class scram {
+    private string nonce;
+    private string server_proof = "";
+
+    construct() {
+        this.nonce = encoding.base64(random.secret(18));
+    }
+
+    fn first(): string {
+        return "n,," + this.bare();
+    }
+
+    // The server knows the user from the start already.
+    private fn bare(): string {
+        return "n=,r=" + this.nonce;
+    }
+
+    // The answer to the server's first message.
+    fn answer(string password, string said): !string {
+        map<string, string> part = parts_of(said);
+        string all = part.get("r", "");
+        int rounds = try int.parse(part.get("i", "0"));
+        if (!all.starts_with(this.nonce) || all.length == this.nonce.length || rounds < 1 || rounds > MOST_ROUNDS) {
+            return error("the server's part of the sign-in makes no sense");
+        }
+        bytes salted = salted_password(password.bytes(), try encoding.from_base64(part.get("s", "")), rounds);
+        bytes client_key = hash.hmac_sha256(salted, b"Client Key");
+        string last = "c=biws,r=" + all;
+        bytes signed = (this.bare() + "," + said + "," + last).bytes();
+        this.server_proof = encoding.base64(hash.hmac_sha256(hash.hmac_sha256(salted, b"Server Key"), signed));
+        bytes proof = xor(client_key, hash.hmac_sha256(hash.sha256(client_key), signed));
+        return last + ",p=" + encoding.base64(proof);
+    }
+
+    // Whether the server has proved that it knows the password too.
+    fn trusts(string said): bool {
+        return this.server_proof != "" && hash.equal(parts_of(said).get("v", "").bytes(), this.server_proof.bytes());
+    }
+}
+
+fn parts_of(string said): map<string, string> {
+    map<string, string> out = [];
+    foreach (said.split(",") as p) {
+        out[p.slice(0, 1)] = p.slice(2);
+    }
+    return out;
+}
+
+fn salted_password(bytes password, bytes salt, int rounds): bytes {
+    bytes u = hash.hmac_sha256(password, salt + i32(1));
+    array<byte> out = [];
+    foreach (u as x) {
+        out.push(x);
+    }
+    for (int i = 1; i < rounds; i++) {
+        u = hash.hmac_sha256(password, u);
+        for (int k = 0; k < out.length && k < u.length; k++) {
+            out[k] = out[k] ^ u[k];
+        }
+    }
+    return bytes.of(out);
+}
+
+// ------------------------------------------------------------ statements
+
+// A statement that the server has prepared, under `name`.
+class cached {
+    construct(
+        public readonly string text,
+        public readonly string name,
+        public int used,
+    ) {}
+}
+
+// The text with `$1`, `$2` … for its `?`, and how many there are.
+record numbered {
+    string text;
+    int count;
+}
+
+fn number(string statement): !numbered {
+    bytes all = statement.bytes();
+    array<bytes> out = [];
+    int from = 0;
+    int n = 0;
+    foreach (new tokens.tokenizer(statement, tokens.dialect.postgres).tokens as k) {
+        if (k.kind == tokens.token_kind.parameter && k.hi == k.lo + 1 && all[k.lo] == 63) {
+            n += 1;
+            out.push(all.slice(from, k.lo));
+            out.push("${n}".bytes());
+            from = k.hi;
+        }
+    }
+    out.push(all.slice(from));
+    return numbered(text: try string.from_utf8(out.join(b"")), count: n);
+}
+
+// What one statement gave: its columns and rows, or what it changed.
+class answer {
+    public array<string> names = [];
+    public array<sql.value> values = [];
+    public int changed = 0;
+    public ?int last = null;
+    // What the server says that it did, such as `INSERT 0 1`.
+    public string tag = "";
+}
+
+// The answer to what was sent, while it comes in.
+class reading {
+    public answer out = new answer();
+    public array<column> columns = [];
+    // The rows of `out` are all there.
+    public bool done = false;
+    // The server waits for the next statement.
+    public bool over = false;
+    // The server was told that nothing more comes, so it will end its answer.
+    public bool ended = true;
+    // It has read the statement that is to be kept.
+    public bool parsed = false;
+    public ?error bad = null;
+    construct(public readonly string statement) {}
+}
+
+// How the rows of a statement get to the connection that it runs on.
+class user {
+    construct(public readonly database db) {}
+}
+
+// The rows of a statement, which the server sends a part at a time.
+resource rows implements sql.row_source {
+    private user of;
+    private reading r;
+    private bool first = true;
+
+    construct(user of, reading r) {
+        this.of = of;
+        this.r = r;
+    }
+
+    fn next(int most): !?sql.raw_rows {
+        if (this.r.done && (!this.first || this.r.out.names.is_empty())) {
+            return null;
+        }
+        this.first = false;
+        return try this.of.db.next_rows(this.r, most);
+    }
+
+    destruct {
+        this.of.db.end_early(this.r);
+    }
+}
+
+// An open connection to a PostgreSQL server, closed when it goes out of scope.
+public resource database implements sql.connection {
+    private ?net.connection plain = null;
+    private ?tls.connection secure = null;
+    // `I` outside of a transaction, `T` in one, and `E` in one that an error has ended.
+    private string status = "I";
+    private map<string, string> settings = [];
+    // Whether a password may be sent as it is: the server alone reads what goes over a
+    // Unix socket or through TLS.
+    private bool private_link = false;
+    // After an answer that could not be read to its end, the connection is of no use:
+    // what comes next would be taken for another answer.
+    private bool lost = false;
+    private array<cached> cache = [];
+    private int made = 0;
+    private int clock = 0;
+    // Messages for before the next statement.
+    private bytes ahead = b"";
+    // For `reuse`: what the connection was opened with, under which it is given back.
+    private string pool_key = "";
+
+    construct(move ?net.connection plain, move ?tls.connection secure, bool private_link) {
+        this.plain = move plain;
+        this.secure = move secure;
+        this.private_link = private_link;
+    }
+
+    public fn dialect(): string {
+        return "postgres";
+    }
+
+    // The server's own name for its version, such as "17.2".
+    public fn server_version(): string {
+        return this.settings.get("server_version", "");
+    }
+
+    // ---- messages ----
+
+    fn trouble(string statement, string state, string message): sql.sql_error {
+        return sql.sql_error(sql: statement, code: 0, state: state, message: message);
+    }
+
+    // What a read or a write that failed gives: `time.cancelled` when the thread's
+    // deadline (`time.within`) ended it.
+    fn broken(string why): error {
+        this.lost = true;
+        if (time.deadline_passed()) {
+            return time.cancelled_error("the PostgreSQL server had not answered at the deadline");
+        }
+        return this.trouble("", LOST, "the connection to the PostgreSQL server was lost: " + why);
+    }
+
+    fn send(bytes data): !void {
+        if (this.lost) {
+            return this.trouble("", LOST, "the connection to the PostgreSQL server was lost earlier");
+        }
+        bytes all = this.ahead + data;
+        this.ahead = b"";
+        if (e = link.link_write(this.plain, this.secure, all) is) {
+            error: return this.broken(e.message);
+            default: {}
+        }
+    }
+
+    // The next message that is about a statement: what the server tells beside them is
+    // kept or left out here.
+    fn receive(): !message {
+        while (true) {
+            message|error m = read_message(this.plain, this.secure);
+            if (m is error) {
+                return this.broken(m.message);
+            }
+            if (m.kind == "S") {
+                reader r = new reader(m.body);
+                string name = r.text();
+                this.settings[name] = r.text();
+            } elseif (m.kind != "N" && m.kind != "A") {
+                return m;
+            }
+        }
+    }
+
+    fn malformed(string statement): sql.sql_error {
+        this.lost = true;
+        return this.trouble(statement, MALFORMED, "the PostgreSQL server sent a message that this driver cannot read");
+    }
+
+    // The error that a message of the server holds.
+    fn refused(string statement, bytes body): sql.sql_error {
+        reader r = new reader(body);
+        map<int, string> said = [];
+        while (true) {
+            int field = r.uint(1);
+            if (field == 0 || r.short) {
+                break;
+            }
+            said[field] = r.text();
+        }
+        string text = said.get(77, "the server gave an error without a text");
+        string detail = said.get(68, "");
+        string hint = said.get(72, "");
+        return this.trouble(statement, said.get(67, ""), text + (detail == "" ? "" : " (" + detail + ")") + (hint == "" ? "" : ". " + hint));
+    }
+
+    // A text with a NUL would end there for the server.
+    fn sendable(string statement): !void {
+        if (statement.contains("\u{0}")) {
+            return this.trouble(statement, UNTRANSLATABLE, "the SQL holds a NUL character, which PostgreSQL has in no text; `bytea` takes it as `bytes`");
+        }
+    }
+
+    // ---- answers ----
+
+    // Reads on until the statement's columns are known, or it gave none and is done.
+    fn read_head(reading g): !void {
+        while (!g.over && !g.done) {
+            message m = try this.receive();
+            if (m.kind == "T") {
+                try this.read_columns(g, m.body);
+                return;
+            }
+            try this.take(g, m);
+        }
+    }
+
+    // One message that is no row and no columns.
+    fn take(reading g, message m): !void {
+        if (m.kind ==) {
+            "1": g.parsed = true;
+            "2", "3", "n", "t", "s", "d", "c": {}
+            "C": {
+                g.done = true;
+                this.finish(g.out, loose(m.body.slice(0, (m.body.length - 1).max(0))));
+            }
+            "I": g.done = true;
+            "Z": {
+                this.status = loose(m.body);
+                g.over = true;
+                g.done = true;
+            }
+            "E": {
+                g.bad = g.bad ?? this.refused(g.statement, m.body);
+                g.done = true;
+                try this.end(g);
+            }
+            "G": {
+                // `copy … from stdin` wants data, which this driver has no way to give.
+                try this.send(message_of("f", text0("std.sql.pgsql does not send the data of a copy")) + (g.ended ? message_of("S", b"") : b""));
+            }
+            "H": g.bad = g.bad ?? this.trouble(g.statement, "0A000", "`copy … to stdout` is not supported; read the rows with a `select`");
+            default: return this.malformed(g.statement);
+        }
+    }
+
+    fn read_columns(reading g, bytes body): !void {
+        reader r = new reader(body);
+        int count = r.uint(2);
+        g.columns = [];
+        g.out = new answer();
+        for (int i = 0; i < count; i++) {
+            string name = r.text();
+            discard r.take(6);
+            int of = r.uint(4);
+            discard r.take(8);
+            g.columns.push(column(name: name, of: of));
+            g.out.names.push(name);
+        }
+        if (r.short) {
+            return this.malformed(g.statement);
+        }
+    }
+
+    // What the server says of a statement that is done.
+    fn finish(answer a, string tag) {
+        a.tag = tag;
+        array<string> words = tag.split(" ");
+        string what = words.first() ?? "";
+        if (["INSERT", "UPDATE", "DELETE", "MERGE", "COPY"].contains(what)) {
+            if (n = int.parse(words.last() ?? "") is) {
+                int: a.changed = n;
+                error: {}
+            }
+        }
+        // With `returning`, the key that the database made is the first column.
+        if (what == "INSERT" && !a.names.is_empty() && a.values.length >= a.names.length) {
+            sql.value key = a.values.get(a.values.length - a.names.length);
+            a.last = key is int ? key : null;
+        }
+    }
+
+    // Reads rows into `g.out`: up to `most`, or all of them when it is negative.
+    fn read_rows(reading g, int most): !void {
+        int had = 0;
+        while (!g.done) {
+            message m = try this.receive();
+            if (m.kind == "s") {
+                // The part that was asked for is over, and there are more.
+                try this.send(message_of("E", text0("") + i32(PORTION)) + message_of("H", b""));
+                continue;
+            }
+            if (m.kind != "D") {
+                try this.take(g, m);
+                continue;
+            }
+            if (g.bad is error) {
+                continue;
+            }
+            reader r = new reader(m.body);
+            if (r.uint(2) != g.columns.length) {
+                return this.malformed(g.statement);
+            }
+            foreach (g.columns as c) {
+                int size = r.i32();
+                sql.value|error v = size < 0 ? null : value_of(c, r.take(size));
+                if (v is error) {
+                    g.bad = this.trouble(g.statement, UNTRANSLATABLE, v.message);
+                    break;
+                }
+                g.out.values.push(v);
+            }
+            if (r.short) {
+                return this.malformed(g.statement);
+            }
+            had += 1;
+            if (had == most) {
+                return;
+            }
+        }
+    }
+
+    // Tells the server that this statement is all, when it was not told before.
+    fn end(reading g): !void {
+        if (!g.ended) {
+            g.ended = true;
+            try this.send(message_of("S", b""));
+        }
+    }
+
+    // Reads the answer to its end, so that the next statement can go out, and gives the
+    // error that was in it.
+    fn close(reading g): !void {
+        try this.end(g);
+        while (!g.over) {
+            message m = try this.receive();
+            if (m.kind != "D" && m.kind != "T") {
+                try this.take(g, m);
+            }
+        }
+        ?error bad = g.bad;
+        if (bad is error) {
+            return bad;
+        }
+    }
+
+    // ---- sending ----
+
+    // The messages that run a statement whose text the server has under `name`.
+    fn run_messages(string name, array<sql.value> values, int most): bytes {
+        array<bytes> kinds = [];
+        array<bytes> all = [];
+        foreach (values as v) {
+            ?bytes p = parameter(v);
+            kinds.push(i16(v is bytes ? 1 : 0));
+            all.push(p is bytes ? i32(p.length) + p : i32(-1));
+        }
+        bytes body = text0("") + text0(name) + i16(kinds.length) + kinds.join(b"") + i16(all.length) + all.join(b"") + i16(0);
+        return message_of("B", body) + message_of("D", text0("P")) + message_of("E", text0("") + i32(most));
+    }
+
+    // Sends one statement; `most` is how many rows come at first, and 0 for all.
+    fn ask(sql.command c, int most): !reading {
+        try this.sendable(c.sql);
+        bytes end = most > 0 ? message_of("H", b"") : message_of("S", b"");
+        if (c.as_text) {
+            reading g = new reading(c.sql);
+            g.ended = most == 0;
+            try this.send(message_of("P", text0("") + text0(c.sql) + i16(0)) + this.run_messages("", [], most) + end);
+            try this.read_head(g);
+            return g;
+        }
+        numbered n = try number(c.sql);
+        if (n.count != c.values.length) {
+            return this.trouble(c.sql, BAD_VALUES, "the SQL wants {n.count} values for its `?` parameters, but {c.values.length} were given");
+        }
+        this.clock += 1;
+        bool outside = this.status == "I";
+        for (int round = 0;; round++) {
+            ?cached old = null;
+            foreach (this.cache as k) {
+                old = k.text == n.text ? k : old;
+            }
+            reading g = new reading(c.sql);
+            g.ended = most == 0;
+            if (old is cached) {
+                old.used = this.clock;
+                try this.send(this.run_messages(old.name, c.values, most) + end);
+                try this.read_head(g);
+                ?error bad = g.bad;
+                if (round == 0 && outside && bad is sql.sql_error && (bad.state == "26000" || bad.state == "0A000")) {
+                    // The statement is gone (`discard all`), or its table has changed: it is
+                    // prepared again.
+                    discard this.close(g);
+                    this.drop(old);
+                    continue;
+                }
+                return g;
+            }
+            this.made += 1;
+            cached fresh = new cached(n.text, "ppl_{this.made}", this.clock);
+            try this.send(message_of("P", text0(fresh.name) + text0(n.text) + i16(0)) + this.run_messages(fresh.name, c.values, most) + end);
+            try this.read_head(g);
+            if (g.parsed) {
+                this.keep(fresh);
+            }
+            return g;
+        }
+    }
+
+    fn drop(cached c) {
+        this.cache = this.cache.filter(fn(cached x) => x.name != c.name);
+        this.ahead += message_of("C", b"S" + text0(c.name));
+    }
+
+    // Keeps a statement, and lets go of the one used longest ago to make room.
+    fn keep(cached c) {
+        if (this.cache.length >= CACHE_SIZE) {
+            cached least = c;
+            foreach (this.cache as x) {
+                least = x.used < least.used ? x : least;
+            }
+            this.drop(least);
+        }
+        this.cache.push(c);
+    }
+
+    // ---- statements ----
+
+    // Runs SQL without parameters; it may hold several statements.
+    public fn exec(string statement): !void {
+        try this.sendable(statement);
+        reading g = new reading(statement);
+        try this.send(message_of("Q", text0(statement)));
+        bool undone = false;
+        while (!g.over) {
+            message m = try this.receive();
+            if (m.kind != "D" && m.kind != "T") {
+                try this.take(g, m);
+                undone = undone || g.out.tag == "ROLLBACK";
+            }
+        }
+        ?error bad = g.bad;
+        if (bad is error) {
+            return bad;
+        }
+        if (undone && statement.trim().lower() == "commit") {
+            return this.trouble(statement, ABORTED, "the transaction was undone and not committed, since a statement in it had failed");
+        }
+    }
+
+    // Has the server read a statement without running it: an error says what is wrong.
+    public fn check(string statement): !void {
+        try this.sendable(statement);
+        reading g = new reading(statement);
+        try this.send(message_of("P", text0("") + text0((try number(statement)).text) + i16(0)) + message_of("S", b""));
+        if (e = this.close(g) is) {
+            // Which type a value has is known only when one is there.
+            error: return e is sql.sql_error && e.state == "42P18" ? undefined_ok() : e;
+            default: {}
+        }
+    }
+
+    // A statement goes to the server with its values written in it, and nothing is kept
+    // there, unless a block says so with `prep`.
+    public fn writes_values(): bool {
+        return true;
+    }
+
+    public fn depth(): int {
+        return this.status == "I" ? 0 : 1;
+    }
+
+    // Runs one statement and reads all its rows, as one list of values, one row after
+    // another.
+    public fn read(sql.command c): !sql.raw_rows {
+        reading g = try this.ask(c, 0);
+        if (!g.done) {
+            try this.read_rows(g, -1);
+        }
+        try this.close(g);
+        return new sql.raw_rows(g.out.names, g.out.values, g.out.changed, g.out.last);
+    }
+
+    // One statement of PostgreSQL has one result.
+    public fn read_all(sql.command c): !array<sql.raw_rows> {
+        sql.raw_rows r = try this.read(c);
+        return r.names.is_empty() ? [] : [r];
+    }
+
+    public fn open(sql.command c): !sql.row_source {
+        reading g = try this.ask(c, PORTION);
+        if (g.done) {
+            try this.close(g);
+        }
+        return new rows(new user(this), g);
+    }
+
+    // The next rows of a statement whose rows are read a few at a time.
+    fn next_rows(reading g, int most): !sql.raw_rows {
+        g.out.values = [];
+        if (!g.done) {
+            try this.read_rows(g, most);
+        }
+        if (g.done && !g.over) {
+            try this.close(g);
+        }
+        return new sql.raw_rows(g.out.names, g.out.values, g.out.changed, g.out.last);
+    }
+
+    fn end_early(reading g) {
+        if (!g.over && !this.lost) {
+            discard this.close(g);
+        }
+    }
+
+    // A value as a PostgreSQL literal.
+    public fn quote(sql.value v): string {
+        if (v is string) {
+            string doubled = v.replace("'", "''");
+            return v.contains("\\") ? "E'" + doubled.replace("\\", "\\\\") + "'" : "'" + doubled + "'";
+        }
+        if (v is bytes) {
+            return "E'\\\\x" + sql.hex(v) + "'::bytea";
+        }
+        if (v is bool) {
+            return v ? "true" : "false";
+        }
+        if (v is null) {
+            return "NULL";
+        }
+        if (v is float && !v.is_finite()) {
+            return "'" + odd_float(v) + "'::float8";
+        }
+        if (v is decimal) {
+            return string(v);
+        }
+        string text = moment(v) ?? sql.written(v) ?? sql.text(v);
+        if (v is time.date) {
+            return "date '" + text + "'";
+        } elseif (v is time.clock_time) {
+            return "time '" + text + "'";
+        } elseif (v is time.datetime) {
+            return "timestamp '" + text + "'";
+        } elseif (v is time.instant) {
+            return "timestamptz '" + text + "'";
+        }
+        return text;
+    }
+
+    // ---- connecting ----
+
+    // Who asks, the proof of the password, and what the server says of itself.
+    fn sign_in(options o): !void {
+        if (o.user.contains("\u{0}") || o.database.contains("\u{0}") || o.application.contains("\u{0}")) {
+            return this.trouble("", NO_SIGN_IN, "the user, the database or the application holds a NUL character");
+        }
+        map<string, string> said = ["user" => o.user, "client_encoding" => "UTF8", "DateStyle" => "ISO, YMD", "TimeZone" => "UTC", "standard_conforming_strings" => "on", "bytea_output" => "hex", "extra_float_digits" => "3"];
+        if (o.database != "") {
+            said["database"] = o.database;
+        }
+        if (o.application != "") {
+            said["application_name"] = o.application;
+        }
+        array<bytes> body = [i32(196608)];
+        foreach (said as k => v) {
+            body.push(text0(k));
+            body.push(text0(v));
+        }
+        bytes all = body.join(b"") + b"\0";
+        try this.send(i32(all.length + 4) + all);
+        scram proof = new scram();
+        bool proved = false;
+        while (true) {
+            message m = try this.receive();
+            if (m.kind == "E") {
+                this.lost = true;
+                return this.refused("", m.body);
+            } elseif (m.kind == "Z") {
+                this.status = loose(m.body);
+                return;
+            } elseif (m.kind == "R") {
+                proved = try this.prove(o, m.body, proof, proved);
+            } elseif (m.kind != "K" && m.kind != "v") {
+                return this.malformed("");
+            }
+        }
+    }
+
+    // One step of the sign-in. Gives whether the server has proved itself, which it does
+    // with SCRAM alone.
+    fn prove(options o, bytes body, scram proof, bool proved): !bool {
+        reader r = new reader(body);
+        int step = r.i32();
+        if (step == 0) {
+            return proved;
+        }
+        if (step == 3 && this.private_link) {
+            try this.send(message_of("p", text0(o.password)));
+            return false;
+        }
+        if (step == 3) {
+            this.lost = true;
+            return this.trouble("", NO_SIGN_IN, "the PostgreSQL server wants the password of user `{o.user}` as it is, which this driver sends only through TLS (`tls: true`) or over a Unix socket");
+        }
+        if (step == 5) {
+            bytes salt = r.take(4);
+            string inner = md5(o.password.bytes() + o.user.bytes());
+            try this.send(message_of("p", text0("md5" + md5(inner.bytes() + salt))));
+            return false;
+        }
+        if (step == 10) {
+            array<string> ways = loose(r.rest()).split("\u{0}");
+            if (ways.contains("SCRAM-SHA-256")) {
+                bytes first = proof.first().bytes();
+                try this.send(message_of("p", text0("SCRAM-SHA-256") + i32(first.length) + first));
+                return false;
+            }
+        }
+        if (step == 11) {
+            if (a = proof.answer(o.password, loose(r.rest())) is) {
+                string: {
+                    try this.send(message_of("p", a.bytes()));
+                    return false;
+                }
+                error: {
+                    this.lost = true;
+                    return this.trouble("", NO_SIGN_IN, a.message);
+                }
+            }
+        }
+        if (step == 12) {
+            if (proof.trusts(loose(r.rest()))) {
+                return true;
+            }
+            this.lost = true;
+            return this.trouble("", NO_SIGN_IN, "the PostgreSQL server could not prove that it knows the password of user `{o.user}`; it may be another server");
+        }
+        this.lost = true;
+        return this.trouble("", NO_SIGN_IN, "the PostgreSQL server asks user `{o.user}` to sign in in a way that this driver does not know; it knows SCRAM-SHA-256, MD5 and plain passwords");
+    }
+
+    // ---- the pool ----
+
+    fn pooled(string key) {
+        this.pool_key = key;
+    }
+
+    // As it was when it was opened: no transaction, no settings of its own and no
+    // statements.
+    fn like_new(): !void {
+        if (this.status != "I") {
+            try this.exec("rollback");
+        }
+        this.ahead = b"";
+        try this.exec("discard all");
+        this.cache = [];
+    }
+
+    fn ping(): !void {
+        try this.exec("");
+    }
+
+    // Gives the connection to the pool; false when it stays here.
+    fn give_back(): bool {
+        if (this.pool_key == "" || this.lost || this.like_new() is error) {
+            return false;
+        }
+        array<int> parts = link.link_parts(this.plain, this.secure);
+        array<string> all = [string(time.monotonic().to_nanos())];
+        foreach (parts as n) {
+            all.push(string(n));
+        }
+        if (link.keep(this.pool_key, all.join(" ") + " " + this.server_version())) {
+            return true;
+        }
+        // No room: it closes as any other.
+        link.link_take(this.plain, this.secure, parts);
+        return false;
+    }
+
+    fn goes_on(string version) {
+        this.settings["server_version"] = version;
+    }
+
+    destruct {
+        if (!this.give_back() && !this.lost) {
+            discard this.send(message_of("X", b""));
+        }
+    }
+}
+
+fn undefined_ok(): !void {}
+
+// Connects as `connect` does, but goes on with a connection that an earlier `reuse` with
+// the same options gave back, when there is one; closing gives it back (up to 16 for each
+// options, for any thread), so a server that opens the database for each request signs in
+// only once a connection. One that is given back is as it was at first: without a
+// transaction, and without settings that a statement made.
+public fn reuse(options o): !database {
+    string key = "pgsql | " + [o.user, o.password, o.database, o.host, string(o.port), o.socket, string(o.timeout.to_nanos()), string(o.tls), o.tls_ca, o.application].map(fn(string x) => x.replace("|", "||")).join(" | ");
+    while (true) {
+        array<string> had = link.kept(key).split(" ");
+        array<int> n = [];
+        foreach (had as i => x) {
+            // A connection in TLS has five parts and another one, and the version of the
+            // server comes last.
+            if (i < (o.tls && o.socket == "" ? 6 : 2)) {
+                n.push(int.parse(x) is int ? try int.parse(x) : 0);
+            }
+        }
+        if (n.length < 2) {
+            break;
+        }
+        array<int> parts = n.slice(1);
+        database db = parts.length > 1 ? new database(null, tls.taken(parts, o.host, o.timeout), true) : new database(new net.connection(parts.get(0) ?? 0), null, o.socket != "");
+        db.goes_on(had.slice(n.length).join(" "));
+        // The server may have ended one that waited for long.
+        if (time.monotonic().to_nanos() - (n.get(0) ?? 0) > 1000000000 && db.ping() is error) {
+            continue;
+        }
+        db.pooled(key);
+        return db;
+    }
+    database db = try connect(o);
+    db.pooled(key);
+    return db;
+}
+
+fn socket_of(options o): string {
+    string last = o.socket.split("/").last() ?? "";
+    return last.starts_with(".s.PGSQL.") ? o.socket : (o.socket.ends_with("/") ? o.socket : o.socket + "/") + ".s.PGSQL.{o.port}";
+}
+
+// Connects to a server and signs in.
+public fn connect(options o): !database {
+    string where = o.socket != "" ? socket_of(o) : o.host + ":" + string(o.port);
+    net.connection|error tcp = o.socket != "" ? net.connect_unix(where, o.timeout) : net.connect_tcp(o.host, o.port, o.timeout);
+    if (tcp is error) {
+        return sql.sql_error(sql: "", code: 0, state: CANNOT_CONNECT, message: "cannot connect to the PostgreSQL server at {where}: " + tcp.message);
+    }
+    tcp.set_timeout(o.timeout);
+    if (!o.tls || o.socket != "") {
+        // What goes over a Unix socket stays on this computer.
+        database db = new database(move tcp, null, o.socket != "");
+        try db.sign_in(o);
+        return db;
+    }
+    // Asks for TLS in the clear; the answer is one letter, and TLS begins after it.
+    !void asked = tcp.write_bytes(i32(8) + i32(80877103));
+    bytes|error said = tcp.read_exactly(1);
+    if (asked is error || said is error) {
+        return sql.sql_error(sql: "", code: 0, state: LOST, message: "the connection to the PostgreSQL server at {where} was lost before TLS began");
+    }
+    if (said != b"S") {
+        return sql.sql_error(sql: "", code: 0, state: CANNOT_CONNECT, message: "the PostgreSQL server at {where} does not speak TLS");
+    }
+    tls.connection|error secure = tls.upgrade(move tcp, o.host, o.timeout, o.tls_ca);
+    if (secure is error) {
+        return sql.sql_error(sql: "", code: 0, state: CANNOT_CONNECT, message: secure.message);
+    }
+    database db = new database(null, move secure, true);
+    try db.sign_in(o);
+    return db;
+}

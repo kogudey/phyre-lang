@@ -1,0 +1,758 @@
+// `std.json`: the code that turns each type into a `json.value` and back
+// (section 19.6).
+//
+// `std.json` calls `__json_out(x, st, at)` and `__json_in(v, target)`. For
+// each type that reaches them, the checker writes a small PPL function,
+// `__json_out<T>` or `__json_in<T>` (see `made.ppl`). Each function handles
+// one level: a field or item of another type calls `__json_out` or
+// `__json_in` again, so nested and recursive types need nothing more.
+import sema.matrix;
+import sema.types;
+import sema.types.{ty};
+import sema.checker;
+import sema.checker.{checker, recinfo, clsinfo, enuminfo, finfo, psig};
+import sema.body.{bodyck, bcx};
+import sema.hir.{hx, X_CALL};
+import sema.made.{maker, lit, module_of, class_of, site, nothing, named_type, make, place};
+import syntax.ast.{node, nk};
+import syntax.token.{token, token_extra};
+import sema.load.{file};
+
+// ------------------------------------------------------------ annotations
+
+// The annotation `name` in the list `anns` of file `f`, or -1.
+fn ann(checker c, int f, int anns, string name): int {
+    for (int i = 0; i < c.count(f, anns); i++) {
+        int a = c.item(f, anns, i);
+        if (c.qual(f, c.nd(f, a).a) == name) {
+            return a;
+        }
+    }
+    return -1;
+}
+
+// The one argument of annotation `a`, when it is written `name: value`,
+// or -1.
+fn ann_arg(checker c, int f, int a, string name): int {
+    int args = c.nd(f, a).b;
+    if (a < 0 || c.count(f, args) != 1) {
+        return -1;
+    }
+    node x = c.nd(f, c.item(f, args, 0));
+    return c.text(f, x.a) == name ? x.b : -1;
+}
+
+// The text of a plain string literal.
+fn plain_text(checker c, int f, int n): ?string {
+    ?file x = c.files.get(f);
+    if (n < 0 || c.nd(f, n).k != nk.str_e || x is null) {
+        return null;
+    }
+    ?token t = x.lx.tokens.get(c.nd(f, n).a);
+    if (t is null) {
+        return null;
+    }
+    ?token_extra more = x.lx.extras.get(t.extra);
+    if (more is null) {
+        return null;
+    }
+    string out = "";
+    foreach (more.parts as p) {
+        if (!p.is_text) {
+            return null;
+        }
+        out += p.text;
+    }
+    return out;
+}
+
+// The case name at the end of `json.case_style.camel`.
+fn last_name(checker c, int f, int n): string {
+    node e = c.nd(f, n);
+    if (n >= 0 && e.k == nk.member_e) {
+        return c.text(f, e.b);
+    } elseif (n >= 0 && e.k == nk.ident) {
+        return e.text.split(".").last() ?? "";
+    }
+    return "";
+}
+
+// Checks a `@json.…` annotation where one is allowed.
+fn check_ann(checker c, int f, int a, bool on_member) {
+    string n = c.qual(f, c.nd(f, a).a);
+    bool empty = c.count(f, c.nd(f, a).b) == 0;
+    bool ok = false;
+    string want = "";
+    if (n == "json.name" && on_member) {
+        ok = plain_text(c, f, ann_arg(c, f, a, "value")) is string;
+        want = "`@json.name(value: \"key\")` with a plain string";
+    } elseif (n == "json.skip" && on_member) {
+        ok = empty;
+        want = "`@json.skip` with no arguments";
+    } elseif (n == "json.case" && !on_member) {
+        ok = ["camel", "pascal", "snake", "kebab"].contains(last_name(c, f, ann_arg(c, f, a, "style")));
+        want = "`@json.case(style: json.case_style.camel)`, with `camel`, `pascal`, `snake` or `kebab`";
+    } elseif (n == "json.strict" && !on_member) {
+        ok = empty;
+        want = "`@json.strict` with no arguments";
+    } elseif (n == "json.name" || n == "json.skip") {
+        c.error_at(f, a, "`@{n}` goes on a field of a record or class");
+        return;
+    } elseif (n == "json.case" || n == "json.strict") {
+        c.error_at(f, a, "`@{n}` goes on a record or class");
+        return;
+    } else {
+        c.error_at(f, a, "unknown annotation `@{n}`; `std.json` has `@json.name`, `@json.case`, `@json.skip` and `@json.strict`");
+        return;
+    }
+    if (!ok) {
+        c.error_at(f, a, "write {want}");
+    }
+}
+
+// ------------------------------------------------------------ keys
+
+fn capital(string w): string {
+    string first = w.slice(0, 1);
+    return first.upper() + w.slice(1);
+}
+
+// `user_name` in another `@json.case` style.
+fn restyle(string name, string style): string {
+    array<string> words = name.split("_").filter(fn(string w) => w != "");
+    if (style == "kebab") {
+        return words.join("-");
+    } elseif (style != "camel" && style != "pascal") {
+        return name;
+    }
+    string out = "";
+    foreach (words as i => w) {
+        out += i == 0 && style == "camel" ? w : capital(w);
+    }
+    return out;
+}
+
+// How one field or parameter appears in JSON.
+record key {
+    // The PPL name.
+    string name;
+    // The JSON key.
+    string json;
+    bool skip = false;
+    int ty = 0;
+    bool ro = false;
+    // A resource the object only refers to.
+    bool lent = false;
+    bool has_default = false;
+}
+
+// The JSON key of a field or parameter of the type declared by `decl`:
+// `@json.name` on its field, otherwise its name in the `@json.case` style
+// of the type.
+fn key_of(checker c, int f, int decl, string name): key {
+    int anns = c.item_anns.get((f << 32) | decl, -1);
+    string style = last_name(c, f, ann_arg(c, f, ann(c, f, anns, "json.case"), "style"));
+    key out = key(name: name, json: restyle(name, style));
+    node d = c.nd(f, decl);
+    int members = d.k == nk.class_decl ? d.e : d.c;
+    for (int i = 0; i < c.count(f, members); i++) {
+        node m = c.nd(f, c.item(f, members, i));
+        node k = c.nd(f, m.c);
+        if (k.k != nk.field || c.text(f, k.b) != name) {
+            continue;
+        }
+        ?string given = plain_text(c, f, ann_arg(c, f, ann(c, f, m.a, "json.name"), "value"));
+        if (given is string) {
+            out.json = given;
+        }
+        out.skip = ann(c, f, m.a, "json.skip") >= 0;
+    }
+    return out;
+}
+
+fn is_strict(checker c, int f, int decl): bool {
+    return ann(c, f, c.item_anns.get((f << 32) | decl, -1), "json.strict") >= 0;
+}
+
+// The keys of a record's fields.
+fn record_keys(bodyck b, int r): array<key> {
+    recinfo rec = b.c.rec(r);
+    array<int> defs = b.field_defaults.get(r, []);
+    array<key> out = [];
+    foreach (rec.fields as i => f) {
+        key k = rec.decl < 0 ? key(name: f.name, json: f.name) : key_of(b.c, rec.file, rec.decl, f.name);
+        k.ty = f.ty;
+        k.has_default = (defs.get(i) ?? -1) >= 0;
+        out.push(k);
+    }
+    return out;
+}
+
+// The public instance fields of a class, parents' first. A field of a
+// parent keeps the parent's own key style.
+fn class_keys(checker c, int cl): array<key> {
+    array<int> chain = [];
+    for (int k = cl; k >= 0; k = c.cls(k).parent) {
+        chain.push(k);
+    }
+    map<string, finfo> all = c.cls(cl).fmap;
+    array<key> out = [];
+    foreach (chain.reversed() as owner) {
+        clsinfo o = c.cls(owner);
+        foreach (o.fields as f) {
+            finfo fi = all.get(f.name, finfo(cls: -1, index: 0, ty: 0, ro: false, vis: 0));
+            if (fi.cls != owner || fi.vis != checker.VIS_PUBLIC) {
+                continue;
+            }
+            key k = key_of(c, o.file, o.decl, f.name);
+            k.ty = f.ty;
+            k.ro = f.ro;
+            k.lent = f.lent;
+            out.push(k);
+        }
+    }
+    return out;
+}
+
+// ------------------------------------------------------------ calls
+
+// `__json_out(x, st, at)`.
+fn out_call(bodyck b, bcx cx, int args, int f, int lo, int hi): int {
+    checker c = b.c;
+    int m = module_of(c, "std.json");
+    int value_ty = class_of(c, m, "value");
+    int enc_ty = class_of(c, m, "encoder");
+    if (b.count(cx, args) != 3) {
+        b.err_span(f, lo, hi, "`__json_out` takes 3 arguments");
+        return nothing(b, f, lo, hi);
+    }
+    int x = b.expr(cx, arg(b, cx, args, 0), -1);
+    int st = b.expr(cx, arg(b, cx, args, 1), enc_ty);
+    int at = b.expr(cx, arg(b, cx, args, 2), types.STRING);
+    st = b.coerce(st, enc_ty);
+    at = b.coerce(at, types.STRING);
+    int ret = c.t.union([value_ty, types.ERROR]);
+    int fi = convert(b, b.ty_of(x), true, f, lo, hi);
+    if (fi < 0) {
+        return nothing(b, f, lo, hi);
+    }
+    return b.put(hx(k: X_CALL, ty: ret, f: f, lo: lo, hi: hi, iv: fi, xs: [x, st, at]));
+}
+
+// `__json_in(v, target)` or `__json_in<T>(v)`.
+fn in_call(bodyck b, bcx cx, int targs, int args, int f, int lo, int hi): int {
+    checker c = b.c;
+    int value_ty = class_of(c, module_of(c, "std.json"), "value");
+    int t = types.UNKNOWN;
+    if (b.count(cx, targs) > 0) {
+        if (b.count(cx, args) != 1) {
+            b.err_span(f, lo, hi, "`__json_in<T>` takes 1 argument");
+            return nothing(b, f, lo, hi);
+        }
+        t = c.resolve_ty(cx.f, b.item(cx, targs, 0));
+    } else {
+        if (b.count(cx, args) != 2) {
+            b.err_span(f, lo, hi, "`__json_in` takes 2 arguments");
+            return nothing(b, f, lo, hi);
+        }
+        node a = b.nd(cx, b.item(cx, args, 1));
+        t = named_type(b, b.expr(cx, a.b, -1), "user", f, a.lo, a.hi);
+    }
+    int x = b.coerce(b.expr(cx, arg(b, cx, args, 0), value_ty), value_ty);
+    if (t == types.UNKNOWN) {
+        return nothing(b, f, lo, hi);
+    }
+    int ret = c.t.union([t, types.ERROR]);
+    int fi = convert(b, t, false, f, lo, hi);
+    if (fi < 0) {
+        return nothing(b, f, lo, hi);
+    }
+    return b.put(hx(k: X_CALL, ty: ret, f: f, lo: lo, hi: hi, iv: fi, xs: [x]));
+}
+
+// Whether `T` is a record that is read from an object with a name for each field.
+fn by_names(checker c, int t): bool {
+    return c.t.kind(t) == types.K_RECORD && !c.t.is_error_record(t) && time_reader(c, t) == "" && !is_upload(c, t);
+}
+
+// `http.upload`, which is read only from a file that a form sent (section 19.12).
+fn is_upload(checker c, int t): bool {
+    if (c.t.kind(t) != types.K_RECORD) {
+        return false;
+    }
+    recinfo r = c.rec(c.t.get(t).a);
+    return r.name == "upload" && c.md(r.file).name == "std.http";
+}
+
+// `__json_faults<T>(v)`: everything that is wrong with `v` as a `T`, where
+// `__json_in` stops at the first mistake.
+fn faults_call(bodyck b, bcx cx, int targs, int args, int f, int lo, int hi): int {
+    checker c = b.c;
+    int value_ty = class_of(c, module_of(c, "std.json"), "value");
+    int t = c.resolve_ty(cx.f, b.item(cx, targs, 0));
+    int x = b.coerce(b.expr(cx, arg(b, cx, args, 0), value_ty), value_ty);
+    int fi = t == types.UNKNOWN ? -1 : faults(b, t, f, lo, hi);
+    if (fi < 0) {
+        return nothing(b, f, lo, hi);
+    }
+    return b.put(hx(k: X_CALL, ty: c.t.array_t(types.ERROR), f: f, lo: lo, hi: hi, iv: fi, xs: [x]));
+}
+
+fn faults(bodyck b, int t, int f, int lo, int hi): int {
+    checker c = b.c;
+    string id = "json_faults {t}";
+    int have = c.made.get(id, -1);
+    if (have >= 0 || convert(b, t, false, f, lo, hi) < 0) {
+        return have;
+    }
+    string shown = c.t.show(t);
+    int m = module_of(c, "std.json");
+    maker g = new maker(m, id, "__json_faults<{shown}>", "JSON", shown);
+    string me = g.ty(t);
+    string s = "    array<error> out = [];\n";
+    if (by_names(c, t)) {
+        s += "    if (v.kind() == kind.object) \{\n";
+        foreach (record_keys(b, c.t.get(t).a) as i => k) {
+            if (k.skip) {
+                continue;
+            }
+            string n = g.ty(k.ty);
+            s += "        value v{i} = v.get(" + lit(k.json) + ");\n        if (" + (k.has_default ? "v{i}.exists()" : "true") + ") \{\n";
+            if (by_names(c, k.ty)) {
+                s += "            foreach (__json_faults<{n}>(v{i}) as e) \{\n                out.push(e);\n            }\n";
+            } else {
+                s += "            {n}|error r{i} = __json_in<{n}>(v{i});\n            if (r{i} is error) \{\n                out.push(r{i});\n            }\n";
+            }
+            s += "        }\n";
+        }
+        s += "    }\n    if (!out.is_empty()) \{\n        return out;\n    }\n";
+    }
+    g.src = "fn __json_faults_fn(value v): array<error> \{\n{s}    {me}|error all = __json_in<{me}>(v);\n    if (all is error) \{\n        out.push(all);\n    }\n    return out;\n}\n";
+    g.param("v", class_of(c, m, "value"));
+    g.ret = c.t.array_t(types.ERROR);
+    return make(b, g, site(c, f, lo, hi));
+}
+
+// The value of argument `i`.
+fn arg(bodyck b, bcx cx, int args, int i): int {
+    return b.nd(cx, b.item(cx, args, i)).b;
+}
+
+// The generated function for `t`, written and checked on first use; -1
+// after an error.
+fn convert(bodyck b, int t, bool out, int f, int lo, int hi): int {
+    checker c = b.c;
+    string way = out ? "out" : "in";
+    string id = "json_{way} {t}";
+    int have = c.made.get(id, -1);
+    if (have >= 0 || t == types.UNKNOWN) {
+        return have;
+    }
+    place at = site(c, f, lo, hi);
+    string shown = c.t.show(t);
+    int m = module_of(c, "std.json");
+    maker g = new maker(m, id, "__json_{way}<{shown}>", "JSON", shown);
+    g.part_of = shown;
+    !string text = out ? out_body(b, t, g) : in_body(b, t, g);
+    if (text is error) {
+        string what = out ? "written as" : "read from";
+        c.error(at.f, at.lo, at.hi, "`{shown}` cannot be {what} JSON: " + text.message);
+        return -1;
+    }
+    string me = g.ty(t);
+    int value_ty = class_of(c, m, "value");
+    if (out) {
+        g.src = "fn __json_out_fn({me} x, encoder st, string at): !value \{\n{text}}\n";
+        g.param("x", t);
+        g.param("st", class_of(c, m, "encoder"));
+        g.param("at", types.STRING);
+        g.ret = c.t.union([value_ty, types.ERROR]);
+    } else {
+        g.src = "fn __json_in_fn(value v): !{me} \{\n{text}}\n";
+        g.param("v", value_ty);
+        g.ret = c.t.union([t, types.ERROR]);
+    }
+    return make(b, g, at);
+}
+
+// The function of `std.json` that reads `t`, when it is one of the records
+// of `std.time`, or "".
+fn time_reader(checker c, int t): string {
+    recinfo r = c.rec(c.t.get(t).a);
+    if (c.t.kind(t) != types.K_RECORD || c.md(r.file).name != "std.time") {
+        return "";
+    }
+    return r.name == "instant" ? "instant_of" : r.name == "datetime" ? "datetime_of" : r.name == "date" ? "date_of" : r.name == "clock_time" ? "clock_of" : "";
+}
+
+// ------------------------------------------------------------ writing
+
+const string OPEN = "    if (!st.enter()) \{\n        return depth_error();\n    }\n";
+const string NEED_OBJECT = "    if (v.kind() != kind.object) \{\n        return v.mismatch(\"an object\");\n    }\n";
+
+// The code that writes one field.
+fn put_field(int i, key k): string {
+    string j = lit(k.json);
+    return "    value f{i} = try __json_out(x.{k.name}, st, key_path(at, {j}));\n    o.put({j}, f{i});\n";
+}
+
+fn out_body(bodyck b, int t, maker g): !string {
+    checker c = b.c;
+    ty x = c.t.get(t);
+    int k = x.k;
+    if (k == types.K_BOOL) {
+        return "    return of_bool(x);\n";
+    } elseif (k == types.K_INT) {
+        return "    return of_number(\"\" + x);\n";
+    } elseif (k == types.K_FLOAT) {
+        return "    return try of_float(float(x), at);\n";
+    } elseif (k == types.K_STRING) {
+        return "    return of_string(x);\n";
+    } elseif (k == types.K_BYTES) {
+        return "    return of_bytes(x);\n";
+    } elseif (k == types.K_DURATION) {
+        return "    return of_string(x.to_string());\n";
+    } elseif (k == types.K_DECIMAL) {
+        // As text, so no digit is lost to a reader that holds numbers
+        // as floats.
+        return "    return of_string(string(x));\n";
+    } elseif (k == types.K_NULL) {
+        return "    return null_value();\n";
+    } elseif (k == types.K_UNDEFINED) {
+        return "    return missing_value();\n";
+    } elseif (k == types.K_UNION) {
+        string s = "";
+        foreach (x.list as m) {
+            if (c.t.is_error_member(m)) {
+                return error("an error has no JSON form; handle it with `try` or `is` before encoding");
+            }
+            string n = g.ty(m);
+            s += "    if (x is {n}) \{\n        return try __json_out(x, st, at);\n    }\n";
+        }
+        return s + "    return null_value();\n";
+    } elseif (k == types.K_ARRAY || k == types.K_SET || k == types.K_FIXED) {
+        return OPEN + "    value o = new_array();\n    int i = 0;\n    foreach (x as item) \{\n        value e = try __json_out(item, st, at + \"[\" + i + \"]\");\n        o.add(e);\n        i += 1;\n    }\n    st.leave();\n    return o;\n";
+    } elseif (k == types.K_MAP) {
+        if (x.a != types.STRING) {
+            return error("a JSON object's keys are strings, so only `map<string, V>` can be written, not one with `" + c.t.show(x.a) + "` keys");
+        }
+        return OPEN + "    value o = new_object();\n    foreach (x as key => item) \{\n        value e = try __json_out(item, st, key_path(at, key));\n        o.put(key, e);\n    }\n    st.leave();\n    return o;\n";
+    } elseif (k == types.K_ENUM) {
+        enuminfo en = c.rec_enum(x.a);
+        if (en.backing >= 0) {
+            return "    return try __json_out(x.value, st, at);\n";
+        }
+        string n = g.ty(t);
+        string s = "";
+        foreach (en.cases as cs) {
+            string q = lit(cs);
+            s += "    if (x == {n}.{cs}) \{\n        return of_string({q});\n    }\n";
+        }
+        return s + "    return null_value();\n";
+    } elseif (matrix.held(c, t) >= 0) {
+        return error("a matrix has no JSON form; make an array of its rows (section 5.17)");
+    } elseif (k == types.K_RECORD) {
+        if (time_reader(c, t) != "") {
+            return "    return of_string(x.to_string());\n";
+        }
+        if (c.rec(x.a).is_error) {
+            return error("an error record has no JSON form");
+        }
+        string s = OPEN + "    value o = new_object();\n";
+        foreach (record_keys(b, x.a) as i => f) {
+            s += f.skip ? "" : put_field(i, f);
+        }
+        return s + "    st.leave();\n    return o;\n";
+    } elseif (k == types.K_CLASS) {
+        if (t == class_of(c, module_of(c, "std.json"), "value")) {
+            return "    return x;\n";
+        }
+        if (c.cls(x.a).is_shared) {
+            return error("the fields of a `shared class` are reached through its methods only; give it one that returns what to write");
+        }
+        string s = "    int id = __identity(x);\n    if (st.open.contains(id)) \{\n        return loop_error(at);\n    }\n    st.open.push(id);\n" + OPEN + "    value o = new_object();\n";
+        foreach (class_keys(c, x.a) as i => f) {
+            // A resource the object only refers to is not part of it.
+            s += f.skip || f.lent ? "" : put_field(i, f);
+        }
+        return s + "    st.open.pop();\n    st.leave();\n    return o;\n";
+    } elseif (k == types.K_ERROR) {
+        return error("an error has no JSON form; handle it with `try` or `is` before encoding");
+    } elseif (k == types.K_IFACE) {
+        return error("an interface value may be any class that implements it, so encode the class itself");
+    } elseif (k == types.K_FUNC) {
+        return error("a function has no JSON form");
+    }
+    return error("this kind of value has no JSON form");
+}
+
+// ------------------------------------------------------------ reading
+
+// Which kind of JSON value a type reads from, to pick the member of a
+// union: "" when it can read more than one kind.
+fn kind_of(checker c, int t): string {
+    ty x = c.t.get(t);
+    int k = x.k;
+    if (k == types.K_BOOL) {
+        return "bool";
+    } elseif (k == types.K_INT || k == types.K_FLOAT) {
+        return "number";
+    } elseif (k == types.K_STRING || k == types.K_BYTES || k == types.K_DURATION || k == types.K_DECIMAL) {
+        return "string";
+    } elseif (k == types.K_ENUM) {
+        int backing = c.rec_enum(x.a).backing;
+        return backing < 0 || backing == types.STRING ? "string" : "number";
+    } elseif (k == types.K_ARRAY || k == types.K_SET || k == types.K_FIXED) {
+        return "array";
+    } elseif (k == types.K_RECORD) {
+        return time_reader(c, t) != "" ? "string" : "object";
+    } elseif (k == types.K_MAP || (k == types.K_CLASS && t != class_of(c, module_of(c, "std.json"), "value"))) {
+        return "object";
+    }
+    return "";
+}
+
+// The smallest and largest value that integer kind `i` can have and a JSON
+// number can give.
+fn int_range(int i): string {
+    int bits = types.int_bits(i);
+    if (!types.int_signed(i)) {
+        int top = bits == 64 ? 9223372036854775807 : (1 << bits) - 1;
+        return "0, {top}";
+    }
+    int half = 1 << (bits - 1);
+    return "-{half}, " + (half - 1);
+}
+
+// The code that reads field or parameter `i`, into the variable `v` and
+// its number; `dflt` is the code of its default.
+fn read_one(string v, int i, key k, string type_name, string dflt): string {
+    string j = lit(k.json);
+    if (k.skip) {
+        return "    {type_name} {v}{i} = {dflt};\n";
+    } elseif (k.has_default) {
+        return "    {type_name} {v}{i} = {dflt};\n    value v{i} = v.get({j});\n    if (v{i}.exists()) \{\n        {v}{i} = try __json_in<{type_name}>(v{i});\n    }\n";
+    }
+    return "    {type_name} {v}{i} = try __json_in<{type_name}>(v.get({j}));\n";
+}
+
+// The check that an object has no other keys.
+fn only(array<key> keys): string {
+    array<string> names = keys.filter(fn(key k) => !k.skip).map(fn(key k) => lit(k.json));
+    return "    try v.only_keys([" + names.join(", ") + "]);\n";
+}
+
+fn in_body(bodyck b, int t, maker g): !string {
+    checker c = b.c;
+    if (c.t.rule_of(t) >= 0) {
+        if (c.t.rule_kind(t) == types.R_HANDLE) {
+            return error("it is marked `@rule.resource_only` (section 9.6)");
+        }
+        string me = g.ty(t);
+        string base = g.ty(c.t.base_of(t));
+        return "    {base} raw = try __json_in<{base}>(v);\n    auto tested = {me}.checked(raw);\n    if (tested is {me}) \{\n        return tested;\n    }\n    return rule_broken(v, " + lit(c.t.show(t)) + ", tested);\n";
+    }
+    ty x = c.t.get(t);
+    int k = x.k;
+    if (k == types.K_BOOL) {
+        return "    return v.as_bool();\n";
+    } elseif (t == types.INT) {
+        return "    return v.as_int();\n";
+    } elseif (k == types.K_INT && types.int_bits(x.a) == 128) {
+        // From the number's own digits: `as_int` gives 64 bits.
+        string n = types.int_name(x.a);
+        return "    string digits = try v.whole_digits();\n    if (n = {n}.parse(digits) is) \{\n        error: return v.mismatch(\"a whole number that fits in `{n}`\");\n        default: return n;\n    }\n";
+    } elseif (k == types.K_INT) {
+        string n = types.int_name(x.a);
+        string q = lit("`{n}`");
+        string range = int_range(x.a);
+        return "    int n = try int_in(v, {range}, {q});\n    return {n}(n);\n";
+    } elseif (t == types.FLOAT) {
+        return "    return v.as_float();\n";
+    } elseif (k == types.K_FLOAT) {
+        return "    float f = try v.as_float();\n    return float32(f);\n";
+    } elseif (k == types.K_STRING) {
+        return "    return v.as_string();\n";
+    } elseif (k == types.K_BYTES) {
+        return "    return bytes_of(v);\n";
+    } elseif (k == types.K_DURATION) {
+        return "    return duration_of(v);\n";
+    } elseif (k == types.K_DECIMAL) {
+        return "    string digits = try v.as_string();\n    return decimal.parse(digits);\n";
+    } elseif (k == types.K_NULL) {
+        return "    if (v.kind() == kind.null || v.kind() == kind.missing) \{\n        return null;\n    }\n    return v.mismatch(\"null\");\n";
+    } elseif (k == types.K_UNDEFINED) {
+        return "    if (v.kind() == kind.missing) \{\n        return undefined;\n    }\n    return v.mismatch(\"nothing\");\n";
+    } elseif (k == types.K_UNION) {
+        return in_union(c, x.list, g);
+    } elseif (k == types.K_ARRAY || k == types.K_SET) {
+        string me = g.ty(t);
+        string e = g.ty(x.a);
+        string empty = k == types.K_SET ? "set()" : "[]";
+        string add = k == types.K_SET ? "add" : "push";
+        return "    if (!v.is_list()) \{\n        return v.mismatch(\"an array\");\n    }\n    {me} out = {empty};\n    foreach (v.listed() as each) \{\n        {e} item = try __json_in<{e}>(each);\n        out.{add}(item);\n    }\n    return out;\n";
+    } elseif (k == types.K_FIXED) {
+        return error("reading a fixed-size array is not supported by this compiler yet; decode an `array<T>`");
+    } elseif (k == types.K_MAP) {
+        if (x.a != types.STRING) {
+            return error("a JSON object's keys are strings, so only `map<string, V>` can be read, not one with `" + c.t.show(x.a) + "` keys");
+        }
+        string me = g.ty(t);
+        string e = g.ty(x.b);
+        return NEED_OBJECT + "    {me} out = [];\n    foreach (v.keys() as key) \{\n        {e} item = try __json_in<{e}>(v.get(key));\n        out[key] = item;\n    }\n    return out;\n";
+    } elseif (k == types.K_ENUM) {
+        string me = g.ty(t);
+        enuminfo en = c.rec_enum(x.a);
+        string shown = lit(en.name);
+        if (en.backing >= 0) {
+            string e = g.ty(en.backing);
+            return "    {e} raw = try __json_in<{e}>(v);\n    ?{me} c = {me}.from(raw);\n    if (c is {me}) \{\n        return c;\n    }\n    return enum_mismatch(v, {shown});\n";
+        }
+        string s = "    string s = try v.as_string();\n";
+        foreach (en.cases as cs) {
+            string q = lit(cs);
+            s += "    if (s == {q}) \{\n        return {me}.{cs};\n    }\n";
+        }
+        return s + "    return enum_mismatch(v, {shown});\n";
+    } elseif (matrix.held(c, t) >= 0) {
+        return error("a matrix has no JSON form; make an array of its rows (section 5.17)");
+    } elseif (k == types.K_RECORD) {
+        return in_record(b, t, x.a, g);
+    } elseif (k == types.K_CLASS && c.cls(x.a).is_shared) {
+        return error("an object of a `shared class` is made with `new` only");
+    } elseif (k == types.K_CLASS) {
+        return in_class(b, t, x.a, g);
+    } elseif (k == types.K_ERROR) {
+        return error("an error has no JSON form");
+    } elseif (k == types.K_IFACE) {
+        return error("an interface does not say which class to create; decode the class itself");
+    } elseif (k == types.K_FUNC) {
+        return error("a function has no JSON form");
+    }
+    return error("this kind of value has no JSON form");
+}
+
+fn in_union(checker c, array<int> members, maker g): !string {
+    array<int> rest = members.filter(fn(int m) => m != types.NULL && m != types.UNDEFINED);
+    if (rest.any(fn(int m) => c.t.is_error_member(m))) {
+        return error("an error has no JSON form");
+    }
+    string s = "";
+    if (members.contains(types.UNDEFINED)) {
+        s += "    if (v.kind() == kind.missing) \{\n        return undefined;\n    }\n";
+    }
+    if (members.contains(types.NULL)) {
+        s += "    if (v.kind() == kind.null || v.kind() == kind.missing) \{\n        return null;\n    }\n";
+    }
+    if (rest.length == 1) {
+        string n = g.ty(rest.first() ?? 0);
+        return s + "    return __json_in<{n}>(v);\n";
+    }
+    array<string> seen = [];
+    array<string> want = [];
+    foreach (rest as m) {
+        string k = kind_of(c, m);
+        if (k == "" || seen.contains(k)) {
+            string ms = rest.map(fn(int r) => c.t.show(r)).join("|");
+            return error("more than one of `{ms}` reads the same kind of JSON value, so there is no telling which one a value is; decode a `json.value` and choose yourself");
+        }
+        seen.push(k);
+        want.push(k == "bool" ? "true or false" : k == "number" ? "a number" : k == "string" ? "a string" : k == "array" ? "an array" : "an object");
+        string n = g.ty(m);
+        s += "    if (v.kind() == kind.{k}) \{\n        return __json_in<{n}>(v);\n    }\n";
+    }
+    return s + "    return v.mismatch(" + lit(want.join(" or ")) + ");\n";
+}
+
+fn in_record(bodyck b, int t, int r, maker g): !string {
+    checker c = b.c;
+    recinfo rec = c.rec(r);
+    string reader = time_reader(c, t);
+    if (reader != "") {
+        return "    return {reader}(v);\n";
+    }
+    if (rec.is_error) {
+        return error("an error record has no JSON form");
+    }
+    string me = g.ty(t);
+    array<key> keys = record_keys(b, r);
+    string s = NEED_OBJECT;
+    if (is_upload(c, t)) {
+        // Its path is the server's, so it is read here, and written nowhere.
+        s = "    if (!v.is_file()) \{\n        return v.mismatch(\"a file\");\n    }\n";
+        keys = keys.map(fn(key k) => k with { skip: false });
+    }
+    if (rec.decl >= 0 && is_strict(c, rec.file, rec.decl)) {
+        s += only(keys);
+    }
+    array<string> fields = [];
+    foreach (keys as i => k) {
+        string n = g.ty(k.ty);
+        if (k.skip && !k.has_default) {
+            return error("field `{k.name}` of `{rec.name}` has `@json.skip` and no default, so `decode` has no value for it");
+        }
+        s += read_one("f", i, k, n, "__fdefault_{r}_{i}");
+        fields.push("{k.name}: f{i}");
+    }
+    return s + "    return {me}(" + fields.join(", ") + ");\n";
+}
+
+fn in_class(bodyck b, int t, int cl, maker g): !string {
+    checker c = b.c;
+    clsinfo ci = c.cls(cl);
+    if (t == class_of(c, module_of(c, "std.json"), "value")) {
+        return "    return v;\n";
+    }
+    if (ci.is_abstract) {
+        return error("class `{ci.name}` is abstract, so `decode` cannot create it; decode one of its subclasses");
+    }
+    if (ci.is_res) {
+        return error("`{ci.name}` is a resource, which `decode` does not create");
+    }
+    string me = g.ty(t);
+    bool strict = is_strict(c, ci.file, ci.decl);
+    string s = NEED_OBJECT;
+    if (c.variadic.has(ci.ctor)) {
+        return error("the constructor of `{ci.name}` takes a variable number of arguments, which `decode` cannot match to keys");
+    }
+    array<psig> params = c.sig(ci.ctor).params;
+    if (params.is_empty()) {
+        // No constructor parameters: create it, then set its public fields
+        // that can be changed.
+        array<key> keys = class_keys(c, cl);
+        if (strict) {
+            s += only(keys.filter(fn(key k) => !k.ro));
+        }
+        s += "    {me} out = new {me}();\n";
+        foreach (keys as i => k) {
+            if (k.skip || k.ro) {
+                continue;
+            }
+            string n = g.ty(k.ty);
+            string j = lit(k.json);
+            s += "    value v{i} = v.get({j});\n    if (v{i}.exists()) \{\n        {n} f{i} = try __json_in<{n}>(v{i});\n        out.{k.name} = f{i};\n    }\n";
+        }
+        return s + "    return out;\n";
+    }
+    array<int> defs = b.defaults_of(ci.ctor);
+    array<key> keys = [];
+    foreach (params as j => p) {
+        key k = key_of(c, ci.file, ci.decl, p.name);
+        k.ty = p.ty;
+        k.has_default = (defs.get(j) ?? -1) >= 0;
+        keys.push(k);
+    }
+    if (strict) {
+        s += only(keys);
+    }
+    array<string> argv = [];
+    foreach (keys as j => k) {
+        string n = g.ty(k.ty);
+        if (k.skip && !k.has_default) {
+            return error("parameter `{k.name}` of the constructor of `{ci.name}` has `@json.skip` and no default, so `decode` has no value for it");
+        }
+        s += read_one("p", j, k, n, "__pdefault_{ci.ctor}_{j}");
+        argv.push("{k.name}: p{j}");
+    }
+    return s + "    return new {me}(" + argv.join(", ") + ");\n";
+}

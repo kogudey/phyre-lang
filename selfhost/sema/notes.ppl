@@ -1,0 +1,499 @@
+// What one body does by itself, for the passes over the whole program: the
+// calls it makes, the static properties and fields it touches, what it
+// does with its parameters, and which passes have anything to look for in
+// it. Each body is gone through once for all of them, and what one says does
+// not depend on what is in any other body. So the language server keeps the
+// notes of every function that an edit does not touch (`lsp/again.ppl`).
+import sema.types;
+import sema.checker.{checker, fld};
+import sema.body.{bodyck};
+import sema.hir.{hx, plc, sx, fnbody, X_CALL, X_CALLVALUE, X_BUILTIN, X_STATIC, X_OBJFIELD, X_FNREF, X_CLOSURE, X_LOCAL, X_SPAWN, X_MOVE, X_IS, X_PLACEADDR, X_COLLMUT, S_ASSIGN, S_ASSIGNOP, fparam, P_STATIC, P_OBJFIELD};
+import sema.walk.{visitor, root};
+import sema.effects.{F_READS_STATIC, F_WRITES_STATIC, F_READS_FIELD, F_DROPS_FIELD, F_KEEPS, fact, calls_of, takes_function, given_functions, KEPT, destructs};
+import sema.frozen.{flow};
+import sema.links.{link};
+import sema.loans.{lent_by};
+import sema.ownership.{owned_here};
+import sema.setup.{first_param, local_of, arg_key};
+import sema.trust.{gives, plain, moves, indexed, owner, owner_of, field_at, G_SHRINK, G_MOVE, G_PART, G_ANY, G_UNKNOWN};
+
+// What values of a type are to the passes, as bits.
+const int A_RESOURCE = 1;
+const int A_THREAD = 2;
+
+class note {
+    // What it does itself (`effects`), and the functions it may call.
+    set<int> facts = set();
+    set<int> calls = set();
+    // The types of the function values that it calls or hands to a method that
+    // keeps them, other than those that are written in a call of a method such
+    // as `map`; and of these the ones that it calls.
+    set<int> calls_types = set();
+    set<int> runs_types = set();
+    // Calls a C function, which may call back what the program gave to C; the
+    // functions that it gives to C, and the types of the function values that
+    // it gives to the runtime.
+    bool calls_c = false;
+    set<int> gives_c = set();
+    set<int> gives_types = set();
+    // How it assigns fields of objects (`trust.gives`), each with the place
+    // of the first such assignment.
+    map<int, int> sets = [];
+    // How often it uses each function or closure as a value, and how often only
+    // in a call of a method such as `map`, which calls it; and the type that
+    // each has as a value.
+    map<int, int> value_uses = [];
+    map<int, int> lent_uses = [];
+    map<int, int> value_types = [];
+    // The parameters that it may keep, and those that it passes on, with the
+    // parameter that gets each, as an argument key (`leaks`).
+    array<int> keeps = [];
+    array<int> passed = [];
+    array<int> passed_to = [];
+    // The types of what its closures captured, each with how many parameters
+    // the closure has in the upper half, and its `spawn`s.
+    array<int> captured = [];
+    array<int> spawns = [];
+    // Whether resources and threads are anywhere in it.
+    bool resources = false;
+    bool threads = false;
+    // Whether it has a `shared` variable.
+    bool locks = false;
+    // What it does with objects, once `sharing` asked.
+    ?link links = null;
+    // Where its objects come from, once `frozen` asked.
+    ?flow flows = null;
+    // What the first walk over who owns what finds (`owners.learn`).
+    ?owned_here owned = null;
+    construct() {}
+}
+
+// The notes of a program's functions, that of the start file last.
+class notes {
+    checker c;
+    map<int, note> of = [];
+    note none = new note();
+    note main = new note();
+    // By type: its bits.
+    map<int, int> about = [];
+    // How many classes there were, which calls through a class or an interface
+    // go by.
+    int classes;
+
+    construct(public bodyck b) {
+        this.c = b.c;
+        this.classes = b.c.classes.length;
+    }
+
+    // Those of function `i`, or of the start file for the number after the last.
+    fn get(int i): note {
+        return i == this.c.sigs.length ? this.main : this.of.get(i, this.none);
+    }
+
+    fn make_all() {
+        this.classes = this.c.classes.length;
+        int n = this.c.sigs.length;
+        map<int, int> ctors = [];
+        foreach (this.c.classes as ci => k) {
+            if (!ctors.has(k.ctor)) {
+                ctors[k.ctor] = ci;
+            }
+        }
+        set<int> ends = set();
+        foreach (this.c.classes as k) {
+            discard ends.add(k.dtor);
+        }
+        for (int i = 0; i < n; i++) {
+            if (!this.of.has(i)) {
+                this.of[i] = this.make(this.b.fun(i), ctors.get(i, -1), ends.has(i));
+            }
+        }
+        this.main = this.make(this.b.main, -1, false);
+    }
+
+    fn about_type(int t): int {
+        int had = this.about.get(t, -1);
+        if (had >= 0) {
+            return had;
+        }
+        types.types ts = this.c.t;
+        int out = 0;
+        if (ts.holds_resource(t) || ts.is_handle(t) || ts.resource_inside(t)) {
+            out |= A_RESOURCE;
+        }
+        if (ts.joins(t)) {
+            out |= A_THREAD | A_RESOURCE;
+        }
+        this.about[t] = out;
+        return out;
+    }
+
+    // The note of `f`, the constructor of class `ctor` when that is not -1,
+    // or a `destruct`.
+    fn make(fnbody f, int ctor, bool dtor): note {
+        noter d = new noter(this, new note());
+        if (ctor >= 0 || dtor) {
+            d.self = (f.params.first() ?? fparam(name: "", ty: 0, local: -1)).local;
+        }
+        d.type(f.ret);
+        // Resources this body owns are closed in it; a lent one is not.
+        set<int> lent = set();
+        foreach (f.params as x) {
+            if (!x.moved) {
+                discard lent.add(x.local);
+            }
+        }
+        foreach (f.locals as j => l) {
+            d.type(l.ty);
+            d.n.locks = d.n.locks || this.c.t.handle_kind(l.ty) == types.H_SHARED;
+            if (!lent.has(j) && !l.lent && (this.about_type(l.ty) & A_RESOURCE) != 0) {
+                d.calls_all(destructs(this.c, l.ty));
+            }
+        }
+        d.block(f.block);
+        if (ctor >= 0) {
+            // Giving a new object its first resource closes nothing.
+            int self = -1;
+            foreach (f.params as i => p) {
+                if (i == 0) {
+                    self = p.local;
+                }
+            }
+            ctor_places cp = new ctor_places(this.b, ctor, self);
+            cp.block(f.block);
+            foreach (cp.own as k) {
+                if (!cp.other.has(k)) {
+                    discard d.n.facts.remove(k);
+                }
+            }
+        }
+        d.end(f);
+        return d.n;
+    }
+}
+
+class noter extends visitor {
+    checker c;
+    // For each local: how often it is read, and how often only to look at it
+    // or to pass it on.
+    map<int, int> reads = [];
+    map<int, int> fine = [];
+    // Argument keys: `pass_to[i]` gets what `pass_l[i]` holds.
+    array<int> pass_l = [];
+    array<int> pass_to = [];
+    // The local with the object that this body makes or ends, or -1.
+    int self = -1;
+    construct(public notes all, public note n) {
+        parent.construct(all.b);
+        this.c = all.b.c;
+    }
+
+    fn type(int t) {
+        int k = this.all.about_type(t);
+        if (k != 0) {
+            this.n.resources = true;
+            this.n.threads = this.n.threads || (k & A_THREAD) != 0;
+        }
+    }
+
+    fn fact(int kind, int cls, int index) {
+        discard this.n.facts.add(fact(kind, cls, index));
+    }
+
+    fn calls_all(array<int> fs) {
+        foreach (fs as f) {
+            discard this.n.calls.add(f);
+        }
+    }
+
+    fn is_fine(int x) {
+        int l = local_of(this.b, x);
+        if (l >= 0) {
+            this.fine[l] = this.fine.get(l, 0) + 1;
+        }
+    }
+
+    fn on_expr(int x) {
+        hx e = this.b.h(x);
+        int k = e.k;
+        this.type(e.ty);
+        if (k == X_LOCAL) {
+            this.reads[e.iv] = this.reads.get(e.iv, 0) + 1;
+            return;
+        } elseif (k == X_OBJFIELD) {
+            this.fact(F_READS_FIELD, e.b, e.iv);
+            this.is_fine(e.a);
+            return;
+        } elseif (k == X_IS) {
+            this.is_fine(e.a);
+            return;
+        } elseif (k == X_STATIC) {
+            this.fact(F_READS_STATIC, e.b, e.iv);
+            return;
+        } elseif (k == X_FNREF) {
+            this.n.value_uses[e.iv] = this.n.value_uses.get(e.iv, 0) + 1;
+            this.n.value_types[e.iv] = e.ty;
+            if (this.b.holds.has(e.iv)) {
+                this.n.resources = true;
+            }
+            return;
+        } elseif (k == X_CLOSURE) {
+            this.n.value_uses[e.iv] = this.n.value_uses.get(e.iv, 0) + 1;
+            this.n.value_types[e.iv] = e.ty;
+            foreach (e.xs as y) {
+                this.n.captured.push((this.b.c.t.get(e.ty).list.length << 32) | this.b.h(y).ty);
+            }
+            return;
+        } elseif (k == X_MOVE) {
+            this.n.resources = true;
+            return;
+        } elseif (k == X_COLLMUT && moves(e.s) >= 0) {
+            this.sets(e.a, moves(e.s), (e.f << 32) | e.lo);
+        } elseif (k == X_PLACEADDR) {
+            this.sets_field(e.a, -1, e.f, e.lo);
+            return;
+        } elseif (k == X_BUILTIN) {
+            if (e.s == "c_fn_ptr") {
+                // Always a function or a closure that is written there.
+                discard this.n.gives_c.add(this.b.h(e.xs.first() ?? -1).iv);
+            }
+            return;
+        }
+        array<int> fs = calls_of(this.b, e);
+        foreach (fs as f) {
+            if (this.b.holds.has(f)) {
+                this.fact(F_KEEPS, 0, 0);
+            }
+            discard this.n.calls.add(f);
+        }
+        if (k == X_CALLVALUE || takes_function(this.b, e)) {
+            this.calls_values(e);
+        }
+        if (k == X_CALL && this.c.c_imports.has(e.iv)) {
+            this.n.calls_c = true;
+            foreach (e.xs as a) {
+                int at = this.b.h(a).ty;
+                if (this.c.t.kind(at) == types.K_FUNC) {
+                    discard this.n.gives_types.add(at);
+                }
+            }
+        }
+        int first = first_param(e);
+        if (first >= 0) {
+            foreach (e.xs as i => a) {
+                int l = local_of(this.b, a);
+                if (l >= 0) {
+                    this.is_fine(a);
+                    foreach (fs as f) {
+                        this.pass_l.push(l);
+                        this.pass_to.push(arg_key(f, i + first));
+                    }
+                }
+            }
+        }
+        if (k == X_SPAWN) {
+            this.n.spawns.push(x);
+            this.n.resources = true;
+            this.n.threads = true;
+            types.types t = this.c.t;
+            foreach (e.xs as a) {
+                int at = this.b.h(a).ty;
+                if (t.holds_resource(at) && !t.is_handle(at) && !lent_by(this.b, a).is_empty()) {
+                    this.fact(F_KEEPS, 0, 0);
+                }
+            }
+        }
+    }
+
+    // The function values that `e` calls.
+    fn calls_values(hx e) {
+        if (e.k == X_CALLVALUE) {
+            int t = this.b.h(e.a).ty;
+            discard this.n.calls_types.add(t);
+            discard this.n.runs_types.add(t);
+            return;
+        }
+        foreach (given_functions(this.b, e) as g) {
+            if (g.f >= 0) {
+                this.n.lent_uses[g.f] = this.n.lent_uses.get(g.f, 0) + 1;
+                continue;
+            }
+            discard this.n.calls_types.add(g.ty);
+            if (g.f != KEPT) {
+                discard this.n.runs_types.add(g.ty);
+            }
+        }
+    }
+
+    fn on_stmt(sx s) {
+        if (s.k == S_ASSIGN || s.k == S_ASSIGNOP) {
+            this.sets_field(s.a, s.k == S_ASSIGN ? this.b.h(plain(this.b, s.b)).ty : s.c, s.f, s.lo);
+        }
+    }
+
+    // Place `p` gets a value of type `t`, or any when that is -1.
+    fn sets_field(int p, int t, int f, int lo) {
+        owner r = owner_of(this.b, p);
+        if (r.cls < 0) {
+            return;
+        }
+        int at = (f << 32) | lo;
+        int k = this.b.pl(p).k;
+        if (t < 0) {
+            this.sets(p, G_UNKNOWN, at);
+        } elseif (indexed(this.b, p)) {
+            this.sets(p, G_MOVE, at);
+        } elseif (k != P_OBJFIELD && k != P_STATIC) {
+            this.sets(p, G_PART, at);
+        } else {
+            types.types ts = this.c.t;
+            int decl = field_at(this.c, r.cls, r.i).ty;
+            if (!ts.is_union(decl)) {
+                this.sets(p, G_ANY, at);
+                return;
+            }
+            array<int> ms = ts.members(decl);
+            foreach (ts.members(t) as m) {
+                int i = ms.index_of(m) ?? -1;
+                for (int j = 0; j < ms.length && i < 0; j++) {
+                    // One of a subclass counts as the class that is named.
+                    i = ts.assignable(m, ms[j]) ? j : -1;
+                }
+                if (i < 0 || i >= G_SHRINK) {
+                    this.sets(p, G_UNKNOWN, at);
+                    return;
+                }
+                this.sets(p, i, at);
+            }
+        }
+    }
+
+    // The field that place `p` is in changes as `how` says.
+    fn sets(int p, int how, int at) {
+        owner r = owner_of(this.b, p);
+        plc top = root(this.b, p);
+        hx o = this.b.h(top.a);
+        if (r.cls < 0 || top.k == P_OBJFIELD && o.k == X_LOCAL && o.iv == this.self) {
+            // No other code knows an object that is being made or ended, but
+            // what this body calls.
+            return;
+        }
+        int k = gives(r.cls, r.i, how);
+        if (!this.n.sets.has(k)) {
+            this.n.sets[k] = at;
+        }
+    }
+
+    fn on_place(int p, bool whole) {
+        checker c = this.c;
+        plc r = root(this.b, p);
+        plc pl = this.b.pl(p);
+        if (r.k == P_STATIC) {
+            this.fact(F_WRITES_STATIC, r.a, r.b);
+            // A change inside a static reads it as well.
+            if (!whole || pl.k != P_STATIC) {
+                this.fact(F_READS_STATIC, r.a, r.b);
+            }
+            this.type((c.cls(r.a).statics.get(r.b) ?? fld(name: "", ty: 0)).ty);
+        } elseif (r.k == P_OBJFIELD) {
+            fld f = c.cls(r.cls).fields.get(r.b) ?? fld(name: "", ty: 0);
+            this.type(f.ty);
+            if (whole && pl.k == P_OBJFIELD) {
+                if (c.t.holds_resource(f.ty) && !f.lent) {
+                    this.fact(F_DROPS_FIELD, r.cls, r.b);
+                    this.calls_all(destructs(c, f.ty));
+                }
+            } else {
+                this.fact(F_READS_FIELD, r.cls, r.b);
+            }
+            this.is_fine(r.a);
+        }
+        if (pl.k == P_STATIC) {
+            fld f = c.cls(pl.a).statics.get(pl.b) ?? fld(name: "", ty: 0);
+            this.calls_all(destructs(c, f.ty));
+        }
+    }
+
+    // The parameters it keeps: stored, returned or captured, so read other
+    // than to look at them or pass them on.
+    fn end(fnbody f) {
+        types.types t = this.c.t;
+        map<int, int> at = [];
+        foreach (f.params as j => p) {
+            int k = t.kind(p.ty);
+            if (k != types.K_CLASS && k != types.K_IFACE && k != types.K_UNION) {
+                continue;
+            }
+            at[p.local] = j;
+            if (this.reads.get(p.local, 0) > this.fine.get(p.local, 0)) {
+                this.n.keeps.push(j);
+            }
+        }
+        foreach (this.pass_l as i => l) {
+            int j = at.get(l, -1);
+            if (j >= 0) {
+                this.n.passed.push(j);
+                this.n.passed_to.push(this.pass_to.get(i) ?? 0);
+            }
+        }
+    }
+}
+
+// The places that a constructor gives resources to: its own fields on
+// `this`, and others.
+class ctor_places extends visitor {
+    set<int> own = set();
+    set<int> other = set();
+    construct(bodyck b, public int cls, public int this_l) {
+        parent.construct(b);
+    }
+
+    fn on_expr(int x) {}
+
+    fn on_place(int p, bool whole) {
+        plc pl = this.b.pl(p);
+        if (pl.k != P_OBJFIELD) {
+            return;
+        }
+        hx o = this.b.h(pl.a);
+        int k = fact(F_DROPS_FIELD, pl.cls, pl.b);
+        if (pl.cls == this.cls && o.k == X_LOCAL && o.iv == this.this_l) {
+            discard this.own.add(k);
+        } else {
+            discard this.other.add(k);
+        }
+    }
+}
+
+// The parameters each function may keep, as argument keys: stored,
+// returned, captured, or passed to a function that may keep them.
+fn leaks(notes all): set<int> {
+    set<int> out = set();
+    // For each parameter, those that are passed on to it.
+    map<int, array<int>> from = [];
+    array<int> todo = [];
+    for (int i = 0; i < all.c.sigs.length; i++) {
+        note n = all.get(i);
+        foreach (n.keeps as j) {
+            int k = arg_key(i, j);
+            if (out.add(k)) {
+                todo.push(k);
+            }
+        }
+        foreach (n.passed as x => j) {
+            int to = n.passed_to.get(x) ?? 0;
+            if (!from.has(to)) {
+                from[to] = [];
+            }
+            from[to].push(arg_key(i, j));
+        }
+    }
+    while (!todo.is_empty()) {
+        foreach (from.get(todo.pop() ?? 0, []) as k) {
+            if (out.add(k)) {
+                todo.push(k);
+            }
+        }
+    }
+    return out;
+}

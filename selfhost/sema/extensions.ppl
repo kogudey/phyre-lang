@@ -1,0 +1,600 @@
+// Extensions (section 10.8), as the Rust compiler's
+// `check/extensions.rs`.
+//
+// An extension method is a plain function that takes the value as `this`.
+// A call `x.name(…)` that the type of `x` does not answer itself looks for
+// an extension in scope: one declared in the current module or in a module
+// it imports. A generic extension, or a generic method of one, is a generic
+// function whose first type parameters are the extension's, worked out from
+// the type of `x`.
+import sema.types;
+import sema.types.{ty};
+import sema.checker;
+import sema.checker.{checker, cdiag, fnsig, genfn, extinfo, fld, isig};
+import sema.body.{bodyck, bcx};
+import sema.load.{ARRAY_METHODS};
+import sema.nearest;
+import syntax.token.{fixup};
+import sema.hir.{hx, X_ARRAY, X_CALL};
+import syntax.ast.{node, nk};
+
+static readonly array<string> string_methods = ["is_empty", "contains", "starts_with", "ends_with", "find", "find_last", "slice", "replace", "split", "repeat", "get", "lower", "upper", "is_letter", "trim", "trim_start", "trim_end", "pad_start", "pad_end", "lines", "chars", "bytes"];
+static readonly array<string> bytes_methods = ["is_empty", "contains", "starts_with", "ends_with", "find", "find_last", "slice", "replace", "split", "repeat", "get"];
+static readonly array<string> int_methods = ["abs", "min", "max", "clamp", "pow", "to_base", "checked_add", "checked_sub", "checked_mul", "checked_div", "checked_rem", "checked_neg"];
+static readonly array<string> float_methods = ["abs", "min", "max", "clamp", "round", "floor", "ceil", "trunc", "is_nan", "is_finite"];
+static readonly array<string> decimal_methods = ["abs", "min", "max", "clamp", "round", "round_even", "round_up", "floor", "ceil", "trunc", "scale", "is_zero", "checked_add", "checked_sub", "checked_mul", "checked_div"];
+static readonly array<string> complex_methods = ["abs", "arg", "conj", "exp", "log", "sqrt", "pow", "sin", "cos"];
+static readonly array<string> duration_methods = ["to_nanos", "to_millis", "to_seconds", "to_string", "abs", "min", "max"];
+static readonly array<string> array_methods = ["is_empty", "first", "last", "get", "contains", "index_of", "slice", "sorted", "reversed", "map", "reduce", "filter", "find", "any", "all", "join", "push", "pop", "insert", "remove", "clear", "truncate", "sort", "reverse", "sum", "product", "min", "max", "dot"];
+static readonly array<string> map_methods = ["is_empty", "filter", "has", "get", "keys", "values", "remove", "clear"];
+static readonly array<string> set_methods = ["is_empty", "has", "to_array", "union", "intersect", "difference", "add", "remove", "clear"];
+
+fn all_of_arrays(): array<string> {
+    array<string> out = array_methods;
+    out.push(...ARRAY_METHODS);
+    return out;
+}
+
+// The methods that every value of a built-in kind has, and for an array those of
+// `std.arrays`.
+fn built_in(int k): array<string> {
+    return if (k ==) {
+        types.K_STRING: string_methods;
+        types.K_BYTES: bytes_methods;
+        types.K_INT: int_methods;
+        types.K_FLOAT: float_methods;
+        types.K_DECIMAL: decimal_methods;
+        types.K_COMPLEX: complex_methods;
+        types.K_DURATION: duration_methods;
+        types.K_ARRAY: all_of_arrays();
+        types.K_MAP: map_methods;
+        types.K_SET: set_methods;
+        default: [];
+    }
+}
+
+// Records an `extend` block; its methods are functions, or generic
+// functions when the extension or the method has type parameters.
+fn collect(checker c, int f, int di) {
+    node x = c.nd(f, di);
+    int e = c.exts.length;
+    extinfo out = new extinfo(f, di);
+    for (int mi = 0; mi < c.count(f, x.c); mi++) {
+        int mn = c.item(f, x.c, mi);
+        node m = c.nd(f, mn);
+        for (int i = 0; i < c.count(f, m.a); i++) {
+            if (c.qual(f, c.nd(f, c.item(f, m.a, i)).a) != "holds") {
+                c.error_at(f, c.item(f, m.a, i), "an extension method takes no annotation but `@holds`; reflection does not list extensions (section 10.8)");
+            }
+        }
+        node k = c.nd(f, m.c);
+        if (k.k == nk.field) {
+            c.error_at(f, k.b, "an extension adds methods only, not fields (section 10.8)");
+            continue;
+        } elseif (k.k == nk.construct_m) {
+            c.error_at(f, mn, "an extension adds methods only, not constructors (section 10.8)");
+            continue;
+        } elseif (k.k == nk.const_decl) {
+            c.error_at(f, k.b, "an extension adds methods only, not constants (section 10.8)");
+            continue;
+        } elseif (k.k != nk.fn_decl) {
+            c.error_at(f, mn, "an extension holds methods only (section 10.8)");
+            continue;
+        }
+        bool is_static = false;
+        for (int i = 0; i < c.count(f, m.b); i++) {
+            int w = c.item(f, m.b, i);
+            string word = c.nd(f, w).text;
+            if (word == "static") {
+                c.error_at(f, w, "an extension adds instance methods only, so `static` cannot be used (section 10.8)");
+                is_static = true;
+            } elseif (word == "public" || word == "private" || word == "protected") {
+                c.error_at(f, w, "`{word}` cannot be used on an extension method; it can be called wherever the extension applies (section 10.8)");
+            } else {
+                c.error_at(f, w, "`{word}` cannot be used on an extension method");
+            }
+        }
+        if (is_static) {
+            continue;
+        }
+        if (k.e < 0) {
+            c.error_at(f, m.c, "an extension method needs a body");
+            continue;
+        }
+        for (int i = 0; i < c.count(f, m.a); i++) {
+            int a = c.item(f, m.a, i);
+            if (c.qual(f, c.nd(f, a).a) == "holds") {
+                c.add_holds(f, m.c, a);
+            }
+        }
+        string name = c.text(f, k.a);
+        if (out.names.contains(name)) {
+            c.error_at(f, k.a, "method `{name}` is declared twice in this extension");
+            continue;
+        }
+        if (c.count(f, x.a) > 0 || c.count(f, k.b) > 0) {
+            genfn gf = new genfn(f, m.c);
+            gf.ext = e;
+            gf.names = c.tparam_names(f, x.a);
+            foreach (c.tparam_names(f, k.b) as n) {
+                gf.names.push(n);
+            }
+            out.fns.push(-1);
+            out.gens.push(c.generics.length);
+            c.generics.push(gf);
+        } else {
+            fnsig s = new fnsig(name);
+            s.src = checker.S_EXT;
+            s.file = f;
+            s.decl = m.c;
+            s.ext = e;
+            out.fns.push(c.add_fn(s));
+            out.gens.push(-1);
+        }
+        out.names.push(name);
+        out.name_at.push(k.a);
+    }
+    c.exts.push(out);
+}
+
+// The type each extension extends, checked against what may be extended.
+fn resolve(checker c) {
+    types.types t = c.t;
+    foreach (c.exts as x) {
+        int f = x.file;
+        node d = c.nd(f, x.decl);
+        map<string, int> scope = [];
+        for (int i = 0; i < c.count(f, d.a); i++) {
+            int id = c.nd(f, c.item(f, d.a, i)).a;
+            string n = c.text(f, id);
+            if (scope.has(n)) {
+                c.error_at(f, id, "type parameter `{n}` is declared twice");
+            }
+            scope[n] = t.param(n);
+        }
+        map<string, int> saved = c.type_scope;
+        c.type_scope = scope;
+        int target = c.resolve_name(f, d.b);
+        c.type_scope = saved;
+        if (target_ok(c, target, f, d.b)) {
+            x.target = target;
+            for (int i = 0; i < c.count(f, d.a); i++) {
+                int id = c.nd(f, c.item(f, d.a, i)).a;
+                string n = c.text(f, id);
+                map<string, int> probe = scope;
+                probe[n] = types.NEVER;
+                if (t.subst(target, probe) == target) {
+                    c.error_at(f, id, "type parameter `{n}` must appear in the extended type, as in `extend<{n}> array<{n}>` (section 10.8)");
+                }
+            }
+        }
+        string shown = t.show(x.target);
+        foreach (x.fns as i => fid) {
+            if (fid >= 0) {
+                fnsig s = c.sig(fid);
+                s.name = shown + "." + (x.names.get(i) ?? "");
+                s.ext_this = x.target;
+            }
+        }
+    }
+    // The same method for the same type twice in one module.
+    foreach (c.exts as i => a) {
+        for (int j = 0; j < i; j++) {
+            extinfo b = c.exts.get(j) ?? a;
+            if (a.file != b.file || a.target != b.target || a.target == types.UNKNOWN) {
+                continue;
+            }
+            string s = t.show(a.target);
+            foreach (a.names as k => n) {
+                if (b.names.contains(n)) {
+                    c.error_at(a.file, a.name_at.get(k) ?? a.decl, "this module already extends `{s}` with a method `{n}`");
+                }
+            }
+        }
+    }
+}
+
+fn target_ok(checker c, int target, int f, int at): bool {
+    ty x = c.t.get(target);
+    int k = x.k;
+    string what = "";
+    if (target == types.UNKNOWN) {
+        return false;
+    } elseif (k == types.K_UNION) {
+        what = "a union type cannot be extended; extend each of its member types (section 10.8)";
+    } elseif (k == types.K_PARAM) {
+        what = "an extension names the type it extends, as in `extend<T> array<T>`; a bare type parameter would extend every type";
+    } elseif (k == types.K_HANDLE) {
+        c.unsupported(f, at, "extensions of threads, shared values, atomics and channels");
+        return false;
+    } elseif (k == types.K_ERROR || k == types.K_NULL || k == types.K_UNDEFINED || k == types.K_VOID || k == types.K_NEVER || k == types.K_TYPEOF) {
+        what = "`" + c.t.show(target) + "` cannot be extended (section 10.8)";
+    } else {
+        return true;
+    }
+    c.error_at(f, at, what);
+    return false;
+}
+
+// Warns about extension methods that the extended type's own methods hide,
+// so they are never called (section 10.8).
+fn hidden_warnings(checker c) {
+    foreach (c.exts as e => x) {
+        if (x.target == types.UNKNOWN || c.t.kind(x.target) == types.K_INST) {
+            continue;
+        }
+        string s = c.t.show(x.target);
+        foreach (x.names as i => n) {
+            if (!own_method(c, x.target, n)) {
+                continue;
+            }
+            node at = c.nd(x.file, x.name_at.get(i) ?? x.decl);
+            c.diags.push(cdiag(file: x.file, lo: at.lo, hi: at.hi, message: "`{s}` already has a member `{n}`, which wins over this extension method, so it is never called (section 10.8)", warning: true));
+            c.ext_hidden.add("{e} {n}");
+        }
+    }
+}
+
+// Whether type `t` answers `.name(…)` itself: a method or field it declares
+// or inherits, or a built-in method.
+fn own_method(checker c, int t, string name): bool {
+    ty x = c.t.get(t);
+    int k = x.k;
+    if (k == types.K_CLASS) {
+        return c.cls(x.a).methods.has(name) || c.cls(x.a).fmap.has(name);
+    } elseif (k == types.K_IFACE) {
+        return c.ifc(x.a).sigs.any(fn(isig m) => m.name == name);
+    } elseif (k == types.K_RECORD) {
+        return c.rec(x.a).methods.has(name) || c.rec(x.a).fields.any(fn(fld f) => f.name == name);
+    } elseif (k == types.K_STRING) {
+        return string_methods.contains(name);
+    } elseif (k == types.K_BYTES) {
+        return bytes_methods.contains(name);
+    } elseif (k == types.K_INT) {
+        return int_methods.contains(name);
+    } elseif (k == types.K_FLOAT) {
+        return float_methods.contains(name);
+    } elseif (k == types.K_DURATION) {
+        return duration_methods.contains(name);
+    } elseif (k == types.K_COMPLEX) {
+        return complex_methods.contains(name);
+    } elseif (k == types.K_DECIMAL) {
+        return decimal_methods.contains(name);
+    } elseif (k == types.K_ARRAY || k == types.K_FIXED) {
+        return array_methods.contains(name);
+    } elseif (k == types.K_MAP) {
+        return map_methods.contains(name);
+    } elseif (k == types.K_SET) {
+        return set_methods.contains(name);
+    }
+    return k == types.K_HANDLE || k == types.K_UNION || t == types.UNKNOWN;
+}
+
+// Whether `t` still mentions a type parameter; unlike `has_param`, a use of
+// a generic class counts only through its arguments.
+fn open_param(checker c, int t): bool {
+    ty x = c.t.get(t);
+    int k = x.k;
+    if (k == types.K_PARAM) {
+        return true;
+    } elseif (k == types.K_ARRAY || k == types.K_SET || k == types.K_FIXED || k == types.K_TYPEOF) {
+        return open_param(c, x.a);
+    } elseif (k == types.K_MAP) {
+        return open_param(c, x.a) || open_param(c, x.b);
+    } elseif (k == types.K_HANDLE) {
+        return open_param(c, x.b);
+    } elseif (k == types.K_FUNC && open_param(c, x.b)) {
+        return true;
+    } elseif (k == types.K_FUNC || k == types.K_UNION || k == types.K_INST) {
+        return x.list.any(fn(int m) => open_param(c, m));
+    }
+    return false;
+}
+
+fn in_scope(checker c, extinfo x): bool {
+    return x.file == c.cur_mod || c.md(c.cur_mod).imports.has(x.file) || everywhere(c, x);
+}
+
+// Whether the extension is one of `std.arrays`, which needs no import. One that
+// is in scope otherwise goes before it.
+fn everywhere(checker c, extinfo x): bool {
+    return c.md(x.file).name == "std.arrays";
+}
+
+// The comparison that `sort` takes for `xs.sort_by(…)` with these arguments, on
+// items of type `item`; -1 after an error.
+fn ordered_by(bodyck b, bcx cx, int item, int args, int f, int lo, int hi): int {
+    if (b.count(cx, args) == 0) {
+        b.err_span(f, lo, hi, "`sort_by` needs a function that gives what to sort by, as in `users.sort_by(fn(user u) => u.name)` (section 19.2)");
+        return -1;
+    }
+    foreach (b.c.exts as e => x) {
+        if (everywhere(b.c, x)) {
+            int none = b.put(hx(k: X_ARRAY, ty: b.c.t.array_t(item), f: f, lo: lo, hi: hi));
+            int out = call(b, cx, found(ext: e, m: x.names.index_of("sort_by") ?? 0), none, -1, args, f, lo, hi);
+            return b.ty_of(out) == types.UNKNOWN ? -1 : out;
+        }
+    }
+    return -1;
+}
+
+// An extension method that a call can use: the extension, and the number
+// of the method in it. `ext` is -1 for none, and -2 when two apply equally.
+record found {
+    int ext;
+    int m = 0;
+    // How many classes up from the value's class the extended class is; 0
+    // for any other type.
+    int depth = 0;
+}
+
+// The extension method in scope that `.name(…)` on a value of type `t`
+// would call. Two that apply equally are an error, given when `report`.
+fn find(bodyck b, int t, string name, int f, int lo, int hi, bool report): found {
+    checker c = b.c;
+    array<found> all = [];
+    if (t == types.UNKNOWN) {
+        return found(ext: -1);
+    }
+    foreach (c.exts as e => x) {
+        if (!in_scope(c, x) || x.target == types.UNKNOWN || name == "sort_by" && everywhere(c, x)) {
+            continue;
+        }
+        int m = x.names.index_of(name) ?? -1;
+        if (m < 0) {
+            continue;
+        }
+        int concrete = x.target;
+        if (c.t.has_param(concrete)) {
+            int s = c.t.subst(concrete, b.unify(concrete, t, []));
+            if (open_param(c, s)) {
+                continue;
+            }
+            concrete = c.concretize(s, f, lo, hi);
+        }
+        int depth = 0;
+        if (concrete != t) {
+            ty vt = c.t.get(t);
+            ty ct = c.t.get(concrete);
+            if (vt.k == types.K_CLASS && ct.k == types.K_IFACE && c.t.implements(vt.a, ct.a)) {
+                // One for a class that the value has goes first.
+                depth = 1000000;
+            } elseif (vt.k != types.K_CLASS || ct.k != types.K_CLASS || !c.t.is_subclass(vt.a, ct.a)) {
+                continue;
+            } else {
+                for (int k = vt.a; k >= 0 && k != ct.a; k = c.cls(k).parent) {
+                    depth++;
+                }
+            }
+        }
+        all.push(found(ext: e, m: m, depth: depth));
+    }
+    if (all.length > 1) {
+        all = all.filter(fn(found x) => !everywhere(c, c.exts.get(x.ext) ?? c.no_ext));
+    }
+    ?found closest = all.first();
+    if (closest is null) {
+        return found(ext: -1);
+    }
+    found best = closest;
+    foreach (all as x) {
+        if (x.depth < best.depth) {
+            best = x;
+        }
+    }
+    array<found> equal = all.filter(fn(found x) => x.depth == best.depth);
+    if (equal.length == 1) {
+        return best;
+    }
+    if (report) {
+        array<string> mods = [];
+        foreach (equal as x) {
+            string m = "`" + c.md((c.exts.get(x.ext) ?? c.no_ext).file).name + "`";
+            if (!mods.contains(m)) {
+                mods.push(m);
+            }
+        }
+        mods.sort();
+        string s = c.t.show(t);
+        string list = mods.join(" and ");
+        b.err_span(f, lo, hi, "two extensions in scope give `{s}` a method `{name}`, from modules {list}; import only one of them here, or rename one method (section 10.8)");
+    }
+    return found(ext: -2);
+}
+
+// Says that a type has no method `name`: with the module that has one, from
+// `elsewhere`, or else with the closest of `names`.
+fn missing(bodyck b, bcx cx, int idn, string message, string module, string name, array<string> names) {
+    if (module == "") {
+        nearest.at(b, cx, idn, message, name, names);
+        return;
+    }
+    node x = b.nd(cx, idn);
+    b.c.diags.push(cdiag(file: cx.f, lo: x.lo, hi: x.hi, message: "{message}; `{module}` extends it with one, so import `{module}` here (section 10.8)", fixes: [fixup(title: "Import `{module}`", lo: -1, hi: -1, text: module)]));
+}
+
+// For the message that type `t` has no method `name`: a module of the
+// program that extends the type with one and is not imported here.
+fn elsewhere(bodyck b, int t, string name): string {
+    checker c = b.c;
+    foreach (c.exts as x) {
+        if (in_scope(c, x) || !x.names.contains(name) || x.target == types.UNKNOWN || c.t.has_param(x.target)) {
+            continue;
+        }
+        ty vt = c.t.get(t);
+        ty ct = c.t.get(x.target);
+        bool fits = x.target == t || vt.k == types.K_CLASS && (ct.k == types.K_IFACE && c.t.implements(vt.a, ct.a) || ct.k == types.K_CLASS && c.t.is_subclass(vt.a, ct.a));
+        if (fits) {
+            return c.md(x.file).name;
+        }
+    }
+    return "";
+}
+
+// `x.name(…)` where `name` may be an extension method: the call, or -1 when
+// the type of `x` answers it itself or no extension does.
+fn try_call(bodyck b, bcx cx, int object, int idn, int targs, int args, int f, int lo, int hi): int {
+    checker c = b.c;
+    node id = b.nd(cx, idn);
+    string name = id.text;
+    if (!c.exts.any(fn(extinfo x) => x.names.contains(name) && in_scope(c, x))) {
+        return -1;
+    }
+    int t = b.peek_ty(cx, object);
+    bool own = own_method(c, t, name);
+    found x = find(b, t, name, cx.f, id.lo, id.hi, !own);
+    if (x.ext == -1 || (x.ext < 0 && own)) {
+        return -1;
+    } elseif (x.ext < 0) {
+        discard b.expr(cx, object, -1);
+        b.eval_args(cx, args);
+        return b.unknown(f, lo, hi);
+    }
+    if (own) {
+        string key = "{x.ext} {name}";
+        if (!c.ext_hidden.has(key)) {
+            c.ext_hidden.add(key);
+            string s = c.t.show(t);
+            string m = c.md((c.exts.get(x.ext) ?? c.no_ext).file).name;
+            b.warn(cx, idn, "this calls `{s}`'s own `{name}`; the extension method from module `{m}` is hidden here (section 10.8)");
+        }
+        return -1;
+    }
+    int o = b.expr(cx, object, -1);
+    return call(b, cx, x, o, targs, args, f, lo, hi);
+}
+
+// Calls extension method `x` on `recv`.
+fn call(bodyck b, bcx cx, found x, int recv, int targs, int args, int f, int lo, int hi): int {
+    checker c = b.c;
+    extinfo e = c.exts.get(x.ext) ?? c.no_ext;
+    int fi = e.fns.get(x.m) ?? -1;
+    int this_ty = e.target;
+    if (fi < 0) {
+        map<string, int> bind = type_args(b, cx, e.gens.get(x.m) ?? -1, recv, targs, args, f, lo, hi);
+        if (bind.is_empty()) {
+            b.eval_args(cx, args);
+            return b.unknown(f, lo, hi);
+        }
+        fi = instance(b, e.gens.get(x.m) ?? -1, bind, f, lo, hi);
+        this_ty = c.sig(fi).ext_this;
+    } elseif (b.count(cx, targs) > 0) {
+        string n = c.sig(fi).name;
+        b.err_span(f, lo, hi, "`{n}` is not generic, so it takes no type arguments in `<…>` (section 10.6)");
+        b.eval_args(cx, args);
+        return b.unknown(f, lo, hi);
+    }
+    array<int> all = [b.coerce(recv, this_ty)];
+    int ret = c.sig(fi).ret;
+    array<int> xs = b.bind_sig(cx, fi, "`" + c.sig(fi).name + "`", args, f, lo, hi);
+    if (!(xs.length == 1 && (xs.get(0) ?? 0) == -1)) {
+        foreach (xs as v) {
+            all.push(v);
+        }
+    }
+    return b.put(hx(k: X_CALL, ty: ret, f: f, lo: lo, hi: hi, iv: fi, xs: all));
+}
+
+// What the type parameters of the generic extension method `g` stand for
+// in a call: the extension's come from the value, the method's own from
+// `<…>` or from the arguments. Empty after an error.
+fn type_args(bodyck b, bcx cx, int g, int recv, int targs, int args, int f, int lo, int hi): map<string, int> {
+    checker c = b.c;
+    c.resolve_generic_sig(g);
+    genfn gf = c.gen(g);
+    node d = c.nd(gf.file, gf.decl);
+    string name = c.text(gf.file, d.a);
+    array<string> own = c.tparam_names(gf.file, d.b);
+    map<string, int> bind = b.unify(gf.this_pat, b.ty_of(recv), []);
+    int nt = b.count(cx, targs);
+    if (nt > 0) {
+        if (nt != own.length) {
+            string s = own.length == 1 ? "" : "s";
+            string was = nt == 1 ? "was" : "were";
+            int n = own.length;
+            b.err_span(f, lo, hi, "`{name}` takes {n} type argument{s}, but {nt} {was} given");
+            return [];
+        }
+        foreach (own as i => n) {
+            bind[n] = c.resolve_ty(cx.f, b.item(cx, targs, i));
+        }
+    } elseif (!own.is_empty()) {
+        bind = b.unify_args(cx, g, args, bind);
+    }
+    array<int> out = [];
+    foreach (gf.names as n) {
+        int t = bind.get(n, -1);
+        if (t < 0) {
+            // One that is not known has had its message.
+            bool known = true;
+            for (int i = 0; i < b.count(cx, args); i++) {
+                known = known && b.peek_ty(cx, b.nd(cx, b.item(cx, args, i)).b) != types.UNKNOWN;
+            }
+            if (known) {
+                b.err_span(f, lo, hi, "cannot work out `{n}` for `{name}` from the arguments; write `.{name}<…>(…)`");
+            }
+            return [];
+        }
+        out.push(t);
+    }
+    if (out.contains(types.UNKNOWN) || !c.targs_fit(c.t.show(gf.this_pat) + "." + name, gf.names, gf.bounds, out, f, lo, hi)) {
+        return [];
+    }
+    return bind;
+}
+
+// The function for one use of the generic extension method `g`.
+fn instance(bodyck b, int g, map<string, int> bind, int f, int lo, int hi): int {
+    return b.instantiate(g, b.c.gen(g).names.map(fn(string n) => bind.get(n, 0)), f, lo, hi);
+}
+
+// A class or record value as text through an extension's
+// `fn to_string(): string`, if one in scope applies (section 3.2).
+fn as_text(bodyck b, int x): int {
+    checker c = b.c;
+    hx v = b.h(x);
+    int k = c.t.kind(v.ty);
+    if (c.exts.is_empty() || (k != types.K_CLASS && k != types.K_RECORD) || own_method(c, v.ty, "to_string")) {
+        return x;
+    }
+    found at = find(b, v.ty, "to_string", v.f, v.lo, v.hi, false);
+    if (at.ext < 0) {
+        return x;
+    }
+    extinfo e = c.exts.get(at.ext) ?? c.no_ext;
+    int fi = e.fns.get(at.m) ?? -1;
+    if (fi < 0) {
+        int g = e.gens.get(at.m) ?? -1;
+        c.resolve_generic_sig(g);
+        genfn gf = c.gen(g);
+        node d = c.nd(gf.file, gf.decl);
+        if (c.count(gf.file, d.b) > 0 || gf.ret != types.STRING) {
+            return x;
+        }
+        for (int i = 0; i < c.count(gf.file, d.c); i++) {
+            if (c.nd(gf.file, c.item(gf.file, d.c, i)).d < 0) {
+                return x;
+            }
+        }
+        map<string, int> bind = b.unify(gf.this_pat, v.ty, []);
+        if (!gf.names.all(fn(string n) => bind.has(n))) {
+            return x;
+        }
+        array<int> out = gf.names.map(fn(string n) => bind.get(n, 0));
+        if (!c.targs_fit(c.t.show(gf.this_pat) + ".to_string", gf.names, gf.bounds, out, v.f, v.lo, v.hi)) {
+            return x;
+        }
+        fi = b.instantiate(g, out, v.f, v.lo, v.hi);
+    }
+    fnsig s = c.sig(fi);
+    array<int> defs = b.defaults_of(fi);
+    for (int i = 0; i < s.params.length; i++) {
+        if ((defs.get(i) ?? -1) < 0) {
+            return x;
+        }
+    }
+    if (s.ret != types.STRING) {
+        return x;
+    }
+    return b.method_result(fi, -1, -1, b.coerce(x, s.ext_this), b.defaults_at(fi, v.f, v.lo, v.hi), types.STRING, v.f, v.lo, v.hi);
+}

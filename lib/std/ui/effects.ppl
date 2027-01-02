@@ -1,0 +1,697 @@
+// std.ui.effects: what happens to an element after it is painted with all that
+// is in it: `transform` and its like, `offset`, `filter`, `clip-path`, `mask`,
+// `opacity` and `mix-blend-mode`. std.ui.layers puts them to use.
+
+import std.math;
+import std.ui.boxes.{facts, facts_of, place};
+import std.ui.css;
+import std.ui.css.{property, value};
+import std.ui.css_math;
+import std.ui.dom.{element, rect, tree_of};
+import std.ui.draw;
+import std.ui.draw.{painter};
+import std.ui.flow;
+import std.ui.flow.{laid_of};
+import std.ui.gradients;
+import std.ui.paths;
+import std.ui.paths.{n, point, round_rect};
+import std.ui.pictures;
+import std.ui.surface;
+
+static set<int> TURNING = numbers([property.transform, property.translate, property.rotate, property.scale, property.offset_path]);
+static set<int> ALL = numbers([property.transform, property.translate, property.rotate, property.scale, property.offset_path, property.filter, property.backdrop_filter, property.clip_path, property.clip, property.mask_image, property.mix_blend_mode, property.isolation, property.transform_style, property.backface_visibility]);
+
+fn numbers(array<property> all): set<int> {
+    set<int> out = set();
+    foreach (all as p) {
+        out.add(p.value);
+    }
+    return out;
+}
+
+// Whether `v` is a value that does something.
+fn says(?value v): bool {
+    return v is value && !(v.kind == css.kind.word && ["none", "normal", "auto", "flat", "visible"].contains(v.word));
+}
+
+public fn has_any(element e): bool {
+    ?css.own_style o = e.css_box.own;
+    if (o is null) {
+        return false;
+    }
+    foreach (o.given as key => v) {
+        if (ALL.has(key) && says(v)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether something moves or turns the element.
+public fn is_turned(element e): bool {
+    ?css.own_style o = e.css_box.own;
+    if (o is null || laid_of(e).on_line && e.css_box.flows && !flow.stands_alone(e)) {
+        return false;
+    }
+    foreach (o.given as key => v) {
+        if (TURNING.has(key) && says(v)) {
+            return true;
+        }
+    }
+    return perspective_of(e) is array<float>;
+}
+
+fn given(element e, property p): ?value {
+    ?css.own_style o = e.css_box.own;
+    return o is null ? null : o.value_of(p);
+}
+
+fn parts(?value v): array<value> {
+    return v is value ? css.pieces(v) : [];
+}
+
+// ---- turning ----
+
+// The box that `transform-origin` and percentages are of.
+fn turning_box(element e): rect {
+    ?value v = given(e, property.transform_box);
+    string w = v is value ? v.word : "";
+    return w == "content-box" || w == "fill-box" ? surface.named_shape(e, e.frame, "content-box").box : e.frame;
+}
+
+fn origin_of(element e, rect r): array<float> {
+    array<value> ps = parts(given(e, property.transform_origin));
+    float z = ps.length > 2 ? css_math.at(ps.get(2) ?? css.px(0.0), 0.0) : 0.0;
+    point p = paths.position_in(ps.slice(0, ps.length > 2 ? 2 : ps.length), r);
+    return [p.x, p.y, z];
+}
+
+// The point that an element turns around when only its `rotate` or a `rotate()` in its
+// `transform` changes; null when it goes somewhere else then.
+public fn turns_at(element e): ?array<float> {
+    foreach ([property.translate, property.scale, property.offset_path] as p) {
+        ?value v = given(e, p);
+        if (v is value && says(v)) {
+            return null;
+        }
+    }
+    return perspective_of(e) is null ? origin_of(e, turning_box(e)) : null;
+}
+
+fn around(array<float> m, float x, float y, float z): array<float> {
+    return paths.times(paths.times(paths.translation(x, y, z), m), paths.translation(-x, -y, -z));
+}
+
+// The element that a style of its parent is about: not a box in between that
+// the layout made.
+public fn parent_of(element e): ?element {
+    ?element p = e.parent;
+    while (p is element && p.tag.starts_with("#")) {
+        p = p.parent;
+    }
+    return p;
+}
+
+// The matrix of `perspective` on the parent; null when it has none.
+fn perspective_of(element e): ?array<float> {
+    ?element p = parent_of(e);
+    if (p is null) {
+        return null;
+    }
+    ?value v = given(p, property.perspective);
+    if (v is null || v.kind == css.kind.word) {
+        return null;
+    }
+    point o = paths.position_in(parts(given(p, property.perspective_origin)), p.frame);
+    return around(paths.perspective(css_math.at(v, 0.0)), o.x, o.y, 0.0);
+}
+
+// What moves and turns the element, in the places of the window.
+public fn matrix_of(element e): array<float> {
+    rect r = turning_box(e);
+    array<float> o = origin_of(e, r);
+    array<float> m = paths.UNIT;
+    array<value> t = parts(given(e, property.translate));
+    if (!t.is_empty() && says(t.first())) {
+        m = paths.times(m, paths.translation(css_math.at(t.get(0) ?? css.px(0.0), r.w), css_math.at(t.get(1) ?? css.px(0.0), r.h), css_math.at(t.get(2) ?? css.px(0.0), 0.0)));
+    }
+    array<value> q = parts(given(e, property.rotate));
+    if (!q.is_empty() && says(q.first())) {
+        array<float> axis = [];
+        float deg = 0.0;
+        foreach (q as v) {
+            if (v.kind == css.kind.word) {
+                axis = v.word == "x" ? [1.0, 0.0, 0.0] : (v.word == "y" ? [0.0, 1.0, 0.0] : [0.0, 0.0, 1.0]);
+            } elseif (v.kind == css.kind.length && v.unit == css.unit.number) {
+                axis.push(v.number);
+            } else {
+                deg = css_math.at(v, 0.0);
+            }
+        }
+        axis = axis.length < 3 ? [0.0, 0.0, 1.0] : axis;
+        m = paths.times(m, paths.rotation(axis.get(0) ?? 0.0, axis.get(1) ?? 0.0, axis.get(2) ?? 1.0, deg));
+    }
+    array<value> s = parts(given(e, property.scale));
+    if (!s.is_empty() && says(s.first())) {
+        float x = css_math.at(s.get(0) ?? css.number(1.0), 1.0);
+        m = paths.times(m, paths.scaling(x, s.length > 1 ? css_math.at(s.get(1) ?? css.number(1.0), 1.0) : x, s.length > 2 ? css_math.at(s.get(2) ?? css.number(1.0), 1.0) : 1.0));
+    }
+    ?value path = given(e, property.offset_path);
+    if (path is value && says(path)) {
+        m = paths.times(m, offset_of(e, path, o));
+    }
+    ?value all = given(e, property.transform);
+    if (all is value && says(all)) {
+        m = paths.times(m, paths.matrix_of(css.pieces(all), r.w, r.h));
+    }
+    m = around(m, o.get(0) ?? 0.0, o.get(1) ?? 0.0, o.get(2) ?? 0.0);
+    ?array<float> p = perspective_of(e);
+    return p is array<float> ? paths.times(p, m) : m;
+}
+
+// What `offset-path` and its like do, from `transform-origin`.
+fn offset_of(element e, value path, array<float> origin): array<float> {
+    ?element holder = facts_of(e).is_out() ? laid_of(e).holder : laid_of(e).container;
+    if (holder is null) {
+        holder = parent_of(e);
+    }
+    array<value> ps = css.pieces(path);
+    string box = "border-box";
+    value shape = css.word("none");
+    foreach (ps as p) {
+        if (p.kind == css.kind.word) {
+            box = p.word;
+        } else {
+            shape = p;
+        }
+    }
+    rect area = e.frame;
+    float round = 0.0;
+    if (holder is element) {
+        area = surface.named_shape(holder, holder.frame, box == "stroke-box" || box == "view-box" ? "border-box" : (box == "fill-box" ? "content-box" : box)).box;
+    }
+    float ox = origin.get(0) ?? 0.0;
+    float oy = origin.get(1) ?? 0.0;
+    // The point of the element that is on the path.
+    point anchor = point(x: ox, y: oy);
+    ?value a = given(e, property.offset_anchor);
+    if (a is value && says(a)) {
+        anchor = paths.position_in(css.pieces(a), e.frame);
+    }
+    ?value pos = given(e, property.offset_position);
+    point start = point(x: e.frame.x + e.frame.w / 2.0, y: e.frame.y + e.frame.h / 2.0);
+    bool placed = pos is value && pos.word != "normal" && pos.word != "auto";
+    if (pos is value && placed) {
+        start = paths.position_in(css.pieces(pos), area);
+    } elseif (pos is value && pos.word == "auto") {
+        start = point(x: e.frame.x, y: e.frame.y);
+    } else {
+        start = point(x: area.x + area.w / 2.0, y: area.y + area.h / 2.0);
+    }
+    ?value distance = given(e, property.offset_distance);
+    point at = start;
+    float deg = 0.0;
+    if (shape.kind == css.kind.call && shape.word == "ray") {
+        float ray = 0.0;
+        string size = "closest-side";
+        bool contained = false;
+        bool own_at = false;
+        array<value> args = shape.parts;
+        foreach (args as i => p) {
+            if (p.kind == css.kind.word) {
+                contained = contained || p.word == "contain";
+                size = p.word.ends_with("side") || p.word.ends_with("corner") || p.word == "sides" ? p.word : size;
+                if (p.word == "at") {
+                    start = paths.position_in(args.slice(i + 1), area);
+                    own_at = true;
+                    break;
+                }
+            } elseif (css_math.is_amount(p)) {
+                ray = css_math.at(p, 0.0);
+            }
+        }
+        float dx = math.sin(ray * math.pi / 180.0);
+        float dy = -math.cos(ray * math.pi / 180.0);
+        float long = 0.0;
+        if (size == "sides") {
+            float tx = dx > 1.0e-9 ? (area.x + area.w - start.x) / dx : (dx < -1.0e-9 ? (area.x - start.x) / dx : 1.0e9);
+            float ty = dy > 1.0e-9 ? (area.y + area.h - start.y) / dy : (dy < -1.0e-9 ? (area.y - start.y) / dy : 1.0e9);
+            long = tx < ty ? tx : ty;
+            long = long < 0.0 ? 0.0 : long;
+        } else {
+            long = paths.radial_size([css.word(size)], start, area, true).first() ?? 0.0;
+        }
+        if (contained) {
+            long -= (e.frame.w > e.frame.h ? e.frame.w : e.frame.h) / 2.0;
+            long = long < 0.0 ? 0.0 : long;
+        }
+        float d = distance is value ? css_math.at(distance, long) : 0.0;
+        at = point(x: start.x + dx * d, y: start.y + dy * d);
+        deg = ray - 90.0;
+    } else {
+        string text = "";
+        if (shape.kind == css.kind.word) {
+            text = "z " + paths.boxed(area, paths.SQUARE);
+        } else {
+            value full = shape;
+            if ((shape.word == "circle" || shape.word == "ellipse") && !shape.parts.contains(css.word("at")) && placed && pos is value) {
+                array<value> more = shape.parts;
+                more.push(css.word("at"), ...css.pieces(pos));
+                full = shape with { parts: more };
+            }
+            text = paths.shape_of(full, area);
+        }
+        array<point> line = paths.flat(steps_of(text.slice(2)));
+        bool closed = text.ends_with("Z") || text.slice(2).starts_with("R") || text.slice(2).starts_with("E");
+        array<float> got = along(line, distance is value ? distance : css.px(0.0), closed);
+        at = point(x: got.get(0) ?? start.x, y: got.get(1) ?? start.y);
+        deg = got.get(2) ?? 0.0;
+    }
+    float turn = deg;
+    array<value> how = parts(given(e, property.offset_rotate));
+    if (!how.is_empty()) {
+        bool auto_turn = how.any(fn(value v) => v.kind == css.kind.word);
+        float more = how.contains(css.word("reverse")) ? 180.0 : 0.0;
+        foreach (how as v) {
+            if (v.kind != css.kind.word) {
+                more += css_math.at(v, 0.0);
+            }
+        }
+        turn = (auto_turn ? deg : 0.0) + more;
+    }
+    // From the origin: to the place, turned around the anchor.
+    array<float> m = paths.translation(at.x - ox, at.y - oy, 0.0);
+    m = paths.times(m, paths.rotation(0.0, 0.0, 1.0, turn));
+    return paths.times(m, paths.translation(ox - anchor.x, oy - anchor.y, 0.0));
+}
+
+// A path as it is written for the painting, as steps.
+public fn steps_of(string written): array<paths.step> {
+    if (!written.starts_with("R ") && !written.starts_with("E ")) {
+        return paths.read_path(written);
+    }
+    array<float> f = [];
+    foreach (written.slice(2).split(" ") as t) {
+        if (v = float.parse(t) is) {
+            float: f.push(v);
+            error: {}
+        }
+    }
+    fn(int): float at = fn(int i): float => f.get(i) ?? 0.0;
+    float x = at(0);
+    float y = at(1);
+    float w = at(2);
+    float h = at(3);
+    if (f.length < 12) {
+        return paths.read_path("M" + n(x) + " " + n(y) + "h" + n(w) + "v" + n(h) + "h" + n(-w) + "z");
+    }
+    if (at(4) * 2.0 >= w - 0.01 && at(5) * 2.0 >= h - 0.01) {
+        // A circle starts at its top.
+        float rx = w / 2.0;
+        float ry = h / 2.0;
+        return paths.read_path("M" + n(x + rx) + " " + n(y) + "A" + n(rx) + " " + n(ry) + " 0 0 1 " + n(x + w) + " " + n(y + ry) + "A" + n(rx) + " " + n(ry) + " 0 0 1 " + n(x + rx) + " " + n(y + h) + "A" + n(rx) + " " + n(ry) + " 0 0 1 " + n(x) + " " + n(y + ry) + "A" + n(rx) + " " + n(ry) + " 0 0 1 " + n(x + rx) + " " + n(y) + "z");
+    }
+    return paths.read_path("M" + n(x + at(4)) + " " + n(y) + "H" + n(x + w - at(6)) + "A" + n(at(6)) + " " + n(at(7)) + " 0 0 1 " + n(x + w) + " " + n(y + at(7)) + "V" + n(y + h - at(9)) + "A" + n(at(8)) + " " + n(at(9)) + " 0 0 1 " + n(x + w - at(8)) + " " + n(y + h) + "H" + n(x + at(10)) + "A" + n(at(10)) + " " + n(at(11)) + " 0 0 1 " + n(x) + " " + n(y + h - at(11)) + "V" + n(y + at(5)) + "A" + n(at(4)) + " " + n(at(5)) + " 0 0 1 " + n(x + at(4)) + " " + n(y) + "z");
+}
+
+// The point at a distance along a line, and its direction in degrees.
+fn along(array<point> line, value distance, bool closed): array<float> {
+    array<point> l = line;
+    point first = l.first() ?? point();
+    if (closed && (l.last() ?? first) != first) {
+        l.push(first);
+    }
+    float total = 0.0;
+    for (int i = 1; i < l.length; i++) {
+        point a = l.get(i - 1) ?? first;
+        point b = l.get(i) ?? first;
+        total += math.sqrt((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y));
+    }
+    float d = css_math.at(distance, total);
+    if (closed && total > 0.0) {
+        d = d - (d / total).floor() * total + (d == total ? total : 0.0);
+    } else {
+        d = d < 0.0 ? 0.0 : (d > total ? total : d);
+    }
+    float at = 0.0;
+    array<float> out = [first.x, first.y, 0.0];
+    for (int i = 1; i < l.length; i++) {
+        point a = l.get(i - 1) ?? first;
+        point b = l.get(i) ?? first;
+        float long = math.sqrt((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y));
+        if (long <= 0.0) {
+            continue;
+        }
+        float t = (d - at) / long;
+        out = [a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, math.atan2(b.y - a.y, b.x - a.x) * 180.0 / math.pi];
+        if (d < at + long) {
+            return out;
+        }
+        at += long;
+    }
+    return out;
+}
+
+// ---- 3D ----
+
+// Whether what is in the element is in one space with it.
+public fn is_space(element e): bool {
+    ?css.own_style o = e.css_box.own;
+    if (o is null || !o.is(property.transform_style, "preserve-3d") || e.computed.opacity < 1.0 || e.computed.overflow != css.overflow.visible) {
+        return false;
+    }
+    foreach ([property.filter, property.backdrop_filter, property.clip_path, property.mask_image, property.mix_blend_mode, property.isolation] as p) {
+        if (says(o.value_of(p))) {
+            return false;
+        }
+    }
+    return !(facts_of(e).place != place.static && says(o.value_of(property.clip)));
+}
+
+// Whether only its back shows, and that is hidden.
+public fn is_away(element e, array<float> m): bool {
+    ?css.own_style o = e.css_box.own;
+    if (o is null || !o.is(property.backface_visibility, "hidden")) {
+        return false;
+    }
+    rect r = e.frame;
+    point a = paths.put(m, r.x, r.y);
+    point b = paths.put(m, r.x + r.w, r.y);
+    point c = paths.put(m, r.x, r.y + r.h);
+    return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) < 0.0;
+}
+
+// ---- filters ----
+
+const map<string, string> FILTERS = [
+    "blur" => "b",
+    "brightness" => "l",
+    "contrast" => "c",
+    "grayscale" => "g",
+    "hue-rotate" => "h",
+    "invert" => "i",
+    "opacity" => "o",
+    "saturate" => "s",
+    "sepia" => "e",
+];
+
+public fn filters_of(element e, ?value v): string {
+    if (v is null || !says(v)) {
+        return "";
+    }
+    array<string> out = [];
+    foreach (css.pieces(v) as f) {
+        if (f.kind != css.kind.call) {
+            continue;
+        }
+        if (f.word == "drop-shadow") {
+            array<float> far = [];
+            int color = e.computed.color;
+            foreach (f.parts as p) {
+                if (p.kind == css.kind.color) {
+                    color = p.color;
+                } elseif (css_math.is_amount(p)) {
+                    far.push(css_math.at(p, 0.0));
+                }
+            }
+            out.push("d " + paths.ns([far.get(0) ?? 0.0, far.get(1) ?? 0.0, far.get(2) ?? 0.0]) + " " + (color & 0xFFFFFFFF));
+            continue;
+        }
+        string name = FILTERS.get(f.word, "");
+        if (name == "") {
+            continue;
+        }
+        ?value p = f.parts.first();
+        float by = p is value ? css_math.at(p, 1.0) : (f.word == "blur" || f.word == "hue-rotate" ? 0.0 : 1.0);
+        if (f.word == "blur" && p is value) {
+            by = css_math.at(p, 0.0);
+        }
+        by = f.word != "hue-rotate" && by < 0.0 ? 0.0 : by;
+        if (["grayscale", "invert", "opacity", "sepia"].contains(f.word) && by > 1.0) {
+            by = 1.0;
+        }
+        out.push(name + " " + n(by));
+    }
+    return out.join(" ");
+}
+
+// How far filters paint outside of what they are for.
+public fn reach_of(element e, ?value v): float {
+    if (v is null || !says(v)) {
+        return 0.0;
+    }
+    float out = 0.0;
+    foreach (css.pieces(v) as f) {
+        if (f.kind == css.kind.call && (f.word == "blur" || f.word == "drop-shadow")) {
+            float most = 0.0;
+            foreach (f.parts as p) {
+                if (css_math.is_amount(p)) {
+                    float d = css_math.at(p, 0.0);
+                    most += f.word == "blur" ? 3.0 * d : (d < 0.0 ? -3.0 * d : 3.0 * d);
+                }
+            }
+            out += most;
+        }
+    }
+    return out;
+}
+
+// Where all of an element shows that painted in `r`.
+public fn grown(element e, rect r): rect {
+    float by = reach_of(e, given(e, property.filter));
+    return by <= 0.0 ? r : rect(x: r.x - by, y: r.y - by, w: r.w + 2.0 * by, h: r.h + 2.0 * by);
+}
+
+// Whether something in the element blends with what is behind it there.
+public fn has_blend(element e): bool {
+    return tree_of(e).blends && e.children.any(fn(element k) => k.css_box.own is css.own_style && (says(given(k, property.mix_blend_mode)) || k.css_box.layered && has_blend(k)));
+}
+
+// ---- clipping ----
+
+// The path that `clip-path` leaves, with its `e` or `z`; "" for none.
+public fn clip_path(element e): string {
+    ?value v = given(e, property.clip_path);
+    if (v is null || !says(v)) {
+        return "";
+    }
+    string box = "border-box";
+    ?value shape = null;
+    foreach (css.pieces(v) as p) {
+        if (p.kind == css.kind.word) {
+            box = p.word;
+        } else {
+            shape = p;
+        }
+    }
+    rect r = box_named(e, box);
+    if (shape is null) {
+        if (box == "margin-box") {
+            css.computed c = e.computed;
+            return "z " + surface.shape_of(e, e.frame).inset(e.frame.y - r.y < 0.0 ? 0.0 : r.y - e.frame.y, (e.frame.x + e.frame.w) - (r.x + r.w), (e.frame.y + e.frame.h) - (r.y + r.h), r.x - e.frame.x).path();
+        }
+        return "z " + surface.named_shape(e, e.frame, box == "content-box" || box == "padding-box" ? box : (box == "fill-box" ? "content-box" : "border-box")).path();
+    }
+    return paths.shape_of(shape, r);
+}
+
+fn box_named(element e, string name): rect {
+    if (name == "margin-box") {
+        css.computed c = e.computed;
+        float w = e.frame.w;
+        float l = c.margin_left.px(w);
+        float t = c.margin_top.px(w);
+        return rect(x: e.frame.x - l, y: e.frame.y - t, w: e.frame.w + l + c.margin_right.px(w), h: e.frame.h + t + c.margin_bottom.px(w));
+    }
+    return surface.named_shape(e, e.frame, name == "fill-box" ? "content-box" : name).box;
+}
+
+// `clip: rect()` of what is out of the flow.
+fn old_clip(element e): string {
+    ?value v = given(e, property.clip);
+    if (v is null || v.kind != css.kind.call || !facts_of(e).is_out()) {
+        return "";
+    }
+    array<value> ps = v.parts.filter(fn(value p) => p.kind != css.kind.mark);
+    fn(int, float): float at = fn(int i, float otherwise): float {
+        value p = ps.get(i) ?? css.word("auto");
+        return p.kind == css.kind.word || p.kind == css.kind.length && p.unit == css.unit.auto ? otherwise : css_math.at(p, 0.0);
+    } using (ps);
+    float t = at(0, 0.0);
+    float r = at(1, e.frame.w);
+    float b = at(2, e.frame.h);
+    float l = at(3, 0.0);
+    // One that is `auto` leaves all on that side.
+    fn(int): bool open = fn(int i): bool {
+        value p = ps.get(i) ?? css.word("auto");
+        return p.kind == css.kind.word || p.kind == css.kind.length && p.unit == css.unit.auto;
+    } using (ps);
+    return "z " + paths.boxed(rect(x: e.frame.x + l, y: e.frame.y + t, w: r > l ? r - l : 0.0, h: b > t ? b - t : 0.0), paths.SQUARE);
+}
+
+// What is inside of an element's own clips, for the mouse.
+public fn is_inside(element e, float x, float y): bool {
+    foreach ([clip_path(e), old_clip(e)] as p) {
+        if (p != "" && !contains(p, x, y)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Whether a point is in a path that starts with `e` or `z`.
+public fn contains(string path, float x, float y): bool {
+    bool even = path.starts_with("e");
+    int wind = 0;
+    array<point> now = [];
+    array<paths.step> all = steps_of(path.slice(2));
+    all.push(paths.step(to: "M", at: [point()]));
+    array<paths.step> one = [];
+    foreach (all as s) {
+        if (s.to == "M" && !one.is_empty()) {
+            array<point> l = paths.flat(one);
+            for (int i = 0; i < l.length; i++) {
+                point a = l.get(i) ?? point();
+                point b = l.get((i + 1) % l.length) ?? point();
+                if ((a.y <= y) != (b.y <= y) && a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y) > x) {
+                    wind += a.y < b.y ? 1 : -1;
+                }
+            }
+            one = [];
+        }
+        one.push(s);
+    }
+    return even ? wind % 2 != 0 : wind != 0;
+}
+
+// ---- all of it ----
+
+// What is done to the picture of an element, but for its matrix: the text for
+// `end_group`. "" for nothing.
+public fn how_of(element e): string {
+    css.computed c = e.computed;
+    array<string> out = [];
+    string f = filters_of(e, given(e, property.filter));
+    if (f != "") {
+        out.push("F " + f + " ;");
+    }
+    foreach ([clip_path(e), old_clip(e)] as p) {
+        if (p != "") {
+            out.push("P " + p + " ;");
+        }
+    }
+    if (c.opacity < 1.0) {
+        out.push("O " + n(c.opacity));
+    }
+    ?value i = given(e, property.isolation);
+    if (i is value && i.word == "isolate") {
+        out.push("A");
+    }
+    return out.join(" ");
+}
+
+public fn blend_of(element e): string {
+    ?value v = given(e, property.mix_blend_mode);
+    return v is value && says(v) ? "B " + surface.blend_number(v.word) : "";
+}
+
+// What the filters of `backdrop-filter` do behind the element, which `turn` moves
+// to `at`.
+public fn backdrop(element e, painter p, string turn, rect at) {
+    string f = filters_of(e, given(e, property.backdrop_filter));
+    if (f == "") {
+        return;
+    }
+    round_rect r = surface.shape_of(e, e.frame);
+    p.begin_group();
+    // Something has to be in a group.
+    p.shape(e.frame, "s 0|" + paths.boxed(e.frame, paths.SQUARE));
+    string how = "G " + f + " ; P z " + r.path() + " ;";
+    string clip = clip_path(e);
+    p.end_group((turn != "" ? turn + " " : "") + how + (clip != "" ? " P " + clip + " ;" : "") + (e.computed.opacity < 1.0 ? " O " + n(e.computed.opacity) : ""), at);
+}
+
+// ---- masks ----
+
+public fn has_mask(element e): bool {
+    ?value v = given(e, property.mask_image);
+    return v is value && surface.layers(v).any(fn(value m) => says(m));
+}
+
+// Leaves of the group that is open only what `mask` lets through.
+public fn mask(element e, painter p) {
+    array<value> images = surface.layers(given(e, property.mask_image));
+    if (images.is_empty()) {
+        return;
+    }
+    rect all = draw.extent_of(p.list);
+    p.begin_group();
+    masks(e, p, images, 0, all);
+    p.end_group("K a", all);
+}
+
+fn masks(element e, painter p, array<value> images, int i, rect all) {
+    fn(): void one = fn() {
+        mask_layer(e, p, images, i, all);
+    } using (e, p, images, i, all);
+    if (i >= images.length - 1) {
+        one();
+        return;
+    }
+    fn(): void rest = fn() {
+        masks(e, p, images, i + 1, all);
+    } using (e, p, images, i, all);
+    string how = pick(e, property.mask_composite, i, "add").word;
+    fn(fn(): void, fn(): void, string): void with_mask = fn(fn(): void what, fn(): void by, string k) {
+        p.begin_group();
+        what();
+        p.begin_group();
+        by();
+        p.end_group("K " + k, all);
+        p.end_group("A", all);
+    } using (p, all);
+    if (how ==) {
+        "intersect": with_mask(rest, one, "a");
+        "subtract": with_mask(one, rest, "o");
+        "exclude": {
+            with_mask(rest, one, "o");
+            with_mask(one, rest, "o");
+        }
+        default: {
+            rest();
+            one();
+        }
+    }
+}
+
+fn pick(element e, property q, int i, string otherwise): value {
+    array<value> all = surface.layers(given(e, q));
+    return all.is_empty() ? css.word(otherwise) : all.get(i % all.length) ?? css.word(otherwise);
+}
+
+fn mask_layer(element e, painter p, array<value> images, int i, rect all) {
+    value image = images.get(i) ?? css.word("none");
+    if (!says(image)) {
+        return;
+    }
+    if (image.kind != css.kind.call && image.kind != css.kind.gradient && pictures.of_value(tree_of(e).pictures, image) is null) {
+        // One that cannot be read hides nothing... as one that is not there.
+        return;
+    }
+    string clip = pick(e, property.mask_clip, i, "border-box").word;
+    round_rect to = clip == "no-clip" ? round_rect(box: all) : surface.named_shape(e, e.frame, clip == "margin-box" || clip == "stroke-box" || clip == "view-box" ? "border-box" : (clip == "fill-box" ? "content-box" : clip));
+    string from = pick(e, property.mask_origin, i, "border-box").word;
+    rect area = surface.named_shape(e, e.frame, from == "fill-box" ? "content-box" : (from == "stroke-box" || from == "view-box" ? "border-box" : from)).box;
+    bool light = pick(e, property.mask_mode, i, "match-source").word == "luminance";
+    if (light) {
+        p.begin_group();
+        surface.fill(p, to, 0xFFFFFFFF);
+        p.begin_group();
+    }
+    value at = pick(e, property.mask_position, i, "0% 0%");
+    surface.image_layer(e, p, image, area, to, pick(e, property.mask_size, i, "auto"), surface.axes(at), pick(e, property.mask_repeat, i, "repeat"));
+    if (light) {
+        p.end_group("K l", all);
+        p.end_group("A", all);
+    }
+}

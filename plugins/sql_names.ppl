@@ -1,0 +1,1135 @@
+// What the names in a statement of an `sql` block mean, and the types of
+// its values (section 14.16 of the specification), by the tables of the
+// project.
+import sql_block.{mistake};
+import std.sql.ddl;
+import std.sql.ddl.{column, table, value_kind};
+import std.sql.schema;
+import std.sql.tokens.{dialect};
+import std.sql.tree;
+import std.sql.tree.{expr, expr_kind, join_kind, named, select_core, select_query, source, statement};
+
+// The type of a value. `name` is one of PPL, with its module; "null" for a
+// value that is only null; "?" when it cannot be told; and "" after a
+// mistake that has been told.
+public record kind {
+    string name;
+    bool nullable = false;
+    // What the type is made of, when it has a rule: `string` for an email.
+    string base = "";
+    // The enum of the column, or of the members of its set.
+    string cases = "";
+}
+
+const kind UNSURE = kind(name: "?");
+const kind LOST = kind(name: "");
+
+// A column of what a query gives, or of a table there.
+public record field {
+    string name;
+    kind gives;
+    int lo = 0;
+    int hi = 0;
+}
+
+public class relation {
+    readonly string name;
+    array<field> fields = [];
+    // Its columns are not known, as those of a view.
+    bool open = false;
+    ?table of = null;
+    // Columns that `using (…)` joined with those of the tables before.
+    set<string> joined = set();
+
+    construct(string name) {
+        this.name = name;
+    }
+}
+
+public class scope {
+    array<relation> all = [];
+    // The names that `select … as name` gives, for `order by`.
+    array<field> given = [];
+
+    construct(public readonly ?scope outer) {}
+}
+
+// What a value of the program has to be at a place.
+public record want {
+    kind gives;
+    bool never_null = false;
+    // It is written to a column, so it has the column's own type, with its
+    // rule.
+    bool exact = false;
+}
+
+// Whether it is `and`, `or` or `xor`.
+fn joins(expr e): bool {
+    return e.kind == expr_kind.binary && ["and", "or", "xor"].contains(e.text);
+}
+
+// The first part of a chain of one of them that is another one and has no parentheses.
+fn first_mixed(expr e): ?expr {
+    foreach (e.args as x) {
+        if (!joins(x) || x.opens >= 0) {
+            continue;
+        }
+        if (x.text != e.text) {
+            return x;
+        }
+        ?expr deeper = first_mixed(x);
+        if (deeper is expr) {
+            return deeper;
+        }
+    }
+    return null;
+}
+
+// Where it starts, with the parentheses of its first part.
+fn start_of(expr e): int {
+    if (e.opens >= 0) {
+        return e.opens;
+    }
+    ?expr first = e.args.first();
+    return first is expr && (e.kind == expr_kind.binary || e.kind == expr_kind.between || e.kind == expr_kind.in_list) ? start_of(first) : e.lo;
+}
+
+public class namer {
+    array<mistake> mistakes = [];
+    // What is right SQL, but may not be what was meant.
+    array<mistake> doubts = [];
+    // By the byte of the `:`.
+    map<int, want> wants = [];
+    map<int, int> heads = [];
+    map<int, bool> none = [];
+    // What the statement gives; `rows` when it gives rows at all.
+    array<field> result = [];
+    bool rows = false;
+    // `select *` of a table whose columns are not known.
+    bool open = false;
+    bool star = false;
+    private map<string, relation> with_tables = [];
+
+    construct(readonly schema.schema tables, readonly string rows_module) {}
+
+    // Changes every place by `at`, which has where each byte stands.
+    public fn move(array<int> at) {
+        this.mistakes = this.mistakes.map(fn(mistake m) => m with { lo: at.get(m.lo) ?? 0, hi: (at.get(m.hi - 1) ?? 0) + 1 });
+        this.doubts = this.doubts.map(fn(mistake m) => m with { lo: at.get(m.lo) ?? 0, hi: (at.get(m.hi - 1) ?? 0) + 1 });
+        map<int, want> wants = [];
+        foreach (this.wants as i => w) {
+            wants[at.get(i) ?? 0] = w;
+        }
+        this.wants = wants;
+        map<int, int> heads = [];
+        map<int, bool> none = [];
+        foreach (this.heads as i => from) {
+            heads[at.get(i) ?? 0] = at.get(from) ?? 0;
+            none[at.get(i) ?? 0] = this.none.get(i, false);
+        }
+        this.heads = heads;
+        this.none = none;
+        this.result = this.result.map(fn(field f) => f with { lo: at.get(f.lo) ?? 0, hi: (at.get(f.hi - 1) ?? 0) + 1 });
+    }
+
+    fn wrong(int lo, int hi, string message) {
+        if (!this.mistakes.any(fn(mistake m) => m.lo == lo && m.message == message)) {
+            this.mistakes.push(mistake(lo: lo, hi: hi, message: message));
+        }
+    }
+
+    // `a and b or c` without parentheses: a doubt about the first part that goes before the
+    // rest, so one for a whole chain of them.
+    private fn mixed(expr e) {
+        ?expr part = first_mixed(e);
+        if (part is null) {
+            return;
+        }
+        int lo = start_of(part);
+        string message = "`and` and `or` are mixed without parentheses, and `and` goes first; put them around this part if that is meant, or else around the `or`";
+        if (part.text == "xor" || e.text == "xor") {
+            message = "`{part.text}` and `{e.text}` are mixed without parentheses, and `{part.text}` goes first; put them around this part if that is meant, or else around the `{e.text}`";
+        }
+        if (!this.doubts.any(fn(mistake m) => m.lo == lo)) {
+            this.doubts.push(mistake(lo: lo, hi: part.hi, message: message, warning: true));
+        }
+    }
+
+    public fn read(statement s) {
+        map<string, relation> before = this.with_tables;
+        this.common(s, null);
+        if (s is select_query) {
+            this.rows = true;
+            this.result = this.query(s, null, true);
+        } elseif (s is tree.insert_row) {
+            this.insert(s);
+        } elseif (s is tree.update_rows) {
+            this.update(s);
+        } elseif (s is tree.delete_rows) {
+            this.delete(s);
+        } else {
+            this.wrong(s.lo, s.hi, "a block holds a `select`, an `insert`, an `update` or a `delete`; the tables of the project are defined in its `.sql` files");
+        }
+        this.with_tables = before;
+    }
+
+    fn common(statement s, ?scope outer) {
+        foreach (s.with_tables as w) {
+            relation r = new relation(w.name.name);
+            if (s.recursive) {
+                // It may name itself, before its columns are known.
+                r.open = true;
+                this.with_tables[w.name.name.lower()] = r;
+            }
+            statement body = w.body;
+            array<field> fields = [];
+            if (body is select_query) {
+                fields = this.query(body, outer, false);
+            } else {
+                r.open = true;
+            }
+            relation made = new relation(w.name.name);
+            made.open = !(body is select_query);
+            if (!w.columns.is_empty() && !made.open && w.columns.length != fields.length) {
+                this.wrong(w.name.lo, w.name.hi, "`{w.name.name}` has {w.columns.length} names for {fields.length} columns");
+            }
+            foreach (fields as i => f) {
+                ?named n = w.columns.get(i);
+                made.fields.push(n is named ? f with { name: n.name } : f);
+            }
+            this.with_tables[w.name.name.lower()] = made;
+        }
+    }
+
+    // ---- queries ----
+
+    // The columns that a query gives. `top` for the one whose rows the
+    // program gets.
+    fn query(select_query q, ?scope outer, bool top): array<field> {
+        map<string, relation> before = this.with_tables;
+        if (!top) {
+            this.common(q, outer);
+        }
+        array<field> out = [];
+        scope last = new scope(outer);
+        foreach (q.cores as i => c) {
+            scope s = new scope(outer);
+            array<field> got = this.core(c, s, outer, top);
+            last = s;
+            if (i == 0) {
+                out = got;
+                continue;
+            }
+            if (got.length != out.length && !this.open) {
+                this.wrong(c.lo, c.lo + 1, "this part gives {got.length} columns, and the first one {out.length}");
+                continue;
+            }
+            foreach (out as j => f) {
+                ?field g = got.get(j);
+                if (g is field) {
+                    out[j] = f with { gives: together(f.gives, g.gives) };
+                }
+            }
+        }
+        last.given = out;
+        foreach (q.order as o) {
+            this.order(o.value, last, q.cores.length > 1);
+        }
+        foreach ([q.limit, q.offset] as e) {
+            if (e is expr) {
+                this.wanted(e, want(gives: kind(name: "int"), never_null: true));
+                discard this.kind_of(e, last);
+            }
+        }
+        this.with_tables = before;
+        return out;
+    }
+
+    fn order(expr e, scope s, bool combined) {
+        if (e.kind == expr_kind.column && e.names.length == 1) {
+            string n = (e.names.first() ?? named(name: "", lo: 0, hi: 0)).name.lower();
+            if (s.given.any(fn(field f) => f.name.lower() == n)) {
+                return;
+            }
+        }
+        if (e.kind == expr_kind.whole) {
+            return;
+        }
+        discard this.kind_of(e, s);
+    }
+
+    fn core(select_core c, scope s, ?scope outer, bool top): array<field> {
+        ?select_query inner = c.inner;
+        if (inner is select_query) {
+            return this.query(inner, outer, false);
+        }
+        foreach (c.from as x) {
+            this.source_of(x, s, outer);
+        }
+        array<field> out = [];
+        foreach (c.items as i) {
+            expr e = i.value;
+            if (e.kind == expr_kind.star) {
+                this.star = this.star || top;
+                foreach (this.all_of(e, s, top) as f) {
+                    out.push(f with { lo: i.lo, hi: i.hi });
+                }
+                continue;
+            }
+            kind k = this.kind_of(e, s);
+            ?named alias = i.alias;
+            string name = alias is named ? alias.name : (e.kind == expr_kind.column ? (e.names.last() ?? named(name: "", lo: 0, hi: 0)).name : "");
+            out.push(field(name: name, gives: k, lo: i.lo, hi: i.hi));
+        }
+        s.given = out;
+        ?expr where = c.where;
+        if (where is expr) {
+            scope plain = new scope(outer);
+            plain.all = s.all;
+            if (this.tables.of != dialect.sqlite) {
+                discard this.kind_of(where, plain);
+            } else {
+                discard this.kind_of(where, s);
+            }
+        }
+        foreach (c.group as g) {
+            this.order(g, s, false);
+        }
+        ?expr having = c.having;
+        if (having is expr) {
+            discard this.kind_of(having, s);
+        }
+        foreach (c.windows as name => w) {
+            this.window(w, s);
+        }
+        foreach (c.rows as j => l) {
+            foreach (l as i => e) {
+                kind k = this.kind_of(e, s);
+                if (j == 0) {
+                    out.push(field(name: "column" + (i + 1), gives: k, lo: e.lo, hi: e.hi));
+                } else {
+                    ?field f = out.get(i);
+                    if (f is field) {
+                        discard out[i] = f with { gives: together(f.gives, k) };
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    // What `*` or `t.*` stands for.
+    fn all_of(expr e, scope s, bool top): array<field> {
+        array<field> out = [];
+        ?named of = e.names.last();
+        bool found = false;
+        foreach (s.all as r) {
+            if (of is named && r.name.lower() != of.name.lower()) {
+                continue;
+            }
+            found = true;
+            if (r.open && top) {
+                this.open = true;
+            }
+            foreach (r.fields as f) {
+                if (!r.joined.has(f.name.lower())) {
+                    out.push(f);
+                }
+            }
+        }
+        if (!found && of is named) {
+            this.no_source(of, s);
+        } elseif (!found) {
+            this.wrong(e.lo, e.hi, "`*` needs a table after `from`");
+        }
+        return out;
+    }
+
+    fn source_of(source x, scope s, ?scope outer) {
+        if (!x.nested.is_empty()) {
+            foreach (x.nested as y) {
+                this.source_of(y, s, outer);
+            }
+        } else {
+            relation r = this.relation_of(x, s, outer);
+            if (x.join == join_kind.left || x.join == join_kind.full) {
+                r.fields = r.fields.map(fn(field f) => f with { gives: f.gives with { nullable: true } });
+            }
+            if (x.join == join_kind.right || x.join == join_kind.full) {
+                foreach (s.all as before) {
+                    before.fields = before.fields.map(fn(field f) => f with { gives: f.gives with { nullable: true } });
+                }
+            }
+            if (x.natural) {
+                foreach (r.fields as f) {
+                    if (s.all.any(fn(relation b) => b.fields.any(fn(field g) => g.name.lower() == f.name.lower()))) {
+                        r.joined.add(f.name.lower());
+                    }
+                }
+            }
+            foreach (x.using_columns as n) {
+                bool here = r.open || r.fields.any(fn(field f) => f.name.lower() == n.name.lower());
+                bool there = s.all.any(fn(relation b) => b.open || b.fields.any(fn(field f) => f.name.lower() == n.name.lower()));
+                if (!here || !there) {
+                    this.wrong(n.lo, n.hi, "both sides of the join need a column `{n.name}`" + (here ? "" : "; " + r.name + " has none"));
+                }
+                r.joined.add(n.name.lower());
+            }
+            if (s.all.any(fn(relation b) => b.name.lower() == r.name.lower()) && r.name != "") {
+                this.wrong(x.lo, x.hi, "there are two tables `{r.name}` here; give one of them another name with `as`");
+            }
+            s.all.push(r);
+        }
+        ?expr on = x.on;
+        if (on is expr) {
+            discard this.kind_of(on, s);
+        }
+    }
+
+    fn relation_of(source x, scope s, ?scope outer): relation {
+        ?named alias = x.alias;
+        ?named n = x.table;
+        ?select_query inner = x.inner;
+        ?expr call = x.call;
+        string name = alias is named ? alias.name : (n is named ? n.name : "");
+        relation r = new relation(name);
+        if (inner is select_query) {
+            r.fields = this.query(inner, outer, false);
+        } elseif (call is expr) {
+            foreach (call.args as a) {
+                discard this.kind_of(a, s);
+            }
+            r.open = true;
+        } elseif (n is named) {
+            string low = n.name.lower();
+            ?relation known = this.with_tables.has(low) && x.schema is null ? this.with_tables.get(low, r) : null;
+            ?table t = this.tables.table(n.name);
+            if (known is relation) {
+                r.fields = known.fields;
+                r.open = known.open;
+            } elseif (t is table) {
+                r.of = t;
+                foreach (t.__columns() as c) {
+                    r.fields.push(field(name: c.name, gives: this.of_column(t, c)));
+                }
+            } else {
+                r.open = true;
+                bool view = this.tables.views.to_array().any(fn(string v) => v.lower() == low);
+                bool own = low.starts_with("sqlite_") || x.schema is named;
+                if (!view && !own) {
+                    array<string> names = this.tables.tables().map(fn(table y) => y.__name);
+                    foreach (this.with_tables as k => w) {
+                        names.push(w.name);
+                    }
+                    this.wrong(n.lo, n.hi, "there is no table `{n.name}`" + more(schema.close_to(n.name, names), listed(names, "the tables are", "the project has none")));
+                }
+            }
+        }
+        foreach (x.columns as i => c) {
+            ?field f = r.fields.get(i);
+            if (f is field) {
+                discard r.fields[i] = f with { name: c.name };
+            }
+        }
+        return r;
+    }
+
+    // The type that a column's values have in PPL.
+    public fn of_column(table t, column c): kind {
+        string name = if (c.kind ==) {
+            value_kind.whole: "int";
+            value_kind.big_unsigned: "uint64";
+            value_kind.fraction: "float";
+            value_kind.exact: "decimal";
+            value_kind.truth: "bool";
+            value_kind.blob: "bytes";
+            value_kind.date: "std.time.date";
+            value_kind.clock: "std.time.clock_time";
+            value_kind.date_time: "std.time.datetime";
+            value_kind.instant: "std.time.instant";
+            default: "string";
+        }
+        if (!c.values.is_empty()) {
+            string e = this.rows_module + "." + ddl.plain_name(t.__name) + "_" + ddl.plain_name(c.name);
+            return kind(name: c.kind == value_kind.some_of ? "set<{e}>" : e, nullable: c.nullable, base: "string", cases: e);
+        }
+        string own = ddl.directive(c.comment, "type");
+        if (own != "") {
+            return kind(name: own.contains(".") ? own : "std.types." + own, nullable: c.nullable, base: name);
+        }
+        return kind(name: name, nullable: c.nullable, base: name);
+    }
+
+    fn no_source(named n, scope s) {
+        array<string> names = [];
+        ?scope at = s;
+        while (at is scope) {
+            foreach (at.all as r) {
+                names.push(r.name);
+            }
+            at = at.outer;
+        }
+        this.wrong(n.lo, n.hi, "no table here is called `{n.name}`" + more(schema.close_to(n.name, names), listed(names, "there are", "there is none")));
+    }
+
+    // ---- columns ----
+
+    fn column_type(expr e, scope s): kind {
+        ?named last = e.names.last();
+        if (last is null) {
+            return LOST;
+        }
+        string low = last.name.lower();
+        ?named of = e.names.length > 1 ? e.names.get(e.names.length - 2) : null;
+        ?scope at = s;
+        while (at is scope) {
+            array<field> found = [];
+            bool open = false;
+            foreach (at.all as r) {
+                if (of is named && r.name.lower() != of.name.lower()) {
+                    continue;
+                }
+                ?field f = r.fields.find(fn(field x) => x.name.lower() == low);
+                if (f is field) {
+                    if (!r.joined.has(low) || of is named) {
+                        found.push(f);
+                    }
+                } elseif (r.open) {
+                    open = true;
+                } elseif (of is named) {
+                    if (this.tables.of == dialect.sqlite && ["rowid", "oid", "_rowid_"].contains(low)) {
+                        return kind(name: "int", base: "int");
+                    }
+                    this.wrong(last.lo, last.hi, "table `{r.name}` has no column `{last.name}`" + more(schema.close_to(last.name, r.fields.map(fn(field x) => x.name)), listed(r.fields.map(fn(field x) => x.name), "its columns are", "it has none")));
+                    return LOST;
+                }
+            }
+            if (found.length > 1) {
+                string where = at.all.filter(fn(relation r) => r.fields.any(fn(field x) => x.name.lower() == low)).map(fn(relation r) => "`" + r.name + "." + last.name + "`").join(" or ");
+                this.wrong(last.lo, last.hi, "`{last.name}` can be {where}; write which");
+                return LOST;
+            }
+            ?field one = found.first();
+            if (one is field) {
+                return one.gives;
+            }
+            if (open) {
+                return UNSURE;
+            }
+            if (of is null) {
+                ?field given = at.given.find(fn(field x) => x.name.lower() == low);
+                if (given is field) {
+                    return given.gives;
+                }
+            }
+            at = at.outer;
+        }
+        if (of is named) {
+            this.no_source(of, s);
+            return LOST;
+        }
+        if (this.tables.of == dialect.sqlite && ["rowid", "oid", "_rowid_"].contains(low) && !s.all.is_empty()) {
+            return kind(name: "int", base: "int");
+        }
+        array<string> names = [];
+        foreach (s.all as r) {
+            foreach (r.fields as f) {
+                if (!names.contains(f.name)) {
+                    names.push(f.name);
+                }
+            }
+        }
+        ?relation only = s.all.first();
+        string where = s.all.length == 1 && only is relation ? "table `{only.name}` has no column `{last.name}`" : "no table here has a column `{last.name}`";
+        this.wrong(last.lo, last.hi, where + more(schema.close_to(last.name, names), listed(names, s.all.length == 1 ? "its columns are" : "the columns are", "there is none")));
+        return LOST;
+    }
+
+    // ---- values ----
+
+    // Notes what a value of the program has to be, when `e` is one.
+    fn wanted(expr e, want w) {
+        if (e.kind == expr_kind.parameter && w.gives.name != "" && w.gives.name != "?" && w.gives.name != "null" && !this.wants.has(e.lo)) {
+            this.wants[e.lo] = w;
+        }
+    }
+
+    // `a` and `b` are compared, so a value of the program has the other's
+    // type. `strict`: null would never be equal.
+    fn compared(expr a, kind ka, expr b, kind kb, bool strict) {
+        this.wanted(a, want(gives: kb, never_null: strict));
+        this.wanted(b, want(gives: ka, never_null: strict));
+    }
+
+    fn kind_of(expr e, scope s): kind {
+        return if (e.kind ==) {
+            expr_kind.word: e.text == "null" ? kind(name: "null", nullable: true) : kind(name: "bool", base: "bool");
+            expr_kind.whole: kind(name: "int", base: "int");
+            expr_kind.fraction: this.tables.of == dialect.sqlite || e.text.lower().contains("e") ? kind(name: "float", base: "float") : kind(name: "decimal", base: "decimal");
+            expr_kind.text: kind(name: "string", base: "string");
+            expr_kind.blob: kind(name: "bytes", base: "bytes");
+            expr_kind.column: this.column_type(e, s);
+            expr_kind.unary: this.unary(e, s);
+            expr_kind.binary: this.binary(e, s);
+            expr_kind.between: this.between(e, s);
+            expr_kind.in_list: this.in_list(e, s);
+            expr_kind.call: this.call(e, s);
+            expr_kind.cast: this.cast(e, s);
+            expr_kind.case_when: this.case_when(e, s);
+            expr_kind.query: this.one_value(e, s);
+            expr_kind.exists: this.exists(e, s);
+            expr_kind.any_of: this.one_value(e, s);
+            default: this.parts(e, s);
+        }
+    }
+
+    fn arg(expr e, int i): expr {
+        return e.args.get(i) ?? e;
+    }
+
+    // One that this does not look into further than its parts.
+    fn parts(expr e, scope s): kind {
+        kind first = UNSURE;
+        foreach (e.args as i => a) {
+            kind k = this.kind_of(a, s);
+            if (i == 0) {
+                first = k;
+            }
+        }
+        return e.kind == expr_kind.collate ? first : UNSURE;
+    }
+
+    fn unary(expr e, scope s): kind {
+        kind k = this.kind_of(this.arg(e, 0), s);
+        if (e.text == "isnull" || e.text == "notnull") {
+            return kind(name: "bool", base: "bool");
+        }
+        if (e.text == "not" || e.text == "!") {
+            return kind(name: "bool", nullable: k.nullable, base: "bool");
+        }
+        return e.text == "~" ? kind(name: "int", nullable: k.nullable, base: "int") : bare(k);
+    }
+
+    fn binary(expr e, scope s): kind {
+        expr a = this.arg(e, 0);
+        expr b = this.arg(e, 1);
+        kind ka = this.kind_of(a, s);
+        kind kb = this.kind_of(b, s);
+        bool null_ = ka.nullable || kb.nullable;
+        string o = e.text;
+        if (["=", "==", "<>", "!=", "<", "<=", ">", ">=", "<=>"].contains(o)) {
+            this.compared(a, ka, b, kb, o != "<=>");
+            return kind(name: "bool", nullable: null_ && o != "<=>", base: "bool");
+        }
+        if (o == "is" || o == "is not" || o.starts_with("is ")) {
+            this.compared(a, ka, b, kb, false);
+            return kind(name: "bool", base: "bool");
+        }
+        if (o == "and" || o == "or" || o == "xor" || o == "&&" || o == "||" && this.tables.of == dialect.mysql) {
+            this.mixed(e);
+            foreach ([a, b] as x) {
+                this.wanted(x, want(gives: kind(name: "bool", base: "bool"), never_null: true));
+            }
+            return kind(name: "bool", nullable: null_, base: "bool");
+        }
+        if (o.contains("like") || o.contains("glob") || o.contains("regexp") || o.contains("match") || o.contains("rlike") || o.contains("similar") || o == "~" || o == "!~" || o == "~*" || o == "!~*") {
+            foreach ([a, b] as x) {
+                this.wanted(x, want(gives: kind(name: "string", base: "string"), never_null: true));
+            }
+            if (e.args.length > 2) {
+                discard this.kind_of(this.arg(e, 2), s);
+            }
+            return kind(name: "bool", nullable: null_, base: "bool");
+        }
+        if (o == "||") {
+            return kind(name: "string", nullable: null_, base: "string");
+        }
+        if (["+", "-", "*", "/", "%", "div", "mod"].contains(o)) {
+            string x = ka.base == "" ? ka.name : ka.base;
+            string y = kb.base == "" ? kb.name : kb.base;
+            this.compared(a, bare(ka), b, bare(kb), false);
+            if (a.kind == expr_kind.parameter) {
+                x = y;
+            }
+            if (b.kind == expr_kind.parameter) {
+                y = x;
+            }
+            // Dividing by zero gives null, except in PostgreSQL.
+            bool divides = o == "/" || o == "%" || o == "div" || o == "mod";
+            bool sure = (b.kind == expr_kind.whole || b.kind == expr_kind.fraction) && b.text.chars().any(fn(string c) => c >= "1" && c <= "9");
+            null_ = null_ || divides && !sure && this.tables.of != dialect.postgres;
+            array<string> numbers = ["int", "float", "decimal", "bool", "uint64"];
+            if (!numbers.contains(x) || !numbers.contains(y)) {
+                return x == "" || y == "" ? LOST : UNSURE;
+            }
+            string n = "int";
+            if (x == "float" || y == "float") {
+                n = "float";
+            } elseif (x == "decimal" || y == "decimal") {
+                // SQLite has none, and calculates with floats.
+                n = this.tables.of == dialect.sqlite ? "float" : "decimal";
+            } elseif (o == "/" && this.tables.of == dialect.mysql) {
+                n = "decimal";
+            }
+            return kind(name: o == "div" ? "int" : n, nullable: null_, base: o == "div" ? "int" : n);
+        }
+        if (["&", "|", "<<", ">>", "^"].contains(o)) {
+            return kind(name: "int", nullable: null_, base: "int");
+        }
+        if (o == "->>") {
+            return kind(name: "string", nullable: true, base: "string");
+        }
+        return UNSURE;
+    }
+
+    fn between(expr e, scope s): kind {
+        kind x = this.kind_of(this.arg(e, 0), s);
+        bool null_ = x.nullable;
+        foreach (e.args.slice(1) as a) {
+            kind k = this.kind_of(a, s);
+            null_ = null_ || k.nullable;
+            this.compared(this.arg(e, 0), x, a, k, true);
+        }
+        return kind(name: "bool", nullable: null_, base: "bool");
+    }
+
+    fn in_list(expr e, scope s): kind {
+        expr first = this.arg(e, 0);
+        kind x = this.kind_of(first, s);
+        ?select_query inner = e.inner;
+        if (inner is select_query) {
+            array<field> got = this.query(inner, s, false);
+            if (got.length != 1 && first.kind != expr_kind.row) {
+                this.wrong(inner.lo, inner.lo + 6, "the query of an `in (…)` gives one column, and this one gives {got.length}");
+            }
+            return kind(name: "bool", nullable: x.nullable, base: "bool");
+        }
+        foreach (e.args.slice(1) as a) {
+            kind k = this.kind_of(a, s);
+            this.compared(first, x, a, k, true);
+            if (a.kind == expr_kind.parameter && e.args.length == 2) {
+                this.heads[a.lo] = e.lo;
+                this.none[a.lo] = e.text != "in";
+            }
+        }
+        return kind(name: "bool", nullable: x.nullable, base: "bool");
+    }
+
+    fn cast(expr e, scope s): kind {
+        kind k = this.kind_of(this.arg(e, 0), s);
+        ?tree.type_name t = e.of;
+        if (t is null) {
+            return UNSURE;
+        }
+        // `signed` and `unsigned` of MySQL.
+        string n = t.name;
+        value_kind v = schema.type_of(t, this.tables.of).kind;
+        string name = if (v ==) {
+            value_kind.whole: "int";
+            value_kind.big_unsigned: "uint64";
+            value_kind.fraction: "float";
+            value_kind.exact: "decimal";
+            value_kind.truth: "bool";
+            value_kind.text, value_kind.json: "string";
+            value_kind.blob: "bytes";
+            value_kind.date: "std.time.date";
+            value_kind.clock: "std.time.clock_time";
+            value_kind.date_time: "std.time.datetime";
+            value_kind.instant: "std.time.instant";
+            default: n.starts_with("signed") || n == "integer" ? "int" : (n.starts_with("unsigned") ? "uint64" : "?");
+        }
+        return kind(name: name, nullable: k.nullable || k.name == "?" && this.arg(e, 0).kind != expr_kind.parameter, base: name);
+    }
+
+    fn case_when(expr e, scope s): kind {
+        int i = 0;
+        kind subject = UNSURE;
+        if (e.flag) {
+            subject = this.kind_of(this.arg(e, 0), s);
+            i = 1;
+        }
+        kind out = kind(name: "null", nullable: true);
+        bool first = true;
+        int end = e.args.length - (e.other ? 1 : 0);
+        array<expr> values = [];
+        while (i + 1 < end) {
+            kind w = this.kind_of(this.arg(e, i), s);
+            if (e.flag) {
+                this.compared(this.arg(e, 0), subject, this.arg(e, i), w, true);
+            }
+            values.push(this.arg(e, i + 1));
+            i += 2;
+        }
+        if (e.other) {
+            values.push(this.arg(e, end));
+        }
+        foreach (values as v) {
+            kind k = this.kind_of(v, s);
+            out = first ? k : together(out, k);
+            first = false;
+        }
+        foreach (values as v) {
+            this.wanted(v, want(gives: out));
+        }
+        return e.other ? out : out with { nullable: true };
+    }
+
+    fn one_value(expr e, scope s): kind {
+        foreach (e.args as a) {
+            discard this.kind_of(a, s);
+        }
+        ?select_query inner = e.inner;
+        if (inner is select_query) {
+            array<field> got = this.query(inner, s, false);
+            ?field f = got.first();
+            if (f is field) {
+                // Without a row it is null.
+                return f.gives with { nullable: true };
+            }
+        }
+        return UNSURE;
+    }
+
+    fn exists(expr e, scope s): kind {
+        ?select_query inner = e.inner;
+        if (inner is select_query) {
+            discard this.query(inner, s, false);
+        }
+        return kind(name: "bool", base: "bool");
+    }
+
+    fn window(tree.window w, scope s) {
+        foreach (w.partition as p) {
+            discard this.kind_of(p, s);
+        }
+        foreach (w.order as o) {
+            discard this.kind_of(o.value, s);
+        }
+    }
+
+    fn call(expr e, scope s): kind {
+        array<kind> ks = [];
+        foreach (e.args as a) {
+            if (a.kind != expr_kind.star) {
+                ks.push(this.kind_of(a, s));
+            }
+        }
+        foreach (e.order as o) {
+            discard this.kind_of(o.value, s);
+        }
+        ?expr filter = e.filter;
+        if (filter is expr) {
+            discard this.kind_of(filter, s);
+        }
+        ?tree.window over = e.over;
+        if (over is tree.window) {
+            this.window(over, s);
+        }
+        dialect d = this.tables.of;
+        kind first = ks.first() ?? UNSURE;
+        bool null_ = ks.any(fn(kind k) => k.nullable);
+        string f = e.text;
+        fn(string, bool): kind plain = fn(string n, bool may) => kind(name: n, nullable: may, base: n);
+        if (f == "count" || f == "row_number" || f == "rank" || f == "dense_rank" || f == "ntile") {
+            return plain("int", false);
+        }
+        if (f == "min" || f == "max" || f == "any_value" || f == "lag" || f == "lead" || f == "first_value" || f == "last_value") {
+            return first with { nullable: true };
+        }
+        if (f == "sum" || f == "avg" || f == "total") {
+            string b = first.base;
+            if (b == "") {
+                return first.name == "" ? LOST : UNSURE;
+            }
+            if (f == "total") {
+                return plain("float", false);
+            }
+            if (d == dialect.sqlite) {
+                return plain(f == "sum" && b == "int" ? "int" : "float", true);
+            }
+            return plain(b == "float" ? "float" : (f == "sum" && b == "int" && d == dialect.postgres ? "int" : "decimal"), true);
+        }
+        if (f == "coalesce" || f == "ifnull" || f == "nullif" || f == "if" || f == "iif" || f == "greatest" || f == "least") {
+            bool choice = f == "if" || f == "iif";
+            array<kind> of = choice ? ks.slice(1) : ks;
+            array<expr> from = choice ? e.args.slice(1) : e.args;
+            kind out = of.first() ?? UNSURE;
+            foreach (of.slice(1) as k) {
+                out = together(out, k);
+            }
+            foreach (from as x) {
+                this.wanted(x, want(gives: out));
+            }
+            bool all = of.all(fn(kind k) => k.nullable);
+            return out with { nullable: f == "coalesce" || f == "ifnull" ? all : (f == "nullif" ? true : of.any(fn(kind k) => k.nullable)) };
+        }
+        if (TEXT_CALLS.has(f)) {
+            foreach (e.args as i => x) {
+                if (i == 0) {
+                    this.wanted(x, want(gives: plain("string", false)));
+                }
+            }
+            return plain("string", null_);
+        }
+        if (WHOLE_CALLS.has(f)) {
+            return plain("int", null_);
+        }
+        if (f == "abs" || f == "round" || f == "ceil" || f == "ceiling" || f == "floor" || f == "mod") {
+            if (d == dialect.sqlite && f == "round") {
+                return plain("float", null_);
+            }
+            return bare(first) with { nullable: null_ };
+        }
+        if (["sqrt", "pow", "power", "exp", "ln", "log", "log10", "sin", "cos", "tan", "pi", "rand", "julianday"].contains(f)) {
+            return plain("float", null_);
+        }
+        if (f == "random" && d == dialect.sqlite) {
+            return plain("int", false);
+        }
+        if (f == "date" || f == "curdate" || f == "current_date") {
+            return plain("std.time.date", null_ || !e.args.is_empty());
+        }
+        if (f == "time" || f == "curtime" || f == "current_time") {
+            return plain("std.time.clock_time", null_ || !e.args.is_empty());
+        }
+        if (f == "datetime" || f == "now" || f == "current_timestamp" || f == "localtime" || f == "localtimestamp" || f == "sysdate" || f == "utc_timestamp") {
+            return plain(d == dialect.postgres && f != "localtimestamp" ? "std.time.instant" : "std.time.datetime", f == "datetime" && !e.args.is_empty());
+        }
+        if (f == "values") {
+            return first with { nullable: true };
+        }
+        return UNSURE;
+    }
+
+    // ---- statements that change rows ----
+
+    // The table that a statement changes, in a scope of its own.
+    fn target(source x, scope s): ?table {
+        this.source_of(x, s, null);
+        ?relation r = s.all.last();
+        return r is relation ? r.of : null;
+    }
+
+    fn named_column(table t, named n): ?column {
+        ?column c = t.__column(n.name);
+        if (c is null) {
+            array<string> names = t.__columns().map(fn(column x) => x.name);
+            this.wrong(n.lo, n.hi, "table `{t.__name}` has no column `{n.name}`" + more(schema.close_to(n.name, names), listed(names, "its columns are", "it has none")));
+        }
+        return c;
+    }
+
+    // `e` is written to the column `c`.
+    fn written(table t, column c, expr e, scope s) {
+        kind of = this.of_column(t, c);
+        this.wanted(e, want(gives: of, exact: true));
+        kind k = this.kind_of(e, s);
+        if (c.generated) {
+            this.wrong(e.lo, e.hi, "the database calculates `{t.__name}.{c.name}`, so nothing can be written to it");
+        } elseif (k.name == "null" && !c.nullable && !c.automatic) {
+            this.wrong(e.lo, e.hi, "`{t.__name}.{c.name}` takes no null");
+        }
+    }
+
+    fn insert(tree.insert_row s) {
+        scope in_ = new scope(null);
+        ?table t = this.target(s.table, in_);
+        scope empty = new scope(null);
+        array<column> to = [];
+        bool sure = t is table;
+        if (t is table) {
+            foreach (s.columns as n) {
+                ?column c = this.named_column(t, n);
+                if (c is column) {
+                    to.push(c);
+                } else {
+                    sure = false;
+                }
+            }
+            if (s.columns.is_empty()) {
+                to = t.__columns().filter(fn(column c) => !c.generated);
+            } else {
+                array<string> needed = t.__columns().filter(fn(column c) => c.required() && !to.any(fn(column x) => x.name == c.name)).map(fn(column c) => "`" + t.__name + "." + c.name + "`");
+                // `replace` and `insert ignore` put something in too.
+                if (!needed.is_empty() && sure && s.how == "insert") {
+                    ?named at = s.table.table;
+                    this.wrong(at is named ? at.lo : s.lo, at is named ? at.hi : s.hi, needed.join(", ") + (needed.length == 1 ? " is" : " are") + " required");
+                }
+            }
+        }
+        foreach (s.rows as l) {
+            ?expr a = l.first();
+            ?expr z = l.last();
+            if (sure && l.length != to.length && a is expr && z is expr) {
+                this.wrong(a.lo, z.hi, "{l.length} values for {to.length} columns".replace("1 values", "1 value"));
+            }
+            foreach (l as i => e) {
+                ?column c = sure ? to.get(i) : null;
+                if (t is table && c is column) {
+                    this.written(t, c, e, empty);
+                } else {
+                    discard this.kind_of(e, empty);
+                }
+            }
+        }
+        ?select_query from = s.from;
+        if (from is select_query) {
+            array<field> got = this.query(from, null, false);
+            if (sure && got.length != to.length && !this.open) {
+                this.wrong(from.lo, from.lo + 6, "this query gives {got.length} columns for {to.length}");
+            }
+        }
+        if (!s.changes.is_empty()) {
+            // The row that could not be inserted.
+            relation given = new relation("excluded");
+            foreach (in_.all as r) {
+                given.fields = r.fields;
+            }
+            scope both = new scope(null);
+            both.all = in_.all;
+            scope outer = new scope(null);
+            outer.all = [given];
+            scope inner = new scope(outer);
+            inner.all = both.all;
+            this.sets(s.changes, t, inner);
+            ?expr where = s.where;
+            if (where is expr) {
+                discard this.kind_of(where, inner);
+            }
+        }
+        this.returned(s.returning, in_);
+    }
+
+    fn sets(array<tree.set_item> changes, ?table t, scope s) {
+        foreach (changes as c) {
+            ?expr one = c.columns.length == 1 ? c.columns.first() : null;
+            ?named n = one is expr ? one.names.last() : null;
+            if (t is table && n is named && one is expr && (one.names.length == 1 || s.all.length == 1)) {
+                ?column to = s.all.length > 1 ? t.__column(n.name) : this.named_column(t, n);
+                if (to is column) {
+                    this.written(t, to, c.value, s);
+                    continue;
+                }
+                if (s.all.length > 1) {
+                    discard this.kind_of(one, s);
+                }
+            } else {
+                foreach (c.columns as x) {
+                    kind k = this.kind_of(x, s);
+                    if (c.columns.length == 1) {
+                        this.wanted(c.value, want(gives: k));
+                    }
+                }
+            }
+            discard this.kind_of(c.value, s);
+        }
+    }
+
+    fn update(tree.update_rows u) {
+        scope s = new scope(null);
+        ?table t = null;
+        foreach (u.tables as i => x) {
+            ?table got = this.target(x, s);
+            if (i == 0) {
+                t = got;
+            }
+        }
+        foreach (u.from as x) {
+            this.source_of(x, s, null);
+        }
+        this.sets(u.changes, t, s);
+        this.rest(u.where, u.order, u.limit, s);
+        this.returned(u.returning, s);
+    }
+
+    fn delete(tree.delete_rows d) {
+        scope s = new scope(null);
+        foreach (d.tables as x) {
+            discard this.target(x, s);
+        }
+        foreach (d.from as x) {
+            this.source_of(x, s, null);
+        }
+        this.rest(d.where, d.order, d.limit, s);
+        this.returned(d.returning, s);
+    }
+
+    fn rest(?expr where, array<tree.order_item> order, ?expr limit, scope s) {
+        if (where is expr) {
+            discard this.kind_of(where, s);
+        }
+        foreach (order as o) {
+            discard this.kind_of(o.value, s);
+        }
+        if (limit is expr) {
+            this.wanted(limit, want(gives: kind(name: "int", base: "int"), never_null: true));
+        }
+    }
+
+    fn returned(array<tree.select_item> items, scope s) {
+        if (items.is_empty()) {
+            return;
+        }
+        this.rows = true;
+        foreach (items as i) {
+            expr e = i.value;
+            if (e.kind == expr_kind.star) {
+                this.star = true;
+                foreach (this.all_of(e, s, true) as f) {
+                    this.result.push(f with { lo: i.lo, hi: i.hi });
+                }
+                continue;
+            }
+            kind k = this.kind_of(e, s);
+            ?named alias = i.alias;
+            string name = alias is named ? alias.name : (e.kind == expr_kind.column ? (e.names.last() ?? named(name: "", lo: 0, hi: 0)).name : "");
+            this.result.push(field(name: name, gives: k, lo: i.lo, hi: i.hi));
+        }
+    }
+}
+
+static readonly set<string> TEXT_CALLS = set("lower", "upper", "lcase", "ucase", "trim", "ltrim", "rtrim", "substr", "substring", "left", "right", "concat", "concat_ws", "replace", "reverse", "repeat", "lpad", "rpad", "hex", "group_concat", "string_agg", "date_format", "strftime", "to_char", "char", "printf", "format", "quote", "md5", "sha1", "sha2", "typeof", "json_extract", "json_unquote", "monthname", "dayname", "uuid", "version", "database");
+static readonly set<string> WHOLE_CALLS = set("length", "char_length", "character_length", "octet_length", "instr", "position", "strpos", "locate", "ascii", "unicode", "sign", "year", "month", "day", "dayofmonth", "dayofweek", "dayofyear", "weekday", "week", "quarter", "hour", "minute", "second", "datediff", "to_days", "unix_timestamp", "timestampdiff", "changes", "last_insert_rowid", "last_insert_id", "row_count", "found_rows", "json_array_length", "json_length", "crc32", "field", "find_in_set", "bit_count");
+
+// The type of a value that a calculation gives: no longer one with a rule.
+fn bare(kind k): kind {
+    return k.base == "" || k.cases != "" ? k with { name: k.base == "" ? k.name : k.base, cases: "" } : kind(name: k.base, nullable: k.nullable, base: k.base);
+}
+
+// The type of what is one or the other.
+public fn together(kind a, kind b): kind {
+    bool may = a.nullable || b.nullable;
+    if (a.name == "null" || a.name == "" || a.name == b.name) {
+        return b with { nullable: may };
+    }
+    if (b.name == "null" || b.name == "") {
+        return a with { nullable: may };
+    }
+    if (a.name == "?" || b.name == "?") {
+        // A value of the program takes the type of the others.
+        return (a.name == "?" ? b : a) with { nullable: may };
+    }
+    kind x = bare(a);
+    kind y = bare(b);
+    if (x.name == y.name) {
+        return x with { nullable: may };
+    }
+    array<string> numbers = ["bool", "int", "decimal", "float"];
+    int i = numbers.index_of(x.name) ?? -1;
+    int j = numbers.index_of(y.name) ?? -1;
+    return i < 0 || j < 0 ? kind(name: "?", nullable: may) : (i > j ? x : y) with { nullable: may };
+}
+
+// "the tables are `a`, `b` and `c`", at most twelve of them.
+fn listed(array<string> names, string before, string none): string {
+    if (names.is_empty()) {
+        return none;
+    }
+    array<string> some = names.slice(0, names.length.min(12)).map(fn(string n) => "`" + n + "`");
+    return before + " " + some.join(", ") + (names.length > 12 ? " and " + (names.length - 12) + " more" : "");
+}
+
+// "; did you mean `x`? Its columns are …", or "; its columns are …".
+fn more(string close, string names): string {
+    return close == "" ? "; " + names : close + " " + names.slice(0, 1).upper() + names.slice(1, names.length);
+}

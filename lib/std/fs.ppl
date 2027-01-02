@@ -1,0 +1,370 @@
+// std.fs (section 19.4): whole files and folders.
+//
+// The work is done by the C runtime, which sets an error kind and message
+// for the thread when it fails; the functions here turn those into the
+// error records below.
+
+@hosting_safe;
+
+import std.path.patterns;
+import std.random;
+
+// There is no such file or folder.
+public error record not_found {
+    string path;
+}
+
+// The user may not do that with the file.
+public error record permission_denied {
+    string path;
+}
+
+// There is a file or a folder with that name.
+public error record already_exists {
+    string path;
+}
+
+// Any other reason, as a full disk.
+public error record io_error {
+    string path;
+}
+
+// What `info` gives. `modified` counts nanoseconds since 1970-01-01 UTC,
+// as `std.time`'s `instant` will.
+public record file_info {
+    int size;
+    int modified;
+    bool is_dir;
+    bool is_file;
+    // With `follow: false`, a link itself, not what it names.
+    bool is_link = false;
+    bool is_socket = false;
+    // The permission bits, as `chmod` takes them (0o644 is 420).
+    int mode = 0;
+    // The numbers of the owner and the group.
+    int owner = 0;
+    int group = 0;
+    // Which file system the file is on, and its number there: two names of
+    // one file have the same pair.
+    int device = 0;
+    int inode = 0;
+}
+
+extern c {
+    fn last_kind(): int;
+    fn last_message(): string;
+    fn read_text_c(string path): string;
+    fn read_bytes_c(string path): bytes;
+    fn write_c(string path, bytes data, bool append);
+    fn write_like_c(string path, bytes data, string from);
+    fn stat_c(string path, bool follow);
+    fn stat_is_link(): bool;
+    fn stat_is_socket(): bool;
+    fn stat_mode(): int;
+    fn stat_owner(): int;
+    fn stat_group(): int;
+    fn stat_device(): int;
+    fn stat_inode(): int;
+    fn set_umask_c(int mask): int;
+    fn stat_size(): int;
+    fn stat_modified(): int;
+    fn stat_is_dir(): bool;
+    fn stat_is_file(): bool;
+    fn list_c(string dir): array<string>;
+}
+
+public extern c {
+    // Whether there is a file or a folder.
+    fn exists(string path): bool;
+    // The folder for files that are needed only for a while.
+    fn temp_dir(): string;
+}
+
+extern c {
+    fn make_dir_c(string path);
+    fn make_private_c(string path, bool folder);
+    fn remove_c(string path);
+    fn remove_all_c(string path);
+    fn rename_c(string from, string to);
+}
+
+// The error the runtime reported, as a record about `path`.
+fn failure(string path): error {
+    int kind = last_kind();
+    string message = last_message();
+    if (kind == 1) {
+        return not_found(path: path, message: message);
+    }
+    if (kind == 2) {
+        return permission_denied(path: path, message: message);
+    }
+    if (kind == 3) {
+        return already_exists(path: path, message: message);
+    }
+    return io_error(path: path, message: message);
+}
+
+fn done(string path): !void {
+    if (last_kind() != 0) {
+        return failure(path);
+    }
+}
+
+// A whole file as text; it has to be UTF-8.
+public fn read_text(string path): !string {
+    string text = read_text_c(path);
+    try done(path);
+    return text;
+}
+
+// A whole file as bytes.
+public fn read_bytes(string path): !bytes {
+    bytes data = read_bytes_c(path);
+    try done(path);
+    return data;
+}
+
+// Writes a whole file, in place of what was in it.
+public fn write_text(string path, string text): !void {
+    write_c(path, text.bytes(), false);
+    try done(path);
+}
+
+// The same with bytes.
+public fn write_bytes(string path, bytes data): !void {
+    write_c(path, data, false);
+    try done(path);
+}
+
+// Adds a text at the end of a file, which is made when it is not there.
+public fn append_text(string path, string text): !void {
+    write_c(path, text.bytes(), true);
+    try done(path);
+}
+
+// The same with bytes.
+public fn append_bytes(string path, bytes data): !void {
+    write_c(path, data, true);
+    try done(path);
+}
+
+// The details of a file. With `follow: false`, a link gives its own
+// details, as `lstat` does, and not those of the file it names.
+public fn info(string path, bool follow = true): !file_info {
+    stat_c(path, follow);
+    try done(path);
+    return file_info(
+        size: stat_size(),
+        modified: stat_modified(),
+        is_dir: stat_is_dir(),
+        is_file: stat_is_file(),
+        is_link: stat_is_link(),
+        is_socket: stat_is_socket(),
+        mode: stat_mode(),
+        owner: stat_owner(),
+        group: stat_group(),
+        device: stat_device(),
+        inode: stat_inode(),
+    );
+}
+
+// Sets this process's file mode creation mask, which takes bits away from
+// the mode of the files and folders it makes, and gives the old one; 0o077
+// (63) leaves them to their owner alone. It applies to every thread.
+public fn set_umask(int mask): int {
+    return set_umask_c(mask);
+}
+
+// The names of the files and folders in a folder, without the folder before them.
+public fn list(string dir): !array<string> {
+    array<string> names = list_c(dir);
+    try done(dir);
+    return names;
+}
+
+// A file or a folder that `walk` found.
+public record entry {
+    // From the folder that was given to `walk`, with it in front.
+    string path;
+    bool is_dir;
+    // A link is not followed, so a link to a folder is no folder here.
+    bool is_link;
+}
+
+// All that is in a folder and in the folders below it, sorted, a folder before what is
+// in it. What has one of the names in `skip` is left out, and is not opened. A folder
+// that goes away meanwhile, or that may not be read, is an error.
+public fn walk(string dir, array<string> skip = []): !array<entry> {
+    walker w = new walker(skip);
+    try w.into(dir);
+    return w.all;
+}
+
+class walker {
+    array<entry> all = [];
+    construct(public array<string> skip) {}
+
+    fn into(string dir): !void {
+        foreach (try list(dir) as name) {
+            if (this.skip.contains(name)) {
+                continue;
+            }
+            string path = below(dir, name);
+            stat_c(path, false);
+            try done(path);
+            entry e = entry(path: path, is_dir: stat_is_dir(), is_link: stat_is_link());
+            this.all.push(e);
+            if (e.is_dir) {
+                try this.into(path);
+            }
+        }
+    }
+}
+
+fn below(string dir, string name): string {
+    return dir == "" || dir.ends_with("/") ? dir + name : dir + "/" + name;
+}
+
+// The files and folders that a pattern means, sorted: `src/**/*.ppl`, `*.{png,jpg}`,
+// with the signs of `path.matches`. `**` does not follow links to folders; a part of
+// the pattern that names one does. A folder that is not there, or that may not be
+// read, has nothing in it.
+public fn glob(string pattern): !array<string> {
+    globber g = new globber();
+    foreach (patterns.read(pattern) as parts) {
+        try g.into(pattern.starts_with("/") ? "/" : "", parts, patterns.start(parts));
+    }
+    array<string> out = g.found.to_array();
+    out.sort();
+    return out;
+}
+
+class globber {
+    set<string> found = set();
+    construct() {}
+
+    // `at`: how far into the pattern `dir` has come (std.path.patterns).
+    fn into(string dir, array<string> parts, array<int> at): !void {
+        ?string only = at.length == 1 ? parts.get(at.first() ?? 0) : null;
+        array<string> names = [];
+        if (only is string && only != "**" && !patterns.has_signs(only)) {
+            // One name, which need not be looked for.
+            names = exists(below(dir, only)) ? [only] : [];
+        } else {
+            if (all = list(dir == "" ? "." : dir) is) {
+                not_found: return;
+                permission_denied: return;
+                error: return all;
+                default: names = all;
+            }
+        }
+        foreach (names as name) {
+            array<int> next = patterns.step(parts, at, name);
+            if (next.is_empty()) {
+                continue;
+            }
+            string path = below(dir, name);
+            if (patterns.ends(parts, next)) {
+                discard this.found.add(path);
+            }
+            // Only a part that is still to come leads into a folder.
+            if (next.any(fn(int i) => i < parts.length)) {
+                stat_c(path, !next.all(fn(int i) => i >= parts.length || (parts.get(i) ?? "") == "**" && at.contains(i)));
+                if (last_kind() == 0 && stat_is_dir()) {
+                    try this.into(path, parts, next);
+                }
+            }
+        }
+    }
+}
+
+// A folder of its own for files that are needed only for a while: it is made in
+// `temp_dir()`, only this user can look into it, and it goes with all that is in it at
+// the end of the variable that holds it.
+public resource temp_folder {
+    public readonly string path;
+    private bool kept = false;
+
+    construct(string prefix = "ppl"): !void {
+        this.path = try private_path(prefix, "", true);
+    }
+
+    // From now on it stays when the variable ends.
+    fn keep() {
+        this.kept = true;
+    }
+
+    destruct {
+        if (!this.kept) {
+            remove_all_c(this.path);
+        }
+    }
+}
+
+// The same for one file, which is empty at first: `new temp_file("report", ".pdf")`.
+public resource temp_file {
+    public readonly string path;
+    private bool kept = false;
+
+    construct(string prefix = "ppl", string ending = ""): !void {
+        this.path = try private_path(prefix, ending, false);
+    }
+
+    fn keep() {
+        this.kept = true;
+    }
+
+    destruct {
+        if (!this.kept) {
+            remove_c(this.path);
+        }
+    }
+}
+
+// Makes one that was not there, with a name that nobody can know before.
+fn private_path(string prefix, string ending, bool folder): !string {
+    if (prefix.contains("/") || ending.contains("/")) {
+        return io_error(path: prefix, message: "a name for a temporary file has no `/` in it");
+    }
+    while (true) {
+        string path = below(temp_dir(), prefix + "-" + random.token(8) + ending);
+        make_private_c(path, folder);
+        if (done(path) is) {
+            already_exists: continue;
+            error: return failure(path);
+            default: return path;
+        }
+    }
+}
+
+// Makes the missing parents too; no error when the folder exists.
+public fn make_dir(string path): !void {
+    make_dir_c(path);
+    try done(path);
+}
+
+// A file or an empty folder.
+public fn remove(string path): !void {
+    remove_c(path);
+    try done(path);
+}
+
+// A folder and everything in it.
+public fn remove_all(string path): !void {
+    remove_all_c(path);
+    try done(path);
+}
+
+// Gives a file or a folder another name or place on the same disk.
+public fn rename(string from, string to): !void {
+    rename_c(from, to);
+    try done(from);
+}
+
+// A new file gets the permissions of `from`; one that is replaced keeps
+// its own.
+public fn copy(string from, string to): !void {
+    bytes data = try read_bytes(from);
+    write_like_c(to, data, from);
+    try done(to);
+}

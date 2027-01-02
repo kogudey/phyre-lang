@@ -1,0 +1,1183 @@
+// Types as the checker sees them (section 3), as in the Rust checker's
+// `types.rs`.
+//
+// Every type is interned once and named by its place in `types.list`, so
+// comparing two types is comparing two numbers. Unions are kept flat,
+// sorted and without repeats (section 3.4). The order types are made in
+// is the order of their numbers, and a union lists its members in that
+// order, so the checker makes them in the same order as the Rust one.
+
+// The kinds of type.
+const int K_UNKNOWN = 0;
+const int K_NEVER = 1;
+const int K_VOID = 2;
+const int K_BOOL = 3;
+const int K_INT = 4;
+const int K_FLOAT = 5;
+const int K_STRING = 6;
+const int K_BYTES = 7;
+const int K_DURATION = 8;
+const int K_NULL = 9;
+const int K_UNDEFINED = 10;
+const int K_ERROR = 11;
+const int K_RECORD = 12;
+const int K_ENUM = 13;
+const int K_ARRAY = 14;
+const int K_MAP = 15;
+const int K_SET = 16;
+const int K_FIXED = 17;
+const int K_CLASS = 18;
+const int K_IFACE = 19;
+const int K_FUNC = 20;
+const int K_PARAM = 21;
+const int K_INST = 22;
+const int K_UNION = 23;
+const int K_TYPEOF = 24;
+const int K_HANDLE = 25;
+const int K_CSTR = 26;
+const int K_CPTR = 27;
+// A type with a rule (section 3.12): `a` is its base and `n` its rule.
+// `get` gives the base's parts for it, so only code that asks `rule_of`
+// tells the two apart.
+const int K_RULED = 28;
+// `decimal` (section 5.13). It has no fixed number: a program that names
+// it gets it then (`decimal_t`), so the numbers of the other types stay
+// what they are in the compiler written in Rust.
+const int K_DECIMAL = 29;
+// `complex` and `complex32` (section 5.16); `a` says of which floats.
+const int K_COMPLEX = 30;
+
+// The rules a type may carry.
+const int R_RANGE = 0;
+const int R_LENGTH = 1;
+const int R_HANDLE = 2;
+// `@rule.check` alone, with no ends.
+const int R_CHECK = 3;
+
+// The rule of one type: `@rule.range(lo, hi)` on integers, `@rule.range(flo, fhi)`
+// on floats (`is_float`), `@rule.length(lo, hi)`, or `@rule.resource_only`.
+record rule {
+    string name;
+    int kind;
+    int base;
+    bool is_float = false;
+    int lo = 0;
+    int hi = 0;
+    float flo = 0.0;
+    float fhi = 0.0;
+    // The ends of a `decimal`, or of an integer of 128 bits, as they are
+    // written: they may not fit the others.
+    string tlo = "";
+    string thi = "";
+    // The `@rule.check` annotations, as nodes of file `file`.
+    array<int> checks = [];
+    int file = -1;
+    // The first annotation.
+    int ann = -1;
+}
+
+// -1, 0 or 1 for two numbers written with digits, a `-` and a point.
+fn compare_text(string a, string b): int {
+    bool na = a.starts_with("-") && !a.chars().all(fn(string c) => c == "-" || c == "0" || c == ".");
+    bool nb = b.starts_with("-") && !b.chars().all(fn(string c) => c == "-" || c == "0" || c == ".");
+    if (na != nb) {
+        return na ? -1 : 1;
+    }
+    array<string> x = parts_of_text(a);
+    array<string> y = parts_of_text(b);
+    string p = x.get(0) ?? "";
+    string q = y.get(0) ?? "";
+    int size = p.length.max(q.length);
+    string f = x.get(1) ?? "";
+    string g = y.get(1) ?? "";
+    int rest = f.length.max(g.length);
+    int r = (p.pad_start(size, "0") + f.pad_end(rest, "0")) <=> (q.pad_start(size, "0") + g.pad_end(rest, "0"));
+    return na ? -r : r;
+}
+
+fn parts_of_text(string a): array<string> {
+    string s = a.starts_with("-") ? a.slice(1) : a;
+    int at = s.find(".") ?? s.length;
+    return [s.slice(0, at), s.slice((at + 1).min(s.length))];
+}
+
+// The fixed type numbers.
+const int UNKNOWN = 0;
+const int NEVER = 1;
+const int VOID = 2;
+const int BOOL = 3;
+const int INT = 4;
+const int FLOAT = 5;
+const int STRING = 6;
+const int BYTES = 7;
+const int DURATION = 8;
+const int NULL = 9;
+const int UNDEFINED = 10;
+const int ERROR = 11;
+const int CSTRING = 12;
+const int CPOINTER = 13;
+
+// Integer types, in the Rust `IntTy` order; `int` is I64, `byte` U8.
+const int I8 = 0;
+const int I16 = 1;
+const int I32 = 2;
+const int I64 = 3;
+const int U8 = 4;
+const int U16 = 5;
+const int U32 = 6;
+const int U64 = 7;
+// `int128` and `uint128`, which only this compiler has: they come after
+// the others, whose numbers stay as the compiler written in Rust has them.
+const int I128 = 8;
+const int U128 = 9;
+
+const int F32 = 0;
+const int F64 = 1;
+
+// Handles: `thread<T>`, `shared T`, `atomic<T>` and `channel<T>`.
+const int H_THREAD = 0;
+const int H_SHARED = 1;
+
+// Whether `t` is `shared` or an atomic: a box that several threads may use.
+fn is_box(types t, int ty): bool {
+    int h = t.handle_kind(ty);
+    return h == H_SHARED || h == H_ATOMIC;
+}
+
+const int H_ATOMIC = 2;
+const int H_CHANNEL = 3;
+
+// One type. What `a`, `b`, `n`, `flag`, `name` and `list` hold depends
+// on the kind:
+//
+//   int, float          a  which one
+//   record, enum, class, iface    a  its number
+//   array, set, typeof  a  the element type
+//   map                 a  key, b value
+//   fixed               a  element, n length
+//   func                list  parameters, b return type
+//   param               name
+//   inst                name, flag iface, a generic, list arguments
+//   union               list  members
+//   handle              a  which handle, b inner type
+record ty {
+    int k;
+    int a = 0;
+    int b = 0;
+    int n = 0;
+    bool flag = false;
+    string name = "";
+    array<int> list = [];
+}
+
+// What `show` writes for the kinds with no parts, by kind number.
+static readonly array<string> plain_names = ["<unknown>", "never", "void", "bool", "int", "float", "string", "bytes", "duration", "null", "undefined", "error", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "cstring", "cpointer", "", "decimal"];
+
+fn int_signed(int i): bool {
+    return i <= I64 || i == I128;
+}
+
+fn int_bits(int i): int {
+    if (i >= I128) {
+        return 128;
+    }
+    int j = i % 4;
+    if (j == 0) {
+        return 8;
+    } elseif (j == 1) {
+        return 16;
+    } elseif (j == 2) {
+        return 32;
+    }
+    return 64;
+}
+
+// The lowest and the highest value of an integer type. A `uint64` above
+// the highest `int` is not followed, so its range ends there; nor is a
+// 128-bit number outside an `int`.
+fn int_low(int i): int {
+    if (!int_signed(i)) {
+        return 0;
+    }
+    int bits = int_bits(i);
+    if (bits >= 64) {
+        return -9223372036854775807 - 1;
+    }
+    return -(1 << (bits - 1));
+}
+
+fn int_high(int i): int {
+    int bits = int_bits(i);
+    if (bits >= 64) {
+        return 9223372036854775807;
+    }
+    if (int_signed(i)) {
+        return (1 << (bits - 1)) - 1;
+    }
+    return (1 << bits) - 1;
+}
+
+fn int_name(int i): string {
+    array<string> names = ["int8", "int16", "int32", "int", "uint8", "uint16", "uint32", "uint64", "int128", "uint128"];
+    return names.get(i) ?? "?";
+}
+
+fn ints(array<int> xs): string {
+    array<string> out = [];
+    for (int i = 0; i < xs.length; i++) {
+        out.push(string(xs.get(i) ?? 0));
+    }
+    return out.join(",");
+}
+
+// How many numbers a file has for its own types, and how many files have
+// them. The numbers below `ROOM` are those of `types.list`. All fit in 31
+// bits, as the generated C needs.
+const int ROOM = 1 << 18;
+const int SLOTS = 4096;
+
+// The types first seen in one file of the program.
+class slot {
+    public array<ty> list = [];
+    construct() {}
+}
+
+class types {
+    array<ty> list = [];
+    // The types first seen in the program's own files, while those of the
+    // standard library go into `list`: file `own_slot` has them in `own` at
+    // that place (-1: `list`). So a new type in one file does not change the
+    // numbers of those in others.
+    array<slot> own = [];
+    int own_slot = -1;
+    // Those of `own` that the library uses too.
+    set<int> used_by_std = set();
+    map<string, int> index = [];
+    array<string> record_names = [];
+    array<bool> record_is_error = [];
+    array<string> enum_names = [];
+    array<string> class_names = [];
+    array<int> class_parent = [];
+    array<array<int>> class_ifaces = [];
+    array<bool> class_resource = [];
+    array<bool> iface_resource = [];
+    array<string> iface_names = [];
+    array<rule> rules = [];
+
+    // How many types have a fixed number, the same in every program.
+    int fixed_count = 0;
+
+    construct() {
+        for (int k = 0; k <= K_CPTR; k++) {
+            if (k == K_INT) {
+                this.intern(ty(k: K_INT, a: I64));
+            } elseif (k == K_FLOAT) {
+                this.intern(ty(k: K_FLOAT, a: F64));
+            } elseif (k <= K_ERROR || k >= K_CSTR) {
+                this.intern(ty(k: k));
+            }
+        }
+        this.fixed_count = this.list.length;
+    }
+
+    fn intern(ty t): int {
+        string key = string(t.k) + "|" + string(t.a) + "|" + string(t.b) + "|" + string(t.n) + "|" + (t.flag ? "1" : "0") + "|" + t.name + "|" + ints(t.list);
+        int have = this.index.get(key, -1);
+        if (have >= 0) {
+            if (have >= ROOM && this.own_slot < 0 && this.used_by_std.add(have)) {
+                // The library would have added it here, so the numbers of
+                // the types after it stay as they are without the program.
+                this.list.push(ty(k: K_UNKNOWN));
+            }
+            return have;
+        }
+        int id = this.list.length;
+        int at = this.own_slot;
+        if (at >= 0 && at < SLOTS) {
+            while (this.own.length <= at) {
+                this.own.push(new slot());
+            }
+            slot s = this.own.get(at) ?? new slot();
+            if (s.list.length < ROOM) {
+                id = (at + 1) * ROOM + s.list.length;
+                s.list.push(t);
+            }
+        }
+        if (id == this.list.length) {
+            this.list.push(t);
+        }
+        this.index[key] = id;
+        return id;
+    }
+
+    // The number of every type.
+    fn all(): array<int> {
+        array<int> out = [];
+        for (int i = 0; i < this.list.length; i++) {
+            out.push(i);
+        }
+        foreach (this.own as at => s) {
+            for (int i = 0; i < s.list.length; i++) {
+                out.push((at + 1) * ROOM + i);
+            }
+        }
+        return out;
+    }
+
+    fn len(): int {
+        return this.list.length;
+    }
+
+    // The type as it was made, a type with a rule included.
+    fn raw(int id): ty {
+        if (id < ROOM || this.own.is_empty()) {
+            return this.list.get(id) ?? ty(k: K_UNKNOWN);
+        }
+        slot s = this.own.get(id / ROOM - 1) ?? new slot();
+        return s.list.get(id % ROOM) ?? ty(k: K_UNKNOWN);
+    }
+
+    // The parts of a type; those of its base for a type with a rule.
+    fn get(int id): ty {
+        ty x = this.raw(id);
+        if (x.k == K_RULED) {
+            return this.raw(x.a);
+        }
+        return x;
+    }
+
+    // A new type with a rule (section 3.12).
+    fn add_rule(rule r): int {
+        int id = this.rules.length;
+        if (r.base == UNKNOWN) {
+            return UNKNOWN;
+        }
+        this.rules.push(r);
+        return this.intern(ty(k: K_RULED, a: r.base, n: id));
+    }
+
+    // The type whose rule is number `i`.
+    fn ruled_ty(int i): int {
+        return this.intern(ty(k: K_RULED, a: this.rule(i).base, n: i));
+    }
+
+    // Whether values are tested by a function that the compiler writes
+    // (`sema.rules`): for `@rule.check`, and for integers of 128 bits, which
+    // the C written in place does not take.
+    fn by_function(rule r): bool {
+        ty b = this.raw(r.base);
+        return !r.checks.is_empty() || r.tlo != "" || r.kind == R_RANGE && b.k == K_INT && int_bits(b.a) == 128;
+    }
+
+    // The number of the rule of `t`, or -1.
+    fn rule_of(int t): int {
+        ty x = this.raw(t);
+        return x.k == K_RULED ? x.n : -1;
+    }
+
+    fn rule(int i): rule {
+        return this.rules.get(i) ?? rule(name: "?", kind: R_RANGE, base: UNKNOWN);
+    }
+
+    // The kind of the rule of `t`, or -1.
+    fn rule_kind(int t): int {
+        int r = this.rule_of(t);
+        return r < 0 ? -1 : this.rule(r).kind;
+    }
+
+    // The base of a type with a rule, or `t` itself.
+    fn base_of(int t): int {
+        ty x = this.raw(t);
+        return x.k == K_RULED ? x.a : t;
+    }
+
+    // Whether `t` is, or holds, a type marked `@rule.resource_only` (section 9.6).
+    fn has_handle(int t): bool {
+        ty x = this.raw(t);
+        if (x.k == K_RULED) {
+            return this.rule(x.n).kind == R_HANDLE;
+        } elseif (x.k == K_ARRAY || x.k == K_SET || x.k == K_FIXED) {
+            return this.has_handle(x.a);
+        } elseif (x.k == K_MAP) {
+            return this.has_handle(x.a) || this.has_handle(x.b);
+        } elseif (x.k == K_HANDLE) {
+            return this.has_handle(x.b);
+        } elseif (x.k == K_UNION || x.k == K_FUNC) {
+            foreach (x.list as m) {
+                if (this.has_handle(m)) {
+                    return true;
+                }
+            }
+            return x.k == K_FUNC && this.has_handle(x.b);
+        }
+        return false;
+    }
+
+    // `t` with the base in place of each type with a rule inside it, for
+    // arrays of numbers: `array<salary>` gives `array<int>`.
+    fn based(int t): int {
+        ty x = this.raw(t);
+        if (x.k == K_RULED) {
+            return x.a;
+        } elseif (x.k == K_ARRAY && this.rule_of(x.a) >= 0) {
+            return this.array_t(this.base_of(x.a));
+        } elseif (x.k == K_FIXED && this.rule_of(x.a) >= 0) {
+            return this.fixed(this.base_of(x.a), x.n);
+        }
+        return t;
+    }
+
+    fn kind(int id): int {
+        return this.get(id).k;
+    }
+
+    fn complex_t(int f): int {
+        return this.intern(ty(k: K_COMPLEX, a: f));
+    }
+
+    // The type of the parts of a complex number.
+    fn part_of(int t): int {
+        return this.float_t(this.get(t).a);
+    }
+
+    fn decimal_t(): int {
+        return this.intern(ty(k: K_DECIMAL));
+    }
+
+    fn int_t(int i): int {
+        return this.intern(ty(k: K_INT, a: i));
+    }
+
+    fn float_t(int f): int {
+        return this.intern(ty(k: K_FLOAT, a: f));
+    }
+
+    fn add_record(string name, bool is_error): int {
+        int id = this.record_names.length;
+        this.record_names.push(name);
+        this.record_is_error.push(is_error);
+        this.intern(ty(k: K_RECORD, a: id));
+        return id;
+    }
+
+    fn add_enum(string name): int {
+        int id = this.enum_names.length;
+        this.enum_names.push(name);
+        this.intern(ty(k: K_ENUM, a: id));
+        return id;
+    }
+
+    fn add_class(string name): int {
+        int id = this.class_names.length;
+        this.class_names.push(name);
+        this.class_parent.push(-1);
+        this.class_ifaces.push([]);
+        this.class_resource.push(false);
+        this.intern(ty(k: K_CLASS, a: id));
+        return id;
+    }
+
+    fn add_iface(string name): int {
+        int id = this.iface_names.length;
+        this.iface_names.push(name);
+        this.iface_resource.push(false);
+        this.intern(ty(k: K_IFACE, a: id));
+        return id;
+    }
+
+    fn set_class_parent(int c, int parent) {
+        discard this.class_parent[c] = parent;
+    }
+
+    fn set_class_resource(int c) {
+        discard this.class_resource[c] = true;
+    }
+
+    fn is_resource_class(int c): bool {
+        return this.class_resource.get(c) ?? false;
+    }
+
+    fn set_iface_resource(int i) {
+        discard this.iface_resource[i] = true;
+    }
+
+    fn is_resource_iface(int i): bool {
+        return this.iface_resource.get(i) ?? false;
+    }
+
+    // Whether a value of `t` may be a resource.
+    fn holds_resource(int t): bool {
+        ty x = this.get(t);
+        if (x.k == K_CLASS) {
+            return this.is_resource_class(x.a);
+        } elseif (x.k == K_IFACE) {
+            return this.is_resource_iface(x.a);
+        } elseif (x.k == K_HANDLE) {
+            return x.a == H_CHANNEL;
+        } elseif (x.k == K_UNION) {
+            foreach (x.list as m) {
+                if (this.holds_resource(m)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // The members of `t`, or `t` itself, that are resources.
+    fn resource_members(int t): array<int> {
+        array<int> out = [];
+        foreach (this.is_union(t) ? this.members(t) : [t] as m) {
+            ty x = this.get(m);
+            if ((x.k == K_CLASS && this.is_resource_class(x.a)) || (x.k == K_IFACE && this.is_resource_iface(x.a))) {
+                out.push(m);
+            }
+        }
+        return out;
+    }
+
+    fn is_resource(int t): bool {
+        ty x = this.get(t);
+        return (x.k == K_CLASS && this.is_resource_class(x.a)) || (x.k == K_IFACE && this.is_resource_iface(x.a));
+    }
+
+    // Whether `t` holds a resource inside a collection or a function type.
+    fn resource_inside(int t): bool {
+        ty x = this.get(t);
+        if (x.k == K_ARRAY || x.k == K_SET || x.k == K_FIXED) {
+            return this.holds_resource(x.a) || this.resource_inside(x.a);
+        } elseif (x.k == K_MAP) {
+            return this.holds_resource(x.a) || this.resource_inside(x.a) || this.holds_resource(x.b) || this.resource_inside(x.b);
+        } elseif (x.k == K_FUNC) {
+            foreach (x.list as p) {
+                if (this.resource_inside(p)) {
+                    return true;
+                }
+            }
+            return this.resource_inside(x.b);
+        } elseif (x.k == K_UNION) {
+            foreach (x.list as m) {
+                if (this.resource_inside(m)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    fn set_class_ifaces(int c, array<int> ifaces) {
+        discard this.class_ifaces[c] = ifaces;
+    }
+
+    fn class_ty(int c): int {
+        return this.intern(ty(k: K_CLASS, a: c));
+    }
+
+    fn iface_ty(int i): int {
+        return this.intern(ty(k: K_IFACE, a: i));
+    }
+
+    fn class_name(int c): string {
+        return this.class_names.get(c) ?? "?";
+    }
+
+    fn iface_name(int i): string {
+        return this.iface_names.get(i) ?? "?";
+    }
+
+    // Whether `a` is `b` or extends it, directly or not.
+    fn is_subclass(int a, int b): bool {
+        int k = a;
+        int steps = 0;
+        while (k >= 0) {
+            if (k == b) {
+                return true;
+            }
+            steps++;
+            if (steps > this.class_names.length) {
+                return false;
+            }
+            k = this.class_parent.get(k) ?? -1;
+        }
+        return false;
+    }
+
+    // Whether class `c` or one of its parents implements `i`.
+    fn implements(int c, int i): bool {
+        int k = c;
+        int steps = 0;
+        while (k >= 0) {
+            array<int> own = this.class_ifaces.get(k) ?? [];
+            if (own.contains(i)) {
+                return true;
+            }
+            steps++;
+            if (steps > this.class_names.length) {
+                return false;
+            }
+            k = this.class_parent.get(k) ?? -1;
+        }
+        return false;
+    }
+
+    fn is_object(int t): bool {
+        int k = this.kind(t);
+        return k == K_CLASS || k == K_IFACE;
+    }
+
+    fn object_fits(int m, int n): bool {
+        ty x = this.get(m);
+        ty y = this.get(n);
+        if (x.k == K_CLASS && y.k == K_CLASS) {
+            return this.is_subclass(x.a, y.a);
+        } elseif (x.k == K_CLASS && y.k == K_IFACE) {
+            return this.implements(x.a, y.a);
+        } elseif (x.k == K_IFACE && y.k == K_IFACE) {
+            return x.a == y.a;
+        } elseif (x.k == K_TYPEOF && y.k == K_TYPEOF) {
+            // A class where its parent is expected, `cat` as a `type<animal>`.
+            return this.object_fits(x.a, y.a);
+        }
+        return false;
+    }
+
+    fn array_t(int elem): int {
+        return this.intern(ty(k: K_ARRAY, a: elem));
+    }
+
+    fn map_t(int k, int v): int {
+        return this.intern(ty(k: K_MAP, a: k, b: v));
+    }
+
+    fn set_t(int elem): int {
+        return this.intern(ty(k: K_SET, a: elem));
+    }
+
+    fn func(array<int> params, int ret): int {
+        return this.intern(ty(k: K_FUNC, b: ret, list: params));
+    }
+
+    // A function type whose last parameter may be variadic: an `array<T>`
+    // that a call fills with single values and `...` spreads (section
+    // 10.5); `flag` says so.
+    fn vfunc(array<int> params, int ret, bool variadic): int {
+        return this.intern(ty(k: K_FUNC, b: ret, list: params, flag: variadic && !params.is_empty()));
+    }
+
+    fn inst(string name, bool iface, int generic, array<int> args): int {
+        return this.intern(ty(k: K_INST, name: name, flag: iface, a: generic, list: args));
+    }
+
+    fn show_list(array<int> xs): string {
+        array<string> out = [];
+        foreach (xs as x) {
+            out.push(this.show(x));
+        }
+        return out.join(", ");
+    }
+
+    fn param(string name): int {
+        return this.intern(ty(k: K_PARAM, name: name));
+    }
+
+    // `t` with each type parameter replaced by its binding; an unbound
+    // one becomes `unknown`.
+    fn subst(int t, map<string, int> bind): int {
+        ty x = this.get(t);
+        if (x.k == K_PARAM) {
+            return bind.get(x.name, UNKNOWN);
+        } elseif (x.k == K_ARRAY) {
+            return this.array_t(this.subst(x.a, bind));
+        } elseif (x.k == K_SET) {
+            return this.set_t(this.subst(x.a, bind));
+        } elseif (x.k == K_FIXED) {
+            return this.fixed(this.subst(x.a, bind), x.n);
+        } elseif (x.k == K_MAP) {
+            int k = this.subst(x.a, bind);
+            int v = this.subst(x.b, bind);
+            return this.map_t(k, v);
+        } elseif (x.k == K_FUNC) {
+            array<int> ps = [];
+            foreach (x.list as p) {
+                ps.push(this.subst(p, bind));
+            }
+            int r = this.subst(x.b, bind);
+            return this.vfunc(ps, r, x.flag);
+        } elseif (x.k == K_TYPEOF) {
+            return this.type_of(this.subst(x.a, bind));
+        } elseif (x.k == K_HANDLE) {
+            return this.handle(x.a, this.subst(x.b, bind));
+        } elseif (x.k == K_UNION) {
+            array<int> ms = [];
+            foreach (x.list as m) {
+                ms.push(this.subst(m, bind));
+            }
+            return this.union(ms);
+        } elseif (x.k == K_INST) {
+            array<int> args = [];
+            foreach (x.list as a) {
+                args.push(this.subst(a, bind));
+            }
+            return this.inst(x.name, x.flag, x.a, args);
+        }
+        return t;
+    }
+
+    // Whether `t` mentions a pattern use of a generic class or interface.
+    fn has_inst(int t): bool {
+        ty x = this.get(t);
+        if (x.k == K_INST) {
+            return true;
+        } elseif (x.k == K_ARRAY || x.k == K_SET || x.k == K_FIXED || x.k == K_TYPEOF) {
+            return this.has_inst(x.a);
+        } elseif (x.k == K_HANDLE) {
+            return this.has_inst(x.b);
+        } elseif (x.k == K_MAP) {
+            return this.has_inst(x.a) || this.has_inst(x.b);
+        } elseif (x.k == K_FUNC || x.k == K_UNION) {
+            foreach (x.list as p) {
+                if (this.has_inst(p)) {
+                    return true;
+                }
+            }
+            return x.k == K_FUNC && this.has_inst(x.b);
+        }
+        return false;
+    }
+
+    // Whether `t` mentions a type parameter.
+    fn has_param(int t): bool {
+        ty x = this.get(t);
+        if (x.k == K_PARAM || x.k == K_INST) {
+            return true;
+        } elseif (x.k == K_ARRAY || x.k == K_SET || x.k == K_FIXED || x.k == K_TYPEOF) {
+            return this.has_param(x.a);
+        } elseif (x.k == K_HANDLE) {
+            return this.has_param(x.b);
+        } elseif (x.k == K_MAP) {
+            return this.has_param(x.a) || this.has_param(x.b);
+        } elseif (x.k == K_FUNC || x.k == K_UNION) {
+            foreach (x.list as p) {
+                if (this.has_param(p)) {
+                    return true;
+                }
+            }
+            return x.k == K_FUNC && this.has_param(x.b);
+        }
+        return false;
+    }
+
+    fn type_of(int t): int {
+        return this.intern(ty(k: K_TYPEOF, a: t));
+    }
+
+    fn handle(int h, int t): int {
+        return this.intern(ty(k: K_HANDLE, a: h, b: t));
+    }
+
+    fn is_handle(int t): bool {
+        return this.kind(t) == K_HANDLE;
+    }
+
+    // `thread<T>` or an array of them (section 11.3).
+    fn joins(int t): bool {
+        ty x = this.get(t);
+        if (x.k == K_HANDLE) {
+            return x.a == H_THREAD;
+        } elseif (x.k == K_ARRAY) {
+            ty e = this.get(x.a);
+            return e.k == K_HANDLE && e.a == H_THREAD;
+        }
+        return false;
+    }
+
+    fn fixed(int elem, int n): int {
+        return this.intern(ty(k: K_FIXED, a: elem, n: n));
+    }
+
+    fn record_ty(int r): int {
+        return this.intern(ty(k: K_RECORD, a: r));
+    }
+
+    fn enum_ty(int e): int {
+        return this.intern(ty(k: K_ENUM, a: e));
+    }
+
+    // Builds a union, flattening, sorting and dropping repeats. A specific
+    // error record next to `error` is absorbed by it.
+    fn union(array<int> members): int {
+        array<int> flat = [];
+        foreach (members as m) {
+            ty x = this.get(m);
+            if (x.k == K_UNION) {
+                foreach (x.list as y) {
+                    flat.push(y);
+                }
+            } elseif (x.k == K_UNKNOWN) {
+                return UNKNOWN;
+            } elseif (x.k != K_NEVER) {
+                flat.push(m);
+            }
+        }
+        if (flat.contains(ERROR)) {
+            array<int> kept = [];
+            foreach (flat as m) {
+                if (!this.is_error_record(m)) {
+                    kept.push(m);
+                }
+            }
+            flat = kept;
+        }
+        flat.sort();
+        array<int> out = [];
+        foreach (flat as m) {
+            if ((out.last() ?? -1) != m) {
+                out.push(m);
+            }
+        }
+        if (out.length == 0) {
+            return NEVER;
+        } elseif (out.length == 1) {
+            return out.get(0) ?? UNKNOWN;
+        }
+        return this.intern(ty(k: K_UNION, list: out));
+    }
+
+    fn members(int t): array<int> {
+        ty x = this.get(t);
+        if (x.k == K_UNION) {
+            return x.list;
+        } elseif (x.k == K_NEVER) {
+            return [];
+        }
+        return [t];
+    }
+
+    fn is_union(int t): bool {
+        return this.kind(t) == K_UNION;
+    }
+
+    fn is_error_record(int t): bool {
+        ty x = this.get(t);
+        return x.k == K_RECORD && (this.record_is_error.get(x.a) ?? false);
+    }
+
+    fn is_error_member(int t): bool {
+        return t == ERROR || this.is_error_record(t);
+    }
+
+    fn contains(int t, int member): bool {
+        return this.members(t).contains(member);
+    }
+
+    // The integer kind of `t`, or -1.
+    fn int_ty(int t): int {
+        ty x = this.get(t);
+        if (x.k == K_INT) {
+            return x.a;
+        }
+        return -1;
+    }
+
+    // Lossless widening between two non-union types (section 3.11).
+    fn widens(int from, int to): bool {
+        if (from == to) {
+            return true;
+        }
+        if (this.rule_of(to) >= 0) {
+            // Only a value of the type itself has passed its test.
+            return false;
+        }
+        int fr = this.rule_of(from);
+        if (fr >= 0) {
+            // A type with a rule widens to its base, and on as the base
+            // does (section 3.12); a handle does not.
+            rule r = this.rule(fr);
+            return r.kind != R_HANDLE && (r.base == to || this.widens(r.base, to));
+        }
+        ty x = this.get(from);
+        ty y = this.get(to);
+        if (x.k == K_INT && y.k == K_INT) {
+            bool xs = int_signed(x.a);
+            bool ys = int_signed(y.a);
+            if (xs == ys) {
+                return int_bits(x.a) < int_bits(y.a);
+            }
+            return !xs && ys && int_bits(x.a) < int_bits(y.a);
+        }
+        if (y.k == K_COMPLEX) {
+            return (x.k == K_FLOAT || x.k == K_COMPLEX) && x.a <= y.a;
+        }
+        return x.k == K_FLOAT && y.k == K_FLOAT && x.a == F32 && y.a == F64;
+    }
+
+    fn member_fits(int m, int n): bool {
+        return m == n || (n == ERROR && this.is_error_record(m)) || this.widens(m, n) || this.object_fits(m, n);
+    }
+
+    // Whether a value of type `from` may go where `to` is expected.
+    fn assignable(int from, int to): bool {
+        if (from == to || from == UNKNOWN || to == UNKNOWN || from == NEVER) {
+            return true;
+        }
+        array<int> targets = this.members(to);
+        foreach (this.members(from) as m) {
+            bool fits = false;
+            foreach (targets as n) {
+                if (this.member_fits(m, n)) {
+                    fits = true;
+                    break;
+                }
+            }
+            if (!fits) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // The type as PPL writes it, for messages.
+    fn show(int t): string {
+        int shown_rule = this.rule_of(t);
+        if (shown_rule >= 0) {
+            return this.rule(shown_rule).name;
+        }
+        ty x = this.get(t);
+        if (x.k == K_COMPLEX) {
+            return x.a == F64 ? "complex" : "complex32";
+        }
+        if (x.k <= K_ERROR || x.k == K_CSTR || x.k == K_CPTR || x.k == K_DECIMAL) {
+            if (x.k == K_INT) {
+                return int_name(x.a);
+            } elseif (x.k == K_FLOAT) {
+                return x.a == F64 ? "float" : "float32";
+            }
+            return plain_names.get(x.k) ?? "?";
+        } elseif (x.k == K_RECORD) {
+            return this.record_names.get(x.a) ?? "?";
+        } elseif (x.k == K_ENUM) {
+            return this.enum_names.get(x.a) ?? "?";
+        } elseif (x.k == K_CLASS) {
+            return this.class_name(x.a);
+        } elseif (x.k == K_IFACE) {
+            return this.iface_name(x.a);
+        } elseif (x.k == K_ARRAY) {
+            return "array<" + this.show(x.a) + ">";
+        } elseif (x.k == K_MAP) {
+            return "map<" + this.show(x.a) + ", " + this.show(x.b) + ">";
+        } elseif (x.k == K_SET) {
+            return "set<" + this.show(x.a) + ">";
+        } elseif (x.k == K_FUNC) {
+            array<string> ps = [];
+            foreach (x.list as i => p) {
+                ty px = this.get(p);
+                if (x.flag && i == x.list.length - 1 && px.k == K_ARRAY) {
+                    ps.push(this.show(px.a) + " ...");
+                } else {
+                    ps.push(this.show(p));
+                }
+            }
+            return "fn(" + ps.join(", ") + "): " + this.show(x.b);
+        } elseif (x.k == K_PARAM) {
+            return x.name;
+        } elseif (x.k == K_TYPEOF) {
+            return "type<" + this.show(x.a) + ">";
+        } elseif (x.k == K_HANDLE) {
+            string inner = this.show(x.b);
+            if (x.a == H_THREAD) {
+                return "thread<" + inner + ">";
+            } elseif (x.a == H_SHARED) {
+                return "shared " + inner;
+            } elseif (x.a == H_ATOMIC) {
+                return "atomic<" + inner + ">";
+            }
+            return "channel<" + inner + ">";
+        } elseif (x.k == K_INST) {
+            return x.name + "<" + this.show_list(x.list) + ">";
+        } elseif (x.k == K_FIXED) {
+            string inner = this.show(x.a);
+            if (this.is_union(x.a)) {
+                return "(" + inner + ")[" + string(x.n) + "]";
+            }
+            return inner + "[" + string(x.n) + "]";
+        }
+        // A union: use the prefix shorthands where they say it exactly.
+        bool has_null = x.list.contains(NULL);
+        bool has_undef = x.list.contains(UNDEFINED);
+        bool has_err = x.list.contains(ERROR);
+        array<int> rest = [];
+        foreach (x.list as m) {
+            if (m != NULL && m != UNDEFINED && m != ERROR) {
+                rest.push(m);
+            }
+        }
+        string prefix = "";
+        if (has_null && !has_undef && !has_err) {
+            prefix = "?";
+        } elseif (has_null && has_undef && !has_err) {
+            prefix = "??";
+        } elseif (!has_null && !has_undef && has_err) {
+            prefix = "!";
+        } elseif (has_null && has_undef && has_err) {
+            prefix = "~";
+        } elseif (has_null && !has_undef && has_err) {
+            prefix = "!?";
+        }
+        if (prefix != "" && rest.length == 1) {
+            return prefix + this.show(rest.get(0) ?? 0);
+        }
+        array<string> parts = [];
+        foreach (x.list as m) {
+            parts.push(this.show(m));
+        }
+        return parts.join("|");
+    }
+
+    // ------------------------------------------------------------ pass 3
+
+    // The handle kind of a thread, shared, atomic or channel type, or -1.
+    fn handle_kind(int t): int {
+        ty x = this.get(t);
+        return x.k == K_HANDLE ? x.a : -1;
+    }
+
+    fn handle_inner(int t): int {
+        ty x = this.get(t);
+        return x.k == K_HANDLE ? x.b : UNKNOWN;
+    }
+
+    fn is_collection(int t): bool {
+        int k = this.kind(t);
+        return k == K_ARRAY || k == K_MAP || k == K_SET;
+    }
+
+    fn holds_collection(int t): bool {
+        ty x = this.get(t);
+        if (x.k == K_UNION) {
+            foreach (x.list as m) {
+                if (this.holds_collection(m)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        return this.is_collection(t);
+    }
+
+    fn has_error(int t): bool {
+        foreach (this.members(t) as m) {
+            if (this.is_error_member(m)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn is_numeric(int t): bool {
+        int k = this.kind(t);
+        return k == K_INT || k == K_FLOAT;
+    }
+
+    fn is_printable(int t): bool {
+        int k = this.kind(t);
+        return k == K_BOOL || k == K_INT || k == K_FLOAT || k == K_STRING || k == K_BYTES || k == K_DURATION || k == K_DECIMAL || k == K_COMPLEX;
+    }
+
+    fn intersect(int t, int tst): int {
+        array<int> tests = this.members(tst);
+        array<int> out = [];
+        foreach (this.members(t) as m) {
+            bool hit = false;
+            foreach (tests as n) {
+                if (this.member_fits(m, n) && (m == n || this.is_error_record(m) || this.object_fits(m, n))) {
+                    hit = true;
+                    break;
+                }
+            }
+            if (hit) {
+                out.push(m);
+            } elseif (m == ERROR) {
+                foreach (tests as n) {
+                    if (this.is_error_member(n)) {
+                        out.push(n);
+                    }
+                }
+            } elseif (this.is_object(m)) {
+                bool mi = this.kind(m) == K_IFACE;
+                foreach (tests as n) {
+                    if (this.object_fits(n, m) || (this.is_object(n) && (mi || this.kind(n) == K_IFACE))) {
+                        out.push(n);
+                    }
+                }
+            }
+        }
+        return this.union(out);
+    }
+
+    fn minus(int t, int tst): int {
+        array<int> tests = this.members(tst);
+        array<int> out = [];
+        foreach (this.members(t) as m) {
+            bool hit = false;
+            foreach (tests as n) {
+                if (m == n || (n == ERROR && this.is_error_record(m)) || this.object_fits(m, n)) {
+                    hit = true;
+                    break;
+                }
+            }
+            if (!hit) {
+                out.push(m);
+            }
+        }
+        return this.union(out);
+    }
+
+    fn without_errors(int t): int {
+        array<int> out = [];
+        foreach (this.members(t) as m) {
+            if (!this.is_error_member(m)) {
+                out.push(m);
+            }
+        }
+        return this.union(out);
+    }
+
+    fn error_members(int t): int {
+        array<int> out = [];
+        foreach (this.members(t) as m) {
+            if (this.is_error_member(m)) {
+                out.push(m);
+            }
+        }
+        return this.union(out);
+    }
+
+    // `T` when `t` is exactly `T|null`, or -1.
+    fn nullable_inner(int t): int {
+        array<int> ms = this.members(t);
+        if (ms.length == 2 && ms.contains(NULL)) {
+            foreach (ms as m) {
+                if (m != NULL) {
+                    return m;
+                }
+            }
+        }
+        return -1;
+    }
+
+    // The wider of two types when one widens to the other, or -1.
+    fn common(int a, int b): int {
+        if (a == NEVER || a == UNKNOWN) {
+            return b;
+        }
+        if (b == NEVER || b == UNKNOWN) {
+            return a;
+        }
+        if (this.assignable(a, b)) {
+            return b;
+        } elseif (this.assignable(b, a)) {
+            return a;
+        }
+        return -1;
+    }
+}

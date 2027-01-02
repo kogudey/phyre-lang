@@ -1,0 +1,1109 @@
+// Objects that two threads may reach at the same time (sections 11.1,
+// 11.4, 12.4 and 12.6), as the Rust checker's `sharing.rs`.
+//
+// A thread borrows the class objects it is given until it is waited for,
+// and neither side may change them meanwhile. What is inside a `shared`
+// variable may be changed, but only by reaching it through the `lock`.
+// This pass works out, for each function, which of its values may reach
+// the same objects and which classes of objects it may change through each
+// parameter.
+//
+// Values are put in groups: an assignment, a field, an element or a call
+// that may connect two values joins their groups, whatever the order of
+// the statements. A group knows the classes of the objects that may be
+// changed through it. A call joins the groups of its arguments as the
+// called function joins its parameters, which `links.ppl` works out for all
+// functions first. Whatever cannot be followed, such as the
+// call of a function value, joins everything it is given.
+//
+// The result is read by `joins`, which knows where each thread runs.
+import sema.types;
+import sema.types.{ty};
+import sema.checker.{checker, clsinfo, fld};
+import sema.body.{bodyck};
+import sema.hir.{hx, sx, plc, armx, selx, lcl, fnbody, fparam, X_LOCAL, X_DEREF, X_WAIT, X_STATIC, X_INTERP, X_UNARY, X_IS, X_FIELD, X_TRY, X_FILL, X_MOVE, X_COERCE, X_NARROW, X_OBJFIELD, X_BINARY, X_CONCAT, X_COALESCE, X_TERNARY, X_ARRAY, X_SET, X_RECORD, X_BUILTIN, X_SYNC, X_CLOSURE, X_MAP, X_WITH, X_INDEX, X_MATCH, X_CHECK, X_LOCKTRY, X_INCDEC, X_PLACEADDR, X_COLLMUT, X_COLL, X_CALLVALUE, X_NEW, X_CALL, X_VIRTUAL, X_IFACECALL, X_SPAWN, P_LOCAL, P_DEREF, P_STATIC, P_FIELD, P_INDEX, P_OBJFIELD, S_LET, S_ASSIGN, S_ASSIGNOP, S_EXPR, S_BLOCK, S_IF, S_LOOP, S_FORRANGE, S_FORSTRING, S_FORCOLL, S_RETURN, S_CLOSE, S_ECHO, S_MATCH, S_CHECK, S_LOCK, S_SELECT, SEL_RECEIVE, SEL_SEND};
+import sema.walk.{root};
+import sema.effects.{effects, calls_of, destructs};
+import sema.keeps.{implementers, inner_types};
+import sema.loans.{key_class, key_index};
+import sema.setup.{strip, static_name, arg_key};
+import sema.notes.{notes, note};
+import sema.links.{link, linker, summed, sum_of, set_of};
+
+// Objects an expression or statement reads or changes by itself: their
+// group, and whether it holds a parameter or something static, so that it
+// may reach the same objects as any other such group.
+record use_of {
+    int group;
+    bool outside;
+    set<int> reads;
+    set<int> writes;
+}
+
+// What a running thread may reach that the function can reach as well.
+record borrowed {
+    int group;
+    bool outside;
+    // The classes of the objects; the function must not change them.
+    set<int> classes;
+    // Those the thread may change; the function must not use them.
+    set<int> changed;
+    // How the source names it.
+    string name;
+}
+
+// An error, reported later.
+record found {
+    int f;
+    int lo;
+    int hi;
+    string msg;
+}
+
+// A thread that starts, or comes back from a call.
+record started {
+    // The function it runs, or the one that gave it.
+    int by;
+    array<borrowed> lent;
+    // The statics it may read.
+    array<int> statics;
+    // Why it must not start.
+    array<found> refused;
+}
+
+// A part of the program in function `fid` (-1 for the start file), as one
+// number: an expression, a statement or a block.
+fn at_expr(int fid, int x): int {
+    return ((fid + 1) << 34) | (x * 4);
+}
+
+fn at_stmt(int fid, int s): int {
+    return ((fid + 1) << 34) | (s * 4 + 1);
+}
+
+fn at_block(int fid, int b): int {
+    return ((fid + 1) << 34) | (b * 4 + 2);
+}
+
+// The smallest number in `a` that is also in `b` or `c`, or -1.
+fn least(set<int> a, set<int> b, set<int> c): int {
+    int out = -1;
+    foreach (a as x) {
+        if ((out < 0 || x < out) && (b.has(x) || c.has(x))) {
+            out = x;
+        }
+    }
+    return out;
+}
+
+// What both may touch, so that a thread and this function clash.
+record clash_of {
+    // The class of an object both may reach, or -1.
+    int cls;
+    // Whether it is changed here rather than there.
+    bool here;
+}
+
+// What a function does with the objects its parameters reach.
+record summary {
+    // The group of each parameter, then of the result, then of what is
+    // static; a group is named by its first member.
+    array<int> groups;
+    // For each of those, the classes changed through its group.
+    array<set<int>> changed;
+}
+
+class sharing {
+    checker c;
+    types.types t;
+    // By expression, statement or block.
+    map<int, array<use_of>> uses = [];
+    map<int, started> starts = [];
+    array<found> diags = [];
+    // Whether the program has threads or `shared` variables at all.
+    bool needed = false;
+
+    map<int, set<int>> reach_memo = [];
+    set<int> every = set();
+    map<int, summary> sums = [];
+    summed done = new summed([], set(), null);
+    map<int, bool> known = [];
+    // The classes each function may reach through static properties.
+    map<int, set<int>> statics_memo = [];
+    // What a number of `eff.open` may change.
+    map<int, set<int>> any = [];
+    // Constructors that keep `this` to themselves, so what they set on it
+    // is no change that another thread could see.
+    set<int> quiet_ctor = set();
+
+    construct(public bodyck b, public effects eff, public notes all, public set<int> leaks) {
+        this.c = b.c;
+        this.t = b.c.t;
+    }
+
+    fn run() {
+        int n = this.c.sigs.length;
+        for (int i = 0; i <= n; i++) {
+            note x = this.all.get(i);
+            this.needed = this.needed || x.locks || !x.spawns.is_empty();
+        }
+        if (!this.needed) {
+            return;
+        }
+        foreach (this.c.classes as i => k) {
+            if (!k.is_shared) {
+                discard this.every.add(i);
+            }
+            if (!this.leaks.has(arg_key(k.ctor, 0))) {
+                discard this.quiet_ctor.add(k.ctor);
+            }
+        }
+        array<link> links = [];
+        for (int i = 0; i < n; i++) {
+            if (this.b.gives_way(i)) {
+                return;
+            }
+            links.push(this.link_of(i));
+        }
+        this.done = new summed(links, this.quiet_ctor, this.eff.open);
+        foreach (this.done.any as k => m) {
+            this.any[k] = set_of(m);
+        }
+        foreach (links as i => l) {
+            if (l.news) {
+                this.report(this.b.fun(i), i);
+            }
+        }
+        this.report(this.b.main, -1);
+    }
+
+    fn link_of(int i): link {
+        note x = this.all.get(i);
+        link|null had = x.links;
+        if (had is link) {
+            return had;
+        }
+        link made = (new linker(this.b, this.b.fun(i), fn(int t) => this.carries(t))).run();
+        x.links = made;
+        return made;
+    }
+
+    fn report(fnbody f, int fid) {
+        groups g = new groups(this, f, fid);
+        g.block(f.block);
+        g.finish();
+    }
+
+    // Whether a value of type `t` may reach an object.
+    fn carries(int t): bool {
+        if (!this.known.has(t)) {
+            this.known[t] = !this.reach(t).is_empty();
+        }
+        return this.known.get(t, false);
+    }
+
+    fn sum(int f): summary {
+        if (!this.sums.has(f)) {
+            sum_of s = this.done.of(f);
+            this.sums[f] = summary(groups: s.groups, changed: s.changed.map(fn(array<int> m) => set_of(m)));
+        }
+        return this.sums.get(f, summary(groups: [0, 1], changed: [set(), set()]));
+    }
+
+    // The classes function `f` may reach through static properties.
+    fn statics(int f): set<int> {
+        if (this.statics_memo.has(f)) {
+            return this.statics_memo.get(f, set());
+        }
+        set<int> out = set();
+        foreach (this.eff.static_reads(f) as s) {
+            int t = (this.c.cls(key_class(s)).statics.get(key_index(s)) ?? fld(name: "", ty: 0)).ty;
+            if (!types.is_box(this.t, t)) {
+                out = out.union(this.reach(t));
+            }
+        }
+        this.statics_memo[f] = out;
+        return out;
+    }
+
+    // The classes of the objects function `f` may put into static properties.
+    fn put(int f): set<int> {
+        set<int> out = set();
+        foreach (this.eff.static_writes(f) as s) {
+            out = out.union(this.reach((this.c.cls(key_class(s)).statics.get(key_index(s)) ?? fld(name: "", ty: 0)).ty));
+        }
+        return out;
+    }
+
+    // The classes of the objects a value of type `t` may reach, with their
+    // subclasses and parents.
+    fn reach(int start): set<int> {
+        if (this.reach_memo.has(start)) {
+            return this.reach_memo.get(start, set());
+        }
+        set<int> out = set();
+        set<int> seen = set();
+        array<int> todo = [start];
+        while (!todo.is_empty()) {
+            int t = todo.pop() ?? 0;
+            if (!seen.add(t)) {
+                continue;
+            }
+            ty x = this.t.get(t);
+            if (x.k == types.K_FUNC) {
+                out = this.every;
+                break;
+            }
+            array<int> cs = [];
+            if (x.k == types.K_CLASS) {
+                cs.push(x.a);
+            } elseif (x.k == types.K_IFACE) {
+                cs = implementers(this.c, x.a);
+            }
+            foreach (inner_types(this.c, x) as m) {
+                todo.push(m);
+            }
+            while (!cs.is_empty()) {
+                int k = cs.pop() ?? 0;
+                if (this.c.cls(k).is_shared) {
+                    // It has its own lock, and holds nothing without one.
+                    continue;
+                }
+                if (!out.add(k)) {
+                    continue;
+                }
+                clsinfo c = this.c.cls(k);
+                foreach (c.fields as f) {
+                    todo.push(f.ty);
+                }
+                if (c.parent >= 0) {
+                    cs.push(c.parent);
+                }
+                foreach (this.c.classes as i => y) {
+                    if (y.parent == k) {
+                        cs.push(i);
+                    }
+                }
+            }
+        }
+        this.reach_memo[start] = out;
+        return out;
+    }
+
+    // The thread that expression `at` starts or gets back.
+    fn start_at(int at): ?started {
+        if (!this.starts.has(at)) {
+            return null;
+        }
+        return this.starts.get(at, started(by: 0, lent: [], statics: [], refused: []));
+    }
+
+    // Why what happens at `x` cannot go on while a thread has `b`.
+    fn conflict(int x, borrowed b): clash_of {
+        foreach (this.uses.get(x, []) as a) {
+            if (a.group != b.group && !(a.outside && b.outside)) {
+                continue;
+            }
+            int mine = least(a.writes, b.classes, b.changed);
+            if (mine >= 0) {
+                return clash_of(cls: mine, here: true);
+            }
+            int there = least(b.changed, a.reads, a.reads);
+            if (there >= 0) {
+                return clash_of(cls: there, here: false);
+            }
+        }
+        return clash_of(cls: -1, here: false);
+    }
+}
+
+// A thread's argument, before the groups are known.
+record given {
+    int node;
+    set<int> classes;
+    set<int> changed;
+    string name;
+    int f;
+    int lo;
+    int hi;
+    // Handed over with `move`, or made for the call: the local that held
+    // it, or -1 for none. -2 for what is only lent.
+    int from;
+    bool res;
+}
+
+record start_of {
+    int at;
+    int by;
+    array<given> xs;
+}
+
+// A use of objects, before the groups are known.
+record seen_use {
+    int at;
+    int node;
+    set<int> reads;
+    set<int> writes;
+}
+
+// Two values that were joined, and where.
+record join_of {
+    int a;
+    int b;
+    int f;
+    int lo;
+    int hi;
+}
+
+record locked {
+    int l;
+    bool read;
+}
+
+// A change made inside `lock read`.
+record read_change {
+    int node;
+    array<int> ls;
+    int f;
+    int lo;
+    int hi;
+}
+
+// The groups of the values in one body. -1 stands for a value that reaches
+// no object.
+class groups {
+    bodyck b;
+    checker c;
+    types.types t;
+    // The parent of each node; locals come first, then the result, then
+    // what is static, then values made in expressions.
+    array<int> up = [];
+    array<set<int>> changed = [];
+    // The joins made, in order, to find where a group went wrong.
+    array<join_of> log = [];
+    // Where the body is gone through now.
+    int f = 0;
+    int lo = 0;
+    int hi = 0;
+    // The locals declared inside a `lock` block, and those whose value is
+    // moved into a `shared` variable.
+    set<int> inside = set();
+    set<int> moved_in = set();
+    // The `shared` variables locked here, and whether only for reading.
+    array<locked> locks = [];
+    array<seen_use> uses = [];
+    array<start_of> starts = [];
+    array<read_change> read_locked = [];
+    int ret;
+    int global;
+
+    construct(public sharing all, public fnbody body, public int fid) {
+        this.b = all.b;
+        this.c = all.c;
+        this.t = all.t;
+        this.ret = body.locals.length;
+        this.global = body.locals.length + 1;
+        for (int i = 0; i < body.locals.length + 2; i++) {
+            this.up.push(i);
+            this.changed.push(set());
+        }
+    }
+
+    fn find(int n): int {
+        int x = n;
+        while (true) {
+            int p = this.up.get(x) ?? x;
+            if (p == x) {
+                return x;
+            }
+            x = p;
+        }
+    }
+
+    fn changes(int n): set<int> {
+        return this.changed.get(n) ?? set();
+    }
+
+    fn join(int a, int b) {
+        this.log.push(join_of(a: a, b: b, f: this.f, lo: this.lo, hi: this.hi));
+        int x = this.find(a);
+        int y = this.find(b);
+        if (x == y) {
+            return;
+        }
+        int to = x.min(y);
+        int from = x.max(y);
+        discard this.up[from] = to;
+        set<int> more = this.changes(from);
+        if (!more.is_empty()) {
+            discard this.changed[to] = this.changes(to).union(more);
+            discard this.changed[from] = set();
+        }
+    }
+
+    // Joins two values, either of which may be -1; the group of both.
+    fn both(int a, int b): int {
+        if (a >= 0 && b >= 0) {
+            this.join(a, b);
+        }
+        return a >= 0 ? a : b;
+    }
+
+    fn fresh(): int {
+        this.up.push(this.up.length);
+        this.changed.push(set());
+        return this.up.length - 1;
+    }
+
+    fn carries(int t): bool {
+        return this.all.carries(t);
+    }
+
+    fn local_ty(int l): int {
+        return (this.body.locals.get(l) ?? lcl(name: "", ty: 0)).ty;
+    }
+
+    fn name(int l): string {
+        return (this.body.locals.get(l) ?? lcl(name: "", ty: 0)).name;
+    }
+
+    fn local(int l): int {
+        return this.carries(this.local_ty(l)) ? l : -1;
+    }
+
+    fn here(hx e) {
+        this.f = e.f;
+        this.lo = e.lo;
+        this.hi = e.hi;
+    }
+
+    fn here_s(sx s) {
+        this.f = s.f;
+        this.lo = s.lo;
+        this.hi = s.hi;
+    }
+
+    fn used(int at, int n, set<int> reads, set<int> writes) {
+        this.uses.push(seen_use(at: at, node: n, reads: reads, writes: writes));
+    }
+
+    // Objects of the classes `writes` change in the group of `n`, at `at`.
+    fn change(int at, int n, set<int> writes) {
+        if (writes.is_empty()) {
+            return;
+        }
+        int r = this.find(n);
+        discard this.changed[r] = this.changes(r).union(writes);
+        array<int> ls = [];
+        foreach (this.locks as l) {
+            if (l.read) {
+                ls.push(l.l);
+            }
+        }
+        if (!ls.is_empty()) {
+            this.read_locked.push(read_change(node: n, ls: ls, f: this.f, lo: this.lo, hi: this.hi));
+        }
+        this.used(at, n, set(), writes);
+    }
+
+    // --------------------------------------------------------- statements
+
+    fn block(int bl) {
+        if (bl < 0) {
+            return;
+        }
+        foreach (this.b.blk(bl) as s) {
+            this.stmt(s);
+        }
+        // The resources declared here close at the end.
+        foreach (this.b.blk(bl) as s) {
+            sx x = this.b.st(s);
+            if (x.k == S_LET) {
+                this.closes(at_block(this.fid, bl), x.a);
+            }
+        }
+    }
+
+    // The `destruct` blocks that run when `l` is closed, at `at`.
+    fn closes(int at, int l) {
+        foreach (destructs(this.c, this.local_ty(l)) as d) {
+            this.apply(at, d, [this.local(l)], -1);
+        }
+    }
+
+    fn declare(int l, int v) {
+        if (!this.locks.is_empty()) {
+            discard this.inside.add(l);
+        }
+        int n = this.local(l);
+        if (n >= 0 && v >= 0) {
+            this.join(n, v);
+        }
+    }
+
+    // Notes a variable whose value is moved into `shared` variable `l`.
+    fn moves_into(int l, int x) {
+        hx e = strip(this.b, x);
+        if (e.k == X_MOVE) {
+            hx y = strip(this.b, e.a);
+            if (y.k == X_LOCAL && this.t.handle_kind(this.local_ty(l)) == types.H_SHARED) {
+                discard this.moved_in.add(y.iv);
+            }
+        }
+    }
+
+    fn stmt(int i) {
+        sx s = this.b.st(i);
+        int k = s.k;
+        this.here_s(s);
+        if (k == S_LET) {
+            int v = this.value(s.b);
+            this.here_s(s);
+            if (s.b >= 0) {
+                this.moves_into(s.a, s.b);
+            }
+            this.declare(s.a, v);
+        } elseif (k == S_ASSIGN) {
+            int v = this.value(s.b);
+            this.here_s(s);
+            plc p = this.b.pl(s.a);
+            if (p.k == P_DEREF) {
+                this.moves_into(p.a, s.b);
+            }
+            if (p.k == P_STATIC && types.is_box(this.t, p.elem)) {
+                // The first value of a `static shared` one.
+                if (v >= 0 && this.find(v) == this.find(this.global)) {
+                    this.all.diags.push(found(f: s.f, lo: s.lo, hi: s.hi, msg: "this `static shared` property may begin with an object that is reached without its `lock` too; make the object here (section 11.4)"));
+                }
+                return;
+            }
+            int n = this.written(at_stmt(this.fid, i), s.a);
+            discard this.both(n, v);
+        } elseif (k == S_ASSIGNOP) {
+            discard this.value(s.b);
+            this.here_s(s);
+            discard this.written(at_stmt(this.fid, i), s.a);
+        } elseif (k == S_EXPR) {
+            discard this.value(s.a);
+        } elseif (k == S_BLOCK) {
+            this.block(s.a);
+        } elseif (k == S_IF || k == S_LOOP) {
+            discard this.value(s.a);
+            this.block(s.b);
+            this.block(s.c);
+        } elseif (k == S_FORRANGE) {
+            discard this.value(s.b);
+            discard this.value(s.c);
+            this.block(s.d);
+        } elseif (k == S_FORSTRING) {
+            discard this.value(s.c);
+            this.block(s.d);
+        } elseif (k == S_FORCOLL) {
+            int v = this.value(s.c);
+            this.here_s(s);
+            this.declare(s.a, v);
+            if (s.b >= 0) {
+                this.declare(s.b, v);
+            }
+            this.block(s.d);
+        } elseif (k == S_RETURN) {
+            int v = this.value(s.a);
+            this.here_s(s);
+            if (v >= 0) {
+                this.join(this.ret, v);
+            }
+        } elseif (k == S_CLOSE) {
+            this.closes(at_stmt(this.fid, i), s.a);
+        } elseif (k == S_ECHO) {
+            foreach (s.xs as x) {
+                discard this.value(x);
+            }
+        } elseif (k == S_MATCH || k == S_CHECK) {
+            discard this.arms(this.b.h(s.a));
+        } elseif (k == S_LOCK) {
+            this.locked_block(s.xs, s.b == 1, s.a);
+        } elseif (k == S_SELECT) {
+            foreach (s.xs as j) {
+                selx a = this.b.sel(j);
+                discard this.value(a.guard);
+                int ch = this.value(a.chan);
+                int v = this.value(a.value);
+                if (a.k == SEL_RECEIVE && a.bind >= 0) {
+                    this.declare(a.bind, ch);
+                } elseif (a.k == SEL_SEND) {
+                    discard this.both(ch, v);
+                }
+                this.block(a.b);
+            }
+        }
+    }
+
+    fn locked_block(array<int> targets, bool read, int bl) {
+        int n = this.locks.length;
+        foreach (targets as l) {
+            this.locks.push(locked(l: l, read: read));
+        }
+        this.block(bl);
+        this.locks.truncate(n);
+    }
+
+    // A `match` or `check`; the group of what its arms give.
+    fn arms(hx m): int {
+        int v = this.value(m.a);
+        if (m.k == X_CHECK && m.a >= 0) {
+            this.declare(m.b, v);
+        }
+        int out = -1;
+        foreach (m.xs as i) {
+            armx a = this.b.ar(i);
+            foreach (a.values as x) {
+                discard this.value(x);
+            }
+            int got = -1;
+            if (a.x >= 0) {
+                got = this.value(a.x);
+            } else {
+                this.block(a.b);
+            }
+            out = this.both(out, got);
+        }
+        return out;
+    }
+
+    // ------------------------------------------------------------- places
+
+    // The group of what place `p` holds.
+    fn place(int p): int {
+        plc x = this.b.pl(p);
+        if (x.k == P_LOCAL || x.k == P_DEREF) {
+            return this.local(x.a);
+        } elseif (x.k == P_STATIC) {
+            return this.global;
+        } elseif (x.k == P_FIELD) {
+            return this.place(x.a);
+        } elseif (x.k == P_INDEX) {
+            int k = this.value(x.b);
+            int y = this.place(x.a);
+            if (y >= 0 && k >= 0) {
+                this.join(y, k);
+            }
+            return y;
+        }
+        return this.value(x.a);
+    }
+
+    // Place `p` gets a new value, or part of it does, at `at`: the object
+    // it is in changes.
+    fn written(int at, int p): int {
+        int n = this.place(p);
+        plc r = root(this.b, p);
+        if (r.k == P_OBJFIELD && n >= 0) {
+            hx o = strip(this.b, r.a);
+            ?fparam me = this.body.params.first();
+            bool own = this.fid >= 0 && this.all.quiet_ctor.has(this.fid) && o.k == X_LOCAL && me is fparam && o.iv == me.local;
+            if (!own) {
+                this.change(at, n, set(r.cls));
+            }
+        }
+        return n;
+    }
+
+    // ------------------------------------------------------------- values
+
+    // Goes through `x`; gives the group of the objects it may reach, or -1
+    // when its type holds no object.
+    fn value(int x): int {
+        if (x < 0) {
+            return -1;
+        }
+        hx e = this.b.h(x);
+        this.here(e);
+        int v = this.inner(x, e);
+        this.here(e);
+        if (!this.carries(e.ty)) {
+            return -1;
+        }
+        return v >= 0 ? v : this.fresh();
+    }
+
+    fn many(array<int> xs): int {
+        int out = -1;
+        foreach (xs as x) {
+            out = this.both(out, this.value(x));
+        }
+        return out;
+    }
+
+    fn inner(int x, hx e): int {
+        int k = e.k;
+        int at = at_expr(this.fid, x);
+        if (k == X_LOCAL || k == X_DEREF || k == X_WAIT) {
+            return this.local(e.iv);
+        } elseif (k == X_STATIC) {
+            // What is behind a `static shared` one is a group of its own, as
+            // with a `shared` variable: it is reached only inside a `lock`.
+            return types.is_box(this.t, e.ty) ? -1 : this.global;
+        } elseif (k == X_UNARY || k == X_IS || k == X_FIELD || k == X_TRY || k == X_FILL || k == X_MOVE || k == X_COERCE || k == X_NARROW) {
+            return this.value(e.a);
+        } elseif (k == X_OBJFIELD) {
+            int n = this.value(e.a);
+            if (n >= 0) {
+                this.used(at, n, set(e.b), set());
+            }
+            return n;
+        } elseif (k == X_BINARY || k == X_CONCAT) {
+            discard this.value(e.a);
+            discard this.value(e.b);
+            return -1;
+        } elseif (k == X_COALESCE) {
+            return this.many([e.a, e.b]);
+        } elseif (k == X_TERNARY) {
+            discard this.value(e.a);
+            return this.many([e.b, e.c]);
+        } elseif (k == X_INTERP || k == X_ARRAY || k == X_SET || k == X_RECORD || k == X_BUILTIN || k == X_SYNC || k == X_CLOSURE || k == X_MAP) {
+            return this.many(e.xs);
+        } elseif (k == X_WITH) {
+            int a = this.value(e.a);
+            array<int> vs = [];
+            for (int i = 1; i < e.xs.length; i += 2) {
+                vs.push(e.xs.get(i) ?? -1);
+            }
+            return this.both(a, this.many(vs));
+        } elseif (k == X_INDEX) {
+            discard this.value(e.b);
+            return this.value(e.a);
+        } elseif (k == X_MATCH || k == X_CHECK) {
+            return this.arms(e);
+        } elseif (k == X_LOCKTRY) {
+            discard this.value(e.a);
+            this.locked_block(e.xs, e.iv == 1, e.b);
+            return -1;
+        } elseif (k == X_INCDEC || k == X_PLACEADDR) {
+            discard this.written(at, e.a);
+            return -1;
+        } elseif (k == X_COLLMUT || k == X_COLL) {
+            int n = this.many(e.xs);
+            if (k == X_COLLMUT) {
+                n = this.both(this.written(at, e.a), n);
+            }
+            this.value_call(at, e, n);
+            foreach (calls_of(this.b, e) as f) {
+                this.apply(at, f, [n, n], -1);
+            }
+            return n;
+        } elseif (k == X_CALLVALUE) {
+            int a = this.value(e.a);
+            int n = this.both(a, this.many(e.xs));
+            this.value_call(at, e, n);
+            return this.global;
+        } elseif (k == X_NEW) {
+            int n = this.fresh();
+            array<int> args = [n];
+            foreach (e.xs as y) {
+                args.push(this.value(y));
+            }
+            this.calls(at, e, args, -1);
+            return n;
+        } elseif (k == X_CALL || k == X_VIRTUAL || k == X_IFACECALL) {
+            array<int> args = e.xs.map(fn(int y) => this.value(y));
+            int out = this.carries(e.ty) ? this.fresh() : -1;
+            this.calls(at, e, args, out);
+            if (k == X_CALL && this.t.joins(e.ty)) {
+                // A thread that comes back may still use the arguments.
+                this.thread(at, e, args, true);
+            }
+            return out;
+        } elseif (k == X_SPAWN) {
+            array<int> args = e.xs.map(fn(int y) => this.value(y));
+            int out = this.carries(e.ty) ? this.fresh() : -1;
+            // What the thread changes is checked against `started`.
+            int n = this.uses.length;
+            this.apply(at, e.iv, args, out);
+            this.uses.truncate(n);
+            // For the threads that run already it is a use of what it is
+            // given; what is `shared` has its own lock.
+            summary s = this.all.sum(e.iv);
+            foreach (e.xs as i => y) {
+                int a = args.get(i) ?? -1;
+                int yt = this.b.h(y).ty;
+                int h = this.t.handle_kind(yt);
+                if (a >= 0 && (h < 0 || h == types.H_CHANNEL)) {
+                    set<int> reads = this.all.reach(yt);
+                    this.used(at, a, reads, (s.changed.get(i) ?? set()).intersect(reads));
+                }
+            }
+            this.thread(at, e, args, false);
+            return out;
+        }
+        return -1;
+    }
+
+    // `e` calls a function value with what is in the group of `n`.
+    fn value_call(int at, hx e, int n) {
+        foreach (this.all.eff.value_calls(e) as f) {
+            if (this.all.eff.open.is_number(f)) {
+                this.unknown_call(at, n, f);
+                continue;
+            }
+            // It is written here, so what it does is known.
+            if (n >= 0) {
+                this.used(at, n, this.all.every, set());
+            }
+            this.reads_statics(at, f);
+            this.apply(at, f, this.b.fun(f).params.map(fn(fparam p) => n), n);
+        }
+    }
+
+    fn reads_statics(int at, int f) {
+        set<int> reads = this.all.statics(f);
+        if (!reads.is_empty()) {
+            this.used(at, this.global, reads, set());
+        }
+    }
+
+    // One of the functions runs that number `k` of `eff.open` stands for.
+    fn unknown_call(int at, int n, int k) {
+        if (n >= 0) {
+            this.join(this.global, n);
+        }
+        this.used(at, this.global, this.all.every, set());
+        this.change(at, this.global, this.all.any.get(k, set()));
+    }
+
+    fn calls(int at, hx e, array<int> args, int out) {
+        if (e.k != X_NEW) {
+            foreach (e.xs as i => x) {
+                int a = args.get(i) ?? -1;
+                if (a >= 0) {
+                    this.used(at, a, this.all.reach(this.b.h(x).ty), set());
+                }
+            }
+        }
+        foreach (calls_of(this.b, e) as f) {
+            this.reads_statics(at, f);
+            this.apply(at, f, args, out);
+        }
+        this.value_call(at, e, -1);
+    }
+
+    // `f` runs at `at`: joins the arguments as it joins its parameters.
+    fn apply(int at, int f, array<int> args, int out) {
+        summary s = this.all.sum(f);
+        int n = s.groups.length - 2;
+        map<int, int> first = [];
+        foreach (s.groups as i => g) {
+            int a = this.global;
+            if (i < n) {
+                a = args.get(i) ?? -1;
+            } elseif (i == n) {
+                a = out;
+            }
+            if (a < 0) {
+                continue;
+            }
+            if (first.has(g)) {
+                this.join(first.get(g, 0), a);
+            } else {
+                first[g] = a;
+                this.change(at, a, s.changed.get(i) ?? set());
+            }
+        }
+    }
+
+    // A thread running the function of `e` starts at `at`, or comes `back`
+    // from a call of it, with `args`.
+    fn thread(int at, hx e, array<int> args, bool back) {
+        summary s = this.all.sum(e.iv);
+        array<given> xs = [];
+        foreach (e.xs as i => x) {
+            int n = args.get(i) ?? -1;
+            hx y = this.b.h(x);
+            int h = this.t.handle_kind(y.ty);
+            // Reached only inside `lock`, or not an object.
+            if (n < 0 || h == types.H_SHARED || h == types.H_ATOMIC) {
+                continue;
+            }
+            set<int> classes = this.all.reach(y.ty);
+            set<int> cs = set();
+            if (!back) {
+                cs = (s.changed.get(i) ?? set()).intersect(classes);
+            }
+            hx z = strip(this.b, x);
+            int from = -2;
+            if (z.k == X_MOVE) {
+                hx m = strip(this.b, z.a);
+                from = m.k == X_LOCAL ? m.iv : -1;
+            } elseif (z.k == X_NEW || z.k == X_CALL || z.k == X_VIRTUAL || z.k == X_IFACECALL || z.k == X_ARRAY || z.k == X_MAP || z.k == X_SET || z.k == X_CLOSURE) {
+                from = -1;
+            }
+            xs.push(given(node: n, classes: classes, changed: cs, name: this.shown(z), f: y.f, lo: y.lo, hi: y.hi, from: from, res: this.t.holds_resource(y.ty) && h < 0));
+        }
+        // What it reaches through static properties. One that comes back may
+        // use what its function has put into them, too.
+        set<int> classes = this.all.statics(e.iv);
+        if (back) {
+            classes = classes.union(this.all.put(e.iv));
+        }
+        if (!classes.is_empty()) {
+            set<int> cs = set();
+            if (!back) {
+                // Only what the statics reach can be changed through them.
+                cs = (s.changed.last() ?? set()).intersect(classes);
+            }
+            xs.push(given(node: this.global, classes: classes, changed: cs, name: "", f: e.f, lo: e.lo, hi: e.hi, from: -2, res: false));
+        }
+        this.starts.push(start_of(at: at, by: e.iv, xs: xs));
+    }
+
+    // How the source names a value, where it is a variable or a field.
+    fn shown(hx e): string {
+        if (e.k == X_LOCAL || e.k == X_DEREF) {
+            return this.name(e.iv);
+        } elseif (e.k == X_MOVE) {
+            return this.shown(strip(this.b, e.a));
+        } elseif (e.k == X_STATIC) {
+            return static_name(this.c, e.b, e.iv);
+        } elseif (e.k == X_OBJFIELD) {
+            return this.shown(strip(this.b, e.a)) + "." + (this.c.cls(e.b).fields.get(e.iv) ?? fld(name: "", ty: 0)).name;
+        }
+        return "this argument";
+    }
+
+    // ------------------------------------------------------------ the end
+
+    // Now that the groups are known: what each part of the body reads,
+    // changes and lends to threads, and the errors found.
+    fn finish() {
+        set<int> outside = set(this.find(this.global));
+        foreach (this.body.params as p) {
+            if (this.carries(p.ty) && !this.handle(p.local)) {
+                discard outside.add(this.find(p.local));
+            }
+        }
+        this.mixed();
+        foreach (this.read_locked as r) {
+            int g = this.find(r.node);
+            foreach (r.ls as l) {
+                if (this.find(l) == g) {
+                    string n = this.name(l);
+                    this.all.diags.push(found(f: r.f, lo: r.lo, hi: r.hi, msg: "`{n}` is locked with `lock read`, and this may change an object in it (section 11.4)"));
+                    break;
+                }
+            }
+        }
+        foreach (this.uses as u) {
+            int g = this.find(u.node);
+            array<use_of> us = this.all.uses.get(u.at, []);
+            us.push(use_of(group: g, outside: outside.has(g), reads: u.reads, writes: u.writes));
+            this.all.uses[u.at] = us;
+        }
+        foreach (this.starts as s) {
+            array<borrowed> lent = [];
+            array<found> refused = [];
+            foreach (s.xs as a) {
+                int g = this.find(a.node);
+                bool out = outside.has(g);
+                int cls = least(a.changed, a.changed, a.changed);
+                if (a.from > -2) {
+                    if (!out && !this.kept(g, a.from, a.changed)) {
+                        continue;
+                    }
+                } elseif (cls >= 0 && !a.res) {
+                    string fn_name = this.b.fun(s.by).name;
+                    string cname = this.c.cls(cls).name;
+                    string what = a.name == "" ? "it reaches through a static property" : "it is lent through `{a.name}`";
+                    string who = fn_name.starts_with("closure") || fn_name.contains("@") ? "this thread" : "the thread running `{fn_name}`";
+                    refused.push(found(f: a.f, lo: a.lo, hi: a.hi, msg: "{who} may change a `{cname}` object {what}; a thread only borrows such objects and may not change them. Keep the object in a `shared` variable and change it inside `lock` (section 11.1)"));
+                    continue;
+                }
+                lent.push(borrowed(group: g, outside: out, classes: a.classes, changed: a.changed, name: a.name));
+            }
+            this.all.starts[s.at] = started(by: s.by, lent: lent, statics: this.all.eff.static_reads(s.by), refused: refused);
+        }
+    }
+
+    // Whether `l` is a `shared` value, an atomic or a thread.
+    fn handle(int l): bool {
+        int t = this.local_ty(l);
+        int h = this.t.handle_kind(t);
+        return h == types.H_SHARED || h == types.H_ATOMIC || this.t.joins(t);
+    }
+
+    // Whether something given to a thread for good may still be reached
+    // through a variable of group `g` other than `from`, which held it.
+    fn kept(int g, int from, set<int> cs): bool {
+        foreach (this.body.locals as l => x) {
+            if (l != from && this.find(l) == g && !this.handle(l) && least(cs, this.all.reach(x.ty), set()) >= 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Reports an object that is reached through a `shared` variable and in
+    // another way too, where no `lock` protects it.
+    fn mixed() {
+        // For each group, the `shared` variable in it or -1, and whether
+        // it can be reached without a lock.
+        array<int> owner = this.up.map(fn(int x) => -1);
+        array<bool> open = this.up.map(fn(int x) => false);
+        discard open[this.ret] = true;
+        discard open[this.global] = true;
+        bool some = false;
+        foreach (this.body.locals as l => x) {
+            if (this.t.handle_kind(x.ty) == types.H_SHARED) {
+                discard owner[l] = l;
+                some = true;
+            } else {
+                discard open[l] = !this.handle(l) && !this.inside.has(l) && !this.moved_in.has(l);
+            }
+        }
+        if (!some) {
+            return;
+        }
+        array<int> to = this.up.map(fn(int x) => 0);
+        for (int i = 0; i < to.length; i++) {
+            to[i] = i;
+        }
+        foreach (this.log as j) {
+            int a = end_of(to, j.a);
+            int b = end_of(to, j.b);
+            if (a == b) {
+                continue;
+            }
+            int x = owner.get(a) ?? -1;
+            int y = owner.get(b) ?? -1;
+            bool oa = open.get(a) ?? false;
+            bool ob = open.get(b) ?? false;
+            string msg = "";
+            if (x >= 0 && y >= 0) {
+                string n = this.name(x);
+                string m = this.name(y);
+                msg = "this may make one object reachable through both `{n}` and `{m}`, which are `shared` with different locks (section 11.4)";
+            } elseif ((x >= 0 && ob) || (y >= 0 && oa)) {
+                string n = this.name(x.max(y));
+                msg = "this may make an object in the `shared` variable `{n}` reachable without its `lock`; make the object where it is stored, and keep it in variables declared inside the `lock` block (section 11.4)";
+            }
+            if (msg != "") {
+                // Once for each place is enough.
+                this.all.diags.push(found(f: j.f, lo: j.lo, hi: j.hi, msg: msg));
+                continue;
+            }
+            discard to[b] = a;
+            discard owner[a] = x.max(y);
+            discard open[a] = oa || ob;
+        }
+    }
+}
+
+// The end of the chain of parents that starts at `n`.
+fn end_of(array<int> up, int n): int {
+    int x = n;
+    while (true) {
+        int p = up.get(x) ?? x;
+        if (p == x) {
+            return x;
+        }
+        x = p;
+    }
+}

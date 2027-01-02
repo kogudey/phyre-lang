@@ -1,0 +1,204 @@
+// std.net.stun (section 19.11): asks a STUN server which address and port
+// a UDP socket's datagrams come from, as the internet sees them.
+//
+//   net.udp_socket s = try net.bind_udp();
+//   net.address mine = try stun.public_address(s, "stun.example.com");
+//
+// A machine behind a router has an address of its own network, and the
+// router gives each of its sockets another address and port on the way
+// out. Two such machines reach each other when each sends to the other's
+// outer address from the socket that was asked about (hole punching,
+// `udp_socket.reach`); a server that both reach passes the addresses on.
+// The question and its answer are those of RFC 8489, without a login.
+// C only.
+
+@hosting_safe;
+
+import std.net;
+import std.random;
+import std.time;
+
+// The server answered, but not with an address.
+public error record refused_by_server {
+    int code;
+}
+
+const int BINDING_REQUEST = 0x0001;
+const int BINDING_SUCCESS = 0x0101;
+const int BINDING_ERROR = 0x0111;
+const int MAPPED_ADDRESS = 0x0001;
+const int XOR_MAPPED_ADDRESS = 0x0020;
+const int ERROR_CODE = 0x0009;
+// The four bytes that every message has after its length.
+const array<int> COOKIE = [0x21, 0x12, 0xa4, 0x42];
+
+// The address and port that datagrams of `s` have when they reach
+// `server`. The question is sent up to `tries` times, since a datagram may
+// be lost, and `net.timed_out` is given when no answer came in `timeout`
+// each time. Datagrams that come to `s` from elsewhere meanwhile are
+// dropped.
+public fn public_address(net.udp_socket s, string server, net.port port = 3478, duration timeout = 1s, int tries = 3): !net.address {
+    // Twelve bytes that cannot be guessed, so no one else's datagram
+    // passes for the answer.
+    string digits = "0123456789abcdef";
+    string token = random.token(12);
+    array<int> id = [];
+    for (int i = 0; i < 12; i++) {
+        id.push((digits.find(token.slice(2 * i, 2 * i + 1)) ?? 0) * 16 + (digits.find(token.slice(2 * i + 1, 2 * i + 2)) ?? 0));
+    }
+    bytes question = request(id);
+    for (int n = 0; n < (tries < 1 ? 1 : tries); n++) {
+        try s.send_to(question, server, port);
+        duration start = time.monotonic();
+        while (true) {
+            duration left = timeout - (time.monotonic() - start);
+            if (left <= 0s) {
+                break;
+            }
+            if (d = s.receive(1500, left) is) {
+                net.timed_out: break;
+                // A router's word that nothing listens: the next try may
+                // still get through.
+                net.refused: break;
+                error: return d;
+                net.datagram: {
+                    ?net.address found = try answer(d.data, id);
+                    if (found is net.address) {
+                        return found;
+                    }
+                }
+            }
+        }
+    }
+    string where = server + ":" + port;
+    return net.timed_out(address: where, message: "the STUN server " + where + " did not answer: the time ran out");
+}
+
+// A binding request with the transaction `id`.
+fn request(array<int> id): bytes {
+    array<byte> out = [byte(BINDING_REQUEST >> 8), byte(BINDING_REQUEST & 255), byte(0), byte(0)];
+    foreach (COOKIE as c) {
+        out.push(byte(c));
+    }
+    foreach (id as b) {
+        out.push(byte(b));
+    }
+    return bytes.of(out);
+}
+
+fn at(bytes b, int i): int {
+    return i >= 0 && i < b.length ? int(b[i]) : 0;
+}
+
+// What a datagram says: an address, null when it is not the answer to the
+// transaction `id`, or the error that the server gave.
+fn answer(bytes m, array<int> id): !?net.address {
+    if (m.length < 20) {
+        return null;
+    }
+    int kind = at(m, 0) << 8 | at(m, 1);
+    int size = at(m, 2) << 8 | at(m, 3);
+    if ((kind != BINDING_SUCCESS && kind != BINDING_ERROR) || size + 20 > m.length) {
+        return null;
+    }
+    for (int i = 0; i < 4; i++) {
+        if (at(m, 4 + i) != (COOKIE.get(i) ?? 0)) {
+            return null;
+        }
+    }
+    for (int i = 0; i < 12; i++) {
+        if (at(m, 8 + i) != (id.get(i) ?? -1)) {
+            return null;
+        }
+    }
+    ?net.address plain = null;
+    int pos = 20;
+    int end = 20 + size;
+    while (pos + 4 <= end) {
+        int attr = at(m, pos) << 8 | at(m, pos + 1);
+        int len = at(m, pos + 2) << 8 | at(m, pos + 3);
+        int from = pos + 4;
+        if (from + len > end) {
+            break;
+        }
+        if (kind == BINDING_ERROR && attr == ERROR_CODE && len >= 4) {
+            int code = (at(m, from + 2) & 7) * 100 + at(m, from + 3);
+            string why = "";
+            if (t = string.from_utf8(m.slice(from + 4, from + len)) is) {
+                string: why = t;
+                default: {}
+            }
+            return refused_by_server(code: code, message: "the STUN server refused: {code} {why}".trim());
+        }
+        if (kind == BINDING_SUCCESS && (attr == XOR_MAPPED_ADDRESS || attr == MAPPED_ADDRESS) && len >= 8) {
+            ?net.address a = address_in(m, from, len, attr == XOR_MAPPED_ADDRESS);
+            if (a is net.address) {
+                if (attr == XOR_MAPPED_ADDRESS) {
+                    return a;
+                }
+                plain = a;
+            }
+        }
+        // Each attribute is filled up to four bytes.
+        pos = from + (len + 3) / 4 * 4;
+    }
+    if (kind == BINDING_ERROR) {
+        return refused_by_server(code: 0, message: "the STUN server refused, and did not say why");
+    }
+    return plain;
+}
+
+// The address in an attribute that starts at `from`: a zero byte, the
+// family, the port and the address. With `masked`, both are combined with
+// the message's cookie and transaction, which keeps routers that rewrite
+// addresses in passing from touching them.
+fn address_in(bytes m, int from, int len, bool masked): ?net.address {
+    int family = at(m, from + 1);
+    int said = at(m, from + 2) << 8 | at(m, from + 3);
+    if (masked) {
+        said = said ^ 0x2112;
+    }
+    // Two bytes: never more than a port can be.
+    net.port port = net.port(said & 0xFFFF);
+    int count = family == 1 ? 4 : family == 2 ? 16 : 0;
+    if (count == 0 || len < 4 + count) {
+        return null;
+    }
+    array<int> parts = [];
+    for (int i = 0; i < count; i++) {
+        int b = at(m, from + 4 + i);
+        if (masked) {
+            // The cookie and the transaction follow each other from byte 4.
+            b = b ^ at(m, 4 + i);
+        }
+        parts.push(b);
+    }
+    if (count == 4) {
+        return net.address(host: parts.map(fn(int b) => string(b)).join("."), port: port);
+    }
+    array<int> groups = [];
+    for (int i = 0; i < 16; i += 2) {
+        groups.push((parts.get(i) ?? 0) << 8 | (parts.get(i + 1) ?? 0));
+    }
+    return net.address(host: written(groups), port: port);
+}
+
+// An IPv6 address as `net.address` has it: the longest run of zeros, of two
+// or more, is `::`.
+fn written(array<int> groups): string {
+    int best = 0;
+    int size = 1;
+    int run = 0;
+    foreach (groups as i => g) {
+        run = g == 0 ? run + 1 : 0;
+        if (run > size) {
+            size = run;
+            best = i + 1 - run;
+        }
+    }
+    fn(array<int>): string text = fn(array<int> part) => part.map(fn(int g) => g.to_base(16)).join(":");
+    if (size == 1) {
+        return text(groups);
+    }
+    return text(groups.slice(0, best)) + "::" + text(groups.slice(best + size));
+}

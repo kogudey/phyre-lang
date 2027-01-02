@@ -1,0 +1,507 @@
+// Changes to what a `static readonly` property holds (section 13.2), as
+// the Rust checker's `frozen.rs`.
+//
+// A class object is shared by everything that refers to it, so such an
+// object can also be changed through a local variable, a parameter or a
+// method. This pass works out, for each function, which of its locals may
+// refer to objects that came from such a property or from a parameter,
+// which parameters' objects it may change, and where its result may come
+// from. A body is gone through once, for its `flow`: where each value may
+// come from, with the calls left open. What the calls add is then worked out
+// from the flows, again until nothing changes.
+//
+// Only objects count. An array, map or record is a value: a variable that
+// takes one has its own, and may change which objects are in it. What is
+// stored in a field of another object, sent through a channel or given to
+// a function value is not followed.
+import sema.types;
+import sema.types.{ty};
+import sema.checker.{checker, fld};
+import sema.body.{bodyck};
+import sema.hir.{hx, plc, sx, armx, fnbody, X_LOCAL, X_STATIC, X_OBJFIELD, X_FIELD, X_INDEX, X_COERCE, X_NARROW, X_TRY, X_MOVE, X_FILL, X_TERNARY, X_COALESCE, X_ARRAY, X_SET, X_RECORD, X_MAP, X_WITH, X_COLL, X_COLLMUT, X_MATCH, X_CHECK, X_CALL, X_VIRTUAL, X_IFACECALL, X_CLOSURE, P_LOCAL, P_OBJFIELD, S_LET, S_ASSIGN, S_FORCOLL, S_CHECK, S_RETURN};
+import sema.walk.{visitor, root};
+import sema.effects.{calls_of};
+import sema.notes.{notes, note};
+import sema.order.{callees_first};
+import sema.setup.{first_param, readonly_root, span_at, static_name};
+
+// Where an object may come from, as one number: a parameter's index, or
+// STATIC plus a static property's class and index.
+const int STATIC = 1152921504606846976;
+
+// What one function does.
+class summary {
+    // The parameters whose objects it may change, also through calls.
+    set<int> changes = set();
+    // Where its result may come from.
+    set<int> result = set();
+    // Whether what a static property holds is in that.
+    bool gives_static = false;
+    construct() {}
+}
+
+// Where a value may come from, inside one body: a local, STATIC plus a static
+// property, or CALL plus the number of a call.
+const int CALL = 576460752303423488;
+
+// The places in a body that one of its locals is given a value from.
+record give {
+    int l;
+    array<int> from;
+}
+
+// A call whose result may hold objects: the functions it may run, and where
+// each argument may come from.
+record flow_call {
+    array<int> fs;
+    array<array<int>> args;
+}
+
+// Something that may be changed: always, or when parameter `k` of `by` is.
+record change {
+    int x;
+    array<int> from;
+    int by = -1;
+    int k = 0;
+    // The function's name is told: it is called here, and no closure.
+    bool named = false;
+}
+
+// What one body gives its locals, returns and changes.
+class flow {
+    // The parameters that may hold objects, and the local of each.
+    array<int> params = [];
+    array<int> param_l = [];
+    array<give> gets = [];
+    array<int> returns = [];
+    array<flow_call> calls = [];
+    array<change> writes = [];
+    array<change> changes = [];
+    set<int> callees = set();
+    // Whether it reads a `static readonly` property itself.
+    bool frozen_here = false;
+    construct() {}
+}
+
+class flows extends visitor {
+    flow w = new flow();
+    // By expression, for what is asked about again.
+    map<int, array<int>> known = [];
+    construct(public frozen fz) {
+        parent.construct(fz.b);
+    }
+
+    fn on_expr(int x) {
+        hx e = this.b.h(x);
+        if (e.k == X_CHECK) {
+            this.init_of(e);
+        } elseif (e.k == X_COLLMUT) {
+            plc r = root(this.b, e.a);
+            if (r.k == P_LOCAL) {
+                foreach (e.xs as a) {
+                    this.give(r.a, a);
+                }
+            }
+        } elseif (e.k == X_CLOSURE) {
+            foreach (e.xs as k => a) {
+                this.may_change(a, e.iv, k, false);
+            }
+        } else {
+            int first = first_param(e);
+            if (first < 0) {
+                return;
+            }
+            array<int> fs = calls_of(this.b, e);
+            foreach (e.xs as k => a) {
+                foreach (fs as f) {
+                    this.may_change(a, f, k + first, true);
+                }
+            }
+        }
+    }
+
+    fn give(int l, int x) {
+        array<int> from = this.value(x);
+        if (!from.is_empty()) {
+            this.w.gets.push(give(l: l, from: from));
+        }
+    }
+
+    fn may_change(int x, int by, int k, bool named) {
+        array<int> from = this.value(x);
+        if (!from.is_empty()) {
+            this.w.changes.push(change(x: x, from: from, by: by, k: k, named: named));
+            discard this.w.callees.add(by);
+        }
+    }
+
+    fn init_of(hx e) {
+        if (e.a >= 0) {
+            this.give(e.b, e.a);
+        }
+    }
+
+    fn on_place(int p, bool whole) {
+        plc r = root(this.b, p);
+        if (r.k == P_OBJFIELD) {
+            array<int> from = this.value(r.a);
+            if (!from.is_empty()) {
+                this.w.writes.push(change(x: r.a, from: from));
+            }
+        }
+    }
+
+    fn on_stmt(sx s) {
+        if (s.k == S_LET && s.b >= 0) {
+            this.give(s.a, s.b);
+        } elseif (s.k == S_FORCOLL) {
+            this.give(s.a, s.c);
+        } elseif (s.k == S_ASSIGN) {
+            plc r = root(this.b, s.a);
+            if (r.k == P_LOCAL) {
+                this.give(r.a, s.b);
+            }
+        } elseif (s.k == S_CHECK) {
+            this.init_of(this.b.h(s.a));
+        } elseif (s.k == S_RETURN && s.a >= 0) {
+            foreach (this.value(s.a) as f) {
+                if (!this.w.returns.contains(f)) {
+                    this.w.returns.push(f);
+                }
+            }
+        }
+    }
+
+    // Where the objects in the value of `x` may come from.
+    fn value(int x): array<int> {
+        if (x < 0) {
+            return [];
+        }
+        hx e = this.b.h(x);
+        if (!this.fz.objects(e.ty)) {
+            return [];
+        }
+        if (e.k == X_LOCAL) {
+            return [e.iv];
+        }
+        if (!this.known.has(x)) {
+            this.known[x] = this.parts_of(e);
+        }
+        return this.known.get(x, []);
+    }
+
+    fn parts_of(hx e): array<int> {
+        int k = e.k;
+        array<int> from = [];
+        if (k == X_STATIC) {
+            if ((this.b.c.cls(e.b).statics.get(e.iv) ?? fld(name: "", ty: 0)).ro) {
+                this.w.frozen_here = true;
+                return [STATIC + (e.b << 28) + e.iv];
+            }
+            return [];
+        } elseif (k == X_OBJFIELD || k == X_FIELD || k == X_INDEX || k == X_COERCE || k == X_NARROW || k == X_TRY || k == X_MOVE || k == X_FILL) {
+            return this.value(e.a);
+        } elseif (k == X_TERNARY) {
+            from = [e.b, e.c];
+        } elseif (k == X_COALESCE) {
+            from = [e.a, e.b];
+        } elseif (k == X_ARRAY || k == X_SET || k == X_RECORD) {
+            from = e.xs;
+        } elseif (k == X_MAP || k == X_WITH) {
+            if (k == X_WITH) {
+                from.push(e.a);
+            }
+            for (int i = 1; i < e.xs.length; i += 2) {
+                from.push(e.xs.get(i) ?? -1);
+            }
+        } elseif (k == X_COLL) {
+            // These give what a function value gives.
+            if (e.s != "map_fn" && e.s != "reduce") {
+                from = e.xs;
+            }
+        } elseif (k == X_COLLMUT) {
+            // `pop` and `remove` give an element.
+            plc r = root(this.b, e.a);
+            if (r.k == P_LOCAL) {
+                return [r.a];
+            } elseif (r.k == P_OBJFIELD) {
+                from.push(r.a);
+            }
+        } elseif (k == X_MATCH || k == X_CHECK) {
+            foreach (e.xs as i) {
+                armx a = this.b.ar(i);
+                if (a.x >= 0) {
+                    from.push(a.x);
+                }
+            }
+        } elseif (k == X_CALL || k == X_VIRTUAL || k == X_IFACECALL) {
+            // Each argument once, however many functions give it back.
+            array<int> fs = calls_of(this.b, e);
+            if (fs.is_empty()) {
+                return [];
+            }
+            foreach (fs as f) {
+                discard this.w.callees.add(f);
+            }
+            array<array<int>> args = e.xs.map(fn(int a) => this.value(a));
+            this.w.calls.push(flow_call(fs: fs, args: args));
+            return [CALL + this.w.calls.length - 1];
+        }
+        array<int> out = [];
+        foreach (from as y) {
+            foreach (this.value(y) as s) {
+                if (!out.contains(s)) {
+                    out.push(s);
+                }
+            }
+        }
+        return out;
+    }
+}
+
+class frozen {
+    checker c;
+    array<summary> sums = [];
+    summary none = new summary();
+    // Whether a value of the type may hold class objects.
+    map<int, bool> known = [];
+    // While errors are reported, the name of the function gone through.
+    bool reporting = false;
+    string name = "";
+    // Whether the function gone through may change what a static property holds.
+    bool found = false;
+    set<string> seen = set();
+
+    construct(public bodyck b, public notes all) {
+        this.c = b.c;
+    }
+
+    fn sum(int f): summary {
+        return this.sums.get(f) ?? this.none;
+    }
+
+    fn flow_of(int i): flow {
+        note n = this.all.get(i);
+        flow|null had = n.flows;
+        if (had is flow) {
+            return had;
+        }
+        fnbody f = i < this.c.sigs.length ? this.b.fun(i) : this.b.main;
+        flows v = new flows(this);
+        foreach (f.params as j => p) {
+            if (this.objects(p.ty)) {
+                v.w.params.push(j);
+                v.w.param_l.push(p.local);
+            }
+        }
+        if (!f.no_body) {
+            v.block(f.block);
+        }
+        n.flows = v.w;
+        return v.w;
+    }
+
+    fn run() {
+        checker c = this.c;
+        bool needed = false;
+        foreach (c.classes as k) {
+            foreach (k.statics as s) {
+                needed = needed || (s.ro && this.objects(s.ty));
+            }
+        }
+        if (!needed) {
+            return;
+        }
+        int n = c.sigs.length;
+        array<flow> fl = [];
+        array<array<int>> callees = [];
+        for (int i = 0; i <= n; i++) {
+            if (this.b.gives_way(i)) {
+                return;
+            }
+            flow f = this.flow_of(i);
+            fl.push(f);
+            callees.push(f.callees.to_array());
+            this.sums.push(new summary());
+        }
+        array<int> order = callees_first(callees);
+        // The functions that may change what such a property holds.
+        set<int> finds = set();
+        // Once through all, then those that call one whose summary grew. A
+        // summary only grows.
+        bool first = true;
+        bool more = true;
+        array<bool> grew = fl.map(fn(flow f) => false);
+        while (more) {
+            more = false;
+            array<bool> now = fl.map(fn(flow f) => false);
+            foreach (order as i) {
+                if (!first && !(callees.get(i) ?? []).any(fn(int f) => (grew.get(f) ?? false) || (now.get(f) ?? false))) {
+                    continue;
+                }
+                flow f = fl.get(i) ?? new flow();
+                this.found = false;
+                summary s = this.body(f);
+                if (this.found) {
+                    discard finds.add(i);
+                }
+                summary old = this.sum(i);
+                if (s.changes.length != old.changes.length || s.result.length != old.result.length) {
+                    discard now[i] = true;
+                    more = true;
+                }
+                discard this.sums[i] = s;
+            }
+            grew = now;
+            first = false;
+        }
+        this.reporting = true;
+        foreach (fl as i => f) {
+            if (finds.has(i)) {
+                this.name = i < n ? this.b.fun(i).name : "";
+                discard this.body(f);
+            }
+        }
+    }
+
+    // Reports a change of what static property `s` holds through `x`; `by`
+    // is the function that makes it when that is a call.
+    fn report(int x, int s, int by) {
+        checker c = this.c;
+        int cls = (s - STATIC) >> 28;
+        int i = (s - STATIC) & ((1 << 28) - 1);
+        // The setup of a class may still change what it makes.
+        if (this.name == c.cls(cls).name + ".static") {
+            return;
+        }
+        hx e = this.b.h(x);
+        if (!this.seen.add(span_at(e.f, e.lo, e.hi))) {
+            return;
+        }
+        string n = static_name(c, cls, i);
+        string msg = "this object may come from `{n}`, which is `static readonly`, so it cannot be changed (section 13.2)";
+        if (by >= 0) {
+            msg = "`{n}` is `static readonly`, and `" + c.sig(by).name + "` may change what it holds (section 13.2)";
+        } elseif (readonly_root(this.b, x)) {
+            msg = "`{n}` is `static readonly`, so what it holds cannot be changed after it is set up (section 13.2)";
+        }
+        c.error(e.f, e.lo, e.hi, msg);
+    }
+
+    fn objects(int t): bool {
+        if (this.known.has(t)) {
+            return this.known.get(t, false);
+        }
+        // A record cannot hold itself except in a collection, whose other
+        // parts then decide.
+        this.known[t] = false;
+        ty x = this.c.t.get(t);
+        bool r = false;
+        if (x.k == types.K_CLASS || x.k == types.K_IFACE) {
+            r = true;
+        } elseif (x.k == types.K_ARRAY || x.k == types.K_SET || x.k == types.K_FIXED) {
+            r = this.objects(x.a);
+        } elseif (x.k == types.K_MAP) {
+            r = this.objects(x.b);
+        } elseif (x.k == types.K_UNION) {
+            r = x.list.any(fn(int m) => this.objects(m));
+        } elseif (x.k == types.K_RECORD) {
+            r = this.c.rec(x.a).fields.any(fn(fld f) => this.objects(f.ty));
+        }
+        this.known[t] = r;
+        return r;
+    }
+
+    // Goes through a flow and gives the summary of its function.
+    fn body(flow f): summary {
+        summary out = new summary();
+        if (f.params.is_empty() && !f.frozen_here && !f.callees.to_array().any(fn(int g) => this.sum(g).gives_static)) {
+            return out;
+        }
+        if (f.writes.is_empty() && f.returns.is_empty() && !f.changes.any(fn(change w) => this.sum(w.by).changes.has(w.k))) {
+            return out;
+        }
+        map<int, set<int>> locals = [];
+        foreach (f.params as i => j) {
+            locals[f.param_l.get(i) ?? -1] = set(j);
+        }
+        // What each local may be given, whatever the order of the
+        // statements, and what may be changed: an object, or an argument
+        // of a call that changes it.
+        bool grew = true;
+        while (grew) {
+            grew = false;
+            foreach (f.gets as g) {
+                set<int> s = this.value(f, g.from, locals);
+                if (s.is_empty()) {
+                    continue;
+                }
+                set<int> old = locals.get(g.l, set());
+                int n = old.length;
+                foreach (s as x) {
+                    discard old.add(x);
+                }
+                if (old.length > n) {
+                    grew = true;
+                    locals[g.l] = old;
+                }
+            }
+        }
+        out.result = this.value(f, f.returns, locals);
+        out.gives_static = out.result.to_array().any(fn(int s) => s >= STATIC);
+        foreach ([f.writes, f.changes] as ws) {
+            foreach (ws as w) {
+                if (w.by >= 0 && !this.sum(w.by).changes.has(w.k)) {
+                    continue;
+                }
+                array<int> from = this.value(f, w.from, locals).to_array();
+                from.sort();
+                foreach (from as s) {
+                    if (s < STATIC) {
+                        discard out.changes.add(s);
+                    } elseif (this.reporting) {
+                        this.report(w.x, s, w.named ? w.by : -1);
+                    } else {
+                        this.found = true;
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    // What the places `from` of a flow come to, with what its locals hold.
+    fn value(flow f, array<int> from, map<int, set<int>> locals): set<int> {
+        set<int> out = set();
+        foreach (from as x) {
+            if (x >= STATIC) {
+                discard out.add(x);
+            } elseif (x < CALL) {
+                foreach (locals.get(x, set()) as s) {
+                    discard out.add(s);
+                }
+            } else {
+                ?flow_call c = f.calls.get(x - CALL);
+                if (!(c is flow_call)) {
+                    continue;
+                }
+                set<int> results = set();
+                foreach (c.fs as g) {
+                    foreach (this.sum(g).result as s) {
+                        discard results.add(s);
+                    }
+                }
+                foreach (results as s) {
+                    if (s >= STATIC) {
+                        discard out.add(s);
+                    } else {
+                        foreach (this.value(f, c.args.get(s) ?? [], locals) as y) {
+                            discard out.add(y);
+                        }
+                    }
+                }
+            }
+        }
+        return out;
+    }
+}

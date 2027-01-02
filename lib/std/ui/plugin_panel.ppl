@@ -1,0 +1,379 @@
+// std.ui.plugin_panel: the side of a DSL plugin's panel in the talk with the
+// editor that shows it (section 14.20 of the specification). A panel is a
+// program of std.ui, which the editor docks beside the text of a block:
+//
+//   ui.app app = new ui.app();
+//   ui.window w = try app.open("Formula", 400, 300);
+//   plugin_panel side = new plugin_panel();
+//   side.on_show(fn() { … side.shows … side.caret … } using (side));
+//   side.start(app, w);
+//   try app.run();
+//
+// The text of the block is what counts. The panel changes it with `edit`,
+// which holds here at once; when the editor cannot take it, since the user
+// typed in the meantime, the text as it is there comes with `on_show`.
+import std.json;
+import std.ui;
+import std.ui.blocks;
+import std.ui.blocks.{block};
+import std.ui.code.{caret_at, text_range};
+import std.ui.css;
+import std.ui.dom.{element, extent};
+import std.ui.draw.{painter};
+import std.ui.platform;
+import std.ui.look;
+import std.ui.text;
+
+public const int PROTOCOL = 1;
+
+// How the editor looks, so that its panels look the same: `sheet` has the
+// styles that come from its settings, and `fonts` the families they need.
+public record editor_look {
+    // One of look.style, by its text.
+    string style = "haiku";
+    bool dark = false;
+    // The accent color, 0 for that of the style.
+    int accent = 0;
+    map<string, int> colors = [];
+    string smoothing = "";
+    string sheet = "";
+    array<string> fonts = [];
+}
+
+// Gives a program that look.
+public fn use_look(ui.app app, ui.window w, editor_look l, array<text.font_family> installed) {
+    app.theme = look.made(look.choice(style: look.style_of(l.style), dark: l.dark, accent: l.accent), l.colors);
+    app.smoothing = l.smoothing == "grey" ? ui.smoothing.grey : (l.smoothing == "rgb" ? ui.smoothing.rgb : (l.smoothing == "bgr" ? ui.smoothing.bgr : ui.smoothing.automatic));
+    foreach (l.fonts as name) {
+        text.font_family|null f = installed.find(fn(text.font_family x) => x.name == name);
+        if (f is text.font_family) {
+            discard text.use_family(f);
+        }
+    }
+    if (s = css.parse(l.sheet) is) {
+        error: w.style = css.sheet();
+        default: w.style = s;
+    }
+}
+
+public class plugin_panel {
+    // The file of the block. `lines` has its text when the plugin's view
+    // says that it needs that, and is empty else.
+    private(set) string path = "";
+    private(set) array<string> lines = [];
+    // The block, or null when the file has none for this panel.
+    private(set) ?block shows = null;
+    // The character of the block's text where the caret is, or -1.
+    private(set) int caret = -1;
+    // Another number after each change of the text, whoever made it.
+    private(set) int stamp = 0;
+    // The project's folder, and the text of the files that are open, by
+    // their paths, for a view that needs the files.
+    private(set) string folder = "";
+    private(set) map<string, string> open = [];
+
+    // The editor's number of the text, and that of the last step made here
+    // since.
+    int version = 0;
+    int last = 0;
+    // The text before the last edit, to take it back.
+    array<string> old_lines = [];
+    ?block old_block = null;
+    int old_stamp = -1;
+    // Who waits for the end of a rename.
+    int asked = 0;
+    ?fn(bool, string): void renamed = null;
+    fn(string, string): void sends = fn(string name, string value) {};
+    fn(): void show_call = fn() {};
+    fn(): void files_call = fn() {};
+    fn(editor_look): void look_call = fn(editor_look l) {};
+
+    construct() {}
+
+    // Talks to the editor that docks the program, and takes its look.
+    fn start(ui.app app, ui.window w) {
+        this.look_call = fn(editor_look l) {
+            use_look(app, w, l, l.fonts.is_empty() ? [] : text.installed());
+        } using (app, w);
+        app.on_message(fn(string name, string value) => this.take(name, value));
+        this.start_with(fn(string name, string value) => app.send(name, value));
+    }
+
+    // The same with any way to send, as for a test.
+    fn start_with(fn(string, string): void sends) {
+        this.sends = sends;
+        this.send("ready", json.new_object());
+    }
+
+    // What to do when the block, its text or the caret is another one by
+    // the user or the editor; not after an `edit` of the panel itself.
+    fn on_show(fn(): void call) {
+        this.show_call = call;
+    }
+
+    // What to do when `folder` and `open` came: at the start, and after a
+    // file was saved.
+    fn on_files(fn(): void call) {
+        this.files_call = call;
+    }
+
+    fn send(string name, json.value v) {
+        put(v, "protocol", PROTOCOL);
+        this.sends(name, written(v));
+    }
+
+    // One of the messages that hold only for the text as it is here.
+    fn step(string name, json.value v) {
+        put(v, "version", this.version);
+        put(v, "after", this.last);
+        this.send(name, v);
+    }
+
+    // ---- what the panel can do ----
+
+    // Puts `s` in place of the characters from `from` up to `to` of the
+    // block. It is one step of the editor's Undo.
+    fn edit(int from, int to, string s) {
+        ?block b = this.shows;
+        if (b is null) {
+            return;
+        }
+        json.value v = json.new_object();
+        put(v, "from", from);
+        put(v, "to", to);
+        put(v, "text", s);
+        this.step("edit", v);
+        this.last++;
+        this.old_lines = this.lines;
+        this.old_block = b;
+        this.stamp++;
+        this.old_stamp = this.stamp;
+        if (this.lines.is_empty()) {
+            block now = b;
+            now.text = b.text.slice(0, from) + s + b.text.slice(to);
+            this.shows = now;
+            return;
+        }
+        text_range a = blocks.place_of(b, from);
+        text_range z = blocks.place_of(b, to);
+        array<string> made = ((this.lines.get(a.row) ?? "").slice(0, a.col) + s + (this.lines.get(z.row) ?? "").slice(z.col)).split("\n");
+        array<string> all = this.lines.slice(0, a.row);
+        all.push(...made);
+        all.push(...this.lines.slice(z.row + 1));
+        this.lines = all;
+        this.shows = blocks.blocks_in(all).find(fn(block x) => x.head_row == b.head_row && x.head_col == b.head_col);
+    }
+
+    // Whether the text is still as the last `edit` left it.
+    fn can_take_back(): bool {
+        return this.old_block is block && this.old_stamp == this.stamp;
+    }
+
+    // Takes the last `edit` back, as Undo does: what is typed in one field
+    // is one step so, when each edit takes the one before it back.
+    fn take_back() {
+        if (!this.can_take_back()) {
+            return;
+        }
+        this.step("take_back", json.new_object());
+        this.last++;
+        this.lines = this.old_lines;
+        this.shows = this.old_block;
+        this.old_block = null;
+        this.stamp++;
+    }
+
+    // Marks characters of the block in the editor.
+    fn select(int from, int to) {
+        json.value v = json.new_object();
+        put(v, "from", from);
+        put(v, "to", to);
+        this.step("select", v);
+    }
+
+    // Gives the name at a character of the block another one in every file.
+    // `then` gets whether the editor can do that, and why it was not done or
+    // "". Where it cannot, the panel may change its block alone.
+    fn rename(int at, string name, fn(bool, string): void then) {
+        this.asked++;
+        this.renamed = then;
+        json.value v = json.new_object();
+        put(v, "at", at);
+        put(v, "name", name);
+        put(v, "id", this.asked);
+        this.step("rename", v);
+    }
+
+    // Goes to a method of the class around the block, or a function of the
+    // file when there is none, and makes it if it is not there. It takes
+    // `takes` of the module `from`, or nothing for "".
+    fn method(string name, string from = "", string takes = "") {
+        json.value v = json.new_object();
+        put(v, "name", name);
+        put(v, "module", from);
+        put(v, "takes", takes);
+        this.step("method", v);
+    }
+
+    // ---- what comes from the editor ----
+
+    fn take(string name, string value) {
+        json.value v = read(value);
+        if (name == "show") {
+            this.version = number_at(v, "version");
+            this.last = 0;
+            this.stamp++;
+            this.old_block = null;
+            this.path = text_at(v, "path");
+            this.caret = number_at(v, "caret");
+            this.lines = v.keys().contains("file") ? text_at(v, "file").split("\n") : [];
+            this.shows = null;
+            if (v.keys().contains("block")) {
+                json.value b = v.get("block");
+                int row = number_at(b, "row");
+                int col = number_at(b, "column");
+                this.shows = blocks.blocks_in(this.lines).find(fn(block x) => x.head_row == row && x.head_col == col) ?? block(name: text_at(b, "name"), modes: texts_at(b, "modes"), head_row: row, head_col: col, place: caret_at(row, col), text: text_at(b, "text"));
+            }
+            this.show_call();
+        } elseif (name == "caret") {
+            // One for a text that was before the last edits here is late.
+            if (number_at(v, "version") == this.version && number_at(v, "after") == this.last) {
+                this.caret = number_at(v, "caret");
+                this.show_call();
+            }
+        } elseif (name == "files") {
+            this.folder = text_at(v, "folder");
+            this.open = [];
+            json.value all = v.get("open");
+            foreach (all.keys() as p) {
+                this.open[p] = text_at(all, p);
+            }
+            this.files_call();
+        } elseif (name == "look") {
+            this.look_call(read_look(v));
+        } elseif (name == "renamed" && number_at(v, "id") == this.asked) {
+            ?fn(bool, string): void call = this.renamed;
+            this.renamed = null;
+            if (call is fn(bool, string): void) {
+                call(flag_at(v, "done"), text_at(v, "why"));
+            }
+        }
+    }
+}
+
+// What is dragged in a designer, beside the mouse: its name on a small sign, with a green edge
+// where it can be let go. A designer has one at its end, which takes no room.
+public class dragged_sign extends element {
+    float at_x = 0.0;
+    float at_y = 0.0;
+    string says = "";
+    bool fits = false;
+
+    construct() {
+        parent.construct("dragged");
+        this.inert = true;
+    }
+
+    fn show(float x, float y, string says, bool fits) {
+        this.at_x = x;
+        this.at_y = y;
+        this.says = says;
+        this.fits = fits;
+    }
+
+    fn hide() {
+        this.says = "";
+    }
+
+    fn measure(float max): extent {
+        return extent(w: 0.0, h: 0.0);
+    }
+
+    fn has_over(): bool {
+        return this.says != "" && !platform.in_cells();
+    }
+
+    fn paint_over(painter p) {
+        css.computed c = this.computed;
+        float w = text.width(c, this.says) + 14.0;
+        float h = text.line_height(c) + 6.0;
+        float x = this.at_x + 12.0;
+        float y = this.at_y + 10.0;
+        p.fill(x, y, w, h, this.fits ? 0xFF18A058 : 0xFF8C8C8C, 4.0);
+        p.fill(x + 1.0, y + 1.0, w - 2.0, h - 2.0, 0xFFFFFFFF, 3.0);
+        p.text(text.face(c), c.font_size, x + 7.0, y + 3.0 + text.baseline(c, h - 6.0), this.says, 0xFF202020);
+    }
+}
+
+// ---- the messages, for both sides ----
+
+public fn put<T>(json.value v, string field, T x) {
+    discard v.set(field, x);
+}
+
+public fn written(json.value v): string {
+    if (s = json.encode(v) is) {
+        error: return "\{}";
+        string: return s;
+    }
+}
+
+public fn read(string s): json.value {
+    if (v = json.parse(s) is) {
+        error: return json.new_object();
+        default: return v;
+    }
+}
+
+public fn text_at(json.value v, string field): string {
+    if (s = v.get(field).as_string() is) {
+        error: return "";
+        string: return s;
+    }
+}
+
+public fn number_at(json.value v, string field): int {
+    if (n = v.get(field).as_int() is) {
+        error: return -1;
+        int: return n;
+    }
+}
+
+public fn flag_at(json.value v, string field): bool {
+    if (b = v.get(field).as_bool() is) {
+        error: return false;
+        bool: return b;
+    }
+}
+
+public fn texts_at(json.value v, string field): array<string> {
+    array<string> out = [];
+    foreach (v.get(field).items() as x) {
+        if (s = x.as_string() is) {
+            error: {}
+            string: out.push(s);
+        }
+    }
+    return out;
+}
+
+public fn write_look(editor_look l): json.value {
+    json.value v = json.new_object();
+    put(v, "style", l.style);
+    put(v, "dark", l.dark);
+    put(v, "accent", l.accent);
+    put(v, "colors", l.colors);
+    put(v, "smoothing", l.smoothing);
+    put(v, "sheet", l.sheet);
+    put(v, "fonts", l.fonts);
+    return v;
+}
+
+public fn read_look(json.value v): editor_look {
+    editor_look l = editor_look(style: text_at(v, "style"), dark: flag_at(v, "dark"), accent: number_at(v, "accent"), smoothing: text_at(v, "smoothing"), sheet: text_at(v, "sheet"), fonts: texts_at(v, "fonts"));
+    json.value all = v.get("colors");
+    foreach (all.keys() as name) {
+        l.colors[name] = number_at(all, name);
+    }
+    return l;
+}

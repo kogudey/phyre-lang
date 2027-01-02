@@ -1,0 +1,413 @@
+// std.format (section 19.19): numbers and dates as people write them.
+//
+//   number_style.turkish.write(1234567.5, 2)        "1.234.567,50"
+//   number_style.turkish.read("1.234,5")            1234.5
+//   new money_format("₺").show(1250, number_style.turkish)
+//
+// A `number_style` is how a language writes numbers, and a `value_format`
+// how one kind of value shows, as a column of a table does.
+@hosting_safe;
+
+import std.data;
+import std.time;
+
+const string NARROW = "\u{202f}";
+const string FIXED = "\u{a0}";
+
+// A number written with digits: `digits` with the last `scale` of them
+// after the point.
+record written_number {
+    bool negative = false;
+    string digits = "0";
+    int scale = 0;
+}
+
+// How a language writes numbers: `number_style.turkish` and others.
+public class number_style {
+    // `point` stands before the decimals and `group` between groups of
+    // three digits ("": none), in numbers with `group_from` digits or more.
+    // `percent` has `#` for the number.
+    construct(
+        public readonly string name,
+        public readonly string point = ".",
+        public readonly string group = "",
+        public readonly int group_from = 4,
+        public readonly string percent = "#%",
+    ) {}
+
+    // As PPL writes numbers, without groups.
+    public static readonly number_style plain = new number_style("plain");
+    public static readonly number_style english = new number_style("english", ".", ",");
+    public static readonly number_style azerbaijani = new number_style("azerbaijani", ",", ".");
+    public static readonly number_style danish = new number_style("danish", ",", ".", percent: "#" + FIXED + "%");
+    public static readonly number_style french = new number_style("french", ",", NARROW, percent: "#" + FIXED + "%");
+    public static readonly number_style german = new number_style("german", ",", ".", percent: "#" + FIXED + "%");
+    public static readonly number_style italian = new number_style("italian", ",", ".", 5);
+    public static readonly number_style norwegian = new number_style("norwegian", ",", FIXED, percent: "#" + FIXED + "%");
+    public static readonly number_style polish = new number_style("polish", ",", FIXED, 5);
+    public static readonly number_style spanish = new number_style("spanish", ",", ".", 5, percent: "#" + FIXED + "%");
+    public static readonly number_style swedish = new number_style("swedish", ",", FIXED, percent: "#" + FIXED + "%");
+    public static readonly number_style turkish = new number_style("turkish", ",", ".", percent: "%#");
+
+    // `v` with `decimals` digits after the point, rounded as at school, or
+    // with as many as it has (-1). `grouped`: with the groups. `shift`
+    // moves the point: 2 shows 1250 as 12.50, -2 shows 0.25 as 25. A `decimal`
+    // has as many digits as its scale says, so 1.50 stays 1.50.
+    public fn write(int|float|decimal v, int decimals = -1, bool grouped = true, int shift = 0): string {
+        ?written_number d = decimal_of(data.text(v), v is decimal);
+        if (d is null) {
+            // Not a number, or infinite.
+            return data.text(v);
+        }
+        d = moved(d, shift);
+        d = rounded(v is decimal ? d : trimmed(d), decimals);
+        string whole = d.digits.slice(0, d.digits.length - d.scale);
+        string rest = d.digits.slice(d.digits.length - d.scale);
+        if (grouped && this.group != "" && whole.length >= this.group_from) {
+            array<string> parts = [];
+            int end = whole.length;
+            while (end > 0) {
+                parts.insert(0, whole.slice(end - 3, end));
+                end -= 3;
+            }
+            whole = parts.join(this.group);
+        }
+        return (d.negative ? "-" : "") + whole + (rest == "" ? "" : this.point + rest);
+    }
+
+    // The number that someone wrote in this style, with or without groups;
+    // a point where the style has a comma counts as one when it cannot be
+    // between groups. `shift` is that of `write`. Gives an `int` when the
+    // number is whole.
+    public fn read(string text, int shift = 0): !data.value {
+        ?written_number d = this.parse(text);
+        if (d is null) {
+            return error("`{text}` is not a number");
+        }
+        d = trimmed(moved(d, -shift));
+        string whole = d.digits.slice(0, d.digits.length - d.scale);
+        string sign = d.negative ? "-" : "";
+        if (d.scale == 0) {
+            if (n = int.parse(sign + whole) is) {
+                int: return n;
+                default: {}
+            }
+        }
+        return try float.parse(sign + whole + "." + (d.scale == 0 ? "0" : d.digits.slice(d.digits.length - d.scale)));
+    }
+
+    // The same as a `decimal`, exactly, with the digits after the point that are
+    // written: 1.234,50 is 1234.50.
+    public fn read_decimal(string text, int shift = 0): !decimal {
+        ?written_number d = this.parse(text, true);
+        if (d is null) {
+            return error("`{text}` is not a number");
+        }
+        d = moved(d, -shift);
+        string whole = d.digits.slice(0, d.digits.length - d.scale);
+        return try decimal.parse((d.negative ? "-" : "") + whole + (d.scale == 0 ? "" : "." + d.digits.slice(d.digits.length - d.scale)));
+    }
+
+    fn parse(string text, bool exact = false): ?written_number {
+        string s = text.trim();
+        foreach ([" ", FIXED, NARROW, "'", "’"] as space) {
+            s = s.replace(space, "");
+        }
+        bool negative = s.starts_with("-") || s.starts_with("−");
+        if (negative || s.starts_with("+")) {
+            s = s.slice(1);
+        }
+        array<string> parts = [s];
+        if (this.group == "") {
+            parts = s.replace(",", ".").split(".");
+        } elseif (s.contains(this.point)) {
+            parts = s.split(this.point);
+        } elseif ((this.group == "." || this.group == ",") && !in_groups(s, this.group)) {
+            parts = s.split(this.group);
+        }
+        string whole = parts.get(0) ?? "";
+        string rest = parts.get(1) ?? "";
+        if (this.group != "" && whole.contains(this.group)) {
+            if (!in_groups(whole, this.group)) {
+                return null;
+            }
+            whole = whole.replace(this.group, "");
+        }
+        string digits = whole + rest;
+        if (parts.length > 2 || digits == "" || !digits.chars().all(fn(string c) => c >= "0" && c <= "9")) {
+            return null;
+        }
+        written_number d = written_number(negative: negative, digits: (whole == "" ? "0" : "") + digits, scale: rest.length);
+        return exact ? without_zeros(d) : trimmed(d);
+    }
+}
+
+// Whether `s` is digits in groups of three, such as `1.234.567`.
+fn in_groups(string s, string mark): bool {
+    array<string> parts = s.split(mark);
+    foreach (parts as i => p) {
+        if (i == 0 ? p.length < 1 || p.length > 3 : p.length != 3) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The digits of a number as PPL writes it, such as `-1.5e-7`; null for
+// `inf` and `nan`. An `exact` one keeps the zeros at its end.
+fn decimal_of(string s, bool exact = false): ?written_number {
+    bool negative = s.starts_with("-");
+    string rest = negative ? s.slice(1) : s;
+    if (rest == "" || rest.slice(0, 1) < "0" || rest.slice(0, 1) > "9") {
+        return null;
+    }
+    int e = 0;
+    array<string> halves = rest.split("e");
+    if (halves.length == 2) {
+        if (n = int.parse((halves.get(1) ?? "").replace("+", "")) is) {
+            int: e = n;
+            default: return null;
+        }
+    }
+    array<string> parts = (halves.get(0) ?? "").split(".");
+    string after = parts.get(1) ?? "";
+    written_number d = moved(written_number(negative: negative, digits: (parts.get(0) ?? "") + after, scale: after.length), -e);
+    return exact ? without_zeros(d) : trimmed(d);
+}
+
+// `d` with its point `by` digits further to the left.
+fn moved(written_number d, int by): written_number {
+    int scale = d.scale + by;
+    string digits = d.digits;
+    if (scale < 0) {
+        digits += "0".repeat(-scale);
+        scale = 0;
+    }
+    if (digits.length <= scale) {
+        digits = "0".repeat(scale - digits.length + 1) + digits;
+    }
+    return written_number(negative: d.negative, digits: digits, scale: scale);
+}
+
+// `d` without zeros that say nothing.
+fn trimmed(written_number d): written_number {
+    string digits = d.digits;
+    int scale = d.scale;
+    while (scale > 0 && digits.ends_with("0")) {
+        digits = digits.slice(0, digits.length - 1);
+        scale--;
+    }
+    return without_zeros(written_number(negative: d.negative && digits.replace("0", "") != "", digits: digits, scale: scale));
+}
+
+// `d` without zeros in front.
+fn without_zeros(written_number d): written_number {
+    string digits = d.digits;
+    while (digits.length > d.scale + 1 && digits.starts_with("0")) {
+        digits = digits.slice(1);
+    }
+    return written_number(negative: d.negative, digits: digits, scale: d.scale);
+}
+
+// `d` with `decimals` digits after the point; a half goes away from zero.
+fn rounded(written_number d, int decimals): written_number {
+    written_number t = decimals < 0 ? without_zeros(d) : trimmed(d);
+    if (decimals < 0 || t.scale == decimals) {
+        return t;
+    }
+    if (t.scale < decimals) {
+        return written_number(negative: t.negative, digits: t.digits + "0".repeat(decimals - t.scale), scale: decimals);
+    }
+    int keep = t.digits.length - (t.scale - decimals);
+    bool up = t.digits.slice(keep, keep + 1) >= "5";
+    array<string> digits = t.digits.slice(0, keep).chars();
+    for (int i = digits.length - 1; up && i >= 0; i--) {
+        string c = digits.get(i) ?? "0";
+        up = c == "9";
+        discard digits[i] = up ? "0" : "123456789".slice(int(c.bytes().get(0) ?? 48) - 48, int(c.bytes().get(0) ?? 48) - 47);
+    }
+    string out = (up ? "1" : "") + digits.join("");
+    bool zero = out.replace("0", "") == "";
+    return written_number(negative: t.negative && !zero, digits: out, scale: decimals);
+}
+
+// How one kind of value shows. A program extends it for a format of its
+// own; `null` is an empty text in every format here.
+public class value_format {
+    public fn show(data.value v, ?number_style style = null): string {
+        if (v is float || v is decimal) {
+            return (style ?? number_style.plain).write(v, -1, false);
+        }
+        return v is null ? "" : data.text(v);
+    }
+}
+
+// Numbers with `decimals` digits after the point (-1: as many as there
+// are), in groups, between `prefix` and `suffix`. `shift` moves the point,
+// as in `number_style.write`.
+public class number_format extends value_format {
+    construct(
+        public readonly int decimals = -1,
+        public readonly string prefix = "",
+        public readonly string suffix = "",
+        public readonly bool grouped = true,
+        public readonly int shift = 0,
+    ) {}
+
+    public fn show(data.value v, ?number_style style = null): string {
+        if (!(v is int || v is float || v is decimal)) {
+            return parent.show(v, style);
+        }
+        string s = (style ?? number_style.plain).write(v, this.decimals, this.grouped, this.shift);
+        bool negative = s.starts_with("-");
+        return (negative ? "-" : "") + this.prefix + (negative ? s.slice(1) : s) + this.suffix;
+    }
+}
+
+// Money with two decimals: `₺1.234,50`, or with `after` `1.234,50 €`. With
+// `cents` the values are whole cents, so 1250 shows as 12,50.
+public class money_format extends number_format {
+    construct(string symbol, bool after = false, bool cents = false) {
+        parent.construct(2, after ? "" : symbol, after ? FIXED + symbol : "", shift: cents ? 2 : 0);
+    }
+}
+
+// Shares: 0.25 shows as 25%, or as the style writes it, such as %25.
+public class percent_format extends number_format {
+    construct(int decimals = 0) {
+        parent.construct(decimals, suffix: "%", shift: -2);
+    }
+
+    public fn show(data.value v, ?number_style style = null): string {
+        number_style st = style ?? number_style.plain;
+        if (v is int || v is float || v is decimal) {
+            string s = st.write(v, this.decimals, true, this.shift);
+            bool negative = s.starts_with("-");
+            return (negative ? "-" : "") + st.percent.replace("#", negative ? s.slice(1) : s);
+        }
+        return parent.show(v, style);
+    }
+}
+
+// Dates and times by a pattern of std.time, such as "d.m.Y" or
+// "d.m.Y H:i". The values are ISO texts, as `2026-12-22` or
+// `2026-12-22 14:05:00`, or seconds since 1970, shown in the computer's
+// zone. A text that is no date shows as it is.
+public class date_format extends value_format {
+    construct(public readonly string pattern = "d.m.Y") {}
+
+    public fn show(data.value v, ?number_style style = null): string {
+        time.datetime|null at = moment(v);
+        return at is time.datetime ? at.format(this.pattern) : parent.show(v, style);
+    }
+
+    // The value of a date that someone wrote in the order of the pattern:
+    // one digit is enough for a day or a month, two for a year of this
+    // century, and any sign may stand between; a missing year is that of
+    // `before`, or this one.
+    // The value is of the kind of `before`: a date or a time as they are, seconds
+    // since 1970, or an ISO text, with a time when that or the pattern has one.
+    public fn read(string text, data.value before = null): !data.value {
+        time.datetime|null old = moment(before);
+        time.datetime at = try this.parse(text, old);
+        if (before is int) {
+            return at.to_instant(time.local_zone()).unix_seconds();
+        }
+        if (before is time.datetime) {
+            return at;
+        }
+        if (before is time.date) {
+            return at.date();
+        }
+        if (before is time.instant) {
+            return at.to_instant(time.local_zone());
+        }
+        bool timed = before is string ? before.contains(":") : this.has_time();
+        return timed ? at.format(before is string && before.contains("T") ? "Y-m-d\\TH:i:s" : "Y-m-d H:i:s") : at.format("Y-m-d");
+    }
+
+    fn has_time(): bool {
+        return this.pattern.contains("H") || this.pattern.contains("i");
+    }
+
+    fn parse(string text, ?time.datetime old): !time.datetime {
+        string s = text.trim();
+        foreach (["D", "l", "M", "F", "\\", "v"] as c) {
+            if (this.pattern.contains(c)) {
+                // Names of days and months: exactly as the pattern says.
+                return try time.parse_format(s, this.pattern);
+            }
+        }
+        array<int> numbers = [];
+        string part = "";
+        foreach ((s + " ").chars() as c) {
+            if (c >= "0" && c <= "9") {
+                part += c;
+            } elseif (part != "") {
+                if (n = int.parse(part.slice(0, 9)) is) {
+                    int: numbers.push(n);
+                    default: {}
+                }
+                part = "";
+            }
+        }
+        time.date now = time.today(time.local_zone());
+        int year = old is time.datetime ? old.year : now.year;
+        int month = 0;
+        int day = 0;
+        int hour = old is time.datetime && !this.has_time() ? old.hour : 0;
+        int minute = old is time.datetime && !this.has_time() ? old.minute : 0;
+        int second = old is time.datetime && !this.has_time() ? old.second : 0;
+        int at = 0;
+        foreach (this.pattern.chars() as c) {
+            ?int n = numbers.get(at);
+            if (!"YmdHis".contains(c)) {
+                continue;
+            }
+            at++;
+            if (n is null) {
+                continue;
+            }
+            if (c ==) {
+                "Y": year = n < 100 ? now.year / 100 * 100 + n : n;
+                "m": month = n;
+                "d": day = n;
+                "H": hour = n;
+                "i": minute = n;
+                "s": second = n;
+                default: {}
+            }
+        }
+        if (numbers.length > at) {
+            return error("`{text}` is not a date");
+        }
+        return try time.make_datetime(year, month, day, hour, minute, second);
+    }
+}
+
+// The date and time of a value, or null when it holds none.
+fn moment(data.value v): ?time.datetime {
+    if (v is int) {
+        return time.from_unix(v).in_zone(time.local_zone());
+    }
+    if (v is time.datetime) {
+        return v;
+    }
+    if (v is time.date) {
+        return v.at(time.clock_time(hour: 0, minute: 0, second: 0, nanosecond: 0));
+    }
+    if (v is time.instant) {
+        return v.in_zone(time.local_zone());
+    }
+    if (v is string) {
+        if (d = time.parse_datetime(v) is) {
+            time.datetime: return d;
+            default: {}
+        }
+        if (d = time.parse_date(v) is) {
+            time.date: return d.at(time.clock_time(hour: 0, minute: 0, second: 0, nanosecond: 0));
+            default: {}
+        }
+    }
+    return null;
+}

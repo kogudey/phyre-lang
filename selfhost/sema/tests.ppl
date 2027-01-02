@@ -1,0 +1,178 @@
+// `test` blocks and the `std.test` checks (section 19.8), for `pplc test`.
+import sema.types;
+import sema.checker;
+import sema.checker.{fnsig, glob};
+import sema.body.{bodyck, bcx};
+import sema.trust;
+import sema.hir.{hx, X_BUILTIN, X_FLOAT, X_NARROW};
+import syntax.ast.{node, nk};
+
+// A `test` block: a function with no parameters that returns `!void`, so
+// `try` can pass an error up to fail the test.
+fn check_test(bodyck b, int i) {
+    fnsig s = b.c.sig(i);
+    node d = b.c.nd(s.file, s.decl);
+    bcx cx = new bcx(s.file, s.ret, s.name);
+    b.on = cx;
+    cx.in_test = true;
+    cx.test_file = s.file;
+    int block = b.block_in_scope(cx, d.a);
+    cx.out = b.blk(block);
+    foreach (b.c.tests as t) {
+        if (t.func == i) {
+            trust.settle(b, cx, b.keep_fn(i, cx, [], s.file, t.lo, t.hi));
+        }
+    }
+}
+
+// `test.equal(…)` and the other checks; `f` is the name after the dot.
+fn call(bodyck b, bcx cx, string f, int args, int at, int lo, int hi): int {
+    string name = "test.{f}";
+    if (!cx.in_test) {
+        b.err_span(at, lo, hi, "`std.test` checks can only be used inside `test` blocks (section 19.8)");
+        b.eval_args(cx, args);
+        return b.unknown(at, lo, hi);
+    }
+    if (f ==) {
+        "equal", "not_equal": return equal(b, cx, name, f == "not_equal", args, at, lo, hi);
+        "near": {
+            // `within` may be given by name (section 19.8).
+            array<int> xs = b.builtin_args(cx, name, args, [types.FLOAT, types.FLOAT, types.FLOAT], 2, at, lo, hi, "within");
+            if (xs.length == 2) {
+                xs.push(b.put(hx(k: X_FLOAT, ty: types.FLOAT, f: at, lo: lo, hi: hi, fv: 0.000000001)));
+            }
+            return b.put(hx(k: X_BUILTIN, ty: types.VOID, f: at, lo: lo, hi: hi, s: "test_near", xs: xs));
+        }
+        "is_error": return is_error(b, cx, name, args, at, lo, hi);
+        "fail", "skip": {
+            array<int> xs = b.builtin_args(cx, name, args, [types.STRING], 1, at, lo, hi);
+            return b.put(hx(k: X_BUILTIN, ty: types.NEVER, f: at, lo: lo, hi: hi, s: "test_{f}", xs: xs));
+        }
+        "temp_dir": {
+            array<int> xs = b.builtin_args(cx, name, args, [], 0, at, lo, hi);
+            return b.put(hx(k: X_BUILTIN, ty: types.STRING, f: at, lo: lo, hi: hi, s: "test_temp_dir", xs: xs));
+        }
+        default: {
+            b.err_span(at, lo, hi, "`std.test` has no `{f}`; its checks are equal, not_equal, near, is_error, fail, skip and temp_dir");
+            b.eval_args(cx, args);
+            return b.unknown(at, lo, hi);
+        }
+    }
+}
+
+// The value of argument `i`.
+fn arg(bodyck b, bcx cx, int args, int i): int {
+    return b.nd(cx, b.item(cx, args, i)).b;
+}
+
+// The name of the first argument given by name, or -1.
+fn first_named(bodyck b, bcx cx, int args): int {
+    for (int i = 0; i < b.count(cx, args); i++) {
+        node a = b.nd(cx, b.item(cx, args, i));
+        if (a.a >= 0) {
+            return a.a;
+        }
+    }
+    return -1;
+}
+
+// A variable narrowed by an earlier assignment, at its declared type.
+fn widen(bodyck b, int x): int {
+    hx e = b.h(x);
+    return e.k == X_NARROW ? e.a : x;
+}
+
+// `test.equal(actual, expected)`: both sides take one type, the one the
+// other side fits into.
+fn equal(bodyck b, bcx cx, string name, bool negate, int args, int at, int lo, int hi): int {
+    types.types t = b.c.t;
+    int named = first_named(b, cx, args);
+    if (named >= 0) {
+        b.err(cx, named, "`{name}` takes no named arguments");
+    }
+    int n = b.count(cx, args);
+    if (n != 2) {
+        b.err_span(at, lo, hi, "`{name}` takes 2 arguments, found {n}");
+        b.eval_args(cx, args);
+        return b.unknown(at, lo, hi);
+    }
+    int x = b.expr(cx, arg(b, cx, args, 0), -1);
+    int y = b.expr(cx, arg(b, cx, args, 1), b.ty_of(x));
+    if (b.ty_of(x) == types.UNKNOWN || b.ty_of(y) == types.UNKNOWN) {
+        return b.unknown(at, lo, hi);
+    }
+    // So that `?string s = null; test.equal(s, "x")` works.
+    if (!t.assignable(b.ty_of(y), b.ty_of(x)) && !t.assignable(b.ty_of(x), b.ty_of(y))) {
+        x = widen(b, x);
+        y = widen(b, y);
+    }
+    if (t.assignable(b.ty_of(y), b.ty_of(x))) {
+        y = b.coerce(y, b.ty_of(x));
+    } elseif (t.assignable(b.ty_of(x), b.ty_of(y))) {
+        x = b.coerce(x, b.ty_of(y));
+    } else {
+        string p = t.show(b.ty_of(x));
+        string q = t.show(b.ty_of(y));
+        b.err_span(at, lo, hi, "`{name}` compares two values of one type; found `{p}` and `{q}`");
+        return b.unknown(at, lo, hi);
+    }
+    int ty = b.ty_of(x);
+    bool ok = t.is_union(ty) ? t.members(ty).all(fn(int m) => !t.is_error_member(m) && b.equatable(m)) : b.equatable(ty);
+    if (!ok) {
+        string s = t.show(ty);
+        string msg = "`{name}` cannot compare values of type `{s}`";
+        if (ty == types.ERROR) {
+            b.err_note(at, lo, hi, msg, "errors are not compared as values; check the type with `test.is_error`, or narrow to an error record with `is` and compare its fields");
+        } elseif (t.has_error(ty)) {
+            b.err_note(at, lo, hi, msg, "take the value out first with `try`, or check the error with `test.is_error`");
+        } else {
+            b.err_span(at, lo, hi, msg);
+        }
+        return b.unknown(at, lo, hi);
+    }
+    return b.put(hx(k: X_BUILTIN, ty: types.VOID, f: at, lo: lo, hi: hi, s: "test_equal", iv: negate ? 1 : 0, xs: [x, y]));
+}
+
+// `test.is_error(result, kind)`, where `kind` names an error record or is
+// `error`.
+fn is_error(bodyck b, bcx cx, string name, int args, int at, int lo, int hi): int {
+    types.types t = b.c.t;
+    if (b.count(cx, args) != 2 || first_named(b, cx, args) >= 0) {
+        b.err_span(at, lo, hi, "`{name}` takes 2 arguments: a result and an error type");
+        b.eval_args(cx, args);
+        return b.unknown(at, lo, hi);
+    }
+    int result = arg(b, cx, args, 0);
+    int v = b.expr(cx, result, -1);
+    // A variable narrowed by an earlier assignment is checked at its
+    // declared type.
+    int wide = widen(b, v);
+    if (!t.has_error(b.ty_of(v)) && t.has_error(b.ty_of(wide))) {
+        v = wide;
+    }
+    node k = b.nd(cx, b.unparen(cx, arg(b, cx, args, 1)));
+    int want = -1;
+    if (k.k == nk.ident && k.text == "error") {
+        want = types.ERROR;
+    } elseif (k.k == nk.ident) {
+        glob g = b.c.global(k.text);
+        if (g.k == checker.G_RECORD && t.is_error_record(t.record_ty(g.i))) {
+            want = t.record_ty(g.i);
+        }
+    }
+    if (want < 0) {
+        b.err(cx, arg(b, cx, args, 1), "name an error record, or `error` for any error");
+        return b.unknown(at, lo, hi);
+    }
+    int vt = b.ty_of(v);
+    if (vt == types.UNKNOWN) {
+        return b.unknown(at, lo, hi);
+    }
+    if (want == types.ERROR ? !t.has_error(vt) : !t.assignable(want, vt)) {
+        string vs = t.show(vt);
+        string ks = t.show(want);
+        b.err(cx, result, "a value of type `{vs}` can never hold `{ks}`");
+        return b.unknown(at, lo, hi);
+    }
+    return b.put(hx(k: X_BUILTIN, ty: types.VOID, f: at, lo: lo, hi: hi, s: "test_is_error", iv: want, xs: [v]));
+}

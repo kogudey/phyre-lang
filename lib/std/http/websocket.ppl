@@ -1,0 +1,595 @@
+@hosting_safe;
+
+// std.http.websocket (section 19.12): the frames of RFC 6455 and the
+// handshake. ocak's router, std.http's own server and the client of this
+// module share one strict reader: a frame that breaks a rule ends the
+// socket with the code the RFC gives, never guessed at.
+
+import std.encoding;
+import std.hash;
+import std.http;
+import std.io;
+import std.net;
+import std.random;
+import std.time;
+
+// What a frame is.
+public enum opcode: int {
+    continuation = 0;
+    text = 1;
+    binary = 2;
+    close = 8;
+    ping = 9;
+    pong = 10;
+}
+
+// One frame, with its payload unmasked.
+public record frame {
+    bool fin = true;
+    opcode op;
+    bytes payload = b"";
+}
+
+// What ends a socket: the code and reason of a close frame, sent by the
+// other side or by this one for a frame that broke a rule (1002, 1007,
+// 1009), or 1006 for a connection that ended without one. `message` is
+// the reason.
+public error record close_frame {
+    int code;
+}
+
+// The text that RFC 6455 joins to a client's key.
+public const string GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+// The value of `sec-websocket-accept` for a client's `sec-websocket-key`.
+public fn accept_key(string client_key): string {
+    return encoding.base64(hash.sha1((client_key + GUID).bytes()));
+}
+
+// Whether a list header such as `connection` names `word`, in any case.
+fn lists(http.request req, string header, string word): bool {
+    foreach (req.header_all(header) as line) {
+        foreach (line.split(",") as part) {
+            if (part.trim().lower() == word) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Checks the handshake of a request that asks for a WebSocket and gives
+// the client's key: a GET over HTTP/1.1 with `upgrade: websocket`,
+// `connection: upgrade`, `sec-websocket-version: 13` and a key of 16 bytes
+// in base64. Anything else is a `refusal`: 400, or 426 for another
+// version, which the server answers with `sec-websocket-version: 13`.
+public fn check_handshake(http.request req): !string {
+    if (req.method != http.method.get || req.version != "HTTP/1.1") {
+        return http.refusal(status: 400, message: "a WebSocket opens with a GET over HTTP/1.1");
+    }
+    if (!lists(req, "upgrade", "websocket") || !lists(req, "connection", "upgrade")) {
+        return http.refusal(status: 400, message: "the request does not ask to upgrade to a WebSocket");
+    }
+    array<string> versions = req.header_all("sec-websocket-version");
+    if (versions.length != 1 || (versions.get(0) ?? "").trim() != "13") {
+        return http.refusal(status: 426, message: "only version 13 of WebSockets is spoken");
+    }
+    array<string> keys = req.header_all("sec-websocket-key");
+    string key = (keys.get(0) ?? "").trim();
+    if (keys.length != 1) {
+        return http.refusal(status: 400, message: "the request has no single `sec-websocket-key`");
+    }
+    if (raw = encoding.from_base64(key) is) {
+        error: return http.refusal(status: 400, message: "`sec-websocket-key` is not base64");
+        default: {
+            if (raw.length != 16) {
+                return http.refusal(status: 400, message: "`sec-websocket-key` is not 16 bytes");
+            }
+        }
+    }
+    return key;
+}
+
+fn ended(int code, string why): close_frame {
+    return close_frame(code: code, message: why);
+}
+
+// Exactly `count` bytes; a connection that ends first is 1006.
+fn exactly(io.reader from, int count): !bytes {
+    array<bytes> parts = [];
+    int have = 0;
+    while (have < count) {
+        bytes got = try from.read(count - have);
+        if (got.is_empty()) {
+            return ended(1006, "the connection ended inside a frame");
+        }
+        parts.push(got);
+        have += got.length;
+    }
+    return parts.join(b"");
+}
+
+// `data` with each byte XORed with the mask's bytes in turn.
+fn masked_with(bytes data, bytes mask): bytes {
+    array<byte> out = [];
+    for (int i = 0; i < data.length; i += 1) {
+        out.push(byte(int(data[i]) ^ int(mask[i % 4])));
+    }
+    return bytes.of(out);
+}
+
+// Reads one frame. `masked` says that the frame must be masked, as every
+// frame from a client is, or must not be, as from a server. Reserved
+// bits, an unknown opcode, a mask that is or is not there against
+// `masked`, a length not written in its shortest form or with its top
+// bit set, and a control frame that is fragmented or over 125 bytes are
+// 1002; a payload over `max_payload` bytes is 1009; a connection that
+// ends, before or inside the frame, is 1006.
+public fn read_frame(io.reader from, bool masked, int max_payload): !frame {
+    bytes first = try from.read(2);
+    if (first.is_empty()) {
+        return ended(1006, "the connection ended");
+    }
+    bytes head = first.length == 2 ? first : first + try exactly(from, 2 - first.length);
+    int b0 = int(head[0]);
+    int b1 = int(head[1]);
+    bool fin = (b0 & 128) != 0;
+    if ((b0 & 112) != 0) {
+        return ended(1002, "a frame has a reserved bit set");
+    }
+    ?opcode op = opcode.from(b0 & 15);
+    if (op is null) {
+        return ended(1002, "a frame has an unknown opcode");
+    }
+    bool has_mask = (b1 & 128) != 0;
+    if (has_mask != masked) {
+        return ended(1002, masked ? "a frame from a client is not masked" : "a frame from a server is masked");
+    }
+    int length = b1 & 127;
+    if (length == 126) {
+        bytes ext = try exactly(from, 2);
+        length = int(ext[0]) * 256 + int(ext[1]);
+        if (length < 126) {
+            return ended(1002, "a frame's length is not written in its shortest form");
+        }
+    } elseif (length == 127) {
+        bytes ext = try exactly(from, 8);
+        if ((int(ext[0]) & 128) != 0) {
+            return ended(1002, "a frame's length has its top bit set");
+        }
+        length = 0;
+        for (int i = 0; i < 8; i += 1) {
+            if (n = length.checked_mul(256) is) {
+                int: length = n + int(ext[i]);
+                default: return ended(1009, "a frame is too long");
+            }
+        }
+        if (length < 65536) {
+            return ended(1002, "a frame's length is not written in its shortest form");
+        }
+    }
+    bool control = op.value >= 8;
+    if (control && (!fin || length > 125)) {
+        return ended(1002, "a control frame is fragmented or longer than 125 bytes");
+    }
+    if (length > max_payload) {
+        return ended(1009, "a frame is longer than " + max_payload + " bytes");
+    }
+    bytes mask = has_mask ? try exactly(from, 4) : b"";
+    bytes payload = length == 0 ? b"" : try exactly(from, length);
+    return frame(fin: fin, op: op, payload: has_mask ? masked_with(payload, mask) : payload);
+}
+
+// The bytes of a frame, masked with the 4 bytes of `mask` when it is
+// given.
+public fn frame_bytes(frame f, ?bytes mask = null): bytes {
+    int length = f.payload.length;
+    array<byte> head = [byte((f.fin ? 128 : 0) + f.op.value)];
+    int bit = mask is bytes ? 128 : 0;
+    if (length < 126) {
+        head.push(byte(bit + length));
+    } elseif (length < 65536) {
+        head.push(byte(bit + 126));
+        head.push(byte(length / 256));
+        head.push(byte(length % 256));
+    } else {
+        head.push(byte(bit + 127));
+        for (int i = 7; i >= 0; i -= 1) {
+            int shift = 1;
+            for (int k = 0; k < i; k += 1) {
+                shift *= 256;
+            }
+            head.push(byte((length / shift) % 256));
+        }
+    }
+    if (mask is bytes) {
+        return bytes.of(head) + mask + masked_with(f.payload, mask);
+    }
+    return bytes.of(head) + f.payload;
+}
+
+// Writes a frame: a client masks its frames (`mask` of 4 bytes), a
+// server does not.
+public fn write_frame(io.writer to, frame f, ?bytes mask = null): !void {
+    if (mask is bytes && mask.length != 4) {
+        return error("a WebSocket mask has 4 bytes");
+    }
+    try to.write_bytes(frame_bytes(f, mask));
+    try to.flush();
+}
+
+// Four random bytes for a client's mask.
+public fn new_mask(): bytes {
+    return bytes.of([byte(random.between(0, 255)), byte(random.between(0, 255)), byte(random.between(0, 255)), byte(random.between(0, 255))]);
+}
+
+// The payload of a close frame.
+public fn close_payload(int code, string reason = ""): bytes {
+    bytes r = reason.bytes();
+    if (r.length > 123) {
+        r = r.slice(0, 123);
+        // Cut on a character, so the reason stays UTF-8.
+        while (!r.is_empty() && string.from_utf8(r) is error) {
+            r = r.slice(0, r.length - 1);
+        }
+    }
+    return bytes.of([byte(code / 256), byte(code % 256)]) + r;
+}
+
+// Whether a close frame may carry `code` (RFC 6455, section 7.4).
+fn sendable(int code): bool {
+    return (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1011) || (code >= 3000 && code <= 4999);
+}
+
+// Joins the frames of one side into messages: it checks the order of
+// fragments, the size of a message and the UTF-8 of text, answers pings,
+// and answers a close.
+public class assembler {
+    // The most bytes of one message, joined from its fragments.
+    int max_message;
+    // Whether the frames read must be masked (this is a server).
+    bool masked;
+    ?opcode started = null;
+    array<bytes> parts = [];
+    int size = 0;
+    // Whether a close frame was sent, so none is sent again.
+    bool closed = false;
+    // The code of the other side's close, or 0 while it has sent none.
+    int peer_code = 0;
+
+    construct(int max_message = 1048576, bool masked = true) {
+        this.max_message = max_message;
+        this.masked = masked;
+    }
+
+    fn send(io.writer to, frame f): !void {
+        try write_frame(to, f, this.masked ? null : new_mask());
+    }
+
+    // Sends a close frame, once.
+    public fn close(io.writer to, int code, string reason = ""): !void {
+        if (this.closed) {
+            return;
+        }
+        this.closed = true;
+        try this.send(to, frame(op: opcode.close, payload: code == 1005 ? b"" : close_payload(code, reason)));
+    }
+
+    // Ends the socket for a frame that broke a rule: a close with the
+    // code goes out, and the error comes back.
+    fn fault(io.writer to, close_frame e): !?http.ws_message {
+        if (e.code != 1006) {
+            discard this.close(to, e.code, e.message);
+        }
+        return e;
+    }
+
+    // Reads one frame from `from` and gives the message it ends, or
+    // `null` for a frame that ends none: a fragment, a ping (answered on
+    // `to` with a pong) or a pong. When the other side closes, its close
+    // is answered and a `close_frame` with its code comes back (1005 for a
+    // close without a code); a frame that breaks a rule is answered with
+    // a close and comes back as one too.
+    public fn step(io.reader from, io.writer to): !?http.ws_message {
+        frame f = frame(op: opcode.continuation);
+        if (got = read_frame(from, this.masked, this.max_message) is) {
+            close_frame: return this.fault(to, got);
+            error: return got;
+            default: f = got;
+        }
+        if (f.op == opcode.ping) {
+            try this.send(to, frame(op: opcode.pong, payload: f.payload));
+            return null;
+        }
+        if (f.op == opcode.pong) {
+            return null;
+        }
+        if (f.op == opcode.close) {
+            int code = 1005;
+            string reason = "";
+            if (f.payload.length == 1) {
+                return this.fault(to, ended(1002, "a close frame has one byte"));
+            }
+            if (f.payload.length >= 2) {
+                code = int(f.payload[0]) * 256 + int(f.payload[1]);
+                if (!sendable(code)) {
+                    return this.fault(to, ended(1002, "a close frame has the code " + code));
+                }
+                if (t = string.from_utf8(f.payload.slice(2)) is) {
+                    error: return this.fault(to, ended(1007, "the reason of a close is not UTF-8"));
+                    default: reason = t;
+                }
+            }
+            this.peer_code = code;
+            try this.close(to, code, reason);
+            return ended(code, reason);
+        }
+        ?opcode started = this.started;
+        if (f.op == opcode.continuation) {
+            if (started is null) {
+                return this.fault(to, ended(1002, "a continuation frame with no message to continue"));
+            }
+        } elseif (started is opcode) {
+            return this.fault(to, ended(1002, "a new message inside a fragmented one"));
+        } else {
+            this.started = f.op;
+            started = f.op;
+        }
+        if (this.size + f.payload.length > this.max_message) {
+            return this.fault(to, ended(1009, "a message is longer than " + this.max_message + " bytes"));
+        }
+        this.parts.push(f.payload);
+        this.size += f.payload.length;
+        if (!f.fin) {
+            return null;
+        }
+        bytes data = this.parts.join(b"");
+        this.parts = [];
+        this.size = 0;
+        this.started = null;
+        if (started == opcode.text) {
+            if (t = string.from_utf8(data) is) {
+                error: return this.fault(to, ended(1007, "a text message is not UTF-8"));
+                default: return http.ws_message(text: t, bytes: data);
+            }
+        }
+        return http.ws_message(text: null, bytes: data);
+    }
+
+    // The next whole message read from `from`, as `step` reads them.
+    public fn next(io.reader from, io.writer to): !http.ws_message {
+        while (true) {
+            ?http.ws_message m = try this.step(from, to);
+            if (m is http.ws_message) {
+                return m;
+            }
+        }
+    }
+}
+
+// Reads the frames in `from` for tests of the reader: one line for each
+// message, or the code and reason that ended it, with `pong` for a ping
+// answered. What would be sent is written to `to`.
+public fn read_all(io.reader from, io.writer to, bool masked = true, int max_message = 4096): array<string> {
+    assembler a = new assembler(max_message, masked);
+    array<string> out = [];
+    while (out.length < 10000) {
+        if (m = a.next(from, to) is) {
+            close_frame: {
+                out.push("closed " + m.code + (m.message == "" ? "" : ": " + m.message));
+                return out;
+            }
+            error: {
+                out.push("error: " + m.message);
+                return out;
+            }
+            default: {
+                ?string t = m.text;
+                out.push(t is string ? "text " + t.length + ": " + (t.length > 40 ? t.slice(0, 40) + "..." : t) : "binary " + m.bytes.length);
+            }
+        }
+    }
+    return out;
+}
+
+// ------------------------------------------------------------- the client
+
+// What the assembler answers, until it is sent.
+resource answers implements io.writer {
+    bytes held = b"";
+
+    fn write_bytes(bytes data): !void {
+        this.held += data;
+    }
+
+    fn flush(): !void {}
+
+    destruct {}
+}
+
+// A WebSocket that `connect` opened to a server.
+public resource socket {
+    net.connection c;
+    assembler a;
+    bool closed = false;
+
+    construct(move net.connection c, int max_message) {
+        this.c = move c;
+        this.a = new assembler(max_message, false);
+    }
+
+    // Sends a text message.
+    public fn send(string text): !void {
+        try write_frame(this.c, frame(op: opcode.text, payload: text.bytes()), new_mask());
+    }
+
+    // Sends a binary message.
+    public fn send_bytes(bytes data): !void {
+        try write_frame(this.c, frame(op: opcode.binary, payload: data), new_mask());
+    }
+
+    // The next message, or `null` once the server has closed the socket.
+    // Pings are answered inside. With `timeout`, a wait that lasts longer
+    // is a `net.timed_out` error, after which the socket can still be
+    // used. A frame that breaks a rule closes the socket and is a
+    // `close_frame` error.
+    public fn receive(?duration timeout = null): !?http.ws_message {
+        if (this.closed) {
+            return null;
+        }
+        this.c.set_timeout(timeout);
+        if (m = this.next() is) {
+            close_frame: {
+                this.closed = true;
+                if (this.a.peer_code != 0) {
+                    return null;
+                }
+                return m;
+            }
+            error: return m;
+            default: return m;
+        }
+    }
+
+    // One frame, with the answer to it: a pong, or a close. The answer is held until the
+    // frame is read, so the connection is lent once (section 9.6).
+    private fn step(): !?http.ws_message {
+        answers out = new answers();
+        !?http.ws_message m = this.a.step(this.c, out);
+        if (!out.held.is_empty()) {
+            !void sent = this.c.write_bytes(out.held);
+            if (sent is error && !(m is error)) {
+                return sent;
+            }
+        }
+        return m;
+    }
+
+    private fn next(): !http.ws_message {
+        while (true) {
+            ?http.ws_message m = try this.step();
+            if (m is http.ws_message) {
+                return m;
+            }
+        }
+    }
+
+    // Closes the socket: a close frame goes out, and the server's answer
+    // is waited for, at most 5 seconds.
+    public fn close(int code = 1000, string reason = ""): !void {
+        if (this.closed) {
+            return;
+        }
+        this.closed = true;
+        try this.a.close(this.c, code, reason);
+        this.c.set_timeout(5s);
+        for (int i = 0; i < 100; i += 1) {
+            if (m = this.step() is) {
+                error: return;
+                default: {}
+            }
+        }
+    }
+
+    destruct {}
+}
+
+// The parts of a `ws://` address.
+record address_parts {
+    string host;
+    net.port port;
+    string target;
+}
+
+fn parse_url(string url): !address_parts {
+    if (url.starts_with("wss://")) {
+        return error("cannot connect to " + url + ": `wss://` needs TLS, which std.http does not have yet");
+    }
+    if (!url.starts_with("ws://")) {
+        return error("cannot connect to " + url + ": a WebSocket address starts with `ws://`");
+    }
+    string rest = url.slice(5);
+    ?int slash = rest.find("/");
+    string authority = slash is int ? rest.slice(0, slash) : rest;
+    string target = slash is int ? rest.slice(slash) : "/";
+    ?int q = authority.find("?");
+    if (q is int) {
+        target = "/" + authority.slice(q);
+        authority = authority.slice(0, q);
+    }
+    string host = authority;
+    net.port port = 80;
+    ?int colon = authority.find_last(":");
+    bool bracketed = authority.starts_with("[");
+    if (colon is int && (!bracketed || authority.slice(colon - 1, colon) == "]")) {
+        host = authority.slice(0, colon);
+        auto n = net.port.checked(http.path_int(authority.slice(colon + 1)) ?? 0);
+        if (!(n is net.port) || n == 0) {
+            return error("cannot connect to " + url + ": the port is not a number from 1 to 65535");
+        }
+        port = n;
+    }
+    if (host.starts_with("[") && host.ends_with("]")) {
+        host = host.slice(1, host.length - 1);
+    }
+    if (host == "") {
+        return error("cannot connect to " + url + ": the address has no host");
+    }
+    return address_parts(host: host, port: port, target: target);
+}
+
+// Opens a WebSocket to a server, such as "ws://127.0.0.1:8080/chat":
+// connects, sends the handshake with `headers` added, and checks the
+// server's `101` and its `sec-websocket-accept`. `wss://` is not
+// supported yet. The deadline of the thread (time.within) applies to
+// every wait.
+public fn connect(string url, map<string, string> headers = [], ?duration timeout = 10s, int max_message = 1048576): !socket {
+    address_parts a = try parse_url(url);
+    net.connection c = try net.connect_tcp(a.host, a.port, timeout: timeout);
+    c.set_timeout(timeout);
+    string key = encoding.base64(bytes.of([byte(random.between(0, 255)), byte(random.between(0, 255)), byte(random.between(0, 255)), byte(random.between(0, 255)), byte(random.between(0, 255)), byte(random.between(0, 255)), byte(random.between(0, 255)), byte(random.between(0, 255)), byte(random.between(0, 255)), byte(random.between(0, 255)), byte(random.between(0, 255)), byte(random.between(0, 255)), byte(random.between(0, 255)), byte(random.between(0, 255)), byte(random.between(0, 255)), byte(random.between(0, 255))]));
+    string host = a.host.contains(":") ? "[" + a.host + "]" : a.host;
+    array<string> lines = ["GET " + a.target + " HTTP/1.1", "host: " + host + (a.port == 80 ? "" : ":" + a.port), "upgrade: websocket", "connection: Upgrade", "sec-websocket-key: " + key, "sec-websocket-version: 13"];
+    foreach (headers.keys() as name) {
+        string value = headers.get(name, "");
+        if (name.contains("\r") || name.contains("\n") || value.contains("\r") || value.contains("\n")) {
+            return error("cannot connect to " + url + ": a header breaks a line");
+        }
+        lines.push(name + ": " + value);
+    }
+    try c.write(lines.join("\r\n") + "\r\n\r\n");
+    ?string status = try c.read_line(8192);
+    if (status is null) {
+        return error("cannot connect to " + url + ": the server closed the connection");
+    }
+    string first = status.trim();
+    if (!first.starts_with("HTTP/1.1 101")) {
+        return error("cannot connect to " + url + ": the server answered " + first);
+    }
+    string accept = "";
+    bool upgrade = false;
+    for (int i = 0; i < 100; i += 1) {
+        ?string line = try c.read_line(8192);
+        if (line is null) {
+            return error("cannot connect to " + url + ": the server closed the connection inside its answer");
+        }
+        string l = line.trim();
+        if (l == "") {
+            if (accept != accept_key(key) || !upgrade) {
+                return error("cannot connect to " + url + ": the server's answer is not a WebSocket handshake");
+            }
+            return new socket(move c, max_message);
+        }
+        ?int colon = l.find(":");
+        if (colon is int) {
+            string name = l.slice(0, colon).trim().lower();
+            string value = l.slice(colon + 1).trim();
+            if (name == "sec-websocket-accept") {
+                accept = value;
+            } elseif (name == "upgrade" && value.lower() == "websocket") {
+                upgrade = true;
+            }
+        }
+    }
+    return error("cannot connect to " + url + ": the server's answer has too many headers");
+}

@@ -1,0 +1,675 @@
+// Fields and static properties that must be set before they are read
+// (sections 9.3 and 13.2), as the Rust checker's `setup.rs`.
+//
+// An object's memory starts as zeros. Zeros are not an object, a function
+// or a union, and a number or a string read too early would be 0 or "" and
+// change later, also in a `readonly` field. This pass follows the paths of
+// each constructor and reports:
+//
+// - a path, such as an early `return`, that ends without setting a field;
+// - a field read before it is set, by the constructor itself or by a
+//   function it calls that can reach the object.
+//
+// The setup of a class's static properties (`C.static`) is followed in the
+// same way: its initializers and `static` blocks run in source order.
+//
+// A `readonly` field is set once: setting it again on the same path is an
+// error. Changes to what a `static readonly` property holds are found by
+// `frozen`.
+import sema.types;
+import sema.checker.{checker, clsinfo, fld};
+import sema.body.{bodyck};
+import sema.hir.{hx, plc, sx, armx, fnbody, fparam, X_LOCAL, X_OBJFIELD, X_FIELD, X_INDEX, X_IS, X_CALL, X_NEW, X_VIRTUAL, X_IFACECALL, X_COERCE, X_NARROW, X_STATIC, X_UNDEF, X_BINARY, X_COALESCE, X_TERNARY, X_MATCH, X_CHECK, X_COLLMUT, X_INCDEC, X_PLACEADDR, X_SPAWN, X_LOCKTRY, selx, S_LOCK, S_SELECT, P_LOCAL, P_STATIC, P_FIELD, P_INDEX, P_OBJFIELD, S_LET, S_ASSIGN, S_ASSIGNOP, S_EXPR, S_BLOCK, S_IF, S_LOOP, S_FORRANGE, S_FORSTRING, S_FORCOLL, S_BREAK, S_CONTINUE, S_RETURN, S_ECHO, S_MATCH, S_CHECK};
+import sema.walk.{parts, visitor};
+import sema.effects.{effects, calls_of};
+
+// What is known where the pass has come to.
+class flow {
+    // The fields, or statics, not set yet on some path to here.
+    set<int> unset = set();
+    // The `readonly` fields that may have been set on some path to here.
+    set<int> done = set();
+    // The object was stored or passed where other code can find it.
+    bool leaked = false;
+    bool reachable = false;
+    construct() {}
+
+    fn copy(): flow {
+        flow f = new flow();
+        f.take(this);
+        return f;
+    }
+
+    fn take(flow o) {
+        this.unset = o.unset;
+        this.done = o.done;
+        this.leaked = o.leaked;
+        this.reachable = o.reachable;
+    }
+
+    // Nothing after here runs.
+    fn end() {
+        this.take(new flow());
+    }
+
+    // Adds the paths of `o`, which come together with these.
+    fn join(flow o) {
+        if (!o.reachable) {
+            return;
+        }
+        if (!this.reachable) {
+            this.take(o);
+            return;
+        }
+        this.unset = this.unset.union(o.unset);
+        this.done = this.done.union(o.done);
+        this.leaked = this.leaked || o.leaked;
+    }
+
+    // The numbers of the fields not set yet, in order.
+    fn missing(): array<int> {
+        array<int> xs = this.unset.to_array();
+        xs.sort();
+        return xs;
+    }
+}
+
+class around {
+    flow breaks = new flow();
+    flow continues = new flow();
+    construct() {}
+}
+
+// The static readonly property that `x` reads or reaches through fields
+// and elements.
+fn readonly_root(bodyck b, int x): bool {
+    hx e = b.h(x);
+    if (e.k == X_STATIC) {
+        return (b.c.cls(e.b).statics.get(e.iv) ?? fld(name: "", ty: 0)).ro;
+    } elseif (e.k == X_OBJFIELD || e.k == X_FIELD || e.k == X_COERCE || e.k == X_NARROW || e.k == X_INDEX) {
+        return readonly_root(b, e.a);
+    }
+    return false;
+}
+
+// A function and one of its parameters, as one number.
+fn arg_key(int f, int j): int {
+    return (f << 20) | j;
+}
+
+// The arguments of a call whose functions `calls_of` gives, and the
+// parameter the first one goes to; -1 for any other expression.
+fn first_param(hx e): int {
+    if (e.k == X_CALL || e.k == X_SPAWN || e.k == X_VIRTUAL || e.k == X_IFACECALL) {
+        return 0;
+    }
+    return e.k == X_NEW ? 1 : -1;
+}
+
+// The expression inside implicit conversions.
+fn strip(bodyck b, int x): hx {
+    hx e = b.h(x);
+    while (e.k == X_COERCE || e.k == X_NARROW) {
+        e = b.h(e.a);
+    }
+    return e;
+}
+
+fn is_local(bodyck b, int x, int l): bool {
+    hx e = strip(b, x);
+    return e.k == X_LOCAL && e.iv == l;
+}
+
+// The local an expression reads, inside implicit conversions; or -1.
+fn local_of(bodyck b, int x): int {
+    hx e = strip(b, x);
+    return e.k == X_LOCAL ? e.iv : -1;
+}
+
+fn span_at(int f, int lo, int hi): string {
+    return "{f}:{lo}:{hi}";
+}
+
+// What a function does with the object of one parameter: whether it may read one field of it,
+// itself or through a function that it hands the object to. Any use that is not followed here,
+// as in a closure or under another name, counts as `unsure`.
+class reader extends visitor {
+    // How often the object stands in the body, and how often that is understood.
+    int uses = 0;
+    int clear_uses = 0;
+    bool reads = false;
+    // Functions that get the object, with the parameter, as in `arg_key`.
+    array<int> given = [];
+
+    construct(bodyck b, readonly int l, readonly int cls, readonly int field) {
+        parent.construct(b);
+    }
+
+    fn unsure(): bool {
+        return this.uses != this.clear_uses;
+    }
+
+    fn on_place(int p, bool whole) {
+        plc x = this.b.pl(p);
+        bool all = whole;
+        while (x.k == P_FIELD || x.k == P_INDEX) {
+            x = this.b.pl(x.a);
+            all = false;
+        }
+        if (x.k == P_LOCAL && x.a == this.l) {
+            // It is another object from here on.
+            this.uses++;
+        } elseif (x.k == P_OBJFIELD && is_local(this.b, x.a, this.l)) {
+            this.clear_uses++;
+            this.reads = this.reads || !all && x.cls == this.cls && x.b == this.field;
+        }
+    }
+
+    fn on_expr(int x) {
+        hx e = this.b.h(x);
+        if (e.k == X_LOCAL) {
+            this.uses += e.iv == this.l ? 1 : 0;
+        } elseif (e.k == X_OBJFIELD) {
+            if (is_local(this.b, e.a, this.l)) {
+                this.clear_uses++;
+                this.reads = this.reads || e.b == this.cls && e.iv == this.field;
+            }
+        } elseif (e.k == X_IS) {
+            this.clear_uses += is_local(this.b, e.a, this.l) ? 1 : 0;
+        } elseif (e.k != X_SPAWN && first_param(e) >= 0) {
+            foreach (e.xs as i => a) {
+                if (is_local(this.b, a, this.l)) {
+                    this.clear_uses++;
+                    foreach (calls_of(this.b, e) as f) {
+                        this.given.push(arg_key(f, i + first_param(e)));
+                    }
+                }
+            }
+        }
+    }
+}
+
+// `known` are the places of the errors found so far: a field they already
+// report as never set is not reported again.
+fn check_setup(bodyck b, effects eff, set<int> lk) {
+    checker c = b.c;
+    set<string> known = set();
+    foreach (c.diags as d) {
+        discard known.add(span_at(d.file, d.lo, d.hi));
+    }
+    foreach (c.kept_diags as d) {
+        discard known.add(span_at(d.file, d.lo, d.hi));
+    }
+    // The setup of each class with statics.
+    map<int, int> inits = [];
+    foreach (c.static_inits as f) {
+        inits[c.sig(f).owner] = f;
+    }
+    foreach (c.classes as i => k) {
+        fnbody ctor = b.fun(k.ctor);
+        if (!ctor.params.is_empty()) {
+            (new pass(b, eff, lk, i, b.this_local(k.ctor))).run(ctor.block, k.fields, known);
+        }
+        int f = inits.get(i, -1);
+        if (f >= 0) {
+            (new pass(b, eff, lk, i, -1)).run(b.fun(f).block, k.statics, known);
+        }
+    }
+}
+
+class pass {
+    checker c;
+    array<around> loops = [];
+    set<string> seen = set();
+    // Whether a function may read a field through a parameter, by both; false while it is asked.
+    map<string, bool> asked = [];
+
+    // `leaks` are the functions that may keep the argument for a
+    // parameter. `this_l` is the constructor's `this`; -1 for the setup of
+    // statics.
+    construct(public bodyck b, public effects eff, public set<int> leaks, public int cls, public int this_l) {
+        this.c = b.c;
+    }
+
+    fn run(int block, array<fld> slots, set<string> known) {
+        clsinfo k = this.c.cls(this.cls);
+        flow st = new flow();
+        st.reachable = true;
+        foreach (slots as i => s) {
+            if (s.ty != types.UNKNOWN && !known.has(span_at(k.file, s.lo, s.hi))) {
+                discard st.unset.add(i);
+            }
+        }
+        this.block(block, st);
+        if (!st.reachable) {
+            return;
+        }
+        foreach (st.missing() as i) {
+            fld s = slots.get(i) ?? fld(name: "", ty: 0);
+            if (this.this_l >= 0) {
+                this.error(k.file, s.lo, s.hi, "field `{s.name}` has no initializer, so `construct` must assign `this.{s.name}` (section 9.3)");
+            } else {
+                this.error(k.file, s.lo, s.hi, "static property `{s.name}` needs an initializer, or an assignment in a `static \{ }` block (section 13.2)");
+            }
+        }
+    }
+
+    fn error(int f, int lo, int hi, string msg) {
+        if (this.seen.add(span_at(f, lo, hi))) {
+            this.c.error(f, lo, hi, msg);
+        }
+    }
+
+    fn slot_name(int i): string {
+        if (this.this_l >= 0) {
+            return "this." + (this.c.cls(this.cls).fields.get(i) ?? fld(name: "", ty: 0)).name;
+        }
+        return static_name(this.c, this.cls, i);
+    }
+
+    fn section(): string {
+        return this.this_l >= 0 ? "9.3" : "13.2";
+    }
+
+    fn is_this(int x): bool {
+        return this.this_l >= 0 && is_local(this.b, x, this.this_l);
+    }
+
+    // Field `i` of `this` gets a value: an error when it is `readonly` and
+    // may have one.
+    fn set_again(int i, int f, int lo, int hi, flow st) {
+        fld x = this.c.cls(this.cls).fields.get(i) ?? fld(name: "", ty: 0);
+        if (x.ro && st.reachable && st.done.has(i)) {
+            this.error(f, lo, hi, "`this.{x.name}` is `readonly` and may be set already here; a `readonly` field is set once (section 4.6)");
+        }
+    }
+
+    // `p` is changed from the value it has, as `+=` and `++` do.
+    fn changed(int p, int f, int lo, int hi, flow st) {
+        plc x = this.b.pl(p);
+        if (x.k == P_OBJFIELD && x.cls == this.cls && this.is_this(x.a)) {
+            this.set_again(x.b, f, lo, hi, st);
+        }
+    }
+
+    // A read of field or static `i`, on `this` itself or, for a field, on
+    // an object that may be it.
+    fn read(int i, bool by_this, int f, int lo, int hi, flow st) {
+        if (!st.reachable || !st.unset.has(i) || (!by_this && !st.leaked)) {
+            return;
+        }
+        string n = this.slot_name(i);
+        string s = this.section();
+        this.error(f, lo, hi, by_this ? "`{n}` is read here before it is set (section {s})" : "this object may be `this`, whose `{n}` is not set yet (section {s})");
+    }
+
+    // Whether `f` is the constructor of a class this one extends.
+    fn parent_ctor(int f): bool {
+        int k = this.c.cls(this.cls).parent;
+        while (k >= 0) {
+            if (this.c.cls(k).ctor == f) {
+                return true;
+            }
+            k = this.c.cls(k).parent;
+        }
+        return false;
+    }
+
+    // Whether function `key` of `arg_key` may read field `i` of an object that only it knows:
+    // one that is being made and was not stored anywhere.
+    fn reads_given(int key, int i): bool {
+        string q = "{key} {i}";
+        if (this.asked.has(q)) {
+            return this.asked.get(q, false);
+        }
+        this.asked[q] = false;
+        int f = key >> 20;
+        fnbody body = this.b.fun(f);
+        ?fparam p = body.params.get(key & 0xFFFFF);
+        bool out = false;
+        if (p is null || this.leaks.has(key)) {
+            out = this.eff.reads_field(f, this.cls, i);
+        } else {
+            reader r = new reader(this.b, p.local, this.cls, i);
+            r.block(body.block);
+            out = r.reads || (r.unsure() ? this.eff.reads_field(f, this.cls, i) : r.given.any(fn(int k) => this.reads_given(k, i)));
+        }
+        this.asked[q] = out;
+        return out;
+    }
+
+    // Running what `e` calls from here: it may read what is not set yet. `this` is the
+    // argument `at` of it, or -1.
+    fn runs(hx e, bool reached, flow st, int at = -1) {
+        if (!st.reachable || !reached || st.unset.is_empty()) {
+            return;
+        }
+        array<int> fs = calls_of(this.b, e);
+        bool alone = at >= 0 && !st.leaked && e.k != X_SPAWN;
+        if (!alone) {
+            foreach (this.eff.value_calls(e) as f) {
+                fs.push(f);
+            }
+        }
+        array<int> left = st.missing();
+        foreach (fs as f) {
+            foreach (left as i) {
+                bool hit = alone ? this.reads_given(arg_key(f, at), i) : this.this_l >= 0 ? this.eff.reads_field(f, this.cls, i) : this.eff.reads_static(f, this.cls, i);
+                if (!hit) {
+                    continue;
+                }
+                string n = this.slot_name(i);
+                string s = this.section();
+                string g = this.eff.name(f) ?? "";
+                string msg = "{g} may run here and read `{n}`, which is not set yet; set it first (section {s})";
+                if (this.this_l >= 0 && this.parent_ctor(f)) {
+                    // It always runs first, so "set it first" would not
+                    // help.
+                    msg = "{g} runs before `{n}` is set, and calls a method that may read it; call that method after {g}, or read no field of this class in it (section {s})";
+                } elseif (g == "") {
+                    msg = "the function called here may read `{n}`, which is not set yet; set it first (section {s})";
+                }
+                this.error(e.f, e.lo, e.hi, msg);
+                return;
+            }
+        }
+    }
+
+    // --------------------------------------------------------- statements
+
+    fn block(int bl, flow st) {
+        if (bl < 0) {
+            return;
+        }
+        foreach (this.b.blk(bl) as s) {
+            this.stmt(this.b.st(s), st);
+        }
+    }
+
+    fn stmt(sx s, flow st) {
+        int k = s.k;
+        if (k == S_LET) {
+            this.value(s.b, st);
+        } elseif (k == S_ASSIGN) {
+            this.place(s.a, true, s.f, s.lo, s.hi, st);
+            this.value(s.b, st);
+            plc p = this.b.pl(s.a);
+            if (p.k == P_OBJFIELD && p.cls == this.cls && this.is_this(p.a)) {
+                // `undefined` only says that nothing was set.
+                if (strip(this.b, s.b).k != X_UNDEF) {
+                    this.set_again(p.b, s.f, s.lo, s.hi, st);
+                    discard st.done.add(p.b);
+                }
+                discard st.unset.remove(p.b);
+            } elseif (p.k == P_STATIC && p.a == this.cls && this.this_l < 0) {
+                discard st.unset.remove(p.b);
+            }
+        } elseif (k == S_ASSIGNOP) {
+            this.place(s.a, false, s.f, s.lo, s.hi, st);
+            this.value(s.b, st);
+            this.changed(s.a, s.f, s.lo, s.hi, st);
+        } elseif (k == S_EXPR) {
+            this.value(s.a, st);
+            if (this.b.h(s.a).ty == types.NEVER) {
+                st.end();
+            }
+        } elseif (k == S_BLOCK) {
+            this.block(s.a, st);
+        } elseif (k == S_IF) {
+            this.value(s.a, st);
+            flow a = st.copy();
+            this.block(s.b, a);
+            this.block(s.c, st);
+            a.join(st);
+            st.take(a);
+        } elseif (k == S_LOOP || k == S_FORRANGE || k == S_FORSTRING || k == S_FORCOLL) {
+            if (k == S_FORRANGE) {
+                this.value(s.b, st);
+            }
+            if (k != S_LOOP) {
+                this.value(s.c, st);
+            }
+            this.looped(s, st);
+        } elseif (k == S_BREAK || k == S_CONTINUE) {
+            ?around l = this.loops.get(this.loops.length - s.a);
+            if (s.a > 0 && l is around) {
+                (k == S_BREAK ? l.breaks : l.continues).join(st);
+            }
+            st.end();
+        } elseif (k == S_RETURN) {
+            this.value(s.a, st);
+            // One that gives an error ends without an object (section 9.6).
+            bool fails = s.a >= 0 && this.c.t.members(strip(this.b, s.a).ty).all(fn(int t) => this.c.t.is_error_member(t));
+            if (st.reachable && !fails && !st.unset.is_empty()) {
+                string n = this.slot_name(st.missing().first() ?? 0);
+                this.error(s.f, s.lo, s.hi, "this `return` ends the setup before `{n}` is set (section " + this.section() + ")");
+            }
+            st.end();
+        } elseif (k == S_ECHO) {
+            foreach (s.xs as x) {
+                this.value(x, st);
+            }
+        } elseif (k == S_MATCH) {
+            this.arms(this.b.h(s.a), st);
+        } elseif (k == S_CHECK) {
+            this.arms(this.b.h(s.a), st);
+        } elseif (k == S_LOCK) {
+            this.block(s.a, st);
+        } elseif (k == S_SELECT) {
+            foreach (s.xs as i) {
+                selx a = this.b.sel(i);
+                this.value(a.guard, st);
+                this.value(a.chan, st);
+                this.value(a.value, st);
+            }
+            flow out = new flow();
+            foreach (s.xs as i) {
+                flow one = st.copy();
+                this.block(this.b.sel(i).b, one);
+                out.join(one);
+            }
+            st.take(out);
+        }
+    }
+
+    // One pass through a loop's body; the state where the loop ends by
+    // itself.
+    fn once(sx s, flow st): flow {
+        flow out = new flow();
+        if (s.k != S_LOOP) {
+            out = st.copy();
+            this.block(s.d, st);
+            this.next(st);
+            return out;
+        }
+        if (s.d == 1 && s.a >= 0) {
+            this.value(s.a, st);
+            out = st.copy();
+        }
+        this.block(s.b, st);
+        this.next(st);
+        this.block(s.c, st);
+        if (s.d != 1 && s.a >= 0) {
+            this.value(s.a, st);
+            out = st.copy();
+        }
+        return out;
+    }
+
+    // Adds the paths that reached the loop's next pass with `continue`.
+    fn next(flow st) {
+        ?around l = this.loops.last();
+        if (l is around) {
+            st.join(l.continues);
+            l.continues = new flow();
+        }
+    }
+
+    // Walks a loop twice, since what one pass leaks the next may meet.
+    fn looped(sx s, flow st) {
+        flow cur = st.copy();
+        flow out = new flow();
+        for (int i = 0; i < 2; i++) {
+            around l = new around();
+            this.loops.push(l);
+            flow x = cur.copy();
+            out = this.once(s, x);
+            discard this.loops.pop();
+            out.join(l.breaks);
+            cur = st.copy();
+            cur.join(x);
+        }
+        st.take(out);
+    }
+
+    // A `match` or `check` expression.
+    fn arms(hx m, flow st) {
+        this.value(m.a, st);
+        flow out = new flow();
+        bool all = m.k == X_CHECK;
+        foreach (m.xs as i) {
+            armx a = this.b.ar(i);
+            foreach (a.values as v) {
+                this.value(v, st);
+            }
+            all = all || a.values.is_empty();
+            flow s = st.copy();
+            if (a.x >= 0) {
+                this.value(a.x, s);
+                if (this.b.h(a.x).ty == types.NEVER) {
+                    s.end();
+                }
+            } else {
+                this.block(a.b, s);
+            }
+            out.join(s);
+        }
+        if (!all) {
+            // Without `default`, the arms cover every case of an enum or
+            // bool.
+            int k = this.c.t.kind(this.b.h(m.a).ty);
+            if (m.iv == 1 || (k != types.K_ENUM && k != types.K_BOOL)) {
+                out.join(st);
+            }
+        }
+        st.take(out);
+    }
+
+    // -------------------------------------------------------- expressions
+
+    // A place that is written; `whole` when it gets a new value, which
+    // reads nothing of it.
+    fn place(int p, bool whole, int f, int lo, int hi, flow st) {
+        plc x = this.b.pl(p);
+        if (x.k == P_STATIC) {
+            if (!whole && x.a == this.cls && this.this_l < 0) {
+                this.read(x.b, true, f, lo, hi, st);
+            }
+        } elseif (x.k == P_FIELD) {
+            this.place(x.a, false, f, lo, hi, st);
+        } elseif (x.k == P_INDEX) {
+            this.place(x.a, false, f, lo, hi, st);
+            this.value(x.b, st);
+        } elseif (x.k == P_OBJFIELD) {
+            bool by_this = this.is_this(x.a);
+            if (!by_this) {
+                this.value(x.a, st);
+            }
+            if (!whole && x.cls == this.cls && this.this_l >= 0) {
+                this.read(x.b, by_this, f, lo, hi, st);
+            }
+        }
+    }
+
+    fn value(int x, flow st) {
+        if (x < 0) {
+            return;
+        }
+        hx e = this.b.h(x);
+        int k = e.k;
+        if (k == X_LOCAL) {
+            // Any use but those below gives the object away.
+            st.leaked = st.leaked || this.is_this(x);
+        } elseif (k == X_OBJFIELD) {
+            bool by_this = this.is_this(e.a);
+            if (!by_this) {
+                this.value(e.a, st);
+            }
+            if (e.b == this.cls && this.this_l >= 0) {
+                this.read(e.iv, by_this, e.f, e.lo, e.hi, st);
+            }
+        } elseif (k == X_STATIC) {
+            if (e.b == this.cls && this.this_l < 0) {
+                this.read(e.iv, true, e.f, e.lo, e.hi, st);
+            }
+        } elseif ((k == X_BINARY && (e.s == "&&" || e.s == "||")) || k == X_COALESCE) {
+            this.value(e.a, st);
+            flow s = st.copy();
+            this.value(e.b, s);
+            st.join(s);
+        } elseif (k == X_TERNARY) {
+            this.value(e.a, st);
+            flow s = st.copy();
+            this.value(e.b, s);
+            this.value(e.c, st);
+            s.join(st);
+            st.take(s);
+        } elseif (k == X_MATCH || k == X_CHECK) {
+            this.arms(e, st);
+        } elseif (k == X_LOCKTRY) {
+            this.value(e.a, st);
+            flow s = st.copy();
+            this.block(e.b, s);
+            st.join(s);
+        } elseif (k == X_COLLMUT) {
+            this.place(e.a, false, e.f, e.lo, e.hi, st);
+            foreach (e.xs as a) {
+                this.value(a, st);
+            }
+            this.runs(e, st.leaked || this.this_l < 0, st);
+        } elseif (k == X_INCDEC || k == X_PLACEADDR) {
+            this.place(e.a, false, e.f, e.lo, e.hi, st);
+            this.changed(e.a, e.f, e.lo, e.hi, st);
+        } else {
+            this.other(e, st);
+        }
+    }
+
+    fn other(hx e, flow st) {
+        bool passed = false;
+        bool kept = false;
+        // Which parameter gets `this`, when it is one.
+        int at = -1;
+        int first = first_param(e);
+        if (first >= 0) {
+            foreach (e.xs as i => a) {
+                if (this.is_this(a)) {
+                    at = passed ? -1 : i + first;
+                    passed = true;
+                    foreach (calls_of(this.b, e) as f) {
+                        kept = kept || this.leaks.has(arg_key(f, i + first));
+                    }
+                } else {
+                    this.value(a, st);
+                }
+            }
+        } else {
+            foreach (parts(e) as x) {
+                // `this is c` looks at the object and keeps nothing.
+                if (e.k != X_IS || !this.is_this(x)) {
+                    this.value(x, st);
+                }
+            }
+        }
+        this.runs(e, passed || st.leaked || this.this_l < 0, st, at);
+        st.leaked = st.leaked || kept;
+    }
+}
+
+// A static property as the source names it; a module variable has no
+// class.
+fn static_name(checker c, int cls, int i): string {
+    clsinfo k = c.cls(cls);
+    string n = (k.statics.get(i) ?? fld(name: "", ty: 0)).name;
+    return k.name.starts_with("module ") ? n : k.name + "." + n;
+}

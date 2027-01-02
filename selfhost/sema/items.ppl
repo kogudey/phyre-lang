@@ -1,0 +1,171 @@
+// `resource_list<T>` and `resource_map<K, T>` (section 9.8). They are generic
+// resources of `std.resources`, whose field `at` has the places of the items
+// in memory. What reads them is lowered here to the same on `at`, so the
+// proofs of section 7.8 are those of an array and a map; an item is then lent
+// to the statement, or to the body of a `foreach`.
+import sema.types;
+import sema.types.{ty};
+import sema.checker;
+import sema.checker.{checker, clsinfo, finfo};
+import sema.body.{bodyck, bcx, flowst, loopinfo};
+import sema.hir.{hx, lcl, sx, X_BUILTIN, X_INDEX, X_LOCAL, X_MOVE, X_NARROW, X_OBJFIELD, S_BLOCK, S_FORCOLL, S_LET};
+import sema.trust;
+import syntax.ast.{node};
+
+const string HOME = "std.resources";
+// The methods that take an item out or put one in.
+static readonly array<string> changers = ["add", "set", "take", "remove", "clear"];
+
+// What a use of a list or map holds: -1 for any other class.
+fn held_by(checker c, int cls): int {
+    clsinfo k = c.cls(cls);
+    return k.inst_g >= 0 && k.is_res && c.md(k.file).name == HOME ? k.scope.get("T", -1) : -1;
+}
+
+fn is_items(checker c, int t): bool {
+    ty x = c.t.get(t);
+    return x.k == types.K_CLASS && held_by(c, x.a) >= 0;
+}
+
+// Whether a list or map can be made of these types.
+fn check_use(checker c, array<int> targs, int f, int lo, int hi): bool {
+    int item = targs.last() ?? types.UNKNOWN;
+    ty x = c.t.get(item);
+    if (item == types.UNKNOWN) {
+        return false;
+    }
+    if (!c.t.is_resource(item)) {
+        c.error(f, lo, hi, "a `resource_list` or `resource_map` holds one type of resource, not `" + c.t.show(item) + "`; an array or a map holds other values (section 9.8)");
+        return false;
+    }
+    if (x.k == types.K_CLASS && c.cls(x.a).is_abstract) {
+        c.error(f, lo, hi, "`" + c.t.show(item) + "` is an abstract resource, so nothing owns one; make the list of an interface or of a resource that extends it (section 9.6)");
+        return false;
+    }
+    int key = targs.first() ?? item;
+    if (targs.length == 2 && !c.key_ty_ok(key)) {
+        c.error(f, lo, hi, "`" + c.t.show(key) + "` cannot be a key of a map (section 3.7)");
+        return false;
+    }
+    return true;
+}
+
+// Field `name` of the list or map `o`.
+fn part(bodyck b, int o, string name): int {
+    hx e = b.h(o);
+    clsinfo k = b.c.cls(b.c.t.get(e.ty).a);
+    finfo fi = k.fmap.get(name, finfo(cls: -1, index: 0, ty: types.UNKNOWN, ro: false, vis: 0));
+    return b.put(hx(k: X_OBJFIELD, ty: fi.ty, f: e.f, lo: e.lo, hi: e.hi, a: o, b: fi.cls, iv: fi.index));
+}
+
+// `l[i]` or `m[key]`, node `n`: the item, lent.
+fn index(bodyck b, bcx cx, int o, int i, int n): int {
+    checker c = b.c;
+    int item = held_by(c, c.t.get(b.ty_of(o)).a);
+    int x = b.index_expr(cx, part(b, o, "at"), i, n);
+    hx e = b.h(x);
+    if (e.ty == types.UNKNOWN) {
+        return x;
+    }
+    int t = item;
+    foreach (c.t.members(e.ty) as m) {
+        if (c.t.kind(m) != types.K_INT) {
+            t = c.t.union([t, m]);
+        }
+    }
+    return b.put(hx(k: X_BUILTIN, ty: t, f: e.f, lo: e.lo, hi: e.hi, s: "res_item", xs: [x]));
+}
+
+// The item `x`, whose place may be proven to be there, where only the item
+// itself can be used.
+fn opened(bodyck b, bcx cx, int x): int {
+    hx e = b.h(x);
+    int at = e.xs.first() ?? -1;
+    int now = trust.open(b, cx, at);
+    if (now == at || b.c.t.kind(b.ty_of(now)) != types.K_INT) {
+        return x;
+    }
+    int item = b.c.t.members(e.ty).filter(fn(int m) => b.c.t.is_resource(m)).first() ?? e.ty;
+    return b.put(hx(k: X_BUILTIN, ty: item, f: e.f, lo: e.lo, hi: e.hi, s: "res_item", xs: [now]));
+}
+
+// The list or map that the item `x` is lent from; -1 for any other value.
+fn lent_from(bodyck b, int x): int {
+    hx e = b.h(x);
+    if (e.k != X_BUILTIN || e.s != "res_item") {
+        return -1;
+    }
+    hx at = b.h(e.xs.first() ?? -1);
+    while (at.k == X_NARROW) {
+        at = b.h(at.a);
+    }
+    return at.k == X_INDEX ? b.h(at.a).a : -1;
+}
+
+// `foreach (l as d)` or `foreach (m as key => d)`: over what `at` has, while
+// the variable `held` keeps the list as it is.
+fn over(bodyck b, bcx cx, int o, int s) {
+    checker c = b.c;
+    node st = b.nd(cx, s);
+    int item = held_by(c, c.t.get(b.ty_of(o)).a);
+    hx e = b.h(o);
+    int held = lent_local(b, cx, e.ty, "_items", e.f, e.lo, e.hi);
+    int at = part(b, b.put(hx(k: X_LOCAL, ty: e.ty, f: e.f, lo: e.lo, hi: e.hi, iv: held)), "at");
+    ty x = c.t.get(b.ty_of(at));
+    array<int> out = [b.add_stmt(sx(k: S_LET, f: cx.f, lo: e.lo, hi: e.hi, a: held, b: o))];
+    int turn = b.forget_assigned_in(cx, st.d, -1, -1);
+    cx.push_scope();
+    int key = -1;
+    if (st.b >= 0) {
+        key = b.declare_local(cx, st.b, x.k == types.K_MAP ? x.a : types.INT);
+        discard cx.flow.assigned.add(key);
+    }
+    int place = b.hidden_local(cx, types.INT, cx.f, e.lo, e.hi);
+    discard cx.flow.assigned.add(place);
+    int before = cx.j.closing.length;
+    int d = b.declare_local(cx, st.c, item);
+    cx.j.closing.truncate(before);
+    discard cx.flow.assigned.add(d);
+    // It cannot be given another value either.
+    discard cx.params.add(d);
+    lcl own = cx.local(d);
+    own.lent = true;
+    discard cx.locals[d] = own;
+    int read = b.put(hx(k: X_LOCAL, ty: types.INT, f: cx.f, lo: e.lo, hi: e.hi, iv: place));
+    int got = b.put(hx(k: X_BUILTIN, ty: item, f: cx.f, lo: e.lo, hi: e.hi, s: "res_item", xs: [read]));
+    flowst before_body = cx.flow;
+    loopinfo info = b.loop_body(cx, st.d);
+    cx.flow = before_body;
+    cx.pop_scope();
+    trust.end_loop(cx, turn);
+    int all = b.add_block([b.add_stmt(sx(k: S_LET, f: cx.f, lo: e.lo, hi: e.hi, a: d, b: got)), b.add_stmt(sx(k: S_BLOCK, f: cx.f, lo: st.lo, hi: st.hi, a: info.block))]);
+    out.push(b.add_stmt(sx(k: S_FORCOLL, f: cx.f, lo: st.lo, hi: st.hi, a: place, b: key, c: at, d: all)));
+    b.emit(cx, sx(k: S_BLOCK, f: cx.f, lo: st.lo, hi: st.hi, a: b.add_block(out)));
+}
+
+// A variable of the compiler that is lent the list or map of type `t`.
+fn lent_local(bodyck b, bcx cx, int t, string name, int f, int lo, int hi): int {
+    int l = cx.locals.length;
+    cx.locals.push(lcl(name: name, ty: t, f: f, lo: lo, hi: hi, lent: true));
+    discard cx.flow.assigned.add(l);
+    return l;
+}
+
+// `__res_keep(move item)`, `__res_give<T>(place)` and `__res_busy(place)`,
+// which only `std.resources` has.
+fn call(bodyck b, bcx cx, string name, int targs, int args, int f, int lo, int hi): int {
+    types.types t = b.c.t;
+    int x = b.expr(cx, b.nd(cx, b.item(cx, args, 0)).b, -1);
+    int ty = name == "__res_busy" ? types.BOOL : types.INT;
+    if (name == "__res_give") {
+        ty = b.c.resolve_ty(cx.f, b.item(cx, targs, 0));
+        b.c.cur_mod = cx.f;
+    }
+    if (t.kind(b.ty_of(x)) == types.K_UNKNOWN) {
+        return b.unknown(f, lo, hi);
+    }
+    if (name == "__res_keep") {
+        x = b.mk1(X_MOVE, b.ty_of(x), f, lo, hi, x);
+    }
+    return b.put(hx(k: X_BUILTIN, ty: ty, f: f, lo: lo, hi: hi, s: name.slice(2), xs: [x]));
+}

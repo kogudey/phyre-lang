@@ -1,0 +1,285 @@
+// std.condition (section 19.20): conditions on rows, as values. A program
+// builds them once and uses them on rows in memory (`matches`, `filter`)
+// or in a statement of a database (`sql.where`), which choose the same
+// rows.
+//
+//   condition_list where = new condition_list(and_or.and);
+//   where.add(condition_operator.eq, "status", "active");
+//   where.add(condition_operator.contains, "name", "ayş");
+//   array<data.row> found = where.filter(rows);
+//
+// A condition is true or false, never SQL's "unknown": a value that is
+// null is equal to null only, and `ne` is true wherever `eq` is not.
+@hosting_safe;
+
+import std.collation.{collation};
+import std.data;
+import std.time;
+
+// How a column is compared.
+public enum condition_operator {
+    eq;
+    ne;
+    lt;
+    le;
+    gt;
+    ge;
+    is_null;
+    not_null;
+    // One of an array of values.
+    is_in;
+    not_in;
+    // From the first to the second value of an array, with both.
+    between;
+    // Texts, for a search: neither case nor accents count, as in
+    // `collation.contains`.
+    contains;
+    starts_with;
+    ends_with;
+    // A pattern: `%` is any text, `_` one character, and `\` before one of
+    // these makes it plain.
+    like;
+    not_like;
+}
+
+// Whether all of some conditions have to hold, or one.
+public enum and_or {
+    and;
+    or;
+}
+
+// The name of a column, at the right of a condition that compares two.
+public class column_name {
+    construct(public readonly string name) {}
+}
+
+// What a column is compared with: a value, another column, or some values.
+public type operand = data.value|column_name|array<data.value>;
+
+// One test of the column `left`.
+public class condition {
+    construct(
+        public readonly condition_operator operator,
+        public readonly string left,
+        public readonly operand right = null,
+    ) {
+        condition_operator o = operator;
+        bool many = o == condition_operator.is_in || o == condition_operator.not_in || o == condition_operator.between;
+        if (left == "") {
+            panic("std.condition: a condition needs the name of a column");
+        }
+        if (many != (right is array<data.value>)) {
+            panic("std.condition: `{left}`: " + (many ? "is_in, not_in and between take an array of values" : "only is_in, not_in and between take an array"));
+        }
+        if (o == condition_operator.between && right is array<data.value> && right.length != 2) {
+            panic("std.condition: `{left}`: between takes two values");
+        }
+        if (is_search(o) && !(right is string)) {
+            panic("std.condition: `{left}`: a search takes a text");
+        }
+        if ((o == condition_operator.is_null || o == condition_operator.not_null) && !(right is null)) {
+            panic("std.condition: `{left}`: a test for null takes no value");
+        }
+    }
+
+    // Whether a row meets it. `order` says which text comes first and which
+    // letters a search takes for the same; null: texts by code point, as
+    // `<=>`, and searches by `collation.general`.
+    public fn matches(data.row row, ?collation order = null): bool {
+        return this.test(fn(string name) => row.get(name), order);
+    }
+
+    // The same for data of any kind: `value_of` gives a column's value.
+    public fn test(fn(string): data.value value_of, ?collation order = null): bool {
+        condition_operator o = this.operator;
+        data.value a = value_of(this.left);
+        operand r = this.right;
+        if (r is array<data.value>) {
+            if (o == condition_operator.between) {
+                return compares(condition_operator.ge, a, r.get(0), order) && compares(condition_operator.le, a, r.get(1), order);
+            }
+            bool found = false;
+            foreach (r as v) {
+                found = found || compares(condition_operator.eq, a, v, order);
+            }
+            return found == (o == condition_operator.is_in);
+        }
+        return compares(o, a, r is column_name ? value_of(r.name) : r, order);
+    }
+
+    // The columns it names.
+    public fn columns(): array<string> {
+        operand r = this.right;
+        return r is column_name && r.name != this.left ? [this.left, r.name] : [this.left];
+    }
+}
+
+// Conditions that hold together: all of them (`and`) or at least one
+// (`or`). A list in a list is a group in parentheses. A list that is empty,
+// or has only empty ones, accepts every row, as if it were not there.
+public class condition_list {
+    private(set) array<condition|condition_list> conditions = [];
+    // Accepts the rows it would refuse, and refuses the others.
+    public bool negated = false;
+
+    construct(public and_or operator = and_or.and, bool negated = false) {
+        this.negated = negated;
+    }
+
+    // Adds a condition or a group, or makes a condition of an operator, a
+    // column and a value.
+    public fn add(condition|condition_list|condition_operator what, string left = "", operand right = null) {
+        if (what is condition_operator) {
+            this.conditions.push(new condition(what, left, right));
+        } else {
+            this.conditions.push(what);
+        }
+    }
+
+    public fn clear() {
+        this.conditions = [];
+    }
+
+    // Whether it has no condition, also in its groups.
+    public fn is_empty(): bool {
+        foreach (this.conditions as c) {
+            if (c is condition || c is condition_list && !c.is_empty()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Whether a row meets it; `order` as for a condition.
+    public fn matches(data.row row, ?collation order = null): bool {
+        return this.test(fn(string name) => row.get(name), order);
+    }
+
+    public fn test(fn(string): data.value value_of, ?collation order = null): bool {
+        if (this.is_empty()) {
+            return true;
+        }
+        bool all = this.operator == and_or.and;
+        foreach (this.conditions as c) {
+            if (c is condition_list && c.is_empty()) {
+                continue;
+            }
+            if ((c is condition ? c.test(value_of, order) : c.test(value_of, order)) != all) {
+                // One that does not hold decides `and`, one that does `or`.
+                return all == this.negated;
+            }
+        }
+        return all != this.negated;
+    }
+
+    // The rows that meet it, in their order.
+    public fn filter(array<data.row> rows, ?collation order = null): array<data.row> {
+        return this.is_empty() ? rows : rows.filter(fn(data.row r) => this.matches(r, order));
+    }
+
+    // The columns it names, each once.
+    public fn columns(): array<string> {
+        array<string> out = [];
+        foreach (this.conditions as c) {
+            foreach (c is condition ? c.columns() : c.columns() as n) {
+                if (!out.contains(n)) {
+                    out.push(n);
+                }
+            }
+        }
+        return out;
+    }
+}
+
+// A source of rows, as one of a query, that can leave out those that do not
+// meet conditions: `table.filter` and `table.search` of std.ui give them to
+// it. It then counts and gives only the rows that do; an empty list means
+// all of them.
+public interface filterable {
+    fn set_filter(condition_list where);
+}
+
+fn is_search(condition_operator o): bool {
+    return o == condition_operator.contains || o == condition_operator.starts_with || o == condition_operator.ends_with || o == condition_operator.like || o == condition_operator.not_like;
+}
+
+fn compares(condition_operator o, data.value a, data.value b, ?collation order): bool {
+    if (o ==) {
+        condition_operator.is_null: return a is null;
+        condition_operator.not_null: return !(a is null);
+        condition_operator.ne: return !compares(condition_operator.eq, a, b, order);
+        condition_operator.not_like: return !compares(condition_operator.like, a, b, order);
+        condition_operator.eq: if (a is null || b is null) {
+            return a is null && b is null;
+        }
+        default: {}
+    }
+    if (a is null || b is null) {
+        return false;
+    }
+    if (is_search(o)) {
+        if (a is bytes || !(b is string)) {
+            return false;
+        }
+        collation c = order ?? collation.general;
+        string s = a is bool ? (a ? "1" : "0") : data.text(a);
+        if (o ==) {
+            condition_operator.contains: return c.contains(s, b);
+            condition_operator.starts_with: return c.starts_with(s, b);
+            condition_operator.ends_with: return c.ends_with(s, b);
+            default: return c.like(s, b);
+        }
+    }
+    if (o == condition_operator.eq) {
+        return rank(a) == rank(b) && order_of(a, b, null) == 0;
+    }
+    int d = order_of(a, b, order);
+    if (o ==) {
+        condition_operator.lt: return d < 0;
+        condition_operator.le: return d <= 0;
+        condition_operator.gt: return d > 0;
+        default: return d >= 0;
+    }
+}
+
+// Values of different kinds: numbers, a bool as 1 or 0 among them, come
+// before texts, and these before bytes, as in SQLite.
+fn rank(data.value v): int {
+    return v is string || is_time(v) ? 1 : (v is bytes ? 2 : 0);
+}
+
+// Dates and times order as their text does, which is how a database
+// without such values keeps them.
+fn is_time(data.value v): bool {
+    return v is time.date || v is time.clock_time || v is time.datetime || v is time.instant;
+}
+
+fn as_float(data.value v): float {
+    return v is int ? float(v) : (v is float ? v : (v is decimal ? float(v) : 0.0));
+}
+
+fn order_of(data.value a, data.value b, ?collation order): int {
+    if (rank(a) != rank(b)) {
+        return rank(a) <=> rank(b);
+    }
+    if (a is string && b is string) {
+        return order is collation ? order.compare(a, b) : a <=> b;
+    }
+    if (a is bytes && b is bytes) {
+        return a == b ? 0 : data.hex(a) <=> data.hex(b);
+    }
+    if (is_time(a) || is_time(b)) {
+        return data.text(a) <=> data.text(b);
+    }
+    if (a is decimal && b is decimal) {
+        return a <=> b;
+    }
+    data.value x = a is bool ? (a ? 1 : 0) : a;
+    data.value y = b is bool ? (b ? 1 : 0) : b;
+    if (x is int && y is int) {
+        return x <=> y;
+    }
+    float p = as_float(x);
+    float q = as_float(y);
+    return p < q ? -1 : (p > q ? 1 : 0);
+}

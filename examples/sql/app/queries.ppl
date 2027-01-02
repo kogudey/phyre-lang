@@ -1,0 +1,160 @@
+// Blocks of SQL that ask for much at once (sections 14.15 and 14.16 of the
+// specification).
+namespace store.app;
+
+import std.sql;
+import std.time;
+
+// 1. One join that several conditions need, tests in parentheses, a list,
+// and an order chosen by the user. The compiler looks at every way that
+// the conditions can come out.
+public record search {
+    ?string text = null;
+    ?int category = null;
+    ?float spent = null;
+    ?time.date since = null;
+    array<string> countries = [];
+    bool with_blocked = false;
+    string sort = "name";
+    int page = 1;
+}
+
+public fn customers(search f): sql.query_of<queries_customers_block> {
+    ?string text = f.text;
+    ?int category = f.category;
+    ?float spent = f.spent;
+    ?time.date since = f.since;
+    array<string> countries = f.countries;
+    string sort = f.sort;
+    int skip = (f.page - 1) * 20;
+    return <:sql
+        select c.id, c.name, c.country
+        from customer c
+        %if (category is int || spent is float || since is time.date) {
+            join orders o on o.customer_id = c.id
+            join order_item i on i.order_id = o.id
+        }
+        %if (category is int) { join product p on p.id = i.product_id }
+        where 1 = 1
+        %if (!f.with_blocked) { and not c.blocked }
+        %if (text is string) { and (c.name like '%' || :text || '%' or c.email like :text || '%') }
+        %if (category is int) { and p.category_id = :category }
+        %if (since is time.date) { and o.ordered >= :since }
+        %if (countries.length > 0) { and c.country in (...:countries) }
+        group by c.id, c.name, c.country
+        %if (spent is float) { having sum(i.quantity * i.price) >= :spent }
+        order by
+            %if (sort == "newest") { c.id desc }
+            %elseif (sort == "country") { c.country, c.name }
+            %else { c.name }
+        limit 20 offset :skip
+    :>;
+}
+
+// 2. A tree of categories with what each one sold, itself and all below it.
+public fn category_sales(sql.connection db, int year): !array<queries_category_sales_q> {
+    string from = "{year}-01-01";
+    auto q = <:sql
+        with recursive tree(root_id, id, depth) as (
+            select id, id, 0 from category
+            union all
+            select t.root_id, c.id, t.depth + 1 from tree t join category c on c.parent_id = t.id
+        ),
+        sold as (
+            select p.category_id, sum(i.quantity) as pieces, sum(i.quantity * i.price) as total
+            from order_item i
+            join product p on p.id = i.product_id
+            join orders o on o.id = i.order_id
+            where o.status <> 'cancelled' and strftime('%Y-01-01', o.ordered) = :from
+            group by p.category_id
+        )
+        select c.id, c.name, count(distinct t.id) - 1 as below,
+            coalesce(sum(s.pieces), 0) as pieces, coalesce(sum(s.total), 0) as total
+        from category c
+        join tree t on t.root_id = c.id
+        left join sold s on s.category_id = t.id
+        group by c.id, c.name
+        order by total desc, c.id
+    :>;
+    return try db.fetch_all(q);
+}
+
+// 3. The best customers of each country, with their share, the change
+// against their order before, and how long ago that was.
+public fn best(sql.connection db, int places): !array<queries_best_q> {
+    auto q = <:sql
+        with spent as (
+            select o.id, o.customer_id, o.ordered, sum(i.quantity * i.price) as total,
+                lag(sum(i.quantity * i.price)) over (partition by o.customer_id order by o.ordered) as before
+            from orders o join order_item i on i.order_id = o.id
+            group by o.id, o.customer_id, o.ordered
+        ),
+        ranked as (
+            select c.country, c.name, sum(s.total) as total, max(s.ordered) as last,
+                max(s.total - s.before) as growth,
+                rank() over (partition by c.country order by sum(s.total) desc) as place,
+                100.0 * sum(s.total) / sum(sum(s.total)) over (partition by c.country) as share
+            from spent s join customer c on c.id = s.customer_id
+            group by c.id, c.country, c.name
+        )
+        select r.*, case when share >= 50 then 'main' when share >= 10 then 'big' else 'small' end as size
+        from ranked r
+        where place <= :places
+        order by country, place, name
+    :>;
+    return try db.fetch_all(q);
+}
+
+// 4. Takes an order's products from the stock, but only when there is
+// enough of every one of them.
+public fn take(sql.connection db, int order): !int {
+    return (try db.run(<:sql
+        update stock
+        set amount = amount - (select i.quantity from order_item i where i.order_id = :order and i.product_id = stock.product_id),
+            changed = current_timestamp
+        where product_id in (select product_id from order_item where order_id = :order)
+          and not exists (
+            select 1 from order_item i left join stock s on s.product_id = i.product_id
+            where i.order_id = :order and coalesce(s.amount, 0) < i.quantity
+          )
+    :>)).affected;
+}
+
+// 5. Adds to the stock, or makes the row; gives what is there now.
+public fn restock(sql.connection db, int product, int amount): !int {
+    return try db.get(<:sql
+        insert into stock (product_id, amount) values (:product, :amount)
+        on conflict (product_id) do update set amount = stock.amount + excluded.amount, changed = current_timestamp
+        where excluded.amount > 0
+        returning amount
+    :>);
+}
+
+// 6. Products that were bought together with one, but never by those who
+// are blocked: a table joined with itself.
+public fn together(sql.connection db, int product): !array<queries_together_q> {
+    auto q = <:sql
+        select p.id, p.title, count(distinct a.order_id) as times,
+            (select max(o.ordered) from orders o join order_item x on x.order_id = o.id where x.product_id = p.id) as last
+        from order_item a
+        join order_item b on b.order_id = a.order_id and b.product_id <> a.product_id
+        join product p on p.id = b.product_id
+        where a.product_id = :product
+          and a.order_id not in (select o.id from orders o join customer c on c.id = o.customer_id where c.blocked)
+        group by p.id, p.title
+        order by times desc, p.title
+    :>;
+    return try db.fetch_all(q);
+}
+
+// 7. Columns that are there only sometimes: the rows are `sql.any_row`.
+public fn export_(bool prices, bool stock): sql.query_of<sql.any_row> {
+    return <:sql
+        select p.id, p.title
+            %if (prices) { , p.price, round(p.price * 1.2, 2) as with_tax }
+            %if (stock) { , coalesce(s.amount, 0) as amount }
+        from product p
+        %if (stock) { left join stock s on s.product_id = p.id }
+        order by p.id
+    :>;
+}

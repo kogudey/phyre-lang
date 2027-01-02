@@ -1,0 +1,316 @@
+// A server of std.http and its controllers (section 19.12). The program
+// starts itself a second time as the server, sends it requests over TCP,
+// and prints the answers without their `date` lines.
+import std.env;
+import std.fs;
+import std.http;
+import std.io;
+import std.net;
+import std.process;
+
+record item {
+    int id;
+    string name;
+}
+
+// No route: the class's name gives /about.
+resource about implements http.controller {
+    fn get(): http.response {
+        return http.response.html("<h1>about</h1>");
+    }
+
+    destruct {}
+}
+
+resource home implements http.controller {
+    const string route = "/";
+
+    fn get(http.request req): http.response {
+        return http.response.text("home, seen from " + req.remote_address + " with " + req.version + "\n");
+    }
+
+    destruct {}
+}
+
+resource product implements http.controller {
+    const string route = '/products/{id}';
+
+    fn get(int id): !http.response {
+        if (id == 13) {
+            return error("product 13 cannot be read");
+        }
+        return http.response.json(item(id: id, name: "pen"));
+    }
+
+    fn put(int id, http.request req): !http.response {
+        item sent = try req.json(item);
+        return http.response.text("put " + sent.name + " as " + id + "\n", status: 201);
+    }
+
+    fn delete(int id): http.response {
+        return http.response.empty();
+    }
+
+    private fn helper(): int {
+        return 1;
+    }
+
+    destruct {}
+}
+
+// A fixed part goes before a value: /products/new is not product "new".
+resource product_new implements http.controller {
+    const string route = "/products/new";
+
+    fn get(): http.response {
+        return http.response.text("the form for a new product\n");
+    }
+
+    destruct {}
+}
+
+resource part implements http.controller {
+    const string route = '/products/{id}/parts/{name}';
+
+    fn get(string name, int id): http.response {
+        return http.response.text("part " + name + " of " + id + "\n");
+    }
+
+    destruct {}
+}
+
+// `query` also answers GET.
+resource search implements http.controller {
+    const string route = "/search";
+
+    fn query(http.request req): http.response {
+        return http.response.text(req.method.value + " for " + (req.query("q") ?? "nothing") + ", body of " + req.content.length + "\n");
+    }
+
+    destruct {}
+}
+
+resource docs implements http.controller {
+    const string route = "/docs/*";
+
+    fn get(http.request req): http.response {
+        return http.response.text("docs: [" + req.rest + "]\n");
+    }
+
+    destruct {}
+}
+
+resource everything_else implements http.controller {
+    const string route = "*";
+
+    fn get(http.request req): http.response {
+        return http.response.text("nothing at " + req.path + "\n", status: 404);
+    }
+
+    destruct {}
+}
+
+resource session implements http.controller {
+    const string route = "/login";
+
+    fn post(http.request req): !http.response {
+        string body = try req.text();
+        http.response r = http.response.redirect("/", status: 303);
+        r.set_cookie(http.cookie(name: "sid", value: "s" + body.length, http_only: true, secure: true, max_age: 1h));
+        r.set_cookie(http.cookie(name: "seen", value: req.cookie("seen") ?? "never", path: "", same_site: ""));
+        return r;
+    }
+
+    destruct {}
+}
+
+resource files implements http.controller {
+    const string route = '/download/{name}';
+
+    fn get(string name, http.request req): http.response {
+        string root = req.header("x-root") ?? "";
+        if (name == "typed") {
+            http.response typed = http.response.file(root + "/note.txt");
+            typed.set_header("content-type", "text/x-note");
+            return typed;
+        }
+        return http.response.file(root + "/" + name);
+    }
+
+    destruct {}
+}
+
+// A response that is written while it is sent.
+resource rows implements http.controller {
+    const string route = '/rows/{count}';
+
+    fn get(int count): http.response {
+        return http.response.streamed(fn(http.stream out): !void {
+            for (int i = 1; i <= count; i += 1) {
+                if (i == 4) {
+                    return error("row 4 cannot be read");
+                }
+                try out.write("row " + i + "\n");
+                // Each row goes out as a piece of its own.
+                try out.flush();
+            }
+        } using (count), content_type: "text/plain; charset=utf-8");
+    }
+
+    destruct {}
+}
+
+// Where a request came from and to (section 19.12).
+// Early hints: a 103 before the answer to GET of HTTP/1.1, and the same
+// `Link` fields in the answer.
+resource hinted implements http.controller {
+    const string route = "/hinted";
+    const array<string> early_hints = ["</style.css>; rel=preload; as=style", "<https://cdn.example>; rel=preconnect"];
+
+    fn get(): http.response {
+        return http.response.text("page\n");
+    }
+
+    destruct {}
+}
+
+resource whoami implements http.controller {
+    fn get(http.request req): http.response {
+        string port = req.header("x-port") ?? "";
+        return http.response.text("from {req.remote_address}, a port above 0 " + (req.remote_port > 0) + "; to {req.local_address} on the port asked " + (string(req.local_port) == port) + "; scheme {req.scheme}, method {req.method_text}\n");
+    }
+
+    destruct {}
+}
+
+// What a response must not be able to do.
+resource bad implements http.controller {
+    const string route = '/bad/{what}';
+
+    fn get(string what): http.response {
+        if (what == "header") {
+            http.response broken = http.response.text("x");
+            broken.set_header("x-a", "1\r\nx-b: 2");
+            return broken;
+        }
+        if (what == "status") {
+            return http.response.text("x", status: 199);
+        }
+        // The server's own framing headers win over a response's.
+        http.response r = http.response.text("four");
+        r.set_header("content-length", "999");
+        r.set_header("connection", "keep-alive");
+        return r;
+    }
+
+    destruct {}
+}
+
+// Sends `text` with \n as \r\n and prints what comes back until the
+// server closes, or for `answers` answers on a connection that stays
+// open.
+fn ask(net.port port, string title, string text, bool raw = false): !void {
+    echo "--- ", title, "\n";
+    net.connection c = try net.connect_tcp("127.0.0.1", port, timeout: 5s);
+    c.set_timeout(10s);
+    try c.write(raw ? text : text.replace("\n", "\r\n"));
+    try c.close_write();
+    array<bytes> parts = [];
+    while (true) {
+        bytes got = try c.read(65536);
+        if (got.is_empty()) {
+            break;
+        }
+        parts.push(got);
+    }
+    string all = try string.from_utf8(parts.join(b""));
+    foreach (all.split("\r\n") as line) {
+        if (!line.starts_with("date: ")) {
+            echo line, "\n";
+        }
+    }
+}
+
+fn client(net.port port, string root): !void {
+    try ask(port, "a class without a route", "GET /about HTTP/1.1\nHost: t\nConnection: close\n\n");
+    try ask(port, "the route /, and HTTP/1.0", "GET / HTTP/1.0\n\n");
+    try ask(port, "a value of the path, and JSON", "GET /products/7 HTTP/1.1\nHost: t\nConnection: close\n\n");
+    try ask(port, "a value that is not a number", "GET /products/seven HTTP/1.1\nHost: t\nConnection: close\n\n");
+    try ask(port, "a fixed part before a value", "GET /products/new HTTP/1.1\nHost: t\nConnection: close\n\n");
+    try ask(port, "two values, taken by name", "GET /products/3/parts/cap HTTP/1.1\nHost: t\nConnection: close\n\n");
+    try ask(port, "an error from a controller", "GET /products/13 HTTP/1.1\nHost: t\nConnection: close\n\n");
+    try ask(port, "a JSON body", "PUT /products/8 HTTP/1.1\nHost: t\nConnection: close\nContent-Length: 24\n\n\{\"id\":8,\"name\":\"marker\"}");
+    try ask(port, "a JSON body that is wrong", "PUT /products/8 HTTP/1.1\nHost: t\nConnection: close\nContent-Length: 2\n\n\{]");
+    try ask(port, "no body in the answer", "DELETE /products/8 HTTP/1.1\nHost: t\nConnection: close\n\n");
+    try ask(port, "a verb the controller does not have", "POST /products/8 HTTP/1.1\nHost: t\nConnection: close\nContent-Length: 0\n\n");
+    try ask(port, "OPTIONS", "OPTIONS /products/8 HTTP/1.1\nHost: t\nConnection: close\n\n");
+    try ask(port, "OPTIONS *", "OPTIONS * HTTP/1.1\nHost: t\nConnection: close\n\n");
+    try ask(port, "HEAD is GET without the body", "HEAD /about HTTP/1.1\nHost: t\nConnection: close\n\n");
+    try ask(port, "query answers GET", "GET /search?q=pens HTTP/1.1\nHost: t\nConnection: close\n\n");
+    try ask(port, "query answers QUERY", "QUERY /search HTTP/1.1\nHost: t\nConnection: close\nContent-Length: 6\n\nq=pens");
+    try ask(port, "a route with *", "GET /docs/a/b.html HTTP/1.1\nHost: t\nConnection: close\n\n");
+    try ask(port, "what is under a * route, not the folder itself", "GET /docs HTTP/1.1\nHost: t\nConnection: close\n\n");
+    try ask(port, "cookies and a redirect", "POST /login HTTP/1.1\nHost: t\nConnection: close\nCookie: seen=before\nContent-Length: 4\n\nuser");
+    try ask(port, "three requests on one connection, the second in chunks", "GET /about HTTP/1.1\nHost: t\n\nQUERY /search HTTP/1.1\nHost: t\nTransfer-Encoding: chunked\n\n3\nq=p\n3\nens\n0\n\nGET /products/new HTTP/1.1\nHost: t\nConnection: close\n\n");
+    try ask(port, "expect: 100-continue", "PUT /products/9 HTTP/1.1\nHost: t\nConnection: close\nExpect: 100-continue\nContent-Length: 21\n\n\{\"id\":9,\"name\":\"ink\"}");
+    try ask(port, "a file as the answer", "GET /download/note.txt HTTP/1.1\nHost: t\nConnection: close\nX-Root: " + root + "\n\n");
+    try ask(port, "a file with a type of its own, for HEAD", "HEAD /download/typed HTTP/1.1\nHost: t\nConnection: close\nX-Root: " + root + "\n\n");
+    try ask(port, "a file that is not there", "GET /download/none.txt HTTP/1.1\nHost: t\nConnection: close\nX-Root: " + root + "\n\n");
+    try ask(port, "a static file", "GET /site.css HTTP/1.1\nHost: t\nConnection: close\n\n");
+    try ask(port, "a folder's index.html", "GET /sub/ HTTP/1.1\nHost: t\nConnection: close\n\n");
+    try ask(port, "no way out of the static folder", "GET /sub/../../etc/passwd HTTP/1.1\nHost: t\nConnection: close\n\n");
+    try ask(port, "a hidden file is not served", "GET /.secret HTTP/1.1\nHost: t\nConnection: close\n\n");
+    try ask(port, "a response in pieces, and a request after it", "GET /rows/3 HTTP/1.1\nHost: t\n\nGET /about HTTP/1.1\nHost: t\nConnection: close\n\n");
+    try ask(port, "pieces for HTTP/1.0 end with the connection", "GET /rows/2 HTTP/1.0\nConnection: keep-alive\n\nGET /about HTTP/1.0\n\n");
+    try ask(port, "HEAD of a response in pieces", "HEAD /rows/3 HTTP/1.1\nHost: t\nConnection: close\n\n");
+    try ask(port, "a response that stops half way is cut off", "GET /rows/9 HTTP/1.1\nHost: t\n\nGET /about HTTP/1.1\nHost: t\n\n");
+    try ask(port, "a header that would break the head", "GET /bad/header HTTP/1.1\nHost: t\nConnection: close\n\n");
+    try ask(port, "a status that is none", "GET /bad/status HTTP/1.1\nHost: t\nConnection: close\n\n");
+    try ask(port, "the server's own headers win", "GET /bad/length HTTP/1.1\nHost: t\nConnection: close\n\n");
+    try ask(port, "a request that is refused", "GET /about HTTP/1.1\nHost: t\nContent-Length: 1\nTransfer-Encoding: chunked\n\n0\n\n");
+    try ask(port, "nothing is read after a refused request", "GET /a b HTTP/1.1\nHost: t\n\nGET /about HTTP/1.1\nHost: t\n\n");
+    try ask(port, "a body over the server's limit", "PUT /products/1 HTTP/1.1\nHost: t\nContent-Length: 5000\n\n");
+    try ask(port, "an unknown method", "BREW /about HTTP/1.1\nHost: t\n\n");
+    try ask(port, "where a request came from and to", "GET /whoami HTTP/1.1\nHost: t\nConnection: close\nX-Port: " + port + "\n\n");
+    try ask(port, "a bare \\n", "GET /about HTTP/1.1\nHost: t\n\n", raw: true);
+    try ask(port, "early hints before the answer", "GET /hinted HTTP/1.1\nHost: t\nConnection: close\n\n");
+    try ask(port, "no early hints for HTTP/1.0", "GET /hinted HTTP/1.0\n\n");
+    try ask(port, "no early hints for HEAD", "HEAD /hinted HTTP/1.1\nHost: t\nConnection: close\n\n");
+}
+
+fn run(): !void {
+    array<string> args = process.args();
+    if ((args.get(1) ?? "") == "serve") {
+        http.server s = try http.listen("127.0.0.1:0", threads: 4, max_body: 4096, static_root: args.get(2) ?? "");
+        echo s.port(), "\n";
+        try io.stdout.flush();
+        try s.serve();
+        return;
+    }
+    string root = env.temp_dir() + "/ppl-http-" + process.id();
+    try fs.make_dir(root);
+    try fs.make_dir(root + "/sub");
+    try fs.write_text(root + "/note.txt", "a note\n");
+    try fs.write_text(root + "/site.css", "body \{ margin: 0 }\n");
+    try fs.write_text(root + "/sub/index.html", "<p>sub</p>\n");
+    try fs.write_text(root + "/.secret", "hidden\n");
+    process.child server = try process.start([args.get(0) ?? "", "serve", root]);
+    if (r = talk(server, root) is) {
+        error: echo "error: ", r.message, "\n";
+        default: {}
+    }
+    try server.kill();
+    discard server.wait();
+    echo "--- what the server wrote to standard error\n", try server.stderr.read_all();
+    try fs.remove_all(root);
+}
+
+fn talk(process.child server, string root): !void {
+    net.port port = try net.port.checked(try int.parse((try server.stdout.read_line()) ?? ""));
+    try client(port, root);
+}
+
+if (r = run() is) {
+    error: echo "error: ", r.message, "\n";
+    default: {}
+}

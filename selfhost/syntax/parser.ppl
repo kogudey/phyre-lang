@@ -1,0 +1,3260 @@
+// A hand-written recursive-descent parser for the grammar in section 16,
+// the same as the Rust parser in crates/ppl_syntax/src/parser.
+//
+// The parser never stops at the first error: it records a message, skips
+// to the next `;` or `}` and goes on, so an editor gets a tree for broken
+// code. A function that fails returns a `perr`, after the message has been
+// recorded, and `try` passes it up, as `?` does in Rust.
+import syntax.token.{a_token, kind, token, token_extra, str_part, dsl_block, lexed, diag, span};
+import syntax.ast.{a_node, nk, node, tree, made_block};
+import syntax.made.{blk, made_code, made_set, hidden_module, piece, name_types, own_member};
+
+error record perr {}
+
+// Where the parser was, so a guess can be taken back.
+record snap {
+    int pos;
+    int diags;
+    int undo;
+    int nodes;
+    int kids;
+}
+
+// A token that `eat_gt` changed, as it was.
+record undo_entry {
+    int i;
+    token t;
+}
+
+// The declarations for the block that starts at `lo`; `at` is how many
+// nodes the tree had before them.
+record declared_for {
+    int lo;
+    array<int> items;
+    int at;
+}
+
+// What `inside` reads.
+enum reads {
+    items;
+    members;
+    expr;
+    ty;
+}
+
+// What `comma_list` reads between the commas.
+enum lk {
+    iname;
+    member_name;
+    finit;
+    ty;
+    param;
+    arg;
+    capture;
+    place;
+}
+
+fn join(span a, span b): span {
+    return span(lo: a.lo < b.lo ? a.lo : b.lo, hi: a.hi > b.hi ? a.hi : b.hi);
+}
+
+fn fail(): perr {
+    return perr(message: "");
+}
+
+// How deep blocks, parentheses, types and the like may nest, and how many
+// operators and calls may follow one another in one expression. The steps
+// after the parser recurse once per level.
+const int MAX_NEST = 1000;
+const int MAX_CHAIN = 5000;
+
+// The three forms of `if` with arms: `if {`, `if (x ==) {` and `if (x is) {`.
+enum branch {
+    none;
+    guards;
+    values;
+    types;
+}
+
+class parser {
+    lexed lx;
+    int pos = 0;
+    // The current token's kind, text and place, kept here so the many
+    // looks at it do not copy the token.
+    kind ck = kind.eof;
+    string ct = "";
+    int clo = 0;
+    int chi = 0;
+    // The place of the last token, which is always the end of file.
+    int last;
+    token eof;
+    array<diag> diags = [];
+    array<undo_entry> undo = [];
+    // Names of modules this file imports whole (`import a.b;` makes `b`):
+    // `b.x` parses as the one name `b.x` (section 15.1).
+    map<string, bool> module_aliases = [];
+    tree t = new tree();
+    // How many nested constructs are being parsed.
+    int nest = 0;
+    // The longest chain in the expression being parsed.
+    int chain = 0;
+    // The file went over one of the limits: the rest is not read, and the
+    // errors that would follow from that are left out.
+    bool gave_up = false;
+    // The position just after an `if` that gives a value: nothing goes on
+    // from its `}`, so no operator is read there and no `;` is needed.
+    int branch_end = -1;
+    // For each block being parsed, the innermost last, whether the `;`
+    // after its last statement may be left out (section 6.6).
+    array<bool> lax = [];
+    // The place of the first token of the list that is being read.
+    int first = 0;
+    // The DSL blocks in value position that need a plugin, in source order.
+    array<blk> blocks = [];
+    // The code for the blocks, and what was read from it.
+    ?made_set code = null;
+    array<declared_for> declared = [];
+    // The name each block gave its types, by where it starts.
+    map<int, string> block_names = [];
+    // Where the parser is, for those names: in which class, function and
+    // initializer or assignment, or "".
+    string in_class = "";
+    string in_fn = "";
+    string in_var = "";
+    // The members written in that class so far.
+    array<own_member> written = [];
+
+    construct(lexed l) {
+        this.lx = l;
+        this.last = l.tokens.length - 1;
+        this.eof = l.tokens.last() ?? a_token(kind.eof, lo: 0, hi: 0);
+        this.sync();
+    }
+
+    // Goes to token `at`, to read code that comes after what was read.
+    fn go_to(int at) {
+        this.pos = at;
+        this.sync();
+    }
+
+    // ------------------------------------------------------------ nodes
+
+    fn add(nk k, span s, int a = -1, int b = -1, int c = -1, int d = -1, int e = -1, int f = 0, string text = ""): int {
+        return this.t.add(a_node(k, s.lo, s.hi, a, b, c, d, e, f, text));
+    }
+
+    // A list node for `items`; every empty list is node 0.
+    fn list(array<int> items): int {
+        if (items.is_empty()) {
+            return 0;
+        }
+        int first = this.t.kids.length;
+        foreach (items as i) {
+            this.t.kids.push(i);
+        }
+        return this.add(nk.list, span(lo: 0, hi: 0), first, items.length);
+    }
+
+    fn nspan(int i): span {
+        node n = this.t.get(i);
+        return span(lo: n.lo, hi: n.hi);
+    }
+
+    // Gives node `i` another kind and span, keeping its children.
+    fn reshape(int i, nk k, span s) {
+        node n = this.t.get(i);
+        n.k = k;
+        n.lo = int32(s.lo);
+        n.hi = int32(s.hi);
+        this.t.put(i, n);
+    }
+
+    // ------------------------------------------------------------ tokens
+
+    fn tok(): token {
+        return this.lx.tokens.get(this.pos) ?? this.eof;
+    }
+
+    fn peek_at(int n): token {
+        int i = this.pos + n;
+        if (i > this.last) {
+            i = this.last;
+        }
+        return this.lx.tokens.get(i) ?? this.eof;
+    }
+
+    fn span_now(): span {
+        return span(lo: this.clo, hi: this.chi);
+    }
+
+    // The span of the token before the current one.
+    fn prev_span(): span {
+        if (this.pos == this.first) {
+            return this.span_now();
+        }
+        token t = this.lx.tokens.get(this.pos - 1) ?? this.eof;
+        return span(lo: t.lo, hi: t.hi);
+    }
+
+    // Span from `lo` to the end of the previous token.
+    fn since(span lo): span {
+        span end = this.prev_span();
+        if (end.hi < lo.lo) {
+            return lo;
+        }
+        return join(lo, end);
+    }
+
+    fn sync() {
+        token t = this.tok();
+        this.ck = t.k;
+        this.ct = t.text;
+        this.clo = t.lo;
+        this.chi = t.hi;
+    }
+
+    // Moves to the next token; the end of file stays.
+    fn next() {
+        if (this.pos < this.last) {
+            this.pos += 1;
+            this.sync();
+        }
+    }
+
+    fn bump(): token {
+        token t = this.tok();
+        this.next();
+        return t;
+    }
+
+    fn bump_span(): span {
+        span s = span(lo: this.clo, hi: this.chi);
+        this.next();
+        return s;
+    }
+
+    fn at_eof(): bool {
+        return this.ck == kind.eof;
+    }
+
+    fn at(string p): bool {
+        return this.ck == kind.punct && this.ct == p;
+    }
+
+    fn at_n(int n, string p): bool {
+        token t = this.peek_at(n);
+        return t.k == kind.punct && t.text == p;
+    }
+
+    fn eat(string p): bool {
+        if (this.at(p)) {
+            this.next();
+            return true;
+        }
+        return false;
+    }
+
+    fn expect(string p): !span {
+        if (this.at(p)) {
+            return this.bump_span();
+        }
+        this.error_expected("`" + p + "`");
+        return fail();
+    }
+
+    fn at_kw(string k): bool {
+        return this.ck == kind.keyword && this.ct == k;
+    }
+
+    fn at_kw_n(int n, string k): bool {
+        token t = this.peek_at(n);
+        return t.k == kind.keyword && t.text == k;
+    }
+
+    fn eat_kw(string k): bool {
+        if (this.at_kw(k)) {
+            this.next();
+            return true;
+        }
+        return false;
+    }
+
+    fn expect_kw(string k): !span {
+        if (this.at_kw(k)) {
+            return this.bump_span();
+        }
+        this.error_expected("`" + k + "`");
+        return fail();
+    }
+
+    // A contextual keyword: a plain name with a special meaning in one place.
+    fn at_word(string w): bool {
+        return this.ck == kind.ident && this.ct == w;
+    }
+
+    fn at_ident(): bool {
+        return this.ck == kind.ident;
+    }
+
+    // At `as` followed by a name, maybe qualified, and `(`: the record of
+    // `try e as R(fields)` (section 8.3).
+    fn as_record_follows(): bool {
+        int n = 1;
+        while (true) {
+            if (this.peek_at(n).k != kind.ident) {
+                return false;
+            }
+            n += 1;
+            if (this.at_n(n, ".")) {
+                n += 1;
+                continue;
+            }
+            return this.at_n(n, "(");
+        }
+    }
+
+    fn at_elided(): bool {
+        return this.ck == kind.elided;
+    }
+
+    // The `///` lines before the current token.
+    fn doc_now(): ?string {
+        token t = this.tok();
+        if (t.extra < 0) {
+            return null;
+        }
+        ?token_extra x = this.lx.extras.get(t.extra);
+        if (x is token_extra) {
+            return x.doc;
+        }
+        return null;
+    }
+
+    fn ident(): !int {
+        token t = this.tok();
+        if (t.k == kind.ident) {
+            this.next();
+            return this.add(nk.id, span(lo: t.lo, hi: t.hi), text: t.text);
+        }
+        if (t.k == kind.keyword) {
+            this.error_here("`" + t.text + "` is a reserved keyword and cannot be used as a name");
+            return fail();
+        }
+        this.error_expected("a name");
+        return fail();
+    }
+
+    // A name after `.`: keywords are allowed there, as in `info.type`.
+    fn member_name(): !int {
+        token t = this.tok();
+        if (t.k == kind.ident || t.k == kind.keyword) {
+            this.next();
+            return this.add(nk.id, span(lo: t.lo, hi: t.hi), text: t.text);
+        }
+        this.error_expected("a member name");
+        return fail();
+    }
+
+    // `a.b.c`. Later parts may be keywords, as in `std.test`.
+    fn qualified(): !int {
+        int first = try this.ident();
+        return try this.qualified_rest(first);
+    }
+
+    fn qualified_rest(int first): !int {
+        span lo = this.nspan(first);
+        array<int> parts = [first];
+        while (this.at(".")) {
+            kind k = this.peek_at(1).k;
+            if (k != kind.ident && k != kind.keyword) {
+                break;
+            }
+            this.next();
+            parts.push(try this.member_name());
+        }
+        return this.add(nk.qual, this.since(lo), this.list(parts));
+    }
+
+    // The dotted text of a `qual` node.
+    fn qual_text(int q): string {
+        int l = this.t.get(q).a;
+        string out = "";
+        for (int i = 0; i < this.t.count(l); i += 1) {
+            if (i > 0) {
+                out += ".";
+            }
+            out += this.t.get(this.t.item(l, i)).text;
+        }
+        return out;
+    }
+
+    // Takes one `>` in a type argument list, splitting `>>`, `>=` and `>>=`.
+    fn eat_gt(): bool {
+        token old = this.tok();
+        if (old.k != kind.punct) {
+            return false;
+        }
+        string rest = "";
+        if (old.text == ">") {
+            this.next();
+            return true;
+        } elseif (old.text == ">>") {
+            rest = ">";
+        } elseif (old.text == ">=") {
+            rest = "=";
+        } elseif (old.text == ">>=") {
+            rest = ">=";
+        } else {
+            return false;
+        }
+        this.undo.push(undo_entry(i: this.pos, t: old));
+        discard this.lx.tokens[this.pos] = a_token(kind.punct, lo: old.lo + 1, hi: old.hi, text: rest);
+        this.sync();
+        return true;
+    }
+
+    // ------------------------------------------------------------ speculation
+
+    fn snapshot(): snap {
+        return snap(pos: this.pos, diags: this.diags.length, undo: this.undo.length, nodes: this.t.size(), kids: this.t.kids.length);
+    }
+
+    fn rewind(snap s) {
+        this.pos = s.pos;
+        this.gave_up = false;
+        this.diags.truncate(s.diags);
+        while (this.undo.length > s.undo) {
+            ?undo_entry u = this.undo.pop();
+            if (u is undo_entry) {
+                discard this.lx.tokens[u.i] = u.t;
+            }
+        }
+        this.t.cut(s.nodes);
+        this.t.kids.truncate(s.kids);
+        // What was read from plugins' code goes with its nodes; it is read
+        // again when its block comes by again.
+        while ((this.made_at()) >= s.nodes) {
+            discard this.t.made.pop();
+        }
+        while ((this.declared_at()) >= s.nodes) {
+            discard this.declared.pop();
+        }
+        this.sync();
+    }
+
+    // ------------------------------------------------------------ plugins
+
+    // How many nodes there were before the last block that was read and
+    // before the last declarations, or -1.
+    fn made_at(): int {
+        ?made_block b = this.t.made.last();
+        return b is made_block ? b.at : -1;
+    }
+
+    fn declared_at(): int {
+        ?declared_for d = this.declared.last();
+        return d is declared_for ? d.at : -1;
+    }
+
+    // A DSL block in value position that a plugin handles: its code, when
+    // there is an answer for it. A block whose plugin failed has `f` 1.
+    fn plugin_block(dsl_block d, span s, int at): int {
+        // The same block comes by twice when the parser looks again.
+        if (!this.blocks.any(fn(blk b) => b.lo == s.lo && b.hi == s.hi)) {
+            this.blocks.push(new blk(d, s.lo, s.hi));
+        }
+        ?made_set all = this.code;
+        if (all is null || !all.blocks.has(s.lo)) {
+            return this.add(nk.dsl_e, s, at);
+        }
+        ?made_code m = all.blocks.get(s.lo, null);
+        if (m is null) {
+            this.t.lost.add(this.block_name(all, s.lo));
+        }
+        !int value = m is made_code ? this.made_value(all, m, s) : fail();
+        return value is int ? value : this.add(nk.dsl_e, s, at, f: 1);
+    }
+
+    // A DSL block after `use`: the members that its plugin made, or a node
+    // for the block when there are none, with `f` 1 when the plugin failed.
+    fn use_block(): !array<int> {
+        span lo = try this.expect_kw("use");
+        int at = this.pos;
+        token d = this.bump();
+        span s = span(lo: d.lo, hi: d.hi);
+        if (d.k != kind.dsl) {
+            this.error_at(this.prev_span(), "expected a `<:name … :>` block after `use`");
+            return fail();
+        }
+        discard this.expect_semi();
+        int f = 0;
+        ?token_extra x = this.lx.extras.get(d.extra);
+        ?dsl_block b = x is token_extra ? x.block : null;
+        if (b is dsl_block) {
+            if (!this.blocks.any(fn(blk have) => have.lo == s.lo && have.hi == s.hi)) {
+                blk made = new blk(b, s.lo, s.hi);
+                made.members_of = this.in_class;
+                this.blocks.push(made);
+            }
+            ?made_set all = this.code;
+            if (all is made_set && all.blocks.has(s.lo)) {
+                ?made_code m = all.blocks.get(s.lo, null);
+                if (m is made_code) {
+                    if (out = this.made_members(all, m, s) is) {
+                        array<int>: return out;
+                        error: {}
+                    }
+                }
+                f = 1;
+            }
+        }
+        int block = this.add(nk.use_m, span(lo: 0, hi: 0), at, f: f);
+        return [this.add(nk.member, this.since(lo), 0, 0, block)];
+    }
+
+    fn made_members(made_set all, made_code m, span s): !array<int> {
+        string base = this.block_name(all, s.lo);
+        try this.declare(m, s, base);
+        return try this.inside(name_types(m.code, m.names, base), reads.members);
+    }
+
+    // Reads the types that the code for a block needs, once.
+    fn declare(made_code m, span s, string base): !void {
+        int before = this.t.size();
+        if (!m.names.is_empty() && !this.declared.any(fn(declared_for d) => d.lo == s.lo)) {
+            array<int> items = try this.inside(name_types(m.declares, m.names, base), reads.items);
+            this.declared.push(declared_for(lo: s.lo, items: items, at: before));
+        }
+    }
+
+    fn made_value(made_set all, made_code m, span s): !int {
+        string base = this.block_name(all, s.lo);
+        int before = this.t.size();
+        try this.declare(m, s, base);
+        array<int> value = try this.inside(name_types(m.code, m.names, base), reads.expr);
+        array<int> mode_type = try this.inside(name_types(m.mode_type, m.names, base), reads.ty);
+        int own_type = -1;
+        ?piece own = m.own_type;
+        if (own is piece) {
+            own_type = (try this.inside(name_types(own, m.names, base), reads.ty)).first() ?? -1;
+        }
+        int number = 0;
+        foreach (this.t.made as b) {
+            if (b.lo == s.lo && b.hi == s.hi) {
+                break;
+            }
+            number++;
+        }
+        if (number == this.t.made.length) {
+            this.t.made.push(new made_block(s.lo, s.hi, m.plugin, mode_type.first() ?? -1, own_type, before, m.live));
+        }
+        return this.add(nk.paren, s, value.first() ?? -1, number);
+    }
+
+    // Reads other tokens, all of them, and then goes on with its own: the
+    // nodes it read.
+    fn inside(piece p, reads what): !array<int> {
+        int pos = this.pos;
+        int first = this.first;
+        int last = this.last;
+        token eof = this.eof;
+        int branch_end = this.branch_end;
+        string in_class = this.in_class;
+        string in_fn = this.in_fn;
+        string in_var = this.in_var;
+        int undo = this.undo.length;
+        // The tokens stay in the list, since nodes point to them.
+        int start = this.lx.tokens.length;
+        int extras = this.lx.extras.length;
+        foreach (p.tokens as old) {
+            token t = old;
+            t.extra = int32(old.extra < 0 ? -1 : old.extra + extras);
+            this.lx.tokens.push(t);
+        }
+        foreach (p.extras as x) {
+            this.lx.extras.push(x);
+        }
+        this.first = start;
+        this.last = this.lx.tokens.length - 1;
+        this.eof = p.tokens.last() ?? eof;
+        this.branch_end = -1;
+        this.in_class = "";
+        this.in_fn = "";
+        this.in_var = "";
+        this.go_to(start);
+        !array<int> out = this.read_all(what);
+        if (out is array<int> && !this.at_eof()) {
+            this.error_expected("the end of the code");
+            out = fail();
+        }
+        this.first = first;
+        this.last = last;
+        this.eof = eof;
+        this.branch_end = branch_end;
+        this.in_class = in_class;
+        this.in_fn = in_fn;
+        this.in_var = in_var;
+        this.undo.truncate(undo);
+        this.go_to(pos);
+        return try out;
+    }
+
+    fn read_all(reads what): !array<int> {
+        if (what == reads.expr) {
+            return [try this.expr()];
+        } elseif (what == reads.ty) {
+            return [try this.ty()];
+        }
+        array<int> out = [];
+        while (!this.at_eof()) {
+            out.push(what == reads.items ? try this.item() : try this.member());
+        }
+        return out;
+    }
+
+    // The name for the types of the block that starts at `lo` (section
+    // 14.8): the file, the function and the variable it is for.
+    fn block_name(made_set all, int lo): string {
+        string have = this.block_names.get(lo, "");
+        if (have != "") {
+            return have;
+        }
+        array<string> parts = [all.stem];
+        if (this.in_class != "") {
+            parts.push(this.in_class);
+        }
+        if (this.in_fn != "") {
+            parts.push(this.in_fn);
+        }
+        parts.push(this.in_var == "" ? "block" : this.in_var);
+        string plain = "";
+        foreach (parts.join("_").chars() as c) {
+            bool keep = (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || (c >= "0" && c <= "9");
+            plain += keep ? c : "_";
+        }
+        string name = plain;
+        array<string> taken = this.block_names.values();
+        int n = 1;
+        while (taken.contains(name)) {
+            n++;
+            name = "{plain}_{n}";
+        }
+        this.block_names[lo] = name;
+        return name;
+    }
+
+    // An expression that is the initializer or the new value of `name`;
+    // without a name, an argument or the value of a function.
+    fn expr_for(string name): !int {
+        string old = this.in_var;
+        this.in_var = name;
+        !int e = this.expr();
+        this.in_var = old;
+        return try e;
+    }
+
+    // The body of the function `name`.
+    fn body_of(string name): !int {
+        string old = this.in_fn;
+        this.in_fn = name;
+        !int b = this.block();
+        this.in_fn = old;
+        return try b;
+    }
+
+    // The members of the class or record whose name is the node `name`.
+    fn members_of(int name): !int {
+        string old = this.in_class;
+        array<own_member> before = this.written;
+        int first = this.blocks.length;
+        this.in_class = this.t.get(name).text;
+        this.written = [];
+        !int l = this.members();
+        // A block hears of those behind it too.
+        foreach (this.blocks as i => b) {
+            if (i >= first && b.members_of == this.in_class) {
+                b.has = this.written;
+            }
+        }
+        this.in_class = old;
+        this.written = before;
+        return try l;
+    }
+
+    // The modules that plugins' code names, imported after the file's own.
+    fn made_imports(): array<int> {
+        array<int> out = [];
+        ?made_set all = this.code;
+        if (all is null) {
+            return out;
+        }
+        foreach (all.imports.keys().sorted() as module) {
+            hidden_module h = all.imports.get(module, hidden_module(module: module, name: module, lo: 0, hi: 0));
+            span s = span(lo: h.lo, hi: h.hi);
+            array<int> parts = module.split(".").map(fn(string p) => this.add(nk.id, s, text: p));
+            int path = this.add(nk.qual, s, this.list(parts));
+            int alias = this.add(nk.id, s, text: h.name);
+            out.push(this.add(nk.import_decl, s, path, -1, alias));
+        }
+        return out;
+    }
+
+    // ------------------------------------------------------------ depth
+
+    // Goes one level deeper; `leave` goes back.
+    fn enter(): !void {
+        if (this.nest >= MAX_NEST) {
+            this.give_up("this is nested more than " + string(MAX_NEST) + " levels deep; split it into smaller parts");
+            return fail();
+        }
+        this.nest += 1;
+    }
+
+    fn leave() {
+        this.nest -= 1;
+    }
+
+    // Counts one more link of a chain such as `a + b + c` or `a.b().c()`.
+    fn link(): !void {
+        this.chain += 1;
+        if (this.chain > MAX_CHAIN) {
+            this.give_up("this expression chains more than " + string(MAX_CHAIN) + " operators or calls; split it into smaller parts");
+            return fail();
+        }
+    }
+
+    // After an operand that was counted on its own: the longer of its chain
+    // and the one before it counts.
+    fn longer(int before) {
+        if (before > this.chain) {
+            this.chain = before;
+        }
+    }
+
+    // Reports `msg` and skips the rest of the file.
+    fn give_up(string msg) {
+        this.error_here(msg);
+        this.gave_up = true;
+        this.pos = this.last;
+        this.sync();
+    }
+
+    // ------------------------------------------------------------ errors
+
+    fn error_at(span s, string msg) {
+        if (this.gave_up) {
+            return;
+        }
+        // One error per position: a second one there is nearly always a
+        // consequence of the first.
+        ?diag last = this.diags.last();
+        if (last is diag) {
+            if (last.lo == s.lo) {
+                return;
+            }
+        }
+        this.diags.push(diag(lo: s.lo, hi: s.hi, message: msg));
+    }
+
+    fn describe(token t): string {
+        if (t.k ==) {
+            kind.ident: return "name `" + t.text + "`";
+            kind.keyword, kind.punct: return "`" + t.text + "`";
+            kind.int_lit: return "integer literal";
+            kind.float_lit: return "float literal";
+            kind.duration: return "duration literal";
+            kind.str, kind.raw_str: return "string literal";
+            kind.bytes_lit: return "bytes literal";
+            kind.dsl: return "`" + this.dsl_head(t) + "` block";
+            kind.elided: return "`…`";
+            kind.eof: return "end of file";
+        }
+    }
+
+    // The header as written: `<:name`, or `<:` for a bare block.
+    fn dsl_head(token t): string {
+        ?token_extra x = this.lx.extras.get(t.extra);
+        if (x is token_extra) {
+            ?dsl_block b = x.block;
+            if (b is dsl_block && b.bare) {
+                return "<:";
+            }
+        }
+        return "<:" + this.dsl_name(t);
+    }
+
+    fn dsl_name(token t): string {
+        ?token_extra x = this.lx.extras.get(t.extra);
+        if (x is token_extra) {
+            ?dsl_block b = x.block;
+            if (b is dsl_block) {
+                return b.name;
+            }
+        }
+        return "";
+    }
+
+    // Expects the `;` that ends a statement. When it is missing, the error
+    // points just after the previous token and parsing goes on as if it
+    // were there, so the statement itself is kept. After an `if` that gives
+    // a value, and before the `}` of an arm, it may be left out.
+    fn expect_semi(): span {
+        if (this.at(";")) {
+            return this.bump_span();
+        }
+        span prev = this.prev_span();
+        if (this.pos == this.branch_end || (this.at("}") && (this.lax.last() ?? false))) {
+            return prev;
+        }
+        span at = span(lo: prev.hi, hi: prev.hi);
+        this.error_at(at, "expected `;`, found " + this.describe(this.tok()));
+        return at;
+    }
+
+    fn error_here(string msg) {
+        this.error_at(this.span_now(), msg);
+    }
+
+    fn error_expected(string what) {
+        this.error_here("expected " + what + ", found " + this.describe(this.tok()));
+    }
+
+    // Skips to the end of the current statement: past the next `;` at this
+    // nesting depth, or up to (not past) a closing `}`.
+    fn recover_stmt() {
+        int depth = 0;
+        while (true) {
+            token t = this.tok();
+            if (t.k == kind.eof) {
+                return;
+            }
+            if (t.k == kind.punct) {
+                if (t.text == "\{") {
+                    depth += 1;
+                } elseif (t.text == "}") {
+                    if (depth == 0) {
+                        return;
+                    }
+                    depth -= 1;
+                    if (depth == 0) {
+                        this.next();
+                        // A `}` that closes a block we skipped ends a
+                        // statement unless an `else`, `;` or `)` follows it.
+                        if (!this.at(";") && !this.at(")") && !this.at_kw("else") && !this.at_kw("elseif") && !this.at_kw("while")) {
+                            return;
+                        }
+                        continue;
+                    }
+                } elseif (t.text == ";" && depth == 0) {
+                    this.next();
+                    return;
+                }
+            }
+            this.next();
+        }
+    }
+
+    // ------------------------------------------------------------ lists
+
+    // `open item {, item} [,] close`, with a trailing comma allowed.
+    fn comma_list(string open, string close, lk which): !int {
+        discard try this.expect(open);
+        array<int> out = [];
+        while (!this.at(close) && !this.at_eof()) {
+            if (this.at_elided()) {
+                this.next();
+            } else {
+                out.push(try this.list_item(which));
+            }
+            if (!this.eat(",")) {
+                break;
+            }
+        }
+        discard try this.expect(close);
+        return this.list(out);
+    }
+
+    fn list_item(lk which): !int {
+        if (which ==) {
+            lk.iname: {
+                int name = try this.ident();
+                int alias = -1;
+                if (this.eat_kw("as")) {
+                    alias = try this.ident();
+                }
+                return this.add(nk.iname, span(lo: 0, hi: 0), name, alias);
+            }
+            lk.member_name: return try this.member_name();
+            lk.finit: return try this.field_init();
+            lk.ty: return try this.ty();
+            lk.param: return try this.param();
+            lk.arg: return try this.arg();
+            lk.capture: {
+                bool moved = this.eat_kw("move");
+                int name = try this.ident();
+                return this.add(nk.capture, span(lo: 0, hi: 0), name, f: moved ? 1 : 0);
+            }
+            lk.place: return try this.place();
+        }
+    }
+
+    // ------------------------------------------------------------ file
+
+    fn file(): int {
+        int ns = -1;
+        int unsafe_mod = -1;
+        array<int> imports = [];
+        array<int> items = [];
+        if (this.at_kw("namespace")) {
+            this.next();
+            !int q = this.qualified();
+            if (q is int) {
+                ns = q;
+            }
+            if (this.expect(";") is error) {
+                this.recover_stmt();
+            }
+        }
+        if (this.at_kw("unsafe") && this.at_n(1, ";")) {
+            span sp = this.bump_span();
+            this.next();
+            unsafe_mod = this.add(nk.unsafe_mod, sp);
+        }
+        // `@hosting_safe;`: the mark of a standard module that uploaded
+        // code may import (section 15.11).
+        int mark = -1;
+        token after = this.peek_at(1);
+        if (this.at("@") && after.k == kind.ident && after.text == "hosting_safe" && this.at_n(2, ";")) {
+            span lo = this.bump_span();
+            this.next();
+            this.next();
+            mark = this.add(nk.annot, this.since(lo), text: "hosting_safe");
+        }
+        while (this.at_kw("import")) {
+            !int i = this.import();
+            if (i is int) {
+                node n = this.t.get(i);
+                if (n.b == -1) {
+                    int alias = n.c;
+                    if (alias < 0) {
+                        int parts = this.t.get(n.a).a;
+                        alias = this.t.item(parts, this.t.count(parts) - 1);
+                    }
+                    this.module_aliases[this.t.get(alias).text] = true;
+                }
+                imports.push(i);
+            } else {
+                this.recover_stmt();
+            }
+        }
+        while (!this.at_eof()) {
+            if (this.at_kw("import")) {
+                this.error_here("imports come before all other declarations in a file");
+                if (this.import() is error) {
+                    this.recover_stmt();
+                }
+                continue;
+            }
+            if (this.at_kw("unsafe") && this.at_n(1, ";")) {
+                this.error_here("`unsafe;` comes before the imports, after any `namespace`");
+                this.next();
+                this.next();
+                continue;
+            }
+            if (this.at_kw("namespace")) {
+                this.error_here("`namespace` must be the first line of a file");
+                this.recover_stmt();
+                continue;
+            }
+            int before = this.pos;
+            !int it = this.item();
+            if (it is int) {
+                items.push(it);
+            } else {
+                this.recover_item();
+            }
+            if (this.pos == before) {
+                // Never loop without progress: a stray `}` and the like.
+                this.error_expected("a declaration or statement");
+                this.next();
+            }
+        }
+        foreach (this.made_imports() as i) {
+            imports.push(i);
+        }
+        foreach (this.declared as d) {
+            foreach (d.items as i) {
+                items.push(i);
+            }
+        }
+        int il = this.list(imports);
+        return this.add(nk.file, span(lo: 0, hi: 0), ns, unsafe_mod, il, this.list(items), mark);
+    }
+
+    fn recover_item() {
+        this.recover_stmt();
+        if (this.at("}")) {
+            this.error_here("unexpected `}`");
+            this.next();
+        }
+    }
+
+    fn import(): !int {
+        span lo = try this.expect_kw("import");
+        int first = try this.ident();
+        array<int> parts = [first];
+        int names = -1;
+        while (this.eat(".")) {
+            if (this.at("\{")) {
+                names = try this.comma_list("\{", "}", lk.iname);
+                break;
+            }
+            parts.push(try this.member_name());
+        }
+        span ps = join(this.nspan(first), this.nspan(parts.last() ?? first));
+        int path = this.add(nk.qual, ps, this.list(parts));
+        int alias = -1;
+        if (this.eat_kw("as")) {
+            alias = try this.ident();
+        }
+        discard this.expect_semi();
+        return this.add(nk.import_decl, this.since(lo), path, names, alias);
+    }
+
+    // ------------------------------------------------------------ declarations
+
+    fn at_wrapping(): bool {
+        token t = this.peek_at(1);
+        return this.at("@") && t.k == kind.ident && t.text == "wrapping";
+    }
+
+    fn annotations(): !int {
+        array<int> out = [];
+        while (this.at("@")) {
+            span lo = this.bump_span();
+            int name = try this.qualified();
+            int names = 0;
+            int args = -1;
+            int value = -1;
+            kind k1 = this.peek_at(1).k;
+            if (this.at("(") && this.qual_text(name) == "holds") {
+                // `@holds(target, method, …)` names things instead of
+                // setting fields (section 9.6).
+                names = try this.comma_list("(", ")", lk.member_name);
+            } elseif (this.at("(") && this.qual_text(name).starts_with("rule.")) {
+                // `@rule.range(min, max)`, `@rule.length(min, max)` and
+                // `@rule.check(function, …)` take values (section 3.12).
+                this.next();
+                array<int> ends = [];
+                while (!this.at(")")) {
+                    ends.push(try this.expr());
+                    if (!this.at(",")) {
+                        break;
+                    }
+                    this.next();
+                }
+                discard try this.expect(")");
+                names = this.list(ends);
+            } elseif (this.at("(") && (k1 == kind.str || k1 == kind.raw_str)) {
+                // A value first, then any named arguments:
+                // `@embed("/assets/app.ico", max: 1024)` (section 13.1).
+                this.next();
+                value = try this.expr();
+                array<int> rest = [];
+                while (this.at(",")) {
+                    this.next();
+                    if (this.at(")")) {
+                        break;
+                    }
+                    rest.push(try this.field_init());
+                }
+                discard try this.expect(")");
+                args = this.list(rest);
+            } elseif (this.at("(")) {
+                args = try this.comma_list("(", ")", lk.finit);
+            }
+            out.push(this.add(nk.annot, this.since(lo), name, args, names, value));
+        }
+        return this.list(out);
+    }
+
+    fn item(): !int {
+        span lo = this.span_now();
+        ?string doc = this.doc_now();
+        if (this.at_wrapping()) {
+            int marked = try this.stmt();
+            return this.add(nk.item, this.since(lo), this.list([]), -1, marked);
+        }
+        int annots = try this.annotations();
+        bool is_public = this.at_kw("public");
+        if (is_public) {
+            this.next();
+        }
+        // `export c fn` (section 15.6).
+        int export_c = -1;
+        if (this.at_kw("export")) {
+            span elo = this.span_now();
+            this.next();
+            if (this.at_word("c")) {
+                this.next();
+                export_c = this.add(nk.exportc, this.since(elo));
+                if (!this.at_kw("fn") || this.at_n(1, "(")) {
+                    this.error_expected("`fn` after `export c`");
+                    return fail();
+                }
+            } else {
+                this.error_at(this.since(elo), "`export` is written `export c fn`, to make a function callable from C");
+                return fail();
+            }
+        }
+        int k = try this.item_kind(lo, annots != 0 || is_public);
+        int flags = is_public ? 1 : 0;
+        string text = "";
+        if (doc is string) {
+            flags += 2;
+            text = doc;
+        }
+        return this.add(nk.item, this.since(lo), annots, export_c, k, f: flags, text: text);
+    }
+
+    fn item_kind(span lo, bool marked): !int {
+        token t = this.tok();
+        if (t.k == kind.keyword) {
+            string w = t.text;
+            if (w == "static" && !this.at_n(1, "\{")) {
+                int m = try this.module_var();
+                return this.add(nk.static_item, span(lo: 0, hi: 0), m);
+            }
+            if (w == "fn" && !this.at_n(1, "(")) {
+                return try this.fn_decl_named(true, false);
+            }
+            if (w == "const") {
+                return try this.const_decl();
+            }
+            if (w == "record") {
+                return try this.record_decl(0);
+            }
+            if (w == "error" && this.at_kw_n(1, "record")) {
+                this.next();
+                return try this.record_decl(1);
+            }
+            if (w == "abstract" || w == "final" || w == "class" || w == "resource" || w == "shared" && (this.at_kw_n(1, "class") || this.at_kw_n(1, "abstract") || this.at_kw_n(1, "final") || this.at_kw_n(1, "resource"))) {
+                return try this.class_decl();
+            }
+            if (w == "interface") {
+                return try this.interface_decl();
+            }
+            if (w == "enum") {
+                return try this.enum_decl();
+            }
+            if (w == "type" && this.peek_at(1).k == kind.ident && this.at_n(2, "=")) {
+                this.next();
+                int name = try this.ident();
+                discard try this.expect("=");
+                int ty = try this.ty();
+                discard this.expect_semi();
+                return this.add(nk.alias, this.since(lo), name, ty);
+            }
+            if (w == "extern") {
+                return try this.extern_block();
+            }
+            if (w == "extend") {
+                return try this.extend_decl();
+            }
+            kind next = this.peek_at(1).k;
+            if (w == "test" && (next == kind.str || next == kind.raw_str)) {
+                this.next();
+                token nt = this.bump();
+                string name = nt.text;
+                if (nt.k == kind.str) {
+                    name = "";
+                    bool interp = false;
+                    foreach (this.parts_of(nt) as p) {
+                        if (p.is_text) {
+                            name += p.text;
+                        } else {
+                            interp = true;
+                        }
+                    }
+                    if (interp) {
+                        this.error_at(this.prev_span(), "a test name cannot interpolate values");
+                    }
+                }
+                int body = try this.block();
+                return this.add(nk.test_decl, span(lo: 0, hi: 0), body, text: name);
+            }
+        } elseif (t.k == kind.ident && t.text == "attribute" && this.at_kw_n(1, "record")) {
+            this.next();
+            return try this.record_decl(2);
+        }
+        // Variables are declarations too, so `public shared int n;` and
+        // annotated variables are items; other statements are not.
+        if (marked && !(this.at_kw("shared") || this.at_kw("auto") || this.at_type_start())) {
+            this.error_expected("a declaration after the annotation or `public`");
+            return fail();
+        }
+        int s = try this.stmt();
+        if (marked && this.t.get(s).k != nk.var_s) {
+            this.error_at(this.nspan(s), "only a declaration can be `public` or annotated");
+        }
+        return s;
+    }
+
+    fn parts_of(token t): array<str_part> {
+        ?token_extra x = this.lx.extras.get(t.extra);
+        if (x is token_extra) {
+            return x.parts;
+        }
+        return [];
+    }
+
+    fn params(): !int {
+        return try this.comma_list("(", ")", lk.param);
+    }
+
+    fn modifiers(bool allow_extern): int {
+        array<int> out = [];
+        array<string> seen = [];
+        while (true) {
+            token t = this.tok();
+            string m = "";
+            // `private(set)` and `protected(set)`; `set` is a keyword only
+            // here (section 9.2).
+            bool set_form = t.k == kind.keyword && (t.text == "private" || t.text == "protected" || t.text == "public") && this.at_n(1, "(") && this.peek_at(2).k == kind.ident && this.peek_at(2).text == "set" && this.at_n(3, ")");
+            if (set_form) {
+                if (t.text == "public") {
+                    this.error_here("`public(set)` says nothing, since a property anyone may read may also be set by anyone unless it says `private(set)` or `protected(set)` (section 9.2)");
+                }
+                span lo = this.bump_span();
+                this.next();
+                this.next();
+                span hi = this.bump_span();
+                if (t.text != "public") {
+                    span sp = span(lo: lo.lo, hi: hi.hi);
+                    if (seen.contains("private(set)") || seen.contains("protected(set)")) {
+                        this.error_at(sp, "a property has one `private(set)` or `protected(set)`");
+                    }
+                    string sm = t.text + "(set)";
+                    seen.push(sm);
+                    out.push(this.add(nk.mod_word, sp, text: sm));
+                }
+                continue;
+            }
+            if (t.k == kind.keyword) {
+                string w = t.text;
+                if (w == "weak") {
+                    this.error_here("`weak` is a reserved word with no meaning; leave it out");
+                    this.next();
+                    continue;
+                }
+                if (w == "public" || w == "protected" || w == "private" || w == "readonly" || w == "abstract" || w == "final" || w == "shared" || w == "move") {
+                    m = w;
+                } elseif (w == "static" && !this.at_n(1, "\{")) {
+                    m = w;
+                }
+            } elseif (t.k == kind.ident && allow_extern && (t.text == "mutates" || t.text == "out" || t.text == "keeps") && this.contextual_modifier_follows()) {
+                // Contextual, and only when a type and a name follow.
+                // `out int x` and `keeps list<int> xs` use the modifier;
+                // in `out x` the word is the parameter's type.
+                m = t.text;
+            }
+            if (m == "") {
+                break;
+            }
+            span sp = this.bump_span();
+            if (seen.contains(m)) {
+                this.error_at(sp, "`" + m + "` is written twice");
+            }
+            seen.push(m);
+            out.push(this.add(nk.mod_word, sp, text: m));
+        }
+        return this.list(out);
+    }
+
+    fn contextual_modifier_follows(): bool {
+        token t1 = this.peek_at(1);
+        bool starts_type = t1.k == kind.ident;
+        if (t1.k == kind.punct) {
+            string p = t1.text;
+            starts_type = p == "?" || p == "??" || p == "!" || p == "~" || p == "(";
+        } elseif (t1.k == kind.keyword) {
+            string w = t1.text;
+            starts_type = w == "fn" || w == "null" || w == "undefined" || w == "error";
+        }
+        bool word_is_type = false;
+        if (t1.k == kind.ident) {
+            token t2 = this.peek_at(2);
+            word_is_type = t2.k == kind.punct && (t2.text == "," || t2.text == ")" || t2.text == "=" || t2.text == "...");
+        }
+        return starts_type && !word_is_type;
+    }
+
+    // `{modifier} type [...] name [= default]`
+    fn param(): !int {
+        span lo = this.span_now();
+        int mods = this.modifiers(true);
+        int ty = try this.ty();
+        bool variadic = this.eat("...");
+        int name = try this.ident();
+        int def = -1;
+        if (this.eat("=")) {
+            def = try this.expr();
+        }
+        return this.add(nk.param, this.since(lo), mods, ty, name, def, f: variadic ? 1 : 0);
+    }
+
+    // A function; a method (`member`) may be named with a keyword, since it
+    // is only ever reached after `.`, as in `child.wait()`.
+    fn fn_decl_named(bool require_body, bool member): !int {
+        span lo = try this.expect_kw("fn");
+        int name = -1;
+        if (member) {
+            name = try this.member_name();
+        } else {
+            name = try this.ident();
+        }
+        int tps = try this.type_params();
+        int ps = try this.params();
+        int ret = -1;
+        if (this.eat(":")) {
+            ret = try this.ty();
+        }
+        int body = -1;
+        if (this.at(";") && !require_body) {
+            this.next();
+        } else {
+            body = try this.body_of(this.t.get(name).text);
+        }
+        return this.add(nk.fn_decl, this.since(lo), name, tps, ps, ret, body);
+    }
+
+    fn record_decl(int which): !int {
+        span lo = try this.expect_kw("record");
+        int name = try this.ident();
+        int tps = try this.type_params();
+        int members = try this.members_of(name);
+        return this.add(nk.record_decl, this.since(lo), name, tps, members, f: which);
+    }
+
+    fn class_decl(): !int {
+        span lo = this.span_now();
+        int flags = 0;
+        while (true) {
+            if (this.eat_kw("abstract")) {
+                flags = flags | 2;
+            } elseif (this.eat_kw("final")) {
+                flags = flags | 4;
+            } elseif (this.eat_kw("shared")) {
+                flags = flags | 8;
+            } else {
+                break;
+            }
+        }
+        if (this.eat_kw("resource")) {
+            flags += 1;
+        } else {
+            discard try this.expect_kw("class");
+        }
+        int name = try this.ident();
+        int tps = try this.type_params();
+        int base = -1;
+        if (this.eat_kw("extends")) {
+            base = try this.ty();
+        }
+        array<int> impls = [];
+        if (this.eat_kw("implements")) {
+            impls.push(try this.ty());
+            while (this.eat(",")) {
+                impls.push(try this.ty());
+            }
+        }
+        int il = this.list(impls);
+        int members = try this.members_of(name);
+        return this.add(nk.class_decl, this.since(lo), name, tps, base, il, members, f: flags);
+    }
+
+    fn interface_decl(): !int {
+        span lo = try this.expect_kw("interface");
+        int name = try this.ident();
+        int tps = try this.type_params();
+        if (this.at("(")) {
+            int ps = try this.params();
+            int ret = -1;
+            if (this.eat(":")) {
+                ret = try this.ty();
+            }
+            discard this.expect_semi();
+            return this.add(nk.fninterface, this.since(lo), name, tps, ps, ret);
+        }
+        int methods = try this.members();
+        return this.add(nk.interface_decl, this.since(lo), name, tps, methods);
+    }
+
+    fn enum_decl(): !int {
+        span lo = try this.expect_kw("enum");
+        int name = try this.ident();
+        int backing = -1;
+        if (this.eat(":")) {
+            backing = try this.ty();
+        }
+        discard try this.expect("\{");
+        array<int> cases = [];
+        while (!this.at("}") && !this.at_eof()) {
+            if (this.at_elided()) {
+                this.next();
+                continue;
+            }
+            !int c = this.enum_case();
+            if (c is int) {
+                cases.push(c);
+            } else {
+                this.recover_stmt();
+            }
+        }
+        discard try this.expect("}");
+        int cl = this.list(cases);
+        return this.add(nk.enum_decl, this.since(lo), name, backing, cl);
+    }
+
+    fn enum_case(): !int {
+        int name = try this.member_name();
+        int value = -1;
+        if (this.eat("=")) {
+            value = try this.expr();
+        }
+        discard this.expect_semi();
+        return this.add(nk.case_decl, span(lo: 0, hi: 0), name, value);
+    }
+
+    fn extern_block(): !int {
+        span lo = try this.expect_kw("extern");
+        if (!this.at_word("c")) {
+            this.error_expected("`c` after `extern`");
+            return fail();
+        }
+        this.next();
+        int library = -1;
+        int header = -1;
+        while (true) {
+            int which = 0;
+            if (this.at_word("library")) {
+                which = 1;
+            } elseif (this.at_word("header")) {
+                which = 2;
+            } else {
+                break;
+            }
+            this.next();
+            token st = this.bump();
+            string s = "";
+            bool plain = st.k == kind.raw_str;
+            if (plain) {
+                s = st.text;
+            } elseif (st.k == kind.str) {
+                plain = true;
+                foreach (this.parts_of(st) as p) {
+                    if (p.is_text) {
+                        s += p.text;
+                    } else {
+                        plain = false;
+                    }
+                }
+            }
+            if (!plain) {
+                this.error_at(this.prev_span(), "expected a plain string");
+                return fail();
+            }
+            int v = this.add(nk.text_val, span(lo: 0, hi: 0), text: s);
+            if (which == 1) {
+                library = v;
+            } else {
+                header = v;
+            }
+        }
+        discard try this.expect("\{");
+        array<int> fns = [];
+        while (!this.at("}") && !this.at_eof()) {
+            !int f = this.extern_fn();
+            if (f is int) {
+                fns.push(f);
+            } else {
+                this.recover_stmt();
+            }
+        }
+        discard try this.expect("}");
+        int fl = this.list(fns);
+        return this.add(nk.extern_block, this.since(lo), library, header, fl);
+    }
+
+    fn extern_fn(): !int {
+        span flo = this.span_now();
+        bool noresource = false;
+        if (this.at_word("noresource")) {
+            this.next();
+            noresource = true;
+        }
+        discard try this.expect_kw("fn");
+        int name = try this.ident();
+        int ps = try this.params();
+        int ret = -1;
+        if (this.eat(":")) {
+            ret = try this.ty();
+        }
+        discard this.expect_semi();
+        span s = this.since(flo);
+        int decl = this.add(nk.fn_decl, s, name, 0, ps, ret, -1);
+        return this.add(nk.externfn, s, decl, f: noresource ? 1 : 0);
+    }
+
+    fn extend_decl(): !int {
+        span lo = try this.expect_kw("extend");
+        int tps = try this.type_params();
+        int target = try this.ty();
+        int methods = try this.members();
+        return this.add(nk.extend_decl, this.since(lo), tps, target, methods);
+    }
+
+    // `{ member* }` of a record, class, resource, interface or extension.
+    fn members(): !int {
+        discard try this.expect("\{");
+        array<int> out = [];
+        while (!this.at("}") && !this.at_eof()) {
+            if (this.at_elided()) {
+                this.next();
+                discard this.eat(";");
+                continue;
+            }
+            int before = this.pos;
+            if (this.at_kw("use")) {
+                !array<int> ms = this.use_block();
+                if (ms is array<int>) {
+                    foreach (ms as one) {
+                        out.push(one);
+                    }
+                } else {
+                    this.recover_stmt();
+                }
+                continue;
+            }
+            !int m = this.member();
+            if (m is int) {
+                out.push(m);
+                if (this.in_class != "") {
+                    this.note_member(m);
+                }
+            } else {
+                this.recover_stmt();
+            }
+            if (this.pos == before) {
+                this.error_expected("a member");
+                this.next();
+            }
+        }
+        discard try this.expect("}");
+        return this.list(out);
+    }
+
+    // Notes what a member of the class gives it, for its blocks.
+    fn note_member(int m) {
+        node k = this.t.get(this.t.get(m).c);
+        if (k.k == nk.field) {
+            this.written.push(own_member(name: this.t.get(k.b).text, ty: this.words_of(k.a)));
+        } elseif (k.k == nk.fn_decl) {
+            this.written.push(own_member(name: this.t.get(k.a).text, ty: "fn"));
+        } elseif (k.k == nk.construct_m) {
+            this.written.push(own_member(name: "construct", ty: "fn"));
+            node ps = this.t.get(k.a);
+            for (int i = ps.a; i < ps.a + ps.b; i++) {
+                node p = this.t.get(this.t.kids.get(i) ?? 0);
+                if (this.t.get(p.a).b > 0) {
+                    // With `public` or the like before it, it is a field.
+                    this.written.push(own_member(name: this.t.get(p.c).text, ty: this.words_of(p.b)));
+                }
+            }
+        }
+    }
+
+    // The tokens of a node without the blanks between them, as `?string`.
+    fn words_of(int n): string {
+        span s = this.nspan(n);
+        array<string> out = [];
+        for (int i = this.pos - 1; i >= this.first; i--) {
+            ?token t = this.lx.tokens.get(i);
+            if (t is null || t.lo < s.lo) {
+                break;
+            }
+            if (t.hi <= s.hi) {
+                out.push(t.text);
+            }
+        }
+        return out.reversed().join("");
+    }
+
+    // `static T name = init;` or `static readonly …` at top level.
+    fn module_var(): !int {
+        span lo = this.span_now();
+        array<int> mods = [this.add(nk.mod_word, this.bump_span(), text: "static")];
+        if (this.at_kw("readonly")) {
+            mods.push(this.add(nk.mod_word, this.bump_span(), text: "readonly"));
+        }
+        if (this.at_kw("shared")) {
+            mods.push(this.add(nk.mod_word, this.bump_span(), text: "shared"));
+        }
+        if (this.at_kw("fn") && !this.at_n(1, "(")) {
+            this.error_at(this.span_now(), "a top-level function needs no `static`; `static` at top level declares a module variable (section 15.3)");
+            return fail();
+        }
+        int ty = try this.ty();
+        int name = try this.ident();
+        int ini = -1;
+        if (this.eat("=")) {
+            ini = try this.expr_for(this.t.get(name).text);
+        }
+        discard this.expect_semi();
+        int ml = this.list(mods);
+        int field = this.add(nk.field, span(lo: 0, hi: 0), ty, name, ini);
+        return this.add(nk.member, this.since(lo), 0, ml, field);
+    }
+
+    fn member(): !int {
+        span lo = this.span_now();
+        ?string doc = this.doc_now();
+        int annots = try this.annotations();
+        int mods = this.modifiers(false);
+        int k = try this.member_kind();
+        int flags = 0;
+        string text = "";
+        if (doc is string) {
+            flags = 2;
+            text = doc;
+        }
+        return this.add(nk.member, this.since(lo), annots, mods, k, f: flags, text: text);
+    }
+
+    fn member_kind(): !int {
+        token t = this.tok();
+        span none = span(lo: 0, hi: 0);
+        if (t.k == kind.keyword) {
+            string w = t.text;
+            // `fn(int): int name;` is a property whose type is a function type.
+            if (w == "fn" && !this.at_n(1, "(")) {
+                return try this.fn_decl_named(false, true);
+            }
+            if (w == "construct") {
+                this.next();
+                int ps = try this.params();
+                int ret = this.eat(":") ? try this.ty() : -1;
+                int body = try this.body_of("construct");
+                return this.add(nk.construct_m, none, ps, body, ret);
+            }
+            if (w == "init" || w == "static" || w == "destruct") {
+                this.next();
+                int body = try this.body_of(w);
+                nk k = nk.init_m;
+                if (w == "static") {
+                    k = nk.staticblock;
+                } elseif (w == "destruct") {
+                    k = nk.destruct_m;
+                }
+                return this.add(k, none, body);
+            }
+            if (w == "const") {
+                return try this.const_decl();
+            }
+        }
+        int ty = try this.ty();
+        int name = try this.ident();
+        int ini = -1;
+        if (this.eat("=")) {
+            ini = try this.expr_for(this.t.get(name).text);
+        }
+        discard this.expect_semi();
+        return this.add(nk.field, none, ty, name, ini);
+    }
+
+    // ------------------------------------------------------------ types
+
+    // True if the current token can start a type.
+    fn at_type_start(): bool {
+        token t = this.tok();
+        if (t.k ==) {
+            kind.ident: return true;
+            kind.keyword: {
+                string w = t.text;
+                return w == "null" || w == "undefined" || w == "error" || w == "type" || w == "fn";
+            }
+            kind.punct: {
+                string p = t.text;
+                return p == "?" || p == "??" || p == "!" || p == "~" || p == "(";
+            }
+            default: return false;
+        }
+    }
+
+    // `type = prefixed { "|" prefixed }`
+    fn ty(): !int {
+        int first = try this.prefixed_type();
+        if (!this.at("|")) {
+            return first;
+        }
+        span lo = this.nspan(first);
+        array<int> members = [first];
+        while (this.eat("|")) {
+            members.push(try this.prefixed_type());
+        }
+        return this.add(nk.union_t, this.since(lo), this.list(members));
+    }
+
+    fn prefixed_type(): !int {
+        try this.enter();
+        !int r = this.prefixed_type_inner();
+        this.leave();
+        return try r;
+    }
+
+    fn prefixed_type_inner(): !int {
+        span lo = this.span_now();
+        token t = this.tok();
+        if (t.k == kind.punct && (t.text == "?" || t.text == "??" || t.text == "!" || t.text == "~")) {
+            this.next();
+            // Prefixes stack, each applying to the type after it: `!?T` is
+            // `T|null|error`, as the standard library uses it.
+            int inner = try this.prefixed_type();
+            return this.add(nk.prefix, this.since(lo), inner, text: t.text);
+        }
+        if (this.eat_kw("shared")) {
+            // An object of a `shared class` (section 11.11).
+            int inner = try this.prefixed_type();
+            return this.add(nk.prefix, this.since(lo), inner, text: "shared");
+        }
+        return try this.base_type();
+    }
+
+    fn base_type(): !int {
+        span lo = this.span_now();
+        token t = this.tok();
+        int made = -1;
+        if (t.k == kind.keyword && t.text == "null") {
+            this.next();
+            made = this.add(nk.tnull, this.since(lo));
+        } elseif (t.k == kind.keyword && t.text == "undefined") {
+            this.next();
+            made = this.add(nk.tundefined, this.since(lo));
+        } elseif (t.k == kind.keyword && t.text == "error") {
+            this.next();
+            made = this.add(nk.terror, this.since(lo));
+        } elseif (t.k == kind.ident && t.text == "void") {
+            this.next();
+            made = this.add(nk.tvoid, this.since(lo));
+        } elseif (t.k == kind.elided) {
+            this.next();
+            made = this.add(nk.telided, this.since(lo));
+        } elseif (t.k == kind.punct && t.text == "(") {
+            this.next();
+            int inner = try this.ty();
+            discard try this.expect(")");
+            made = this.add(nk.tparen, this.since(lo), inner);
+        } elseif (t.k == kind.keyword && t.text == "fn") {
+            this.next();
+            int ps = try this.comma_list("(", ")", lk.ty);
+            discard try this.expect(":");
+            int ret = try this.ty();
+            made = this.add(nk.fnty, this.since(lo), ps, ret);
+        } elseif (t.k == kind.ident || (t.k == kind.keyword && t.text == "type")) {
+            int first = -1;
+            if (t.k == kind.keyword) {
+                first = this.add(nk.id, this.bump_span(), text: "type");
+            } else {
+                first = try this.ident();
+            }
+            int name = try this.qualified_rest(first);
+            array<int> args = [];
+            if (this.at("<")) {
+                this.next();
+                while (true) {
+                    args.push(try this.ty());
+                    if (!this.eat(",")) {
+                        break;
+                    }
+                }
+                if (!this.eat_gt()) {
+                    this.error_expected("`>` to close the type arguments");
+                    return fail();
+                }
+            }
+            int al = this.list(args);
+            made = this.add(nk.named, this.since(lo), name, al);
+        } else {
+            this.error_expected("a type");
+            return fail();
+        }
+        // `T[N]`: a fixed-size array.
+        while (this.at("[")) {
+            token t1 = this.peek_at(1);
+            int q = -1;
+            string len = "";
+            if (t1.k == kind.int_lit && t1.suffix() == "" && this.at_n(2, "]")) {
+                this.next();
+                this.next();
+                len = this.int_text(t1);
+            } elseif (t1.k == kind.ident) {
+                this.next();
+                q = try this.qualified();
+                if (!this.at("]")) {
+                    this.error_expected("`]`");
+                    return fail();
+                }
+            } else {
+                break;
+            }
+            discard try this.expect("]");
+            made = this.add(nk.fixed, this.since(lo), made, q, f: q >= 0 ? 1 : 0, text: len);
+        }
+        return made;
+    }
+
+    // An integer token's value in decimal.
+    fn int_text(token t): string {
+        ?token_extra x = this.lx.extras.get(t.extra);
+        if (x is token_extra) {
+            if (!x.big.is_empty()) {
+                return x.big;
+            }
+        }
+        return string(t.value);
+    }
+
+    // `<T, K is comparable>` after a declaration name.
+    fn type_params(): !int {
+        if (!this.at("<")) {
+            return 0;
+        }
+        this.next();
+        array<int> out = [];
+        while (true) {
+            int name = try this.ident();
+            int bound = -1;
+            if (this.eat_kw("is")) {
+                bound = try this.ty();
+            }
+            out.push(this.add(nk.tparam, span(lo: 0, hi: 0), name, bound));
+            if (!this.eat(",")) {
+                break;
+            }
+        }
+        if (!this.eat_gt()) {
+            this.error_expected("`>`");
+            return fail();
+        }
+        return this.list(out);
+    }
+
+    // Type arguments in an expression, `<int, string>`, tried as a guess:
+    // the list, or -1 when they are not type arguments.
+    fn try_type_args(): int {
+        if (!this.at("<")) {
+            return -1;
+        }
+        snap s = this.snapshot();
+        !int r = this.type_args_guess();
+        if (r is int) {
+            if (this.diags.length == s.diags) {
+                return r;
+            }
+        }
+        this.rewind(s);
+        return -1;
+    }
+
+    fn type_args_guess(): !int {
+        this.next();
+        array<int> out = [];
+        while (true) {
+            out.push(try this.ty());
+            if (!this.eat(",")) {
+                break;
+            }
+        }
+        if (!this.eat_gt()) {
+            return fail();
+        }
+        // Type arguments are only taken directly before a call's `(`
+        // (section 16), before a `.` as in `stmt<_>.prepare(…)`, or before
+        // `;`, `,` or `)` as in `id<int>` used as a value, where `>` cannot
+        // have been a comparison.
+        if (!this.at("(") && !this.at(".") && !this.at(";") && !this.at(",") && !this.at(")")) {
+            return fail();
+        }
+        return this.list(out);
+    }
+
+    // ------------------------------------------------------------ statements
+
+    fn set_span(int i, span s) {
+        node n = this.t.get(i);
+        n.lo = int32(s.lo);
+        n.hi = int32(s.hi);
+        this.t.put(i, n);
+    }
+
+    fn block(): !int {
+        return try this.block_in(false);
+    }
+
+    // A block; with `lax`, its last statement needs no `;`.
+    fn block_in(bool lax): !int {
+        this.lax.push(lax);
+        string old = this.in_var;
+        this.in_var = "";
+        !int b = this.block_inner();
+        this.in_var = old;
+        discard this.lax.pop();
+        return try b;
+    }
+
+    fn block_inner(): !int {
+        span lo = this.span_now();
+        if (!this.at("\{")) {
+            this.error_expected("`\{`");
+            return fail();
+        }
+        this.next();
+        array<int> stmts = [];
+        while (!this.at("}") && !this.at_eof()) {
+            int before = this.pos;
+            !int s = this.stmt();
+            if (s is int) {
+                stmts.push(s);
+            } else {
+                this.recover_stmt();
+            }
+            if (this.pos == before) {
+                this.error_expected("a statement");
+                this.next();
+            }
+        }
+        discard try this.expect("}");
+        int l = this.list(stmts);
+        return this.add(nk.block, this.since(lo), l);
+    }
+
+    // A block where braces are required, with a clear message when they are missing.
+    fn braced(string after): !int {
+        if (!this.at("\{")) {
+            this.error_here("expected `\{` after " + after + ": braces are required around every branch and loop body");
+            return fail();
+        }
+        return try this.block();
+    }
+
+    fn stmt(): !int {
+        try this.enter();
+        !int r = this.stmt_inner();
+        this.leave();
+        return try r;
+    }
+
+    fn stmt_inner(): !int {
+        span lo = this.span_now();
+        int k = try this.stmt_kind();
+        this.set_span(k, this.since(lo));
+        return k;
+    }
+
+    fn stmt_kind(): !int {
+        token t = this.tok();
+        span none = span(lo: 0, hi: 0);
+        if (t.k == kind.punct && t.text == "\{") {
+            return try this.block();
+        }
+        if (t.k == kind.elided) {
+            this.next();
+            discard this.eat(";");
+            return this.add(nk.elided_s, none);
+        }
+        if (this.at_wrapping()) {
+            this.next();
+            this.next();
+            if (this.at_kw("fn") && !this.at_n(1, "(") || this.at_kw("class") || this.at_kw("record") || this.at_kw("resource")) {
+                this.error_here("`@wrapping` stands before a statement or a block, so write it inside the function (section 5.4)");
+                return fail();
+            }
+            return this.add(nk.wrapping_s, none, try this.stmt());
+        }
+        if (t.k == kind.keyword) {
+            string w = t.text;
+            if (w == "if") {
+                if (this.branch_kind() != branch.none) {
+                    // Statement form: each arm is a statement.
+                    int e = try this.branch_if(true);
+                    if (this.goes_on()) {
+                        this.error_here("an `if` that starts a statement gives no value; put the whole `if` in parentheses before `" + this.ct + "`");
+                        return fail();
+                    }
+                    discard this.eat(";");
+                    return this.add(nk.sexpr, none, e);
+                }
+                return try this.if_stmt();
+            }
+            if (w == "while") {
+                this.next();
+                int cond = try this.cond_expr();
+                int body = try this.braced("the `while` condition");
+                return this.add(nk.while_s, none, cond, body);
+            }
+            if (w == "do") {
+                this.next();
+                int body = try this.braced("`do`");
+                discard try this.expect_kw("while");
+                int cond = try this.cond_expr();
+                discard this.expect_semi();
+                return this.add(nk.do_s, none, body, cond);
+            }
+            if (w == "for") {
+                return try this.for_stmt();
+            }
+            if (w == "foreach") {
+                return try this.foreach_stmt();
+            }
+            if (w == "return") {
+                this.next();
+                int value = -1;
+                if (!this.at(";")) {
+                    value = try this.expr();
+                }
+                discard this.expect_semi();
+                return this.add(nk.return_s, none, value);
+            }
+            if (w == "break" || w == "continue") {
+                this.next();
+                int depth = -1;
+                token n = this.tok();
+                if (n.k == kind.int_lit && n.suffix() == "") {
+                    span sp = this.bump_span();
+                    if (this.count_bad(n)) {
+                        this.error_at(sp, "the loop count must be 1 or more");
+                    }
+                    depth = this.low32(n);
+                }
+                discard this.expect_semi();
+                return this.add(w == "break" ? nk.break_s : nk.continue_s, none, f: depth);
+            }
+            if (w == "echo" || w == "wait") {
+                this.next();
+                array<int> values = [try this.expr()];
+                while (this.eat(",")) {
+                    values.push(try this.expr());
+                }
+                discard this.expect_semi();
+                int l = this.list(values);
+                return this.add(w == "echo" ? nk.echo_s : nk.wait_s, none, l);
+            }
+            if (w == "discard") {
+                this.next();
+                int k = try this.simple_stmt();
+                discard this.expect_semi();
+                node n = this.t.get(k);
+                if (n.k == nk.assign) {
+                    this.reshape(k, nk.discardassign, none);
+                    return k;
+                }
+                return this.add(nk.discard_s, none, n.a);
+            }
+            if (w == "const") {
+                return try this.const_decl();
+            }
+            if (w == "lock") {
+                int head = try this.lock_head();
+                int body = try this.braced("the lock target");
+                if ((this.t.get(head).f & 1) != 0) {
+                    // `lock nowait … { };` is reported as an unused result, not a stray `;`.
+                    discard this.eat(";");
+                }
+                return this.add(nk.lock_s, none, head, body);
+            }
+            if (w == "select") {
+                return try this.select_stmt();
+            }
+            if (w == "shared" || w == "auto") {
+                return try this.var_decl();
+            }
+            if (w == "else" || w == "elseif") {
+                this.error_here("`else` without a matching `if`");
+                return fail();
+            }
+        }
+        if (t.k == kind.ident && t.text == "close" && this.peek_at(1).k == kind.ident && this.at_n(2, ";")) {
+            this.next();
+            int name = try this.ident();
+            this.next();
+            return this.add(nk.close_s, none, name);
+        }
+        int v = this.try_var_decl();
+        if (v >= 0) {
+            return v;
+        }
+        int s = try this.simple_stmt();
+        discard this.expect_semi();
+        return s;
+    }
+
+    // True when a `break` or `continue` count is 0 or above 4294967295.
+    fn count_bad(token t): bool {
+        if (!this.int_text(t).is_empty() && this.int_text(t) != string(t.value)) {
+            return true;
+        }
+        return t.value == 0u64 || t.value > 4294967295u64;
+    }
+
+    // The low 32 bits of an integer token, as Rust's `as u32` gives them.
+    fn low32(token t): int {
+        string d = this.int_text(t);
+        int r = 0;
+        bytes b = d.bytes();
+        for (int i = 0; i < b.length; i += 1) {
+            r = (r * 10 + (b[i] - 48)) % 4294967296;
+        }
+        return r;
+    }
+
+    // An assignment or expression statement, without its `;`.
+    fn simple_stmt(): !int {
+        int e = try this.expr();
+        token t = this.tok();
+        span none = span(lo: 0, hi: 0);
+        if (t.k == kind.punct && this.pos != this.branch_end) {
+            string p = t.text;
+            if (p == "=" || p == "+=" || p == "-=" || p == "*=" || p == "/=" || p == "%=" || p == "**=" || p == "&=" || p == "|=" || p == "^=" || p == "<<=" || p == ">>=") {
+                this.next();
+                node to = this.t.get(e);
+                string name = to.k == nk.ident ? to.text : to.k == nk.member_e ? this.t.get(to.b).text : "";
+                int value = try this.expr_for(name);
+                return this.add(nk.assign, none, e, value, text: p);
+            }
+        }
+        return this.add(nk.sexpr, none, e);
+    }
+
+    // `[shared] (type | auto) name [= expr];`
+    fn var_decl(): !int {
+        span lo = this.span_now();
+        bool is_shared = this.eat_kw("shared");
+        int ty = -1;
+        if (!this.eat_kw("auto")) {
+            ty = try this.ty();
+        }
+        int name = try this.ident();
+        if (this.at(",")) {
+            this.error_here("declare one variable per statement");
+            return fail();
+        }
+        int ini = -1;
+        if (this.eat("=")) {
+            ini = try this.expr_for(this.t.get(name).text);
+        }
+        if (ty < 0 && ini < 0) {
+            this.error_at(this.nspan(name), "`auto` needs an initializer to take its type from");
+        }
+        discard this.expect_semi();
+        return this.add(nk.var_s, this.since(lo), ty, name, ini, f: is_shared ? 1 : 0);
+    }
+
+    // A declaration starts with a type followed by a name; anything else is
+    // an expression. This tries the declaration reading first: the variable,
+    // or -1.
+    fn try_var_decl(): int {
+        if (!this.at_type_start()) {
+            return -1;
+        }
+        snap s = this.snapshot();
+        bool looks = false;
+        if (this.ty() is int) {
+            looks = this.at_ident() && (this.at_n(1, "=") || this.at_n(1, ";") || this.at_n(1, ","));
+        }
+        this.rewind(s);
+        if (looks) {
+            // A declaration that fails keeps its errors and position, as
+            // in the Rust parser; the statement reading goes on from there.
+            !int v = this.var_decl();
+            if (v is int) {
+                return v;
+            }
+        }
+        return -1;
+    }
+
+    fn const_decl(): !int {
+        span lo = try this.expect_kw("const");
+        int ty = try this.ty();
+        int name = try this.ident();
+        // `@embed(path) const T name;` takes its value from a file; the
+        // checker reports a `const` with neither (section 13.1).
+        int value = -1;
+        if (!this.at(";")) {
+            discard try this.expect("=");
+            value = try this.expr_for(this.t.get(name).text);
+        }
+        discard this.expect_semi();
+        return this.add(nk.const_decl, this.since(lo), ty, name, value);
+    }
+
+    // The parenthesized condition of `if`, `elseif`, `while` and `do`.
+    // Without the parentheses it reports an error and reads the condition
+    // anyway, so the rest of the statement is still checked.
+    fn cond_expr(): !int {
+        if (!this.at("(")) {
+            this.error_expected("`(`; a condition goes in parentheses");
+            return try this.expr();
+        }
+        return try this.paren_expr();
+    }
+
+    fn paren_expr(): !int {
+        discard try this.expect("(");
+        int e = try this.expr();
+        discard try this.expect(")");
+        return e;
+    }
+
+    fn if_stmt(): !int {
+        span none = span(lo: 0, hi: 0);
+        discard try this.expect_kw("if");
+        int cond = try this.cond_expr();
+        int body = try this.braced("the `if` condition");
+        array<int> branches = [this.add(nk.branch, none, cond, body)];
+        int else_block = -1;
+        while (true) {
+            if (this.at_kw("elseif") || (this.at_kw("else") && this.at_kw_n(1, "if"))) {
+                if (this.bump().text == "else") {
+                    this.next();
+                }
+                int c = try this.cond_expr();
+                int b = try this.braced("the `elseif` condition");
+                branches.push(this.add(nk.branch, none, c, b));
+            } elseif (this.eat_kw("else")) {
+                else_block = try this.braced("`else`");
+                break;
+            } else {
+                break;
+            }
+        }
+        int l = this.list(branches);
+        return this.add(nk.if_s, none, l, else_block);
+    }
+
+    fn for_stmt(): !int {
+        discard try this.expect_kw("for");
+        discard try this.expect("(");
+        int ini = -1;
+        if (this.at(";")) {
+            this.next();
+        } else {
+            span lo = this.span_now();
+            if (this.at_kw("auto") || this.try_var_decl_peek()) {
+                ini = try this.var_decl();
+            } else {
+                ini = try this.simple_stmt();
+                discard try this.expect(";");
+            }
+            this.set_span(ini, this.since(lo));
+        }
+        int cond = -1;
+        if (!this.at(";")) {
+            cond = try this.expr();
+        }
+        discard try this.expect(";");
+        int step = -1;
+        if (!this.at(")")) {
+            span lo = this.span_now();
+            step = try this.simple_stmt();
+            this.set_span(step, this.since(lo));
+        }
+        discard try this.expect(")");
+        int body = try this.braced("the `for` header");
+        return this.add(nk.for_s, span(lo: 0, hi: 0), ini, cond, step, body);
+    }
+
+    // Like `try_var_decl` but only answers whether one starts here.
+    fn try_var_decl_peek(): bool {
+        if (!this.at_type_start()) {
+            return false;
+        }
+        snap s = this.snapshot();
+        bool yes = false;
+        if (this.ty() is int) {
+            yes = this.at_ident() && this.at_n(1, "=");
+        }
+        this.rewind(s);
+        return yes;
+    }
+
+    fn foreach_stmt(): !int {
+        discard try this.expect_kw("foreach");
+        discard try this.expect("(");
+        int iter = try this.expr();
+        discard try this.expect_kw("as");
+        int first = try this.ident();
+        int key = -1;
+        int value = first;
+        if (this.eat("=>")) {
+            key = first;
+            value = try this.ident();
+        }
+        discard try this.expect(")");
+        int body = try this.braced("the `foreach` header");
+        return this.add(nk.foreach_s, span(lo: 0, hi: 0), iter, key, value, body);
+    }
+
+    // `lock [nowait | wait d] [read] (place | (place, …))` (section 11.5).
+    fn lock_head(): !int {
+        span lo = try this.expect_kw("lock");
+        int flags = 0;
+        int timeout = -1;
+        if (this.at_kw("try")) {
+            this.error_here("`lock try` is now `lock nowait`, and `lock try timeout: d` is `lock wait d` (section 11.5)");
+            return error("lock try");
+        }
+        // `nowait` is a keyword only here; `lock nowait { }` locks a value named so.
+        if (this.at_word("nowait") && !this.at_n(1, "\{")) {
+            this.next();
+            flags += 1;
+        } elseif (this.eat_kw("wait")) {
+            flags += 1;
+            timeout = try this.unary();
+        }
+        if (this.at_word("read") && !this.at_n(1, "\{")) {
+            this.next();
+            flags += 2;
+        }
+        int targets = 0;
+        if (this.at("(")) {
+            flags += 4;
+            targets = try this.comma_list("(", ")", lk.place);
+        } else {
+            targets = this.list([try this.place()]);
+        }
+        return this.add(nk.lockhead, this.since(lo), timeout, targets, f: flags);
+    }
+
+    // `name {.name | [expr]}` or `this …`.
+    fn place(): !int {
+        span lo = this.span_now();
+        int e = -1;
+        if (this.at_kw("this")) {
+            this.next();
+            e = this.add(nk.this_e, lo);
+        } else {
+            int id = try this.ident();
+            node n = this.t.get(id);
+            e = this.add(nk.ident, this.nspan(id), text: n.text);
+        }
+        while (true) {
+            if (this.eat(".")) {
+                try this.link();
+                int name = try this.member_name();
+                e = this.add(nk.member_e, this.since(lo), e, name);
+            } elseif (this.at("[")) {
+                try this.link();
+                this.next();
+                int index = try this.expr();
+                int second = this.eat(",") ? try this.expr() : -1;
+                discard try this.expect("]");
+                e = this.add(nk.index_e, this.since(lo), e, index, second);
+            } else {
+                break;
+            }
+        }
+        return e;
+    }
+
+    fn select_stmt(): !int {
+        discard try this.expect_kw("select");
+        discard try this.expect("\{");
+        array<int> arms = [];
+        while (!this.at("}") && !this.at_eof()) {
+            !int a = this.select_arm();
+            if (a is int) {
+                arms.push(a);
+            } else {
+                this.recover_stmt();
+            }
+        }
+        discard try this.expect("}");
+        int l = this.list(arms);
+        return this.add(nk.select_s, span(lo: 0, hi: 0), l);
+    }
+
+    fn select_arm(): !int {
+        span lo = this.span_now();
+        span none = span(lo: 0, hi: 0);
+        int k = -1;
+        if (this.eat_kw("default")) {
+            k = this.add(nk.default_arm, none);
+        } elseif (this.at_word("timeout") && !this.at_n(1, ".") && !this.at_n(1, "(")) {
+            this.next();
+            int e = try this.expr();
+            k = this.add(nk.timeout_arm, none, e);
+        } else {
+            int guard = -1;
+            if (this.eat_kw("if")) {
+                guard = try this.paren_expr();
+            }
+            int bind = -1;
+            if (this.eat_kw("auto")) {
+                int name = try this.ident();
+                discard try this.expect("=");
+                bind = this.add(nk.bind, none, -1, name);
+            } elseif (this.at_type_start()) {
+                snap s = this.snapshot();
+                bool is_bind = false;
+                if (this.ty() is int) {
+                    is_bind = this.at_ident() && this.at_n(1, "=");
+                }
+                this.rewind(s);
+                if (is_bind) {
+                    int ty = try this.ty();
+                    int name = try this.ident();
+                    discard try this.expect("=");
+                    bind = this.add(nk.bind, none, ty, name);
+                }
+            }
+            int op = try this.postfix();
+            k = this.add(nk.op_arm, none, guard, bind, op);
+        }
+        discard try this.expect(":");
+        int body = try this.stmt();
+        return this.add(nk.selarm, this.since(lo), k, body);
+    }
+
+    // ------------------------------------------------------------ expressions
+
+    fn expr(): !int {
+        try this.enter();
+        int before = this.chain;
+        this.chain = 0;
+        !int r = this.ternary();
+        this.longer(before);
+        this.leave();
+        return try r;
+    }
+
+    // A part of an expression one level down: `unary` or `coalesce`.
+    fn deeper(bool coalesce): !int {
+        try this.enter();
+        !int r = coalesce ? this.coalesce() : this.unary();
+        this.leave();
+        return try r;
+    }
+
+    fn ternary(): !int {
+        int cond = try this.coalesce();
+        if (!this.at("?") || this.pos == this.branch_end) {
+            return cond;
+        }
+        this.next();
+        int then = try this.expr();
+        discard try this.expect(":");
+        int otherwise = try this.expr();
+        span s = join(this.nspan(cond), this.nspan(otherwise));
+        return this.add(nk.ternary, s, cond, then, otherwise);
+    }
+
+    fn coalesce(): !int {
+        int lhs = try this.binary_left(0);
+        if (!this.at("??") || this.pos == this.branch_end) {
+            return lhs;
+        }
+        this.next();
+        int rhs = try this.deeper(true);
+        span s = join(this.nspan(lhs), this.nspan(rhs));
+        return this.add(nk.binary, s, lhs, rhs, text: "??");
+    }
+
+    // The level of a binary operator, loosest first: `||`, `&&`, equality,
+    // relational, `|`, `^`, `&`, shifts, `+ -`, `* / %`; -1 for others.
+    fn bin_level(): int {
+        if (this.ck != kind.punct || (this.pos == this.branch_end && !this.goes_on())) {
+            return -1;
+        }
+        string p = this.ct;
+        if (p == "==" && this.at_n(1, ")")) {
+            // The end of `if (x ==)`.
+            return -1;
+        }
+        if (p == "||") {
+            return 0;
+        } elseif (p == "&&") {
+            return 1;
+        } elseif (p == "==" || p == "!=" || p == "<=>") {
+            return 2;
+        } elseif (p == "<" || p == "<=" || p == ">" || p == ">=") {
+            return 3;
+        } elseif (p == "|") {
+            return 4;
+        } elseif (p == "^") {
+            return 5;
+        } elseif (p == "&") {
+            return 6;
+        } elseif (p == "<<" || p == ">>") {
+            return 7;
+        } elseif (p == "+" || p == "-") {
+            return 8;
+        } elseif (p == "*" || p == "/" || p == "%") {
+            return 9;
+        }
+        return -1;
+    }
+
+    fn binary_left(int level): !int {
+        if (level == 10) {
+            return try this.unary();
+        }
+        int lhs = try this.binary_left(level + 1);
+        while (true) {
+            // Relational: `is` takes a type on its right.
+            if (level == 3 && this.at_is_test()) {
+                this.next();
+                try this.link();
+                int ty = try this.ty();
+                span s = join(this.nspan(lhs), this.nspan(ty));
+                lhs = this.add(nk.is_e, s, lhs, ty);
+                if (this.chained(level)) {
+                    continue;
+                }
+                return lhs;
+            }
+            if (this.bin_level() != level) {
+                return lhs;
+            }
+            string op = this.ct;
+            this.next();
+            try this.link();
+            int before = this.chain;
+            this.chain = 0;
+            !int part = this.binary_left(level + 1);
+            this.longer(before);
+            int rhs = try part;
+            span s = join(this.nspan(lhs), this.nspan(rhs));
+            lhs = this.add(nk.binary, s, lhs, rhs, text: op);
+            if ((level == 2 || level == 3) && !this.chained(level)) {
+                return lhs;
+            }
+        }
+    }
+
+    // Comparisons do not chain: `a < b < c` is a compile error (section 5.1).
+    // The error is reported and parsing goes on as if they were left-associative.
+    fn chained(int level): bool {
+        bool chained = false;
+        if (level == 2 || level == 3) {
+            chained = this.bin_level() == level;
+        }
+        if (level == 3 && this.at_is_test()) {
+            chained = true;
+        }
+        if (chained) {
+            this.error_here("comparisons cannot be chained; join them with `&&` or add parentheses");
+        }
+        return chained;
+    }
+
+    fn unary(): !int {
+        span lo = this.span_now();
+        token t = this.tok();
+        string op = "";
+        if (t.k == kind.punct) {
+            string p = t.text;
+            if (p == "!") {
+                op = "not";
+            } elseif (p == "~") {
+                op = "bitnot";
+            } elseif (p == "-") {
+                op = "neg";
+            } elseif (p == "+") {
+                op = "plus";
+            } elseif (p == "++") {
+                op = "preinc";
+            } elseif (p == "--") {
+                op = "predec";
+            }
+        }
+        if (op != "") {
+            this.next();
+            int e = try this.deeper(false);
+            return this.add(nk.unary, this.since(lo), e, text: op);
+        }
+        if (this.eat_kw("try")) {
+            int e = try this.deeper(false);
+            // `wrap` is a keyword only here; `as` starts a record only when
+            // a name and `(` follow, so `foreach (try f() as x)` keeps its
+            // meaning (section 8.3). The tail is `b`, and `f` says which.
+            int tail = -1;
+            int which = 0;
+            if (this.at_word("wrap")) {
+                this.next();
+                tail = try this.deeper(false);
+                which = 1;
+            } elseif (this.at_kw("as") && this.as_record_follows()) {
+                this.next();
+                tail = try this.deeper(false);
+                which = 2;
+            }
+            if (tail >= 0 && (this.at_word("wrap") || (this.at_kw("as") && this.as_record_follows()))) {
+                this.error_here("a `try` takes `wrap` or `as`, not both, since `as` already gives a message (section 8.3)");
+                return fail();
+            }
+            return this.add(nk.try_e, this.since(lo), e, tail, f: which);
+        }
+        if (this.eat_kw("move")) {
+            int e = try this.deeper(false);
+            return this.add(nk.move_e, this.since(lo), e);
+        }
+        if (this.eat_kw("wait")) {
+            int e = try this.deeper(false);
+            return this.add(nk.waitx, this.since(lo), e);
+        }
+        if (this.eat_kw("spawn")) {
+            if (this.at("\{")) {
+                int body = try this.block();
+                int captures = 0;
+                if (this.eat_kw("using")) {
+                    captures = try this.captures();
+                }
+                return this.add(nk.spawnblock, this.since(lo), body, captures);
+            }
+            int e = try this.postfix();
+            return this.add(nk.spawn, this.since(lo), e);
+        }
+        return try this.power();
+    }
+
+    fn power(): !int {
+        int base = try this.postfix();
+        if (!this.at("**")) {
+            return base;
+        }
+        this.next();
+        int exp = try this.deeper(false);
+        span s = join(this.nspan(base), this.nspan(exp));
+        return this.add(nk.binary, s, base, exp, text: "**");
+    }
+
+    // A slice's bound: an expression, `^` first to count from the end.
+    fn bound(): !int {
+        span lo = this.span_now();
+        int from_end = this.eat("^") ? 1 : 0;
+        int x = try this.expr();
+        return this.add(nk.bound, this.since(lo), x, f: from_end);
+    }
+
+    fn postfix(): !int {
+        span lo = this.span_now();
+        int e = try this.primary();
+        int at = this.pos;
+        // The object of the `?.` chain being read: after it, `e` is the
+        // chain with a chainhole in its place (section 5.8).
+        int chain = -1;
+        while (true) {
+            // Each round that took something put one more node on top.
+            if (this.pos != at) {
+                try this.link();
+                at = this.pos;
+            }
+            if (this.pos == this.branch_end && !this.goes_on()) {
+                break;
+            }
+            token t = this.tok();
+            if (t.k == kind.punct && t.text == "?.") {
+                span q = this.bump_span();
+                int name = try this.member_name();
+                int object = chain < 0 ? e : this.add(nk.optchain, this.since(lo), chain, e);
+                chain = object;
+                int hole = this.add(nk.chainhole, q);
+                e = this.add(nk.member_e, this.since(lo), hole, name);
+            } elseif (t.k == kind.punct && t.text == ".") {
+                this.next();
+                int name = try this.member_name();
+                node n = this.t.get(e);
+                if (n.k == nk.ident && this.module_aliases.has(n.text)) {
+                    e = this.add(nk.ident, this.since(lo), text: n.text + "." + this.t.get(name).text);
+                    continue;
+                }
+                e = this.add(nk.member_e, this.since(lo), e, name);
+            } elseif (t.k == kind.punct && t.text == "<" && (this.t.get(e).k == nk.ident || this.t.get(e).k == nk.member_e)) {
+                int targs = this.try_type_args();
+                if (targs < 0) {
+                    break;
+                }
+                if (!this.at("(")) {
+                    e = this.add(nk.generic, this.since(lo), e, targs);
+                } else {
+                    int args = try this.args();
+                    e = this.add(nk.call, this.since(lo), e, targs, args);
+                }
+            } elseif (t.k == kind.punct && t.text == "(") {
+                int args = try this.args();
+                e = this.add(nk.call, this.since(lo), e, 0, args);
+            } elseif (t.k == kind.punct && t.text == "[") {
+                this.next();
+                // `a[i]`, or a slice `a[s..e]` (Numeric work, A1).
+                int start = -1;
+                if (!this.at("..")) {
+                    start = try this.bound();
+                }
+                if (this.eat("..")) {
+                    int end = -1;
+                    if (!this.at("]")) {
+                        end = try this.bound();
+                    }
+                    discard try this.expect("]");
+                    e = this.add(nk.slice_e, this.since(lo), e, start, end);
+                    continue;
+                }
+                node b = this.t.get(start);
+                if (b.f == 1) {
+                    node bx = this.t.get(b.a);
+                    this.error_at(span(lo: bx.lo, hi: bx.hi), "`^` counts from the end only in a slice, such as `a[^3..]` (Numeric work, A1)");
+                }
+                int second = this.eat(",") ? try this.expr() : -1;
+                discard try this.expect("]");
+                e = this.add(nk.index_e, this.since(lo), e, b.a, second);
+            } elseif (t.k == kind.keyword && t.text == "with") {
+                this.next();
+                int fields = try this.comma_list("\{", "}", lk.finit);
+                e = this.add(nk.with_e, this.since(lo), e, fields);
+            } elseif (t.k == kind.punct && (t.text == "++" || t.text == "--")) {
+                this.next();
+                e = this.add(nk.unary, this.since(lo), e, text: t.text == "++" ? "postinc" : "postdec");
+            } else {
+                break;
+            }
+        }
+        if (chain >= 0) {
+            e = this.add(nk.optchain, this.since(lo), chain, e);
+        }
+        return e;
+    }
+
+    fn args(): !int {
+        return try this.comma_list("(", ")", lk.arg);
+    }
+
+    fn arg(): !int {
+        // Any word may name an argument, keywords included, as in
+        // `column(default: "x")`; nothing else can start with `word :`.
+        span lo = this.span_now();
+        kind k = this.tok().k;
+        int name = -1;
+        if ((k == kind.ident || k == kind.keyword) && this.at_n(1, ":")) {
+            name = try this.member_name();
+            this.next();
+        }
+        // `...xs` spreads an array for a variadic parameter (section 10.3).
+        bool spread = name < 0 && this.eat("...");
+        bool moved = !spread && this.eat_kw("move");
+        int value = try this.expr_for("");
+        return this.add(nk.arg, this.since(lo), name, value, f: moved ? 1 : (spread ? 2 : 0));
+    }
+
+    fn field_init(): !int {
+        int name = try this.member_name();
+        discard try this.expect(":");
+        int value = try this.expr();
+        return this.add(nk.finit, span(lo: 0, hi: 0), name, value);
+    }
+
+    fn captures(): !int {
+        return try this.comma_list("(", ")", lk.capture);
+    }
+
+    fn primary(): !int {
+        span lo = this.span_now();
+        token t = this.tok();
+        int at = this.pos;
+        nk lit = nk.error_e;
+        if (t.k ==) {
+            kind.int_lit: lit = nk.int_e;
+            kind.float_lit: lit = nk.float_e;
+            kind.duration: lit = nk.dur;
+            kind.str: lit = nk.str_e;
+            kind.raw_str: lit = nk.raw;
+            kind.bytes_lit: lit = nk.bytes_e;
+            kind.dsl: lit = nk.dsl_e;
+            default: {}
+        }
+        if (lit != nk.error_e) {
+            this.next();
+            ?token_extra x = lit == nk.dsl_e ? this.lx.extras.get(t.extra) : null;
+            if (x is token_extra) {
+                ?dsl_block b = x.block;
+                if (b is dsl_block && !b.bare && b.name != "txt") {
+                    return this.plugin_block(b, this.since(lo), at);
+                }
+            }
+            return this.add(lit, this.since(lo), at);
+        }
+        if (t.k == kind.elided) {
+            this.next();
+            return this.add(nk.elided_e, this.since(lo));
+        }
+        if (t.k == kind.ident) {
+            try this.old_branch(t.text);
+            this.next();
+            return this.add(nk.ident, this.since(lo), text: t.text);
+        }
+        if (t.k == kind.keyword) {
+            string w = t.text;
+            // Keywords that also name things: `error("…")`, `type<T>` values,
+            // the `std.test` module.
+            if (w == "error" || w == "test") {
+                this.next();
+                return this.add(nk.ident, this.since(lo), text: w);
+            }
+            if (w == "true" || w == "false") {
+                this.next();
+                return this.add(nk.bool_e, this.since(lo), f: w == "true" ? 1 : 0);
+            }
+            if (w == "null") {
+                this.next();
+                return this.add(nk.null_e, this.since(lo));
+            }
+            if (w == "undefined") {
+                this.next();
+                return this.add(nk.undefined_e, this.since(lo));
+            }
+            if (w == "this") {
+                this.next();
+                return this.add(nk.this_e, this.since(lo));
+            }
+            if (w == "new") {
+                int e = try this.new_expr();
+                this.set_span(e, this.since(lo));
+                return e;
+            }
+            if (w == "fn") {
+                int e = try this.closure();
+                this.set_span(e, this.since(lo));
+                return e;
+            }
+            if (w == "if") {
+                return try this.branch_if(false);
+            }
+            if (w == "lock") {
+                int head = try this.lock_head();
+                int body = try this.block();
+                return this.add(nk.lockx, this.since(lo), head, body);
+            }
+            if (w == "async" || w == "await") {
+                this.error_here("`async` and `await` are reserved for a later version (section 11.9)");
+                return fail();
+            }
+        }
+        if (t.k == kind.punct && t.text == "(") {
+            this.next();
+            int e = try this.expr();
+            discard try this.expect(")");
+            return this.add(nk.paren, this.since(lo), e);
+        }
+        if (t.k == kind.punct && t.text == "[") {
+            int e = try this.array_or_map();
+            this.set_span(e, this.since(lo));
+            return e;
+        }
+        this.error_expected("an expression");
+        return fail();
+    }
+
+    fn array_or_map(): !int {
+        span none = span(lo: 0, hi: 0);
+        discard try this.expect("[");
+        if (this.eat("]")) {
+            return this.add(nk.array_e, none, 0);
+        }
+        int first = try this.expr();
+        if (this.eat("=>")) {
+            int v = try this.expr();
+            array<int> pairs = [this.add(nk.pair, none, first, v)];
+            while (this.eat(",")) {
+                if (this.at("]")) {
+                    break;
+                }
+                int k = try this.expr();
+                if (!this.at("=>")) {
+                    this.error_expected("`=>`: every entry of a map literal has a key");
+                    return fail();
+                }
+                this.next();
+                int v2 = try this.expr();
+                pairs.push(this.add(nk.pair, none, k, v2));
+            }
+            discard try this.expect("]");
+            int l = this.list(pairs);
+            return this.add(nk.map_e, none, l);
+        }
+        array<int> items = [first];
+        while (this.eat(",")) {
+            if (this.at("]")) {
+                break;
+            }
+            items.push(try this.expr());
+            if (this.at("=>")) {
+                this.error_here("an array literal cannot have keys; a map literal needs `=>` on every entry");
+                return fail();
+            }
+        }
+        discard try this.expect("]");
+        int l = this.list(items);
+        return this.add(nk.array_e, none, l);
+    }
+
+    // `new name<args>(…)`. The class is a name or dotted path; postfix
+    // operators after the argument list apply to the new object.
+    fn new_expr(): !int {
+        discard try this.expect_kw("new");
+        span lo = this.span_now();
+        int cls = -1;
+        if (this.at_kw("this")) {
+            this.next();
+            cls = this.add(nk.this_e, lo);
+        } else {
+            int id = try this.ident();
+            cls = this.add(nk.ident, this.nspan(id), text: this.t.get(id).text);
+        }
+        while (this.at(".")) {
+            this.next();
+            int name = try this.member_name();
+            node n = this.t.get(cls);
+            if (n.k == nk.ident && this.module_aliases.has(n.text)) {
+                cls = this.add(nk.ident, this.since(lo), text: n.text + "." + this.t.get(name).text);
+                continue;
+            }
+            cls = this.add(nk.member_e, this.since(lo), cls, name);
+        }
+        int targs = 0;
+        if (this.at("<")) {
+            int ta = this.try_type_args();
+            if (ta < 0 || !this.at("(")) {
+                this.error_expected("type arguments and then `(` with the constructor arguments");
+                return fail();
+            }
+            targs = ta;
+        }
+        if (!this.at("(")) {
+            this.error_expected("`(` with the constructor arguments");
+            return fail();
+        }
+        int args = try this.args();
+        return this.add(nk.new_e, span(lo: 0, hi: 0), cls, targs, args);
+    }
+
+    fn closure(): !int {
+        span none = span(lo: 0, hi: 0);
+        discard try this.expect_kw("fn");
+        int ps = try this.params();
+        int ret = -1;
+        if (this.eat(":")) {
+            ret = try this.ty();
+        }
+        if (this.eat("=>")) {
+            int e = try this.expr_for("");
+            return this.add(nk.closure, none, ps, ret, e, 0);
+        }
+        int body = try this.block();
+        int captures = 0;
+        if (this.eat_kw("using")) {
+            captures = try this.captures();
+        }
+        return this.add(nk.closure, none, ps, ret, body, captures);
+    }
+
+    // The kind of `if` with arms that starts here (sections 6.6 and 7.4):
+    // `if {`, `if (x ==) {` or `if (x is) {`.
+    fn branch_kind(): branch {
+        if (this.at_n(1, "\{")) {
+            return branch.guards;
+        }
+        int close = this.paren_end(1);
+        if (close < 0) {
+            return branch.none;
+        }
+        token t = this.lx.tokens.get(close - 1) ?? this.eof;
+        if (t.k == kind.punct && t.text == "==") {
+            return branch.values;
+        }
+        if (t.k == kind.keyword && t.text == "is") {
+            return branch.types;
+        }
+        return branch.none;
+    }
+
+    // The index of the `)` that closes the `(` which is `n` tokens ahead,
+    // or -1.
+    fn paren_end(int n): int {
+        if (!this.at_n(n, "(")) {
+            return -1;
+        }
+        int depth = 0;
+        for (int i = this.pos + n; i <= this.last; i += 1) {
+            token t = this.lx.tokens.get(i) ?? this.eof;
+            if (t.k == kind.punct) {
+                if (t.text == "(") {
+                    depth += 1;
+                } elseif (t.text == ")") {
+                    depth -= 1;
+                    if (depth == 0) {
+                        return i;
+                    }
+                }
+            }
+        }
+        return -1;
+    }
+
+    // An `is` with a type on its right, not the one that ends `if (x is)`.
+    fn at_is_test(): bool {
+        return this.at_kw("is") && !this.at_n(1, ")");
+    }
+
+    // `match (x) { … }` and `check (x) { … }` were the older spellings.
+    fn old_branch(string name): !void {
+        if (name != "match" && name != "check") {
+            return;
+        }
+        int close = this.paren_end(1);
+        if (close >= 0) {
+            token t = this.lx.tokens.get(close + 1) ?? this.eof;
+            if (t.k == kind.punct && t.text == "\{") {
+                string new_form = name == "match" ? "if (x ==) \{ … }" : "if (x is) \{ … }";
+                this.error_here("`" + name + " (x) \{ … }` is now written `" + new_form + "`");
+                return fail();
+            }
+        }
+    }
+
+    // `if { … }`, `if (x ==) { … }` or `if ([name =] x is) { … }`.
+    // `stmt_form` makes each arm a statement (section 6.6).
+    fn branch_if(bool stmt_form): !int {
+        span lo = this.span_now();
+        branch form = this.branch_kind();
+        if (form == branch.none) {
+            this.error_here("`if` gives a value only as `if \{ … }`, `if (x ==) \{ … }` or `if (x is) \{ … }` (section 6.6)");
+            return fail();
+        }
+        this.next();
+        bool is_check = form == branch.types;
+        int binding = -1;
+        int subject = -1;
+        if (form == branch.guards) {
+            // The arms are conditions: the first that equals `true` runs.
+            subject = this.add(nk.bool_e, lo, f: 1);
+        } else {
+            this.next();
+            if (is_check && this.at_ident() && this.at_n(1, "=")) {
+                binding = try this.ident();
+                this.next();
+            }
+            subject = try this.branch_subject(is_check ? 4 : 3);
+            if (!this.at_n(1, ")")) {
+                this.error_here("put the value before `" + (is_check ? "is" : "==") + "` in parentheses");
+                return fail();
+            }
+            this.next();
+            this.next();
+        }
+        discard try this.expect("\{");
+        array<int> arms = [];
+        this.lax.push(stmt_form);
+        while (!this.at("}") && !this.at_eof()) {
+            int before = this.pos;
+            !int a = this.arm(is_check, stmt_form);
+            if (a is int) {
+                arms.push(a);
+            } else {
+                token t = this.lx.tokens.get(this.pos - 1) ?? this.eof;
+                bool after_braces = t.k == kind.punct && (t.text == "}" || t.text == ";");
+                if (this.pos == before || !after_braces) {
+                    this.recover_arm();
+                }
+            }
+            if (this.pos == before) {
+                this.next();
+            }
+        }
+        discard this.lax.pop();
+        discard try this.expect("}");
+        span whole = this.since(lo);
+        if (!stmt_form) {
+            this.no_operator_after_branch();
+            this.branch_end = this.pos;
+        }
+        int l = this.list(arms);
+        if (is_check) {
+            return this.add(nk.check_e, whole, binding, subject, l);
+        }
+        return this.add(nk.match_e, whole, subject, l);
+    }
+
+    // What stands before `==` or `is` binds as tightly as its left side.
+    fn branch_subject(int level): !int {
+        try this.enter();
+        int before = this.chain;
+        this.chain = 0;
+        !int r = this.binary_left(level);
+        this.longer(before);
+        this.leave();
+        return try r;
+    }
+
+    // An operator that goes on with the `if` whose `}` is just before it
+    // (section 6.6): one that nothing else starts with. The `;` after such
+    // an `if` may be left out, so `(`, `[`, `+`, `-`, `++` and `--` may
+    // start the next statement or arm, and `?` and `??` the type of the
+    // next arm.
+    fn goes_on(): bool {
+        string w = this.ct;
+        if (this.ck == kind.keyword) {
+            return w == "is" || w == "with";
+        }
+        return this.ck == kind.punct && (w == "." || w == "||" || w == "&&" || w == "==" || w == "!=" || w == "<=>" || w == "<" || w == "<=" || w == ">" || w == ">=" || w == "|" || w == "^" || w == "&" || w == "<<" || w == ">>" || w == "*" || w == "/" || w == "%" || w == "**");
+    }
+
+    // `?` and `??` after the `}` could also start the type of the next arm,
+    // so they need the whole `if` in parentheses.
+    fn no_operator_after_branch() {
+        if (this.ck == kind.punct && (this.ct == "?" || this.ct == "??")) {
+            this.error_here("put the whole `if` in parentheses before `" + this.ct + "`");
+        }
+    }
+
+    fn arm(bool is_check, bool stmt_form): !int {
+        span lo = this.span_now();
+        span none = span(lo: 0, hi: 0);
+        int label = -1;
+        if (this.eat_kw("default")) {
+            label = this.add(nk.default_label, none);
+        } elseif (is_check) {
+            array<int> tys = [try this.ty()];
+            while (this.eat(",")) {
+                tys.push(try this.ty());
+            }
+            int l = this.list(tys);
+            label = this.add(nk.types_label, none, l);
+        } else {
+            array<int> vals = [try this.expr()];
+            while (this.eat(",")) {
+                vals.push(try this.expr());
+            }
+            int l = this.list(vals);
+            label = this.add(nk.values_label, none, l);
+        }
+        discard try this.expect(":");
+        int body = stmt_form ? try this.arm_stmt() : try this.arm_value();
+        return this.add(nk.arm, this.since(lo), label, body);
+    }
+
+    // One statement. A `;` may follow its `}`, and the last one in a
+    // `{ }` needs none.
+    fn arm_stmt(): !int {
+        span lo = this.span_now();
+        int s = -1;
+        if (this.at("\{")) {
+            try this.enter();
+            !int b = this.block_in(true);
+            this.leave();
+            s = try b;
+            this.set_span(s, this.since(lo));
+        } else {
+            s = try this.stmt();
+        }
+        token t = this.lx.tokens.get(this.pos - 1) ?? this.eof;
+        if (this.pos > 0 && t.k == kind.punct && t.text == "}") {
+            discard this.eat(";");
+        }
+        return s;
+    }
+
+    // `value;` or `{ value }`, with an optional `;` after the `}` and after
+    // the last arm.
+    fn arm_value(): !int {
+        if (this.eat("\{")) {
+            !int e = this.expr();
+            discard this.eat(";");
+            if (e is int && !this.at("}")) {
+                this.error_expected("`}`: an arm that gives a value holds one expression");
+            }
+            if (!this.at("}")) {
+                this.skip_braces();
+            }
+            discard this.eat("}");
+            discard this.eat(";");
+            return try e;
+        }
+        int e = try this.expr();
+        if (!this.eat(";") && !this.at("}") && this.pos != this.branch_end) {
+            this.error_expected("`;` or `}` after the value of an arm");
+            return fail();
+        }
+        return e;
+    }
+
+    // Skips to the `}` that closes the braces around the current token.
+    fn skip_braces() {
+        int depth = 0;
+        while (!this.at_eof()) {
+            if (this.at("\{")) {
+                depth += 1;
+            } elseif (this.at("}")) {
+                if (depth == 0) {
+                    return;
+                }
+                depth -= 1;
+            }
+            this.next();
+        }
+    }
+
+    // Skips to the end of a broken arm: past a `,` or `;`, or before `}`.
+    fn recover_arm() {
+        int depth = 0;
+        while (true) {
+            token t = this.tok();
+            if (t.k == kind.eof) {
+                return;
+            }
+            if (t.k == kind.punct) {
+                string p = t.text;
+                if (p == "\{" || p == "(" || p == "[") {
+                    depth += 1;
+                } elseif (p == "}" || p == ")" || p == "]") {
+                    if (depth == 0) {
+                        return;
+                    }
+                    depth -= 1;
+                } elseif ((p == "," || p == ";") && depth == 0) {
+                    this.next();
+                    return;
+                }
+            }
+            this.next();
+        }
+    }
+}
+
+// Parses one lexed file into a tree. The errors are the lexer's and the
+// parser's, ordered by place.
+fn parse(lexed l): parser {
+    return parse_made(l, null);
+}
+
+// The same with the code of the file's DSL blocks in their places.
+fn parse_made(lexed l, ?made_set code): parser {
+    parser p = new parser(l);
+    p.code = code;
+    if (code is made_set) {
+        foreach (code.imports as h) {
+            p.module_aliases[h.name] = true;
+        }
+    }
+    p.t.root = p.file();
+    return p;
+}

@@ -1,0 +1,478 @@
+// std.ui.form: filling the inputs of a screen at once, and reading them.
+//
+// The name of an input is its attribute `name`, which a `<:ui` block sets,
+// and is the name of a field in a record or in JSON. A named element with
+// others in it stands for an object in it.
+//
+//   try form.fill(e, user);
+//   user u = try form.read(e, user);
+//   json.value some = try form.changed_values(e);
+//
+// A class that extends `form` has these as methods, and so do the named
+// components with inputs of a `<:ui` block.
+import std.data;
+import std.json;
+import std.json.{kind};
+import std.reflect;
+import std.ui.code.{code_editor};
+import std.ui.dom.{element};
+import std.ui.widget.{autocomplete, checkbox, color_control, dropdown, input, label, multi_select, option, slider, table, tabs, textarea, toggle};
+
+// An element of a program that holds a value of its own.
+public interface form_field {
+    fn form_value(): json.value;
+    // Takes a value; false, and no change, when it cannot hold that one.
+    // With `check` it only says whether it could.
+    fn set_form_value(json.value v, bool check): bool;
+}
+
+// A value that an input cannot hold, or a text that the record cannot;
+// `field` is where, as `login.age`.
+public error record bad_field {
+    string field;
+}
+
+// A screen or a part of one that can be filled and read.
+public class form extends element {
+    construct(string tag = "div") {
+        parent.construct(tag);
+    }
+
+    fn fill<T>(T item): !void {
+        return fill(this, item);
+    }
+
+    fn read<T>(type<T> target): !T {
+        return read(this, target);
+    }
+
+    fn values(): !json.value {
+        return values(this);
+    }
+
+    fn changed_values(): !json.value {
+        return changed_values(this);
+    }
+}
+
+// Whether the element holds a value, which `values` gives.
+fn holds(element e): bool {
+    return e is input || e is textarea || e is code_editor || e is checkbox || e.tag == "radio" || e is dropdown || e is toggle || e is multi_select || e is slider || e is color_control || e is form_field;
+}
+
+fn name_of(element e): string {
+    return e.attributes.get("name", "");
+}
+
+// The named elements in `e`, past those without a name.
+fn named(element e): array<element> {
+    array<element> out = [];
+    if (holds(e)) {
+        return out;
+    }
+    foreach (e.children as c) {
+        if (name_of(c) != "") {
+            out.push(c);
+        } else {
+            out.push(...named(c));
+        }
+    }
+    return out;
+}
+
+fn from_data(data.value v): !json.value {
+    json.value out = json.new_object();
+    if (v is) {
+        int: try out.set("v", v);
+        float: try out.set("v", v);
+        string: try out.set("v", v);
+        bool: try out.set("v", v);
+        bytes: try out.set("v", data.text(v));
+        null: try out.set("v", null);
+        // A decimal, a date or a time: as its text.
+        default: try out.set("v", data.text(v));
+    }
+    return out.get("v");
+}
+
+// ------------------------------------------------------------ reading
+
+fn value_of(element e): !json.value {
+    if (e is form_field) {
+        return e.form_value();
+    }
+    json.value out = json.new_object();
+    if (e is autocomplete) {
+        ?option o = e.chosen;
+        return from_data(o is option ? o.value : e.value);
+    }
+    if (e is input) {
+        try out.set("v", e.value);
+    } elseif (e is textarea) {
+        try out.set("v", e.value());
+    } elseif (e is code_editor) {
+        try out.set("v", e.value());
+    } elseif (e is dropdown) {
+        try out.set("v", e.value());
+    } elseif (e is toggle) {
+        if (e.yes >= 0) {
+            try out.set("v", e.is_on());
+        } else {
+            try out.set("v", e.value());
+        }
+    } elseif (e is slider) {
+        try out.set("v", e.value);
+    } elseif (e is color_control) {
+        try out.set("v", e.color);
+    } elseif (e is multi_select) {
+        json.value all = json.new_array();
+        foreach (e.values() as v) {
+            try all.push(try from_data(v));
+        }
+        try out.set("v", all);
+    } else {
+        try out.set("v", e.checked);
+    }
+    return out.get("v");
+}
+
+// What the inputs in `e` hold. A text field gives text, also for a number.
+public fn values(element e): !json.value {
+    json.value out = json.new_object();
+    foreach (named(e) as c) {
+        if (holds(c)) {
+            try out.set(name_of(c), try value_of(c));
+        } else {
+            json.value inner = try values(c);
+            if (inner.length > 0) {
+                try out.set(name_of(c), inner);
+            }
+        }
+    }
+    return out;
+}
+
+// Those of `values` that are not as `fill` left them; all of them when
+// nothing was filled.
+public fn changed_values(element e): !json.value {
+    json.value now = try values(e);
+    string before = e.attributes.get(" filled values", "");
+    return before == "" ? now : try difference(now, try json.parse(before));
+}
+
+fn difference(json.value now, json.value before): !json.value {
+    json.value out = json.new_object();
+    foreach (now.keys() as k) {
+        json.value a = now.get(k);
+        json.value b = before.get(k);
+        if (a.kind() == kind.object && b.kind() == kind.object) {
+            json.value inner = try difference(a, b);
+            if (inner.length > 0) {
+                try out.set(k, inner);
+            }
+        } elseif (!b.exists() || try json.encode(a) != try json.encode(b)) {
+            try out.set(k, a);
+        }
+    }
+    return out;
+}
+
+// The values as a record: a text becomes what the field is, and an empty
+// one `null` where the field may be that. A field without an input has the
+// value that `fill` was given for it.
+public fn read<T>(element e, type<T> target): !T {
+    json.value now = try values(e);
+    string before = e.attributes.get(" filled", "");
+    if (before != "") {
+        now = try over(now, try json.parse(before));
+    }
+    // Written and parsed again, so that every part knows its place.
+    now = try json.parse(try json.encode(try typed(now, reflect.of(target))));
+    loosen(now);
+    if (r = now.decode(target) is) {
+        json.type_mismatch: return bad_field(field: plain(r.path), message: r.message.replace("$.", ""));
+        json.missing_field: return bad_field(field: plain(r.path), message: r.message.replace("$.", ""));
+        error: return r;
+        default: return r;
+    }
+}
+
+fn plain(string path): string {
+    return path.starts_with("$.") ? path.slice(2) : path;
+}
+
+// `now` with what else there was `before`.
+fn over(json.value now, json.value before): !json.value {
+    json.value out = json.new_object();
+    foreach (before.keys() as k) {
+        json.value a = now.get(k);
+        json.value b = before.get(k);
+        try out.set(k, a.kind() == kind.object && b.kind() == kind.object ? try over(a, b) : (a.exists() ? a : b));
+    }
+    foreach (now.keys() as k) {
+        if (!before.get(k).exists()) {
+            try out.set(k, now.get(k));
+        }
+    }
+    return out;
+}
+
+// Lets every text stand for a number or for true or false.
+fn loosen(json.value v) {
+    if (v.kind() == kind.string) {
+        v.set_loose();
+    }
+    foreach (v.items() as x) {
+        loosen(x);
+    }
+}
+
+// The values with `null` for the empty texts that a record of type `t` may
+// have as that.
+fn typed(json.value v, reflect.type_info t): !json.value {
+    json.value out = json.new_object();
+    foreach (v.keys() as k) {
+        json.value one = v.get(k);
+        ?reflect.field_info f = t.fields().find(fn(reflect.field_info x) => x.name == k);
+        string gives = f is reflect.field_info ? f.type_name : "";
+        if (one.kind() == kind.object) {
+            string plain = gives.replace("?", "");
+            ?reflect.type_info inner = reflect.records().find(fn(reflect.type_info r) => r.name == plain || r.name.ends_with("." + plain));
+            try out.set(k, inner is reflect.type_info ? try typed(one, inner) : one);
+        } elseif (one.kind() == kind.string && gives.starts_with("?") && one.text_of() == "") {
+            try out.set(k, null);
+        } else {
+            try out.set(k, one);
+        }
+    }
+    return out;
+}
+
+// ------------------------------------------------------------ filling
+
+// Gives the inputs in `e` the values of a record, a map or a `json.value`,
+// by their names. A `label` shows the value and a table gets an array of
+// objects as its rows. What only one of both has is left alone. When an
+// input cannot hold its value nothing is filled. No events are sent.
+public fn fill<T>(element e, T item): !void {
+    string text = try json.encode(item);
+    return fill_with(e, try json.parse(text), text);
+}
+
+// A row of a query as JSON, for `fill`.
+public fn of_row(data.row r): !json.value {
+    json.value out = json.new_object();
+    foreach (r.names as i => n) {
+        try out.set(n, try from_data(r.at(i)));
+    }
+    return out;
+}
+
+fn fill_with(element e, json.value v, string text): !void {
+    if (v.kind() != kind.object) {
+        return error("a form is filled from a record or an object, not from " + text.slice(0, 40));
+    }
+    try each(e, v, "", true);
+    try each(e, v, "", false);
+    try remember(e, v);
+}
+
+// Keeps what a form was given, and what its inputs made of it, also for
+// each part of it.
+fn remember(element e, json.value v): !void {
+    e.attributes[" filled"] = try json.encode(v);
+    e.attributes[" filled values"] = try json.encode(try values(e));
+    foreach (named(e) as c) {
+        json.value inner = v.get(name_of(c));
+        if (!holds(c) && inner.kind() == kind.object) {
+            try remember(c, inner);
+        }
+    }
+}
+
+fn each(element e, json.value v, string path, bool check): !void {
+    foreach (named(e) as c) {
+        string name = name_of(c);
+        json.value one = v.get(name);
+        if (!one.exists()) {
+            continue;
+        }
+        string at = path + name;
+        if (holds(c) || c is label || c is table) {
+            if (!put(c, one, check)) {
+                return bad_field(field: at, message: "`" + at + "` cannot hold " + (try json.encode(one)).slice(0, 60));
+            }
+        } elseif (one.kind() == kind.object) {
+            try each(c, one, at + ".", check);
+        }
+    }
+}
+
+// The text that a field shows for a value, or null for one that is no text.
+fn shown(json.value v): ?string {
+    if (v.kind() ==) {
+        kind.string, kind.number: return v.text_of();
+        kind.null: return "";
+        default: return null;
+    }
+}
+
+fn data_of(json.value v): data.value {
+    if (v.kind() ==) {
+        kind.string: return v.text_of();
+        kind.bool: return v.flag_of();
+        kind.number: {
+            if (n = v.as_int() is) {
+                int: return n;
+                error: return float_of(v);
+            }
+        }
+        default: return null;
+    }
+}
+
+fn float_of(json.value v): data.value {
+    if (f = v.as_float() is) {
+        float: return f;
+        error: return null;
+    }
+}
+
+fn is_plain(json.value v): bool {
+    return v.kind() != kind.object && v.kind() != kind.array;
+}
+
+// Gives an element a value; false when it cannot hold it.
+fn put(element e, json.value v, bool check): bool {
+    // As what every element is, below the tests of what else it is.
+    element plain = e;
+    if (e is form_field) {
+        return e.set_form_value(v, check);
+    }
+    if (e is table) {
+        return put_rows(e, v, check);
+    }
+    if (e is multi_select) {
+        if (v.kind() != kind.array && v.kind() != kind.null || !v.items().all(fn(json.value x) => is_plain(x))) {
+            return false;
+        }
+        if (!check) {
+            e.choose_values(v.items().map(fn(json.value x) => data_of(x)));
+        }
+        return true;
+    }
+    if (e is slider) {
+        data.value n = data_of(v);
+        float to = n is float ? n : (n is int ? float(n) : e.least - 1.0);
+        if (v.kind() == kind.null) {
+            return true;
+        }
+        if (to < e.least || to > e.most) {
+            return false;
+        }
+        if (!check) {
+            e.set_value(to);
+        }
+        return true;
+    }
+    if (e is color_control) {
+        data.value n = data_of(v);
+        if (n is int && n >= 0 && n <= 0xFFFFFF) {
+            if (!check) {
+                e.set_color(n);
+            }
+            return true;
+        }
+        return v.kind() == kind.null;
+    }
+    if (e is checkbox || e.tag == "radio") {
+        if (v.kind() != kind.bool && v.kind() != kind.null) {
+            return false;
+        }
+        if (!check) {
+            plain.checked = v.kind() == kind.bool && v.flag_of();
+        }
+        return true;
+    }
+    if (e is autocomplete) {
+        return put_option(e, v, check);
+    }
+    if (e is toggle && e.yes >= 0) {
+        if (v.kind() != kind.bool && v.kind() != kind.null) {
+            return false;
+        }
+        if (!check) {
+            e.set_on(v.kind() == kind.bool && v.flag_of());
+        }
+        return true;
+    }
+    ?string s = shown(v);
+    if (e is label && s is null && v.kind() == kind.bool) {
+        s = v.flag_of() ? "true" : "false";
+    }
+    if (s is null) {
+        return false;
+    }
+    if (e is dropdown) {
+        ?int i = e.options.index_of(s);
+        if (!check && i is int) {
+            e.set_selected(i);
+        }
+        return i is int || v.kind() == kind.null;
+    }
+    if (e is toggle) {
+        ?int i = e.options.index_of(s);
+        if (!check && i is int) {
+            e.set_selected(i);
+        }
+        return i is int || v.kind() == kind.null;
+    }
+    if (check) {
+        return true;
+    }
+    if (e is input) {
+        e.value = s;
+    } elseif (e is textarea) {
+        e.set_value(s);
+    } elseif (e is code_editor) {
+        e.set_value(s);
+    } else {
+        plain.text = s;
+    }
+    return true;
+}
+
+// The option with that value; a text that is none stays as it is, unless
+// only options are allowed.
+fn put_option(autocomplete e, json.value v, bool check): bool {
+    ?string s = shown(v);
+    if (s is null) {
+        return false;
+    }
+    data.value wanted = data_of(v);
+    auto listed = e.list.listed;
+    ?option o = listed is null ? null : listed.all.find(fn(option x) => data.same(x.value, wanted));
+    if (o is null && s != "" && e.strict && !(listed is null)) {
+        return false;
+    }
+    if (!check) {
+        e.choose(o);
+        if (o is null) {
+            e.value = s;
+        }
+    }
+    return true;
+}
+
+fn put_rows(table t, json.value v, bool check): bool {
+    if (v.kind() == kind.null) {
+        return true;
+    }
+    if (v.kind() != kind.array || !v.items().all(fn(json.value r) => r.kind() == kind.object && r.items().all(fn(json.value x) => is_plain(x)))) {
+        return false;
+    }
+    if (!check) {
+        t.fill(v.items().map(fn(json.value r) => new data.row(r.keys(), r.items().map(fn(json.value x) => data_of(x)))));
+    }
+    return true;
+}

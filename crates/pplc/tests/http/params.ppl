@@ -1,0 +1,242 @@
+// Typed parameters of controllers (section 19.12): what a request sends
+// in its query string, a form or JSON fills the parameters of the method
+// by name. The program starts itself a second time as the server, sends
+// it requests over TCP, and prints the answers without their `date`
+// lines.
+import std.env;
+import std.fs;
+import std.http;
+import std.io;
+import std.json;
+import std.net;
+import std.process;
+
+enum color: string {
+    red = "red";
+    blue = "blue";
+}
+
+record address {
+    string city;
+    string country = "TR";
+    ?int zip;
+}
+
+record line {
+    string what;
+    int count;
+}
+
+// Required, optional, and with a default.
+resource search implements http.controller {
+    fn get(string q, ?int page, int per_page = 20, bool exact = false, ?color shade = null): http.response {
+        string p = page is int ? "" + page : "none";
+        string s = shade is color ? shade.value : "none";
+        return http.response.text("q={q} page={p} per_page={per_page} exact={exact} shade={s}\n");
+    }
+
+    destruct {}
+}
+
+// A value of the path beside values that are sent, and `??T`, which
+// tells a value that was not sent from one that was sent empty.
+resource product implements http.controller {
+    const string route = '/products/{id}';
+
+    fn patch(int id, ??string name, ??float price): http.response {
+        string n = name is undefined ? "not sent" : name is null ? "cleared" : "'" + name + "'";
+        string p = price is undefined ? "not sent" : price is null ? "cleared" : "" + price;
+        return http.response.text("product {id}: name {n}, price {p}\n");
+    }
+
+    destruct {}
+}
+
+// Lists and records, written with brackets in a form and as they are in
+// JSON.
+resource order implements http.controller {
+    fn post(array<string> tags, address ship_to, array<line> lines, ?string note): http.response {
+        array<string> shown = lines.map(fn(line l) => l.count + " x " + l.what);
+        string zip = ship_to.zip is int ? "" + (ship_to.zip ?? 0) : "none";
+        return http.response.text("tags [" + tags.join(",") + "] to {ship_to.city}/{ship_to.country}/{zip}: " + shown.join("; ") + " note " + (note ?? "none") + "\n");
+    }
+
+    destruct {}
+}
+
+// Files of a form are written to temporary files.
+resource gallery implements http.controller {
+    fn post(string title, http.upload cover, ?http.upload thumb, array<http.upload> pictures): !http.response {
+        array<string> out = ["title {title}"];
+        io.file opened = try cover.open();
+        out.push("cover {cover.name} ({cover.content_type}, {cover.size} bytes): " + (try opened.read_all()).trim());
+        out.push("thumb " + (thumb is http.upload ? thumb.name : "none"));
+        foreach (pictures as p) {
+            out.push("picture {p.name}, {p.size} bytes, on disk " + fs.exists(p.path ?? ""));
+        }
+        // A controller that keeps a file copies it; a place that is taken
+        // is not written over.
+        string kept = (cover.path ?? "") + ".kept";
+        try cover.save_to(kept);
+        out.push("saved again: " + (cover.save_to(kept) is fs.already_exists));
+        try fs.write_text(env.temp_dir() + "/ppl-params-last", (cover.path ?? "") + "\n" + pictures.map(fn(http.upload u) => u.path ?? "").join("\n"));
+        return http.response.text(out.join("\n") + "\n");
+    }
+
+    destruct {}
+}
+
+// A file in a record is one that a form sent, and nothing that a request only
+// says: `path` is set by the server alone.
+record claimed {
+    string name;
+    http.upload file;
+}
+
+resource trick implements http.controller {
+    fn post(claimed c): http.response {
+        return http.response.text("name {c.name}, file name {c.file.name}, path '" + (c.file.path ?? "none") + "'\n");
+    }
+
+    destruct {}
+}
+
+// The request beside typed parameters.
+resource both implements http.controller {
+    fn query(http.request req, array<int> ids = []): http.response {
+        return http.response.text(req.method.value + " " + ids.map(fn(int i) => "" + i).join("+") + "\n");
+    }
+
+    destruct {}
+}
+
+fn ask(net.port port, string title, string text, bool raw = false): !void {
+    echo "--- ", title, "\n";
+    net.connection c = try net.connect_tcp("127.0.0.1", port, timeout: 5s);
+    c.set_timeout(10s);
+    try c.write(raw ? text : text.replace("\n", "\r\n"));
+    try c.close_write();
+    array<bytes> parts = [];
+    while (true) {
+        bytes got = try c.read(65536);
+        if (got.is_empty()) {
+            break;
+        }
+        parts.push(got);
+    }
+    string all = try string.from_utf8(parts.join(b""));
+    foreach (all.split("\r\n") as line) {
+        if (!line.starts_with("date: ") && !line.starts_with("content-type: ") && !line.starts_with("connection: ")) {
+            echo line, "\n";
+        }
+    }
+}
+
+// `body` as chunks of `size` bytes; `size` is below 10.
+fn in_chunks(string body, int size): string {
+    string out = "";
+    for (int at = 0; at < body.length; at += size) {
+        string piece = body.slice(at, at + size > body.length ? body.length : at + size);
+        out += "" + piece.length + "\r\n" + piece + "\r\n";
+    }
+    return out + "0\r\n\r\n";
+}
+
+// A request with a body, whose length is worked out here.
+fn send(net.port port, string title, string first, string kind, string body): !void {
+    string head = first + " HTTP/1.1\r\nHost: t\r\nConnection: close\r\n" + (kind == "" ? "" : "Content-Type: " + kind + "\r\n");
+    try ask(port, title, head + "Content-Length: " + body.bytes().length + "\r\n\r\n" + body, raw: true);
+}
+
+const string FORM = "application/x-www-form-urlencoded";
+const string JSON = "application/json";
+
+fn client(net.port port, string dir): !void {
+    string get = " HTTP/1.1\nHost: t\nConnection: close\n\n";
+    try ask(port, "only what is required", "GET /search?q=pen" + get);
+    try ask(port, "everything, and a name that no parameter has", "GET /search?q=a+b%21&page=3&per_page=50&exact=on&shade=blue&other=1" + get);
+    try ask(port, "a required value is missing", "GET /search?page=3" + get);
+    try ask(port, "a required value is empty", "GET /search?q=" + get);
+    try ask(port, "an optional value is empty", "GET /search?q=x&page=" + get);
+    try ask(port, "a value that is not a number", "GET /search?q=x&page=three" + get);
+    try ask(port, "a value that is no case of the enum", "GET /search?q=x&shade=green" + get);
+    try ask(port, "the same name twice: the last one", "GET /search?q=x&q=y&page=1&page=2" + get);
+
+    try send(port, "a form: sent, sent empty, not sent", "PATCH /products/7", FORM, "name=Pen&price=");
+    try send(port, "JSON: null, and not sent", "PATCH /products/7", JSON, "\{\"name\": null}");
+    try send(port, "JSON: a number", "PATCH /products/7", JSON, "\{\"price\": 2.5, \"name\": \"Ink\"}");
+    try send(port, "the body takes the place of the query", "PATCH /products/7?name=query&price=1", FORM, "name=body");
+    try send(port, "JSON is strict: a number in a string", "PATCH /products/7", JSON, "\{\"price\": \"2.5\"}");
+    try send(port, "JSON that is no object", "PATCH /products/7", JSON, "[1]");
+    try send(port, "JSON that is broken", "PATCH /products/7", JSON, "\{\"price\": ");
+    try send(port, "a body of another kind is not read", "PATCH /products/7?name=q", "text/plain", "name=body");
+    try ask(port, "a value of the path that is no number", "PATCH /products/x" + get);
+
+    try send(port, "lists and records in a form", "POST /order", FORM, "tags[]=a&tags[]=b&ship_to[city]=Izmir&ship_to[zip]=35000&lines[0][what]=pen&lines[0][count]=2&lines[1][what]=ink&lines[1][count]=1&note=fast");
+    try send(port, "the same in JSON", "POST /order", JSON, "\{\"tags\": [\"a\", \"b\"], \"ship_to\": \{\"city\": \"Izmir\", \"country\": \"DE\"}, \"lines\": [\{\"what\": \"pen\", \"count\": 2}]}");
+    try send(port, "one value for a list, and a list by a plain name", "POST /order", FORM, "tags=one&ship_to[city]=X&lines[][what]=p&lines[0][count]=3");
+    try send(port, "a list by a plain name sent twice", "POST /order", FORM, "tags=one&tags=two&ship_to[city]=X&lines[5][what]=late&lines[5][count]=1&lines[2][what]=early&lines[2][count]=1");
+    try send(port, "a field of a record is missing", "POST /order", FORM, "tags[]=a&lines[0][what]=pen&lines[0][count]=2&ship_to[zip]=1");
+    try send(port, "a field of a record in a list is wrong", "POST /order", FORM, "tags[]=a&ship_to[city]=X&lines[0][what]=pen&lines[0][count]=many");
+    try send(port, "a record is missing", "POST /order", FORM, "tags[]=a&lines[0][what]=pen&lines[0][count]=2");
+    try send(port, "too many levels of brackets", "POST /order", FORM, "a[b][c][d][e][f][g][h][i][j]=1");
+    array<string> many = [];
+    for (int i = 0; i < 1001; i += 1) {
+        many.push("v{i}=1");
+    }
+    try send(port, "too many values", "POST /order", FORM, many.join("&"));
+
+    string b = "XbX";
+    string file = "--{b}\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nHoliday\r\n" + "--{b}\r\nContent-Disposition: form-data; name=\"cover\"; filename=\"a \\\"b\\\"; c.txt\"\r\nContent-Type: text/plain\r\n\r\nthe cover\r\n--Xb is not the end\r\n" + "--{b}\r\nContent-Disposition: form-data; name=\"thumb\"; filename=\"\"\r\nContent-Type: application/octet-stream\r\n\r\n\r\n" + "--{b}\r\nContent-Disposition: form-data; name=\"pictures[]\"; filename=\"1.png\"\r\n\r\n" + "x".repeat(70000) + "\r\n" + "--{b}\r\nContent-Disposition: form-data; name=\"pictures[]\"; filename=\"../../2.png\"\r\n\r\n\r\n" + "--{b}--\r\n";
+    try send(port, "a form with files", "POST /gallery", "multipart/form-data; boundary={b}", file);
+    array<string> paths = (try fs.read_text(env.temp_dir() + "/ppl-params-last")).split("\n");
+    echo "--- after the answer: the file that was moved is there ", fs.exists((paths.get(0) ?? "") + ".kept"), ", the others are there ", fs.exists(paths.get(1) ?? ""), " ", fs.exists(paths.get(2) ?? ""), "\n";
+    try fs.remove((paths.get(0) ?? "") + ".kept");
+    try fs.remove(env.temp_dir() + "/ppl-params-last");
+    try send(port, "a required file is missing", "POST /gallery", "multipart/form-data; boundary={b}", "--{b}\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nx\r\n--{b}--\r\n");
+    try send(port, "a form that ends early", "POST /gallery", "multipart/form-data; boundary={b}", "--{b}\r\nContent-Disposition: form-data; name=\"cover\"; filename=\"a\"\r\n\r\nhalf");
+    try send(port, "a form without its boundary", "POST /gallery", "multipart/form-data; boundary={b}", "nothing");
+    string small = "--q\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nin chunks\r\n--q\r\nContent-Disposition: form-data; name=\"cover\"; filename=\"c\"\r\n\r\nC\r\n--q--\r\n";
+    try ask(port, "a form in chunks of 7 bytes", "POST /gallery HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Type: multipart/form-data; boundary=q\r\nTransfer-Encoding: chunked\r\n\r\n" + in_chunks(small, 7), raw: true);
+    paths = (try fs.read_text(env.temp_dir() + "/ppl-params-last")).split("\n");
+    try fs.remove((paths.get(0) ?? "") + ".kept");
+    try fs.remove(env.temp_dir() + "/ppl-params-last");
+    echo "--- files left in the folder for uploads: ", (try fs.list(dir)).length, "\n";
+
+    try send(port, "a file that a request only claims", "POST /trick", FORM, "c[name]=n&c[file][name]=passwd&c[file][content_type]=t&c[file][size]=1&c[file][path]=/etc/passwd");
+    try send(port, "QUERY reads its body", "QUERY /both?ids[]=1", FORM, "ids[]=2&ids[]=3");
+    try ask(port, "GET reads the query string, also through `query`", "GET /both?ids[]=1&ids[]=4" + get);
+    try ask(port, "a default for a list", "GET /both" + get);
+}
+
+fn run(): !void {
+    array<string> args = process.args();
+    if ((args.get(1) ?? "") == "serve") {
+        http.server s = try http.listen("127.0.0.1:0", threads: 4, upload_dir: args.get(2) ?? "");
+        echo s.port(), "\n";
+        try io.stdout.flush();
+        try s.serve();
+        return;
+    }
+    string dir = env.temp_dir() + "/ppl-params-" + process.id();
+    try fs.make_dir(dir);
+    process.child server = try process.start([args.get(0) ?? "", "serve", dir]);
+    if (r = talk(server, dir) is) {
+        error: echo "error: ", r.message, "\n";
+        default: {}
+    }
+    try server.kill();
+    discard server.wait();
+    echo "--- what the server wrote to standard error\n", try server.stderr.read_all();
+    try fs.remove_all(dir);
+}
+
+fn talk(process.child server, string dir): !void {
+    net.port port = try net.port.checked(try int.parse((try server.stdout.read_line()) ?? ""));
+    try client(port, dir);
+}
+
+if (r = run() is) {
+    error: echo "error: ", r.message, "\n";
+    default: {}
+}

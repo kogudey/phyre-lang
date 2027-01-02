@@ -1,0 +1,3454 @@
+// std.ui.dom: the element tree of a window, its events and the cascade,
+// modeled on the HTML DOM.
+//
+//   element box = new element("div");
+//   box.add_class("row");
+//   box.append(new widget.button("Save")).on(events.click, fn(mouse_event e) { … });
+//
+// An element has a tag, an id, classes, attributes, text (an element with
+// text shows it; std.ui has no inline layout, so text and child elements
+// are not mixed), a style sheet of its own, and children.
+//
+// Events go to the element under the pointer or with the keyboard focus,
+// then to each of its parents ("bubbling"); `stop_propagation` ends that,
+// and `prevent_default` keeps the element's own behavior, such as a text
+// field taking a key, from happening. Each kind of event has its class,
+// so a handler gets the fields of its kind, and a handler for the wrong
+// kind is a compile error:
+//
+//   ok.on(events.click, fn(mouse_event e) { … });
+//   name.on(events.keydown, fn(key_event e) { … });
+//
+// Widgets (std.ui.widget) are elements whose class adds behavior through
+// the methods marked as such below.
+
+import std.data;
+import std.ui.boxes.{facts, facts_of, way, RIGHT};
+import std.ui.counters;
+import std.ui.between;
+import std.ui.css;
+import std.ui.css_fonts;
+import std.ui.css_media;
+import std.ui.css_table;
+import std.ui.draw;
+import std.ui.effects;
+import std.ui.flow;
+import std.ui.flow.{laid};
+import std.ui.glides;
+import std.ui.gradients;
+import std.ui.layers;
+import std.ui.letters;
+import std.ui.motion;
+import std.ui.paths;
+import std.ui.picture.{picture};
+import std.ui.hyphens;
+import std.ui.pictures;
+import std.ui.platform;
+import std.ui.snap;
+import std.ui.text;
+import std.ui.widget;
+import std.ui.widget.{menu};
+
+public record rect {
+    float x = 0.0;
+    float y = 0.0;
+    float w = 0.0;
+    float h = 0.0;
+
+    public fn contains(float px, float py): bool {
+        return px >= this.x && py >= this.y && px < this.x + this.w && py < this.y + this.h;
+    }
+}
+
+public record extent {
+    float w = 0.0;
+    float h = 0.0;
+}
+
+// Between an icon and its text.
+public fn icon_gap(): float {
+    return platform.in_cells() ? 0.0 : 6.0;
+}
+
+// How large icons beside text are: `--icon-size` of the style, or 16.
+public fn icon_size(css.computed c): float {
+    if (platform.in_cells()) {
+        // Pictures do not show in a terminal.
+        return 0.0;
+    }
+    css.value v = c.vars.get("icon-size", css.px(16.0));
+    return v.kind == css.kind.length && v.number > 0.0 ? v.number : 16.0;
+}
+
+// Paints an icon in a square, as large as fits in it; pale when what it is
+// for is disabled.
+public fn paint_icon(draw.painter p, picture icon, float x, float y, float side, bool disabled = false) {
+    int most = icon.width > icon.height ? icon.width : icon.height;
+    if (most == 0) {
+        return;
+    }
+    float w = side * float(icon.width) / float(most);
+    float h = side * float(icon.height) / float(most);
+    p.picture(icon, x + (side - w) / 2.0, y + (side - h) / 2.0, w, h, disabled ? 0.4 : 1.0);
+}
+
+// A kind of event, as click or keydown. Kinds are compared by identity,
+// never by name, so a misspelled kind is a compile error. `bubbles` says
+// whether the event goes on to the parents of its target.
+public class kind {
+    construct(public string name, public bool bubbles) {}
+}
+
+// A kind of event whose objects are of class `T`, so a handler for it
+// takes a `T`: `on(events.click, fn(mouse_event e) { … })`. A program
+// can make kinds of its own and send them with `fire`.
+public final class event_kind<T is event> extends kind {
+    construct(string name, bool bubbles = true) {
+        parent.construct(name, bubbles);
+    }
+}
+
+// What every event has. The kinds of events and their classes are in
+// `events`, and again in `ui.event`.
+public class event {
+    // Its kind; set by `fire`.
+    private(set) ?kind kind = null;
+    public ?element target = null;
+    public ?element current_target = null;
+    // The keys held when it happened.
+    public bool shift = false;
+    public bool ctrl = false;
+    public bool alt = false;
+    public bool meta = false;
+    private(set) bool stopped = false;
+    private(set) bool prevented = false;
+    // In a page: the browser does with it what it does by itself.
+    private(set) bool given = false;
+    // The element that did what it does by itself with the event.
+    private(set) ?element used_by = null;
+
+    // Whether the event is of kind `k`.
+    fn of(kind k): bool {
+        ?kind mine = this.kind;
+        return mine is kind && mine == k;
+    }
+
+    fn stop_propagation() {
+        this.stopped = true;
+    }
+
+    fn prevent_default() {
+        this.prevented = true;
+    }
+
+    // In a page: the element's own control uses the event, so nothing else in
+    // the program does.
+    fn give_to_page() {
+        this.prevented = true;
+        this.given = true;
+    }
+
+    // How many handlers had it, and how many of them said `changes_nothing`.
+    private(set) int heard = 0;
+    private int calm = 0;
+
+    // For a handler of a move of the mouse after which the window looks as before, as
+    // one that only passes on where the mouse is: when each handler says so, the window
+    // is not laid out and painted for it.
+    fn changes_nothing() {
+        this.calm++;
+    }
+
+    // Whether nothing in the window can look different by it.
+    fn is_calm(): bool {
+        return this.heard > 0 && this.heard == this.calm && !this.prevented;
+    }
+
+    // For `fire`: another handler gets it.
+    fn hears() {
+        this.heard++;
+    }
+
+    // Ctrl, or Command on a Mac: the key of shortcuts.
+    fn command(): bool {
+        return this.ctrl || this.meta;
+    }
+
+    // For `fire`: `by` did what it does with it.
+    fn used(element by) {
+        this.used_by = by;
+    }
+
+    // For `fire`: the kind and target of the event being sent.
+    fn begin(kind k, element target) {
+        this.kind = k;
+        this.target = target;
+    }
+
+    // For `fire`: `e` gets it now.
+    fn reach(element e) {
+        this.current_target = e;
+    }
+
+    // For `fire`: nobody else gets it.
+    fn done() {
+        this.current_target = null;
+    }
+}
+
+// A press, release, click or move of the mouse.
+public class mouse_event extends event {
+    // The pointer, in window coordinates. For an element that is turned or
+    // moved by `transform`, or is in one, they are where the pointer would be
+    // if it was not, so that they always fit `frame`.
+    public float x = 0.0;
+    public float y = 0.0;
+    // Where the pointer is on the window, whatever turns the element.
+    public float window_x = 0.0;
+    public float window_y = 0.0;
+    bool turns = false;
+    // 0 left, 1 middle, 2 right.
+    public int button = 0;
+    // 1 for a click, 2 for a double click; 0 for a click from the keyboard.
+    public int detail = 0;
+
+    fn begin(kind k, element target) {
+        parent.begin(k, target);
+        this.window_x = this.x;
+        this.window_y = this.y;
+        this.turns = false;
+        ?element p = target;
+        while (p is element && !this.turns) {
+            this.turns = p.css_box.own is css.own_style && effects.is_turned(p);
+            p = p.parent;
+        }
+    }
+
+    fn reach(element e) {
+        parent.reach(e);
+        if (this.turns) {
+            paths.point at = layers.place_in(e, this.window_x, this.window_y);
+            this.x = at.x;
+            this.y = at.y;
+        }
+    }
+
+    fn done() {
+        parent.done();
+        this.x = this.window_x;
+        this.y = this.window_y;
+    }
+}
+
+// A turn of the mouse wheel, in steps.
+public class wheel_event extends mouse_event {
+    public float dx = 0.0;
+    public float dy = 0.0;
+}
+
+// A key pressed or let go.
+public class key_event extends event {
+    // As KeyboardEvent.key: "Enter", "ArrowLeft", "a".
+    public string key = "";
+    // A key held down that repeats.
+    public bool repeat = false;
+}
+
+// Text that was typed, after the keyboard layout and input methods.
+public class text_event extends event {
+    public string text = "";
+}
+
+// The keyboard focus came or went.
+public class focus_event extends event {}
+
+// A widget's value changed: input after each change, change when the
+// user is done.
+public class change_event extends event {}
+
+// The user asked a table to sort: by the column named `column`, or for the
+// order the rows were given in when it is "". A handler that puts the rows
+// in order itself, as with a query's `order by`, calls `prevent_default`.
+public class sort_event extends event {
+    public string column = "";
+    public bool descending = false;
+}
+
+// The user wants to close a page of `tabs`; it closes unless
+// `prevent_default` stops it.
+public class tab_event extends event {
+    construct(public readonly element page) {}
+}
+
+// The user changed a cell of a table: row `row`, as `fill` was given it,
+// in the column named `column`. It comes before the table takes the new
+// value; `prevent_default` keeps the old one.
+public class edit_event extends event {
+    public int row = -1;
+    public string column = "";
+    public data.value before = null;
+    public data.value after = null;
+}
+
+// What `transition` moved is there, or never comes there because something
+// else happened.
+public class transition_event extends event {
+    // The property, as `margin-left` or `--size`. Each one of an element has its
+    // own event.
+    public string property_name = "";
+    // How long it moved, without its delay.
+    public duration elapsed_time = 0ms;
+    // `::before` or `::after` when it is one of these parts of `target`.
+    public string pseudo_element = "";
+}
+
+// The same for what `animation` plays.
+public class animation_event extends event {
+    // The name of its `@keyframes`.
+    public string animation_name = "";
+    public duration elapsed_time = 0ms;
+    public string pseudo_element = "";
+}
+
+// The kinds of events std.ui sends; `ui.event` holds the same ones.
+public final class events {
+    public static readonly event_kind<mouse_event> mousedown = new event_kind<mouse_event>("mousedown");
+    public static readonly event_kind<mouse_event> mouseup = new event_kind<mouse_event>("mouseup");
+    public static readonly event_kind<mouse_event> click = new event_kind<mouse_event>("click");
+    public static readonly event_kind<mouse_event> dblclick = new event_kind<mouse_event>("dblclick");
+    // The right mouse button, or the menu key: before the element's menu
+    // opens, which `prevent_default` stops.
+    public static readonly event_kind<mouse_event> contextmenu = new event_kind<mouse_event>("contextmenu");
+    public static readonly event_kind<mouse_event> mousemove = new event_kind<mouse_event>("mousemove");
+    public static readonly event_kind<mouse_event> mouseenter = new event_kind<mouse_event>("mouseenter", false);
+    public static readonly event_kind<mouse_event> mouseleave = new event_kind<mouse_event>("mouseleave", false);
+    public static readonly event_kind<wheel_event> wheel = new event_kind<wheel_event>("wheel");
+    public static readonly event_kind<key_event> keydown = new event_kind<key_event>("keydown");
+    public static readonly event_kind<key_event> keyup = new event_kind<key_event>("keyup");
+    public static readonly event_kind<text_event> text = new event_kind<text_event>("text");
+    public static readonly event_kind<focus_event> focus = new event_kind<focus_event>("focus", false);
+    public static readonly event_kind<focus_event> blur = new event_kind<focus_event>("blur", false);
+    public static readonly event_kind<change_event> input = new event_kind<change_event>("input");
+    public static readonly event_kind<change_event> change = new event_kind<change_event>("change");
+    public static readonly event_kind<change_event> selectionchange = new event_kind<change_event>("selectionchange");
+    public static readonly event_kind<sort_event> sort = new event_kind<sort_event>("sort");
+    public static readonly event_kind<edit_event> edit = new event_kind<edit_event>("edit");
+    public static readonly event_kind<change_event> changes = new event_kind<change_event>("changes");
+    public static readonly event_kind<change_event> activate = new event_kind<change_event>("activate");
+    public static readonly event_kind<tab_event> close = new event_kind<tab_event>("close", false);
+    public static readonly event_kind<change_event> filter = new event_kind<change_event>("filter");
+    // Each transition and each animation that began sends one of its two: `end` when
+    // it is done, `cancel` when it goes away before that. One that plays for ever only
+    // has the second.
+    public static readonly event_kind<transition_event> transitionend = new event_kind<transition_event>("transitionend");
+    public static readonly event_kind<transition_event> transitioncancel = new event_kind<transition_event>("transitioncancel");
+    public static readonly event_kind<animation_event> animationend = new event_kind<animation_event>("animationend");
+    public static readonly event_kind<animation_event> animationcancel = new event_kind<animation_event>("animationcancel");
+}
+
+// The attributes that an element keeps in a page, beside those that start with
+// `aria-`.
+const array<string> PAGE_ATTRIBUTES = ["title", "alt", "lang", "dir", "role"];
+
+// An element of a page: its tag, and its attributes by name. In a page
+// each element of std.ui has one, see `element.page_about`.
+public class page_node {
+    public string tag;
+    map<string, string> attributes = [];
+
+    construct(string tag) {
+        this.tag = tag;
+    }
+
+    // An attribute with the value "" is there and has no value.
+    fn set(string name, string value = "") {
+        this.attributes[name] = value;
+    }
+
+    // `name` as "true" or "false".
+    fn says(string name, bool on) {
+        this.attributes[name] = on ? "true" : "false";
+    }
+
+    // The tag, and a line `name=value` for each attribute. A line break in a
+    // value is U+2028 there.
+    fn written(): string {
+        string out = this.tag;
+        foreach (this.attributes as name => value) {
+            out += "\n" + name + "=" + (value.contains("\n") ? value.replace("\n", "\u{2028}") : value);
+        }
+        return out;
+    }
+}
+
+class listener {
+    construct(public kind kind, public fn(event): void handler) {}
+}
+
+// The window that shows a tree: `ui.window`.
+public interface shown_in {
+    fn scale(): float;
+    // Where popups and dialogs may be, see `element.popups_in`.
+    fn room(): rect;
+}
+
+// The blinking of a caret. It blinks while the user does something, and then
+// stays on, so that a window where nothing happens takes no time at all.
+public class caret_blink {
+    public bool on = true;
+    int since = 0;
+    bool resting = false;
+
+    // Shows it now, as after the user did something.
+    fn wake(int now_ms) {
+        this.since = now_ms;
+        this.on = true;
+        this.resting = false;
+    }
+
+    // Shows it, or hides it while the keys go to another window.
+    fn show(bool on, int now_ms) {
+        this.wake(now_ms);
+        this.on = on;
+        this.resting = !on;
+    }
+
+    fn waits(): bool {
+        return !this.resting;
+    }
+
+    // True when it changed.
+    fn tick(int now_ms): bool {
+        int past = now_ms - this.since;
+        this.resting = past >= BLINKS * 2 * HALF_BLINK;
+        bool on = this.resting || past % (2 * HALF_BLINK) < HALF_BLINK;
+        bool changed = on != this.on;
+        this.on = on;
+        return changed;
+    }
+
+    fn next(int now_ms): int {
+        return HALF_BLINK - (now_ms - this.since) % HALF_BLINK;
+    }
+}
+
+// In milliseconds: how long a caret is on, and then off.
+const int HALF_BLINK = 530;
+// How many times it blinks before it rests: 10 seconds.
+const int BLINKS = 10;
+
+// A box that is scrolled down, and how far the first thing in view is from the start
+// of what is in the box.
+public class scroll_hold {
+    public element box;
+    public element anchor;
+    public float at;
+
+    construct(element box, element anchor, float at) {
+        this.box = box;
+        this.anchor = anchor;
+        this.at = at;
+    }
+}
+
+// The size that no class gives; see `css_box.asks`.
+public const float NOT_OWN = -7777.0;
+
+// What the cascade and the layout keep for an element, beside `computed` and
+// its places.
+// What the cascade, the layout and the painting of a window know of all of it,
+// while they go over its elements.
+public class tree_state {
+    // Whether each element knows which child it is, as while the cascade goes
+    // over them; else it is looked up.
+    public bool numbered = false;
+    // Whether anything in it has `mix-blend-mode`.
+    public bool blends = false;
+    // What `:scope` is for the rule that is compared now.
+    public ?element scoped = null;
+    // The numbers that `@font-feature-values` gave names: `family/kind/name`.
+    public map<string, array<int>> features = [];
+    // The colors that `@font-palette-values` gives, by family and name.
+    public map<string, string> palettes = [];
+    // What stays where it is when something before it grows, from the last layout.
+    public array<scroll_hold> holds = [];
+    // Whether some element asks for that: `overflow-anchor`, which browsers have
+    // everywhere.
+    public bool holds_place = false;
+    // The styles of `@position-try`, by their names.
+    public map<string, array<css.declaration>> tries = [];
+    // Counts the layouts; what one of them found is not right for the next.
+    public int pass = 0;
+    // Counts the times that an element may have changed what is in it: when a layout starts,
+    // and at each `prepare`.
+    public int prepared = 0;
+    // How many layouts are under way, one in the other: a widget may lay out
+    // what it makes while it is laid out itself.
+    public int depth = 0;
+    // How large the window is.
+    public float screen_w = 0.0;
+    public float screen_h = 0.0;
+    // The elements around the one that gets its place now.
+    public array<element> holders = [];
+    // Elements on lines that hold others which wait for their places.
+    public array<element> owed = [];
+    // The element whose background the window has, so that it is not painted
+    // twice, and the window while that is painted.
+    public ?element grounded = null;
+    public ?rect ground = null;
+    // The elements whose size a style asked for with `@container`.
+    public array<element> asked = [];
+    // Those with `content-visibility: auto` in the last layout.
+    public array<element> views = [];
+    // Whether an element turned out to draw by itself, so that all is to be laid
+    // out again.
+    public bool drawn_new = false;
+    // Counts the frames of the window, 0 for a tree that no window shows, and when
+    // the one that is made now is, in milliseconds. What moves goes by these.
+    public int frame = 0;
+    public float now = 0.0;
+    // The last frame that styled all of it, and the one of these before that: an
+    // element that was not styled since then was not shown.
+    public int whole = 0;
+    public int before = 0;
+    // What some element takes from its parent though it is not passed on, and whether
+    // styles count, or ask how large an element is.
+    public set<int> taken = set();
+    public bool counts = false;
+    public bool asks_sizes = false;
+    // Whether something was ever cut into columns, and whether something stands
+    // beside another one, in the last layout.
+    public bool cut = false;
+    public bool tied = false;
+    // The elements with something on its way, see std.ui.motion.
+    public array<element> trips = [];
+    // Those with something that has not ended, which may be paused.
+    public array<element> going = [];
+    // The elements that glide to where the program scrolled them, whether only their
+    // next step is laid out now, and how many pixels of the screen one of CSS has.
+    public array<element> glides = [];
+    public bool gliding = false;
+    // The element whose own keys were used since the last layout: what they scroll in it
+    // does not glide.
+    public ?element typed = null;
+    // Those that the frame that is shown has scrolled to another place.
+    public array<element> slid = [];
+    public float scale = 1.0;
+    // The pictures that styles name.
+    public readonly pictures.kept pictures = new pictures.kept();
+    // What `laid.more` is of an element that has nothing of it.
+    public readonly flow.laid_more no_more = new flow.laid_more(true);
+    // The looks of text that were made last, for those that have the same.
+    public array<text.shared_look> looks = [];
+    // Where words may be cut at the end of a line.
+    public readonly hyphens.kept hyphens = new hyphens.kept();
+}
+
+// The state of the window that an element is in.
+public fn tree_of(element e): tree_state {
+    ?tree_state known = e.css_box.tree;
+    if (known is tree_state) {
+        return known;
+    }
+    ?element p = e.parent;
+    tree_state out = p is element ? tree_of(p) : new tree_state();
+    e.css_box.tree = out;
+    return out;
+}
+
+// What the cascade and the layout know of an element, beside `css_box`, for the few that have
+// some of it.
+public class css_rare {
+    // The size that a rule of `@container` asked for, or below 0.
+    public float asked_w = -1.0;
+    public float asked_h = -1.0;
+    // With `content-visibility: auto`: 1 when what the window shows is near, 2 when
+    // it is not, 0 when nobody looked yet; and how large its content was when it
+    // had some, or below 0.
+    public int view = 0;
+    public float seen_w = -1.0;
+    public float seen_h = -1.0;
+    // What `::before`, `::after` and `::marker` make.
+    public ?element first = null;
+    public ?element last = null;
+    public ?element marker = null;
+    // The text of an element that has one of those too.
+    public ?element words = null;
+    // Of a text: its first letter apart, and the rest, with `::first-letter`.
+    public array<element> split = [];
+    public float raised = 0.0;
+    // How it looks on the first line of a block with `::first-line`: an element
+    // that is only a style.
+    public ?element on_first = null;
+    public ?motion.moves moves = null;
+    // The last frame that put it among `going`.
+    public int gone_on = 0;
+    // Of one that can be scrolled: where it is shown, see std.ui.scrolling.
+    public ?glides.glide glide = null;
+    // The parts of the last frame, for what is on its way in them.
+    public ?element first_before = null;
+    public ?element last_before = null;
+    // The children to lay out, when they are not those of the element.
+    public ?array<element> shown = null;
+    // The sheet of `style` when it has rules, ready to be used.
+    public ?held rules = null;
+}
+
+public class css_box {
+    // Shared by all elements of a window, see `tree_of`.
+    public ?tree_state tree = null;
+    // What the style says beside `computed`, when it says more, and what the
+    // children have of that.
+    public ?css.own_style own = null;
+    public ?css.passed_style passed = null;
+    // Which child it is, texts included; which one from 1 of the others, and
+    // how many of those it has itself.
+    public int at = 0;
+    public int place = 1;
+    public int count = 0;
+    // Which one it is of all that were styled.
+    public int number = 0;
+    // Whether the focus is to be seen: it came with a key and not the mouse.
+    public bool focus_shown = false;
+    // The style as the layout uses it, and what the layout made of it; see
+    // std.ui.boxes and std.ui.flow.
+    public ?facts facts = null;
+    public ?laid laid = null;
+    public ?text.look look = null;
+    // Whether it or an element around it has lines at its text.
+    public bool lined = false;
+    // Whether the layout is that of std.ui.flow: the element uses something of
+    // CSS that std.ui.layout does not know, or is beside what does.
+    public bool flows = false;
+    // Whether columns are around it, which cut every box.
+    public bool in_columns = false;
+    // Whether something in it is painted out of the order of the tree, as what
+    // is positioned.
+    public bool layered = false;
+    // Whether it is on lines and was once cut by a block in it.
+    public bool parted = false;
+    // Whether it or something in it has an outline.
+    public bool outlined = false;
+    // How far its first letter stands over its first line.
+    // How far its text is above the baseline of its line, by `vertical-align`.
+    public float shift = 0.0;
+    // Whether its large first letter is what `text-indent` moves.
+    public bool indented = false;
+    // Whether `position-visibility` hides it.
+    public bool unseen = false;
+    // Whether it would be on a line if it was not out of the flow.
+    public bool was_inline = false;
+    // 1 for a widget that shows its content by itself, 3 for an element of a
+    // class that measures or arranges what it draws, which does so while it has
+    // no children, 2 for others, and 0 until that is asked for.
+    public int widget = 0;
+    // Set to find out whether a class has its own `measure`, `min_content` or
+    // `arrange`: the first two of `element` give `NOT_OWN` then, and its `arrange`
+    // takes this away.
+    public bool asks = false;
+    // The first frame that shows it, or 0; and what of it is on its way.
+    public int since = 0;
+    // The last frame that it was styled for: a dialog is not while it is closed.
+    public int last_frame = 0;
+    // Where the painter with the number `mark_in` has what it painted of it, see
+    // `mark` of std.ui.draw.
+    public int mark_in = 0;
+    public int mark = 0;
+    // What only some elements have, see `css_rare`; to write to it goes through `mine`.
+    public ?css_rare rare = null;
+
+    // Its own, made when it has none yet.
+    fn mine(): css_rare {
+        ?css_rare had = this.rare;
+        if (had is css_rare) {
+            return had;
+        }
+        css_rare made = new css_rare();
+        this.rare = made;
+        return made;
+    }
+
+    fn has_rare(): bool {
+        return this.rare is css_rare;
+    }
+}
+
+public class element {
+    public string id = "";
+    public map<string, string> attributes = [];
+    // What the element shows, for an element without children.
+    public string text = "";
+    // Its own style: declarations outside rules apply to it, and rules to
+    // it and what is inside it.
+    public css.sheet style = css.sheet();
+    public bool disabled = false;
+    public bool checked = false;
+    // Shown before the text of a label, a button or another element that
+    // shows its `text`; `--icon-size` in the style says how large.
+    public ?picture icon = null;
+    // Shown at the pointer when the right mouse button is pressed on the
+    // element, or on one in it that has no menu of its own.
+    public ?menu context_menu = null;
+    // Not shown and taking no room, whatever its style says, as HTML's
+    // `hidden`.
+    public bool hidden = false;
+    // What is in it is only to look at: the mouse and the keys go to the
+    // element itself.
+    public bool inert = false;
+    // The sheets for what is in it, in place of those of the program, as if
+    // each child was the body of a window: the first is the theme.
+    public ?array<css.sheet> sheets = null;
+    // The rules of those, once they were used.
+    ?rule_book page_book = null;
+    // 0 or more: Tab reaches it. Widgets that take focus set it.
+    public int tab_index = -1;
+    private(set) array<string> classes = [];
+    private(set) ?element parent = null;
+    private(set) array<element> children = [];
+    array<listener> listeners = [];
+
+    // Set by std.ui as the user works, for :hover, :active and :focus.
+    public bool hovered = false;
+    public bool pressed = false;
+    public bool focused = false;
+
+    // Set by the cascade and the layout.
+    public css.computed computed = css.computed();
+    // The border box, in window coordinates.
+    public rect frame = rect();
+    // The content box: inside the padding.
+    public rect content = rect();
+    // The lines of `text` as laid out.
+    public array<string> lines = [];
+    // How far the content is scrolled, and how large it is, for overflow
+    // other than visible.
+    public float scroll_x = 0.0;
+    public float scroll_y = 0.0;
+    public float scroll_w = 0.0;
+    public float scroll_h = 0.0;
+    // Set by std.ui while the mouse drags its scrollbar.
+    public bool scrolling = false;
+    // Whether the layout left room for a scrollbar at the right and at the
+    // bottom, and which of their buttons is held: 1 up, 2 down, 3 left,
+    // 4 right.
+    public bool bar_v = false;
+    public bool bar_h = false;
+    public int scroll_held = 0;
+    // Why the element's value is not accepted, or "": shown under it while
+    // it, or something in it, has the focus or the pointer.
+    public string problem = "";
+    // On the root of a tree: the element that asked for the focus.
+    public ?element focus_wanted = null;
+    // On the root of a tree: the elements in view that move without the
+    // focus, see `moves`.
+    public array<element> moving = [];
+    // On the root of a tree: what `later` was given.
+    public array<fn(): void> calls = [];
+    // On the root of a tree: the window that shows it.
+    public ?shown_in shown_in = null;
+    // On the root of a tree: where popups may be, in the coordinates of the
+    // window. In a docked program that is the window of the one that shows
+    // it, so it is larger than its own place and starts before it.
+    public rect popups_in = rect();
+    // On the root of a tree: keys that an element had and did not use, see
+    // `pass_on`.
+    public array<key_event> keys_left = [];
+    // On the root of a tree: the menu that `show_menu` was given, and where.
+    public ?menu menu_wanted = null;
+    public float menu_x = 0.0;
+    public float menu_y = 0.0;
+    // Whether the cascade has set `computed`; false for an element made
+    // since then.
+    public bool styled = false;
+    // What the cascade and the layout know of it beside that.
+    public readonly css_box css_box = new css_box();
+    // On the root of a tree: set by a widget that made elements while it
+    // was laid out, so that the window styles and lays out the tree again
+    // before it paints.
+    public bool unsettled = false;
+
+    // Tells the element from the others in a page; 0 until it is asked for.
+    int page_id = 0;
+
+    construct(public string tag = "div") {}
+
+    // ---- in a page ----
+
+    fn page_number(): int {
+        if (this.page_id == 0) {
+            this.page_id = platform.new_id();
+        }
+        return this.page_id;
+    }
+
+    // What the element is in a page: its attributes, and its tag when that is
+    // another one. A widget adds what tells a screen reader about it.
+    fn page_about(page_node n) {
+        if (this.id != "") {
+            n.set("id", this.id);
+        }
+        if (!this.classes.is_empty()) {
+            n.set("class", this.classes.join(" "));
+        }
+        foreach (this.attributes as name => value) {
+            if (PAGE_ATTRIBUTES.contains(name) || name.starts_with("aria-")) {
+                n.set(name, value);
+            }
+        }
+        if (this.is_off()) {
+            n.set("aria-disabled", "true");
+        }
+        if (this.focusable()) {
+            n.set("tabindex", "0");
+        }
+        if (this.focused) {
+            n.set("focused");
+        }
+        if (this.problem != "") {
+            n.set("aria-invalid", "true");
+            n.set("aria-description", this.problem);
+        }
+    }
+
+    // The browser did something with the element's control: `what` is "input"
+    // for a new value, "change" when the user is done with it, and "select" for
+    // another selection.
+    fn page_says(string what, string value) {}
+
+    // ---- the tree ----
+
+    // Adds `child` at the end, taking it from where it was; returns it.
+    fn append(element child): element {
+        child.remove();
+        child.parent = this;
+        this.children.push(child);
+        return child;
+    }
+
+    // Adds some text at the end, among the elements; returns the element that
+    // stands for it. Its tag is "#text", which no selector matches.
+    fn append_text(string words): element {
+        element t = new element("#text");
+        t.text = words;
+        return this.append(t);
+    }
+
+    // Takes `part` for one of its own that is not a child: what `::before` and
+    // its like make.
+    fn hold(element part) {
+        part.parent = this;
+    }
+
+    // Adds `child` before the one at `index` (at the end past the last).
+    fn insert(int index, element child): element {
+        child.remove();
+        child.parent = this;
+        if (index >= this.children.length) {
+            this.children.push(child);
+        } else {
+            this.children.insert(index < 0 ? 0 : index, child);
+        }
+        return child;
+    }
+
+    // Takes the element out of its parent.
+    fn remove() {
+        ?element p = this.parent;
+        if (p is element) {
+            ?int i = p.index_of_child(this);
+            if (i is int) {
+                discard p.children.remove(i);
+            }
+            this.parent = null;
+            // Shown again, it is new.
+            this.css_box.since = 0;
+        }
+    }
+
+    fn index_of_child(element child): ?int {
+        foreach (this.children as i => c) {
+            if (c == child) {
+                return i;
+            }
+        }
+        return null;
+    }
+
+    // Takes every child out.
+    fn clear() {
+        foreach (this.children as c) {
+            c.parent = null;
+            c.css_box.since = 0;
+        }
+        this.children.clear();
+    }
+
+    fn root(): element {
+        element e = this;
+        while (true) {
+            ?element p = e.parent;
+            if (p is null) {
+                return e;
+            }
+            e = p;
+        }
+    }
+
+    // Where a popup of this element may be.
+    fn popup_room(): rect {
+        element r = this.root();
+        rect room = r.popups_in.w > 0.0 ? r.popups_in : r.frame;
+        paths.point by = layers.moved_by(this);
+        return by.x == 0.0 && by.y == 0.0 ? room : room with { x: room.x - by.x, y: room.y - by.y };
+    }
+
+    // Asks the window for the keyboard focus; the element gets it as soon
+    // as the event being handled is done, when it takes the focus.
+    fn focus() {
+        this.root().focus_wanted = this;
+    }
+
+    // Gives a key that this element had taken, and has no use for after all,
+    // to the elements around it and then to the menus.
+    fn pass_on(key_event e) {
+        e.current_target = this;
+        this.root().keys_left.push(e);
+    }
+
+    // Opens a menu at (x, y) of the window, once the event being handled is
+    // done.
+    fn show_menu(menu m, float x, float y) {
+        element r = this.root();
+        r.menu_wanted = m;
+        r.menu_x = x;
+        r.menu_y = y;
+    }
+
+    // Calls `call` once the event being handled is done, when the focus is
+    // where it goes. On the root of a tree in a window.
+    fn later(fn(): void call) {
+        this.calls.push(call);
+    }
+
+    // Whether `other` is this element or inside it.
+    fn contains(element other): bool {
+        ?element e = other;
+        while (e is element) {
+            if (e == this) {
+                return true;
+            }
+            e = e.parent;
+        }
+        return false;
+    }
+
+    // ---- classes and attributes ----
+
+    fn add_class(string name): element {
+        if (!this.classes.contains(name)) {
+            this.classes.push(name);
+        }
+        return this;
+    }
+
+    fn remove_class(string name): element {
+        ?int i = this.classes.index_of(name);
+        if (i is int) {
+            discard this.classes.remove(i);
+        }
+        return this;
+    }
+
+    fn toggle_class(string name, bool on): element {
+        return on ? this.add_class(name) : this.remove_class(name);
+    }
+
+    fn has_class(string name): bool {
+        return this.classes.contains(name);
+    }
+
+    fn attribute(string name): string {
+        return this.attributes.get(name, "");
+    }
+
+    fn set_attribute(string name, string value): element {
+        this.attributes[name] = value;
+        return this;
+    }
+
+    // ---- events ----
+
+    // Calls `handler` for every event of kind `k` that reaches the
+    // element; the handler takes the kind's class of event.
+    fn on<T is event>(event_kind<T> k, fn(T): void handler): element {
+        this.listeners.push(new listener(k, fn(event e) {
+            if (e is T) {
+                handler(e);
+            }
+        } using (handler)));
+        return this;
+    }
+
+    // Forgets every handler of kind `k`.
+    fn off(kind k) {
+        this.listeners = this.listeners.filter(fn(listener l) => l.kind != k);
+    }
+
+    fn has_handler(kind k): bool {
+        return this.listeners.any(fn(listener l) => l.kind == k);
+    }
+
+    fn call_handlers(event e) {
+        foreach (this.listeners as l) {
+            if (e.of(l.kind)) {
+                fn(event): void h = l.handler;
+                e.hears();
+                h(e);
+                if (e.stopped) {
+                    return;
+                }
+            }
+        }
+    }
+
+    // ---- finding elements ----
+
+    // The first element inside this one (or this one) that the selector
+    // matches, in tree order; null when none does or the selector is wrong.
+    fn query(string selector): ?element {
+        array<element> all = this.query_all(selector);
+        return all.first();
+    }
+
+    fn query_all(string selector): array<element> {
+        if (sel = css.parse_selectors(selector) is) {
+            error: return [];
+            default: return collect(this, sel);
+        }
+    }
+
+    fn by_id(string id): ?element {
+        if (this.id == id) {
+            return this;
+        }
+        foreach (this.children as c) {
+            ?element f = c.by_id(id);
+            if (f is element) {
+                return f;
+            }
+        }
+        return null;
+    }
+
+    // ---- what widgets change ----
+
+    // Whether it cannot be used now: when `disabled`, or for a reason of its
+    // own. `:disabled` in a style means this.
+    fn is_off(): bool {
+        return this.disabled;
+    }
+
+    // Whether what is in it is laid out as CSS has it. A widget that measures
+    // and paints its content says no.
+    fn is_flowing(): bool {
+        return true;
+    }
+
+    // Whether the user writes in it.
+    fn is_editable(): bool {
+        return false;
+    }
+
+    // Whether it is as `name` says, a state of CSS such as `invalid` or
+    // `open`. A widget that has more of them says so.
+    fn in_state(string name): bool {
+        if (name ==) {
+            "any-link", "link": return this.tag == "a" && this.attributes.has("href");
+            "invalid", "user-invalid": return this.problem != "";
+            "valid", "user-valid": return this.problem == "" && this.is_editable();
+            "required": return this.attributes.has("required");
+            "optional": return this.is_editable() && !this.attributes.has("required");
+            "read-write": return this.is_editable() && !this.is_off() && !this.attributes.has("readonly");
+            "read-only": return !this.is_editable() || this.is_off() || this.attributes.has("readonly");
+            "open": return this.popup_open() || this.attributes.has("open");
+            "popover-open": return this.popup_open();
+            "default": return this.attributes.has("default");
+            default: return false;
+        }
+    }
+
+    // The dialog that it is in opens.
+    fn dialog_opened() {}
+
+    // Whether the element takes the keyboard focus.
+    fn focusable(): bool {
+        return !this.is_off() && this.tab_index >= 0;
+    }
+
+    // The size of the content for a width of at most `max` pixels.
+    fn measure(float max): extent {
+        if (this.css_box.asks) {
+            return extent(w: NOT_OWN, h: NOT_OWN);
+        }
+        float side = this.icon_width();
+        extent out = extent(w: side, h: this.icon is null ? 0.0 : icon_size(this.computed));
+        if (this.text != "") {
+            array<string> ls = text.lines(this.computed, this.text, max - side);
+            float h = float(ls.length) * text.line_height(this.computed);
+            out.w += text.widest(this.computed, ls);
+            out.h = h > out.h ? h : out.h;
+        }
+        return out;
+    }
+
+    // The narrowest the content can be.
+    fn min_content(): float {
+        if (this.css_box.asks) {
+            return NOT_OWN;
+        }
+        return this.icon_width() + (this.text == "" ? 0.0 : text.min_width(this.computed, this.text));
+    }
+
+    // Where the icon and the text start, from the top of the window.
+    fn text_top(): float {
+        return this.content.y;
+    }
+
+    // How far the icon moves the text.
+    fn icon_width(): float {
+        if (this.icon is null) {
+            return 0.0;
+        }
+        return icon_size(this.computed) + (this.text == "" ? 0.0 : icon_gap());
+    }
+
+    // Called by the layout before it lays out the children, with the
+    // content box set: a widget can still change its children's computed
+    // styles here, as a table sets its columns' widths.
+    fn prepare() {}
+
+    // Whether the element places its children itself, in `arrange`, as a
+    // table does that has elements only for the rows in view. `measure`
+    // and `min_content` then say how large the content is, and `arrange`
+    // sets `scroll_w` and `scroll_h`.
+    fn places_children(): bool {
+        return false;
+    }
+
+    // Called by the layout with the content box set.
+    fn arrange() {
+        this.css_box.asks = false;
+        this.lines = this.text == "" ? [] : text.lines(this.computed, this.text, this.content.w - this.icon_width());
+    }
+
+    // Paints what is inside the content box; text by default.
+    // The size of the picture that it shows, for the layout; 0 for none.
+    fn own_size(): extent {
+        return extent();
+    }
+
+    fn paint_content(draw.painter p) {
+        css.computed c = this.computed;
+        float lh = text.line_height(c);
+        float y = this.text_top();
+        float left = this.content.x;
+        float room = this.content.w;
+        ?picture shows = this.icon;
+        if (shows is picture) {
+            // Text and icon stand beside each other, both in the middle of
+            // the higher one, and together where the text would stand.
+            float side = icon_size(c);
+            float high = float(this.lines.length) * lh;
+            float all = side > high ? side : high;
+            float wide = this.icon_width() + text.widest(c, this.lines);
+            if (c.text_align != css.text_align.left && wide < room) {
+                left += c.text_align == css.text_align.center ? float(int((room - wide) / 2.0)) : room - wide;
+            }
+            paint_icon(p, shows, left, y + (all - side) / 2.0, side, this.is_off());
+            y += (all - high) / 2.0;
+            left += this.icon_width();
+            room = wide - this.icon_width();
+        }
+        if (this.lines.is_empty()) {
+            return;
+        }
+        int f = text.face(c);
+        float base = text.baseline(c, lh);
+        foreach (this.lines as line) {
+            float x = left;
+            if (c.text_align != css.text_align.left) {
+                float w = text.width(c, line);
+                x += c.text_align == css.text_align.center ? (room - w) / 2.0 : room - w;
+            }
+            p.text(f, c.font_size, x, y + base, line, c.color);
+            y += lh;
+        }
+    }
+
+    // What the element does with an event that no handler prevented, after
+    // the handlers of it and its parents ran.
+    fn default_action(event e) {}
+
+    // The menu for the right mouse button when `context_menu` gives none,
+    // as a text field's (for widgets).
+    fn own_menu(): ?menu {
+        return null;
+    }
+
+    // What that menu opens under when a key asks for it.
+    fn menu_place(): rect {
+        return this.content;
+    }
+
+    // Whether the element needs `tick` calls, as a blinking caret does.
+    fn wants_ticks(): bool {
+        return false;
+    }
+
+    // For an element that moves by itself without having the focus: it calls
+    // this where it paints, and gets `tick` calls until it no longer shows.
+    // One that is only to look at stands still.
+    fn moves() {
+        element e = this;
+        while (true) {
+            if (e.inert) {
+                return;
+            }
+            ?element p = e.parent;
+            if (p is null) {
+                break;
+            }
+            e = p;
+        }
+        e.moving.push(this);
+    }
+
+    // Called while `wants_ticks`, after `next_tick`; true when the element
+    // looks different.
+    fn tick(int now_ms): bool {
+        return false;
+    }
+
+    // How many milliseconds from now the next `tick` is wanted.
+    fn next_tick(int now_ms): int {
+        return 100;
+    }
+
+    // It has the focus and its window became the one that gets the keys, or
+    // no longer is: whether it shows a caret.
+    fn show_caret(bool on) {}
+
+    // ---- a popup above everything, as a select's list (for widgets) ----
+
+    // Whether the element shows a popup now. The window paints it after
+    // everything else and sends it the mouse while the pointer is over it;
+    // a press anywhere else closes it.
+    fn popup_open(): bool {
+        return false;
+    }
+
+    // Where the popup is, in window coordinates.
+    fn popup_rect(): rect {
+        return rect();
+    }
+
+    fn paint_popup(draw.painter p) {}
+
+    // The mouse over the popup: `k` is events.mousedown, mousemove or
+    // mouseup.
+    fn popup_mouse(kind k, float x, float y) {}
+
+    fn popup_wheel(float dy) {}
+
+    fn close_popup() {}
+
+    // A key while the popup is open; true when it was for the popup, and
+    // is not for the element with the focus.
+    fn popup_key(key_event e): bool {
+        return false;
+    }
+
+    // Whether a press outside the popup only closes it. When false, it
+    // also does what it does without a popup.
+    fn popup_modal(): bool {
+        return true;
+    }
+
+    // Whether the popup gets the mouse wherever it is, as while it drags
+    // something, until the button is released.
+    fn popup_grabs(): bool {
+        return false;
+    }
+
+    // Paints what is over all of the window, and whether a point is on it:
+    // what a docked program shows outside its place.
+    fn paint_over(draw.painter p) {}
+
+    fn has_over(): bool {
+        return false;
+    }
+
+    fn is_over(float x, float y): bool {
+        return false;
+    }
+
+    // The docked program `id` has sent something, or ended; true for the
+    // `dock` that shows it.
+    fn peer_ready(int id): bool {
+        return false;
+    }
+
+    // The pointer over the element when its cursor is auto.
+    fn auto_cursor(): string {
+        return "default";
+    }
+}
+
+// Sends `e`, an event of kind `k`, to `target` and, when the kind bubbles,
+// to its parents; then lets them act on it unless a handler prevented
+// that.
+public fn fire<T is event>(element target, event_kind<T> k, T e) {
+    e.begin(k, target);
+    array<element> path = [target];
+    if (k.bubbles) {
+        ?element p = target.parent;
+        while (p is element) {
+            path.push(p);
+            p = p.parent;
+        }
+    }
+    foreach (path as el) {
+        e.reach(el);
+        el.call_handlers(e);
+        if (e.stopped) {
+            break;
+        }
+    }
+    if (!e.prevented) {
+        foreach (path as el) {
+            e.reach(el);
+            el.default_action(e);
+            if (e.prevented) {
+                e.used(el);
+                break;
+            }
+        }
+    }
+    e.done();
+}
+
+// ---- the cascade --------------------------------------------------------
+
+// `e` and the elements inside it that one of `sel` matches, in tree
+// order.
+fn collect(element e, array<css.selector> sel): array<element> {
+    array<element> out = [];
+    if (e.tag != "#text" && sel.any(fn(css.selector s) => s.part == "" && matches(e, s))) {
+        out.push(e);
+    }
+    foreach (e.children as c) {
+        foreach (collect(c, sel) as f) {
+            out.push(f);
+        }
+    }
+    return out;
+}
+
+// Whether the selector matches `e`.
+public fn matches(element e, css.selector s): bool {
+    int last = s.parts.length - 1;
+    ?css.compound part = s.parts.get(last);
+    if (part is null || !matches_part(e, part)) {
+        return false;
+    }
+    return last == 0 || matches_from(e, s, last, null);
+}
+
+// The same for a selector in `:has()`, whose first step is beside or inside
+// `anchor`.
+fn matches_at(element e, css.selector s, element anchor): bool {
+    int last = s.parts.length - 1;
+    ?css.compound part = s.parts.get(last);
+    return part is css.compound && matches_part(e, part) && matches_from(e, s, last, anchor);
+}
+
+// Whether the steps of `s` before `i` match around `e`, which matched
+// step `i`.
+fn matches_from(element e, css.selector s, int i, ?element anchor): bool {
+    string link = "";
+    if (i == 0) {
+        if (anchor is null) {
+            return true;
+        }
+        link = s.lead;
+    } elseif (s.links.is_empty()) {
+        link = (s.child.get(i - 1) ?? false) ? ">" : "";
+    } else {
+        link = s.links.get(i - 1) ?? "";
+    }
+    ?css.compound part = i == 0 ? null : s.parts.get(i - 1);
+    if (link == "+" || link == "~") {
+        ?element b = before(e);
+        while (b is element) {
+            if (steps_on(b, part, s, i, anchor)) {
+                return true;
+            }
+            if (link == "+") {
+                return false;
+            }
+            b = before(b);
+        }
+        return false;
+    }
+    ?element p = e.parent;
+    while (p is element) {
+        if (steps_on(p, part, s, i, anchor)) {
+            return true;
+        }
+        if (link == ">") {
+            return false;
+        }
+        p = p.parent;
+    }
+    return false;
+}
+
+fn steps_on(element e, ?css.compound part, css.selector s, int i, ?element anchor): bool {
+    if (part is null) {
+        return anchor is element && anchor == e;
+    }
+    return matches_part(e, part) && matches_from(e, s, i - 1, anchor);
+}
+
+// The element before this one among those of its parent.
+fn before(element e): ?element {
+    ?element p = e.parent;
+    if (p is null) {
+        return null;
+    }
+    int i = (tree_of(e).numbered ? e.css_box.at : p.index_of_child(e) ?? 0) - 1;
+    while (i >= 0) {
+        ?element c = p.children.get(i);
+        if (c is element && c.tag != "#text") {
+            return c;
+        }
+        i--;
+    }
+    return null;
+}
+
+fn matches_part(element e, css.compound c): bool {
+    if (c.tag != "" && c.tag != e.tag) {
+        return false;
+    }
+    if (c.id != "" && c.id != e.id) {
+        return false;
+    }
+    foreach (c.classes as k) {
+        if (!e.has_class(k)) {
+            return false;
+        }
+    }
+    foreach (c.states as st) {
+        if (!in_state(e, st)) {
+            return false;
+        }
+    }
+    foreach (c.tests as t) {
+        if (!passes(e, t)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn in_state(element e, css.state st): bool {
+    if (st == css.state.hover) {
+        return e.hovered;
+    }
+    if (st == css.state.active) {
+        return e.pressed;
+    }
+    if (st == css.state.focus) {
+        return e.focused;
+    }
+    if (st == css.state.disabled) {
+        return e.is_off();
+    }
+    if (st == css.state.enabled) {
+        return !e.is_off();
+    }
+    if (st == css.state.checked) {
+        return e.checked;
+    }
+    return st == css.state.first_child ? place_of(e, false, "", []) == 1 : place_of(e, true, "", []) == 1;
+}
+
+// Which child `e` is, from 1, from the first or the last: of those with the
+// tag `tag` when that is not "", and of those that one of `of` matches.
+fn place_of(element e, bool last, string tag, array<css.selector> of): int {
+    ?element p = e.parent;
+    if (p is null) {
+        return 1;
+    }
+    if (tree_of(e).numbered && tag == "" && of.is_empty()) {
+        return last ? p.css_box.count - e.css_box.place + 1 : e.css_box.place;
+    }
+    int at = tree_of(e).numbered ? e.css_box.at : p.index_of_child(e) ?? 0;
+    int n = 1;
+    int i = last ? at + 1 : at - 1;
+    while (i >= 0 && i < p.children.length) {
+        ?element c = p.children.get(i);
+        if (c is element && c.tag != "#text" && (tag == "" || c.tag == tag) && (of.is_empty() || of.any(fn(css.selector s) => matches(c, s)))) {
+            n++;
+        }
+        i += last ? 1 : -1;
+    }
+    return n;
+}
+
+// Whether `n` is one of `a * k + b`, for a `k` from 0 on.
+fn is_nth(int n, int a, int b): bool {
+    int far = n - b;
+    return a == 0 ? far == 0 : far % a == 0 && far / a >= 0;
+}
+
+// Whether an element meets a pseudo-class or an attribute.
+fn passes(element e, css.check t): bool {
+    if (t.what ==) {
+        "[": return has_attribute(e, t);
+        "is", "where": return t.of.any(fn(css.selector s) => matches(e, s));
+        "not": return !t.of.any(fn(css.selector s) => matches(e, s));
+        "has": return t.of.any(fn(css.selector s) => has(e, s));
+        "nth-child": return (t.of.is_empty() || t.of.any(fn(css.selector s) => matches(e, s))) && is_nth(place_of(e, false, "", t.of), t.a, t.b);
+        "nth-last-child": return (t.of.is_empty() || t.of.any(fn(css.selector s) => matches(e, s))) && is_nth(place_of(e, true, "", t.of), t.a, t.b);
+        "nth-of-type": return is_nth(place_of(e, false, e.tag, []), t.a, t.b);
+        "nth-last-of-type": return is_nth(place_of(e, true, e.tag, []), t.a, t.b);
+        "first-of-type": return place_of(e, false, e.tag, []) == 1;
+        "last-of-type": return place_of(e, true, e.tag, []) == 1;
+        "only-of-type": return place_of(e, false, e.tag, []) == 1 && place_of(e, true, e.tag, []) == 1;
+        "only-child": return place_of(e, false, "", []) == 1 && place_of(e, true, "", []) == 1;
+        "empty": return e.text == "" && e.children.all(fn(element c) => c.tag == "#text" && c.text == "");
+        "root": return e.parent is null;
+        "scope": {
+            ?element s = tree_of(e).scoped;
+            return s is element ? s == e : e.parent is null;
+        }
+        "lang": {
+            string mine = inherited_attribute(e, "lang").lower();
+            return t.text.split(",").any(fn(string l) => is_language(mine, l));
+        }
+        "dir": {
+            string mine = inherited_attribute(e, "dir").lower();
+            return (mine == "rtl" ? "rtl" : "ltr") == t.text;
+        }
+        "state": return e.attributes.get("state", "").split(" ").contains(t.text);
+        "focus-visible": return e.focused && (e.css_box.focus_shown || e.is_editable());
+        "focus-within": return has_focus(e);
+        default: return e.in_state(t.what);
+    }
+}
+
+// Whether a language is in a range of `:lang()`, as RFC 4647 has it: `*-ch` and
+// `de-ch` are both in what says `de-latn-ch`.
+fn is_language(string mine, string range): bool {
+    if (mine == "" || range == "") {
+        return mine == range;
+    }
+    array<string> has = mine.split("-");
+    array<string> asks = range.split("-");
+    if ((asks.first() ?? "") != "*" && (asks.first() ?? "") != (has.first() ?? "")) {
+        return false;
+    }
+    int at = 1;
+    foreach (asks.slice(1) as one) {
+        if (one == "*") {
+            continue;
+        }
+        while (true) {
+            string next = has.get(at) ?? "";
+            if (next == "" || next != one && next.length == 1) {
+                return false;
+            }
+            at++;
+            if (next == one) {
+                break;
+            }
+        }
+    }
+    return true;
+}
+
+public fn has_focus(element e): bool {
+    return e.focused || e.children.any(fn(element c) => has_focus(c));
+}
+
+public fn inherited_attribute(element from, string name): string {
+    ?element e = from;
+    while (e is element) {
+        if (e.attributes.has(name)) {
+            return e.attributes.get(name, "");
+        }
+        e = e.parent;
+    }
+    return "";
+}
+
+// Whether an element stands where `:has()` looks, and one there matches.
+fn has(element e, css.selector s): bool {
+    if (s.lead == "+" || s.lead == "~") {
+        ?element p = e.parent;
+        if (p is null) {
+            return false;
+        }
+        int from = (tree_of(e).numbered ? e.css_box.at : p.index_of_child(e) ?? 0) + 1;
+        for (int i = from; i < p.children.length; i++) {
+            ?element c = p.children.get(i);
+            if (c is element && (matches_at(c, s, e) || inside_has(c, s, e))) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return inside_has(e, s, e);
+}
+
+fn inside_has(element e, css.selector s, element anchor): bool {
+    return e.children.any(fn(element c) => c.tag != "#text" && (matches_at(c, s, anchor) || inside_has(c, s, anchor)));
+}
+
+fn has_attribute(element e, css.check t): bool {
+    ?string got = null;
+    if (t.name ==) {
+        "id": got = e.id == "" ? null : e.id;
+        "class": got = e.classes.is_empty() ? null : e.classes.join(" ");
+        "disabled": got = e.is_off() ? "" : null;
+        "checked": got = e.checked ? "" : null;
+        "hidden": got = e.hidden ? "" : null;
+        default: got = null;
+    }
+    if (got is null && e.attributes.has(t.name)) {
+        got = e.attributes.get(t.name, "");
+    }
+    if (got is null) {
+        return false;
+    }
+    if (t.how == "") {
+        return true;
+    }
+    string mine = got;
+    string want = t.text;
+    string how = t.how;
+    if (how.ends_with("i")) {
+        mine = mine.lower();
+        want = want.lower();
+        how = how.slice(0, how.length - 1);
+    }
+    if (how ==) {
+        "=": return mine == want;
+        "~=": return want != "" && mine.split(" ").contains(want);
+        "|=": return mine == want || mine.starts_with(want + "-");
+        "^=": return want != "" && mine.starts_with(want);
+        "$=": return want != "" && mine.ends_with(want);
+        default: return want != "" && mine.contains(want);
+    }
+}
+
+
+// One selector of a rule, with what the rule sets and what orders it.
+class ruling {
+    // Tells it from all others.
+    public readonly int number;
+    // Of the layers, later ones win, and what is in none over all.
+    public int layer = NO_LAYER;
+    public readonly int origin;
+    // Which rule of the book it is of.
+    public readonly int order;
+    public array<css.value> boxes = [];
+    public array<css.scope> scopes = [];
+    // Of `@starting-style`.
+    public bool starts = false;
+
+    construct(public readonly css.selector selector, int order, int origin, public readonly array<css.declaration> declarations) {
+        this.order = order;
+        this.origin = origin;
+        this.number = platform.new_id();
+    }
+}
+
+const int NO_LAYER = 1000000;
+
+// Of a rule in no `@scope`: farther than all.
+const int NO_SCOPE = 1000000;
+
+// A ruling that is for an element: a record, with what sorting and `set_of` ask of
+// the ruling, since an element has some and all of them are gone when it has its style.
+record hit {
+    // The ruling's own number, its layer, the weight of its selector, its place among
+    // the others and where it is from, as in `ruling`.
+    int number;
+    css.selector_weight weight;
+    int32 layer;
+    int32 order;
+    int32 origin;
+    // `level` is how deep the element is that has the sheet, 0 for one of all;
+    // `near` how far the element is from the one that `@scope` starts at.
+    int32 level;
+    int32 near;
+    array<css.declaration> declarations;
+}
+
+fn hit_of(ruling r, int level, int near): hit {
+    return hit(number: r.number, layer: int32(r.layer), weight: r.selector.specificity, order: int32(r.order), origin: int32(r.origin), level: int32(level), near: int32(near), declarations: r.declarations);
+}
+
+fn earlier(hit a, hit b): int {
+    if (a.level != 0 || b.level != 0) {
+        // The rules of a sheet of an element come after those of all in one
+        // of the same weight; layers are for one sheet.
+        bool one = a.layer == NO_LAYER;
+        bool two = b.layer == NO_LAYER;
+        if (one != two) {
+            return one ? 1 : -1;
+        }
+        if (!one && a.level != b.level) {
+            return a.level <=> b.level;
+        }
+    }
+    if (a.layer != b.layer) {
+        return a.layer <=> b.layer;
+    }
+    if (a.weight != b.weight) {
+        return a.weight <=> b.weight;
+    }
+    if (a.near != b.near) {
+        return b.near <=> a.near;
+    }
+    if (a.level != b.level) {
+        return a.level <=> b.level;
+    }
+    return a.order <=> b.order;
+}
+
+// The rules of the sheets that apply everywhere, in order: the theme, then the
+// program's. They are kept by what the last step of each selector asks for, so
+// an element is compared with those that may be for it, and not with all.
+public class rule_book {
+    public readonly array<css.sheet> sheets;
+    // What the questions of `@media` are about, and whether there are some.
+    public css_media.surroundings at;
+    map<string, array<ruling>> ids = [];
+    map<string, array<ruling>> classes = [];
+    map<string, array<ruling>> tags = [];
+    array<ruling> others = [];
+    // Those for a part of an element, as `::before`, by its name.
+    map<string, array<ruling>> parts = [];
+    // Those of `@starting-style`, for an element and for its parts.
+    array<ruling> starts = [];
+    // How many rules there are.
+    int count = 0;
+    // The questions of `@media`, and which of them are so.
+    array<css.value> asked = [];
+    array<bool> answers = [];
+    // Whether a rule asks for the size of a container, or a unit does.
+    public bool boxes = false;
+    // The layers, each with its place in their order.
+    map<string, int> layers = [];
+    public map<string, css.registered> properties = [];
+    public map<string, array<int>> features = [];
+    // The colors that `@font-palette-values` gives, by family and name.
+    public map<string, string> palettes = [];
+    public map<string, array<css.declaration>> tries = [];
+    // `@keyframes`, by their names.
+    public map<string, css.at_rule> frames = [];
+    // What the rules that apply together set, by their numbers.
+    map<string, css.decl_set> sets = [];
+
+    construct(array<css.sheet> sheets, css_media.surroundings at = css_media.surroundings()) {
+        this.sheets = sheets;
+        this.at = at;
+        array<string> known = [];
+        foreach (sheets as sh) {
+            foreach (sh.layers as l) {
+                if (!this.layers.has(l)) {
+                    this.layers[l] = known.length;
+                    known.push(l);
+                }
+            }
+            foreach (sh.others as r) {
+                if (r.name == "property") {
+                    this.properties[r.about.word.slice(2)] = css.registered_of(r);
+                } elseif (r.name == "font-face") {
+                    text.take_face(r);
+                } elseif (r.name == "font-palette-values") {
+                    foreach (css_fonts.families_of(r) as family) {
+                        this.palettes[family + "/" + r.about.word] = css_fonts.palette_of(r);
+                    }
+                } elseif (r.name == "position-try") {
+                    this.tries[r.about.word] = r.declarations;
+                } elseif (r.name == "font-feature-values") {
+                    foreach (r.about.word.split(",") as family) {
+                        foreach (r.declarations as d) {
+                            this.features[family.trim() + "/" + d.name] = d.value.parts.map(fn(css.value v) => css.as_int(v.number));
+                        }
+                    }
+                }
+            }
+        }
+        map<string, int> came = this.layers;
+        known.sort(fn(string a, string b) => layer_order(a, b, came));
+        foreach (known as i => l) {
+            this.layers[l] = i;
+        }
+        foreach (sheets as sh) {
+            foreach (sh.others as r) {
+                if (r.name == "keyframes") {
+                    this.take_frames(r);
+                }
+            }
+        }
+        foreach (sheets as n => sh) {
+            foreach (sh.rules as r) {
+                this.take(r, sheets.length > 1 && n == 0 ? 0 : 1);
+            }
+        }
+    }
+
+    // Takes other surroundings; false when questions of `@media` have another
+    // answer there, so that a new book is needed.
+    fn move_to(css_media.surroundings now): bool {
+        if (now == this.at) {
+            return true;
+        }
+        foreach (this.asked as i => q) {
+            if (css_media.is_so(q, now) != (this.answers.get(i) ?? false)) {
+                return false;
+            }
+        }
+        this.at = now;
+        return true;
+    }
+
+    // The last one of a name counts, in the last layer that has one.
+    private fn take_frames(css.at_rule r) {
+        bool applies = true;
+        foreach (r.when as q) {
+            if (!is_box(q)) {
+                bool so = css_media.is_so(q, this.at);
+                this.asked.push(q);
+                this.answers.push(so);
+                applies = applies && so;
+            }
+        }
+        ?css.at_rule had = this.frames.has(r.about.word) ? this.frames.get(r.about.word, r) : null;
+        fn(css.at_rule): int layer = fn(css.at_rule a) => a.layer == "" ? NO_LAYER : this.layers.get(a.layer, 0);
+        if (applies && (had is null || layer(had) <= layer(r))) {
+            this.frames[r.about.word] = r;
+        }
+    }
+
+    private fn take(css.rule r, int origin) {
+        array<css.value> boxes = [];
+        bool applies = true;
+        foreach (r.when as q) {
+            if (is_box(q)) {
+                boxes.push(q);
+                this.boxes = true;
+                continue;
+            }
+            bool so = css_media.is_so(q, this.at);
+            this.asked.push(q);
+            this.answers.push(so);
+            applies = applies && so;
+        }
+        if (applies) {
+            int layer = r.layer == "" ? NO_LAYER : this.layers.get(r.layer, 0);
+            foreach (r.selectors as s) {
+                ruling one = new ruling(s, this.count, origin, r.declarations);
+                one.layer = layer;
+                one.boxes = boxes;
+                one.scopes = r.scopes;
+                one.starts = r.starts;
+                this.add(one);
+            }
+        }
+        this.count++;
+    }
+
+    private fn add(ruling one) {
+        css.compound last = one.selector.parts.last() ?? css.compound();
+        string part = one.selector.part;
+        string id = last.id;
+        string class_name = last.classes.first() ?? "";
+        string tag = last.tag;
+        if (one.starts) {
+            this.starts.push(one);
+        } elseif (part != "") {
+            if (this.parts.has(part)) {
+                this.parts[part].push(one);
+            } else {
+                this.parts[part] = [one];
+            }
+        } elseif (id != "") {
+            if (this.ids.has(id)) {
+                this.ids[id].push(one);
+            } else {
+                this.ids[id] = [one];
+            }
+        } elseif (class_name != "") {
+            if (this.classes.has(class_name)) {
+                this.classes[class_name].push(one);
+            } else {
+                this.classes[class_name] = [one];
+            }
+        } elseif (tag != "") {
+            if (this.tags.has(tag)) {
+                this.tags[tag].push(one);
+            } else {
+                this.tags[tag] = [one];
+            }
+        } else {
+            this.others.push(one);
+        }
+    }
+
+    // Those that match an element. A rule may be there twice, for two of its
+    // selectors, which changes nothing: it sets the same again.
+    fn hits_of(element e, int level = 0): array<hit> {
+        // Each list gives its own hits, which are put after those before: an array
+        // that goes into `look` and comes back longer would be copied on its way.
+        array<hit> out = this.look(e, this.others, level);
+        out.push(...this.look(e, this.tags.get(e.tag, []), level));
+        foreach (e.classes as k) {
+            out.push(...this.look(e, this.classes.get(k, []), level));
+        }
+        if (e.id != "") {
+            out.push(...this.look(e, this.ids.get(e.id, []), level));
+        }
+        return out;
+    }
+
+    // Those of `@starting-style` for an element, or for a part of it.
+    fn start_hits(element e, string part, int level = 0): array<hit> {
+        return this.starts.is_empty() ? [] : this.look(e, this.starts.filter(fn(ruling r) => r.selector.part == part), level);
+    }
+
+    // Whether there are rules for a part of an element at all.
+    fn has_parts(): bool {
+        return !this.parts.is_empty();
+    }
+
+    // Those for a part of an element.
+    fn part_hits(element e, string part, int level = 0): array<hit> {
+        return this.look(e, this.parts.get(part, []), level);
+    }
+
+    private fn look(element e, array<ruling> from, int level): array<hit> {
+        array<hit> out = [];
+        foreach (from as r) {
+            if (r.scopes.is_empty()) {
+                if (matches(e, r.selector) && in_boxes(e, r)) {
+                    out.push(hit_of(r, level, NO_SCOPE));
+                }
+            } else {
+                int near = near_scope(e, r);
+                if (near >= 0 && in_boxes(e, r)) {
+                    out.push(hit_of(r, level, near));
+                }
+            }
+        }
+        return out;
+    }
+
+    // What some rulings set, in order.
+    fn set_of(array<hit> hits): css.decl_set {
+        string key = "";
+        foreach (hits as h) {
+            key += h.number + " ";
+        }
+        // Most elements have rules that others had before them. Not `get` with a new
+        // set to give for a key that is not there: that set would be made at every
+        // call, to be thrown away.
+        if (had = this.sets[key] is) {
+            css.decl_set: return had;
+            default: {}
+        }
+        css.decl_set made = new css.decl_set();
+        foreach (hits as h) {
+            foreach (h.declarations as d) {
+                made.add(d, h.origin, h.level * NO_LAYER + h.layer, h.level * NO_LAYER + h.order);
+            }
+        }
+        if (this.sets.length > 4000) {
+            this.sets = [];
+        }
+        this.sets[key] = made;
+        return made;
+    }
+}
+
+// Whether a question of a rule is of `@container`.
+fn is_box(css.value q): bool {
+    return q.word == "box" || q.word == "or" && q.parts.any(fn(css.value p) => p.word == "box");
+}
+
+// `base.x` comes before `base`, and both after what was used before `base`.
+fn layer_order(string a, string b, map<string, int> came): int {
+    array<string> one = a.split(".");
+    array<string> two = b.split(".");
+    string path = "";
+    for (int i = 0; i < one.length || i < two.length; i++) {
+        string x = one.get(i) ?? "";
+        string y = two.get(i) ?? "";
+        if (x == "" || y == "") {
+            return x == "" ? 1 : -1;
+        }
+        if (x != y) {
+            return came.get(path + x, 0) <=> came.get(path + y, 0);
+        }
+        path += x + ".";
+    }
+    return 0;
+}
+
+// How many steps up the nearest element is that `@scope` starts at and for
+// which the rule matches; -1 for none.
+fn near_scope(element e, ruling r): int {
+    css.scope last = r.scopes.last() ?? css.scope();
+    ?element root = e;
+    int far = 0;
+    tree_state tree = tree_of(e);
+    ?element had = tree.scoped;
+    int out = -1;
+    while (root is element) {
+        element at = root;
+        bool starts = last.from.is_empty() ? (had is element ? had == at : at.parent is null) : last.from.any(fn(css.selector s) => matches(at, s));
+        if (starts && !left(e, at, last.to) && r.scopes.slice(0, r.scopes.length - 1).all(fn(css.scope s) => in_scope(at, s))) {
+            tree.scoped = at;
+            bool fits = matches(e, r.selector);
+            tree.scoped = had;
+            if (fits) {
+                out = far;
+                break;
+            }
+        }
+        root = at.parent;
+        far++;
+    }
+    return out;
+}
+
+// Whether something from `e` up to `root` is where a scope ends.
+fn left(element from, element root, array<css.selector> to): bool {
+    if (to.is_empty()) {
+        return false;
+    }
+    tree_state tree = tree_of(root);
+    ?element had = tree.scoped;
+    tree.scoped = root;
+    ?element e = from;
+    bool out = false;
+    while (e is element && !out) {
+        element at = e;
+        out = to.any(fn(css.selector s) => s.lead == "" ? matches(at, s) : matches_at(at, s, root));
+        if (at == root) {
+            break;
+        }
+        e = at.parent;
+    }
+    tree.scoped = had;
+    return out;
+}
+
+fn in_scope(element e, css.scope s): bool {
+    ?element root = e;
+    while (root is element) {
+        element at = root;
+        if ((s.from.is_empty() ? at.parent is null : s.from.any(fn(css.selector x) => matches(at, x))) && !left(e, at, s.to)) {
+            return true;
+        }
+        root = at.parent;
+    }
+    return false;
+}
+
+// Whether the containers around `e` are as the rule asks.
+fn in_boxes(element e, ruling r): bool {
+    return r.boxes.all(fn(css.value q) => box_is_so(e, q));
+}
+
+fn box_is_so(element e, css.value q): bool {
+    if (q.word == "or") {
+        return q.parts.any(fn(css.value p) => box_is_so(e, p));
+    }
+    string name = (q.parts.first() ?? css.word("")).word;
+    css.value asked = q.parts.get(1) ?? css.word("true");
+    ?element p = e.parent;
+    while (p is element) {
+        int gives = container_kind(p);
+        ?css.own_style o = p.css_box.own;
+        bool named = name == "" || o is css.own_style && has_word(o.value_of(css.property.container_name), name);
+        int asks = css_media.asks(asked, is_vertical(p));
+        if (named && gives & asks == asks) {
+            css_media.box b = css_media.box(vertical: is_vertical(p), font_size: p.computed.font_size, vars: p.computed.vars);
+            tree_state tree = tree_of(p);
+            if (!tree.asked.contains(p)) {
+                tree.asked.push(p);
+                if (p.css_box.has_rare()) {
+                    p.css_box.mine().asked_w = -1.0;
+                    p.css_box.mine().asked_h = -1.0;
+                }
+            }
+            if (gives & 1 != 0) {
+                b.width = p.content.w / p.computed.zoom;
+                p.css_box.mine().asked_w = p.content.w;
+            }
+            if (gives & 2 != 0) {
+                b.height = p.content.h / p.computed.zoom;
+                p.css_box.mine().asked_h = p.content.h;
+            }
+            return css_media.is_so_in(asked, b) ?? false;
+        }
+        p = p.parent;
+    }
+    return false;
+}
+
+fn has_word(?css.value v, string name): bool {
+    return v is css.value && css.pieces(v).any(fn(css.value p) => p.word == name);
+}
+
+fn is_vertical(element e): bool {
+    ?css.passed_style p = e.css_box.passed;
+    if (p is null) {
+        return false;
+    }
+    ?css.value v = p.value_of(css.property.writing_mode);
+    return v is css.value && v.word != "horizontal-tb";
+}
+
+// Which of its sizes an element says to `@container`: 1 for the width, 2 for
+// the height, 3 for both.
+fn container_kind(element e): int {
+    ?css.own_style o = e.css_box.own;
+    if (o is null) {
+        return 0;
+    }
+    if (o.is(css.property.container_type, "size")) {
+        return 3;
+    }
+    return o.is(css.property.container_type, "inline-size") ? (is_vertical(e) ? 2 : 1) : 0;
+}
+
+// Sets `computed` of `e` and everything inside it, from the sheets that
+// apply everywhere (`global`, in order: the theme, then the program's),
+// the sheets of the elements around each one, and its own.
+public fn cascade(element e, array<css.sheet> global, css.computed parent, float root_size) {
+    cascade_by(e, new rule_book(global), parent, root_size);
+}
+
+// The same with a book of these sheets, which can be used again. `under` is
+// the element that it is shown in, when that is not its parent.
+public fn cascade_by(element e, rule_book book, css.computed parent, float root_size, ?element under = null) {
+    cascader c = new cascader(book, root_size);
+    tree_state tree = tree_of(under ?? e);
+    c.tree = tree;
+    // The fonts may be other ones now.
+    tree.looks = [];
+    learn(tree, book);
+    bool was = tree.numbered;
+    tree.numbered = true;
+    for (int i = 0; i < 3; i++) {
+        if (under is element) {
+            c.go(e, parent, under.css_box.own, under.css_box.passed, []);
+        } else {
+            c.go(e, parent, null, null, []);
+        }
+        foreach (c.styler.taken as p) {
+            tree.taken.add(p);
+        }
+        tree.counts = tree.counts || c.counts;
+        if (!c.counting.is_wrong()) {
+            break;
+        }
+        // Once more, now that it is known where `reversed()` starts.
+        array<int> known = c.counting.found;
+        c = new cascader(book, root_size);
+        c.tree = tree;
+        c.counting.known = known;
+    }
+    tree.numbered = was;
+}
+
+
+// Styles an element of a tree and what is in it once more, where only its text color
+// changed, or something that nothing in it sees; false when that takes more: then all
+// is to be styled.
+public fn style_again(element e, rule_book book, float root_size): bool {
+    tree_state tree = tree_of(e);
+    ?element parent = e.parent;
+    if (parent is null || e.tag.starts_with("#") || tree.counts || tree.frame == 0) {
+        return false;
+    }
+    ?element at = parent;
+    while (at is element) {
+        if (at.sheets is array<css.sheet> || !(at.css_box.rare?.moves?.trips.is_empty() ?? true)) {
+            return false;
+        }
+        at = at.parent;
+    }
+    ?array<element> all = plain_in(e);
+    if (all is null) {
+        return false;
+    }
+    css_box b = e.css_box;
+    css.display d = e.computed.display;
+    array<bool> had = [b.flows, b.layered, b.outlined, b.lined];
+    array<element> asked = tree.asked;
+    cascader c = new cascader(book, root_size);
+    c.tree = tree;
+    c.elements = b.number - 1;
+    bool was = tree.numbered;
+    tree.numbered = true;
+    c.go(e, parent.computed, parent.css_box.own, parent.css_box.passed, c.around_now(parent));
+    tree.numbered = was;
+    tree.asked = asked;
+    if (as_block(e.computed.display) == d) {
+        // As its parent makes it.
+        e.computed.display = d;
+    }
+    if (e.computed.display != d || had != [b.flows, b.layered, b.outlined, b.lined]) {
+        return false;
+    }
+    foreach (all as k) {
+        k.css_box.look = null;
+        foreach (k.css_box.laid?.more.made ?? [] as part) {
+            part.computed.color = k.computed.color;
+            part.css_box.passed = k.css_box.passed;
+            part.css_box.look = null;
+            part.css_box.facts = null;
+        }
+    }
+    return true;
+}
+
+// The elements in `e` with itself; null when the style makes something beside them.
+fn plain_in(element e): ?array<element> {
+    css_box b = e.css_box;
+    if (b.rare?.first is element || b.rare?.last is element || b.rare?.marker is element || b.rare?.words is element || b.rare?.on_first is element || b.rare?.shown is array<element> || !(b.rare?.split ?? []).is_empty() || (b.rare?.view ?? 0) != 0 || e.sheets is array<css.sheet>) {
+        return null;
+    }
+    if (!(b.laid?.more.made.all(fn(element k) => k.tag == "#box") ?? true)) {
+        return null;
+    }
+    array<element> out = [e];
+    foreach (e.children as k) {
+        ?array<element> its = plain_in(k);
+        if (its is null) {
+            return null;
+        }
+        out.push(...its);
+    }
+    return out;
+}
+
+// Whether styles asked with `@container` for the size of an element that has
+// another one now, after its layout: then they are to be asked again.
+public fn has_new_sizes(element root): bool {
+    tree_state tree = tree_of(root);
+    array<element> asked = tree.asked;
+    tree.asked = [];
+    tree.asks_sizes = tree.asks_sizes || !asked.is_empty();
+    return asked.any(fn(element e) => (e.css_box.rare?.asked_w ?? -1.0) >= 0.0 && ((e.css_box.rare?.asked_w ?? -1.0) - e.content.w).abs() > 0.01 || (e.css_box.rare?.asked_h ?? -1.0) >= 0.0 && ((e.css_box.rare?.asked_h ?? -1.0) - e.content.h).abs() > 0.01);
+}
+
+// What the text of a tree needs to know of the rules for it.
+fn learn(tree_state tree, rule_book book) {
+    foreach (book.features as k => n) {
+        tree.features[k] = n;
+    }
+    foreach (book.palettes as k => n) {
+        tree.palettes[k] = n;
+    }
+    foreach (book.tries as k => d) {
+        tree.tries[k] = d;
+    }
+}
+
+// A sheet of an element, for what is in it.
+class held {
+    public readonly rule_book book;
+
+    construct(public readonly css.sheet sheet, css_media.surroundings at, public readonly element holder) {
+        this.book = new rule_book([sheet], at);
+    }
+}
+
+// Goes over a tree and styles it.
+// So many elements are looked at for one with the same style: those next to each other have
+// few.
+const int STYLES = 6;
+
+class cascader {
+    // The last ones with different styles, the one that was used last at the end.
+    array<element> styles = [];
+    readonly css.styler styler = new css.styler();
+    readonly counters.counting counting = new counters.counting();
+    // Whether anything counts, or makes parts.
+    bool counts = false;
+    bool makes = false;
+    int elements = 0;
+    public ?tree_state tree = null;
+    // The style of the parent without what is on its way, when that is another one,
+    // which a transition goes to; whether the parent is shown, and whether that
+    // is new.
+    ?motion.look settled = null;
+    bool shows = true;
+    bool fresh = false;
+
+    construct(public rule_book book, float root_size) {
+        this.use(book, root_size);
+    }
+
+    private fn use(rule_book book, float root_size) {
+        this.book = book;
+        css.styler s = this.styler;
+        s.root_size = root_size;
+        s.width = book.at.width;
+        s.height = book.at.height;
+        s.scale = book.at.scale;
+        s.dark = book.at.dark;
+        s.properties = book.properties;
+        this.makes = this.makes || book.has_parts();
+        foreach (book.sheets as g) {
+            foreach (g.others as r) {
+                if (r.name == "counter-style") {
+                    this.counting.styles[r.about.word] = counters.style_of(r, this.counting.styles);
+                }
+            }
+        }
+        s.letters = fn(css.computed c) => text.letters_of(c);
+    }
+
+    fn go(element e, css.computed parent, ?css.own_style parent_own, ?css.passed_style parent_passed, array<held> around) {
+        ?tree_state tree = this.tree;
+        if (tree is tree_state) {
+            // It may come from another window.
+            e.css_box.tree = tree;
+        }
+        if (e.css_box.has_rare()) {
+            e.css_box.mine().on_first = null;
+        }
+        array<hit> hits = this.book.hits_of(e);
+        array<held> inner = around;
+        if (!around.is_empty() || !e.style.rules.is_empty()) {
+            if (!e.style.rules.is_empty()) {
+                ?held known = e.css_box.rare?.rules;
+                held mine = known is held && known.sheet == e.style && known.book.move_to(this.book.at) ? known : new held(e.style, this.book.at, e);
+                e.css_box.mine().rules = mine;
+                inner.push(mine);
+                learn(this.tree ?? tree_of(e), mine.book);
+                this.makes = this.makes || mine.book.has_parts();
+            }
+            tree_state all = tree_of(e);
+            ?element had = all.scoped;
+            foreach (inner as i => h) {
+                all.scoped = h.holder;
+                hits.push(...h.book.hits_of(e, i + 1));
+            }
+            all.scoped = had;
+        }
+        if (hits.length > 1) {
+            hits.sort(fn(hit a, hit b) => earlier(a, b));
+        }
+        css.decl_set set = this.book.set_of(hits);
+        css.styler s = this.styler;
+        this.elements++;
+        e.css_box.number = this.elements;
+        s.place = e.css_box.place;
+        ?element p = e.parent;
+        s.count = p is element ? p.css_box.count : 1;
+        s.element = this.elements;
+        s.attributes = e.attributes;
+        s.id = e.id;
+        s.classes = e.classes;
+        css.decl_set mine = new css.decl_set();
+        foreach (e.style.own as d) {
+            mine.add(d, 2);
+        }
+        s.run(set, mine, parent, parent_own, parent_passed);
+        ?motion.look above = this.settled;
+        bool above_shows = this.shows;
+        bool above_fresh = this.fresh;
+        this.settle(e, hits, set, mine, "", inner, parent, parent_own, parent_passed);
+        this.give(e);
+        ?element box = e.parent;
+        ?css.own_style has = s.own;
+        e.css_box.in_columns = box is element && box.css_box.in_columns || has is css.own_style && (has.given.has(css.property.column_count.value) || has.given.has(css.property.column_width.value));
+        if (s.c.overflow == css.overflow.scroll) {
+            ?css.passed_style given = s.passed;
+            ?css.own_style mine_own = s.own;
+            if (given is css.passed_style && given.web || mine_own is css.own_style && mine_own.given.has(css.property.overflow_anchor.value)) {
+                tree_of(e).holds_place = true;
+            }
+        }
+        e.css_box.facts = null;
+        e.css_box.look = null;
+        e.css_box.lined = is_lined(e);
+        if (this.makes) {
+            this.tint(e, inner);
+        }
+        if (platform.in_cells()) {
+            e.computed = snap.whole_cells(e.computed);
+        }
+        e.styled = true;
+        if (e.hidden && e.css_box.since == 0) {
+            e.computed.display = css.display.none;
+        }
+        this.boxes_of(e, inner);
+        ?array<css.sheet> page = e.sheets;
+        if (page is array<css.sheet>) {
+            ?rule_book known = e.page_book;
+            rule_book its = known is rule_book && known.sheets == page && known.move_to(this.book.at) ? known : new rule_book(page, this.book.at);
+            e.page_book = its;
+            learn(this.tree ?? tree_of(e), its);
+            this.number(e);
+            foreach (e.children as c) {
+                cascade_page(c, its);
+            }
+            this.finish(e);
+            this.settled = above;
+            this.shows = above_shows;
+            this.fresh = above_fresh;
+            return;
+        }
+        this.number(e);
+        foreach (e.children as c) {
+            if (c.tag == "#text") {
+                this.style_text(c, e);
+            } else {
+                this.go(c, e.computed, e.css_box.own, e.css_box.passed, inner);
+            }
+        }
+        this.finish(e);
+        this.settled = above;
+        this.shows = above_shows;
+        this.fresh = above_fresh;
+    }
+
+    // Once the styler has the style of an element, or of its `part`: what is on its
+    // way in it, and what its children need to know of that. The styler has then
+    // what is shown.
+    private fn settle(element e, array<hit> hits, css.decl_set set, css.decl_set mine, string part, array<held> around, css.computed parent, ?css.own_style parent_own, ?css.passed_style parent_passed) {
+        css.styler s = this.styler;
+        css_box b = e.css_box;
+        tree_state tree = this.tree ?? tree_of(e);
+        if (tree.frame == 0) {
+            b.since = e.hidden ? 0 : 1;
+            return;
+        }
+        if (b.last_frame < tree.before) {
+            b.since = 0;
+        }
+        b.last_frame = tree.frame;
+        ?motion.look above = this.settled;
+        ?motion.moves had = b.rare?.moves;
+        bool plays = motion.plays(s.own);
+        bool asks = motion.asks(s.own) || plays;
+        bool shown = this.shows && !e.hidden && s.c.display != css.display.none;
+        if (!asks && had is null && above is null) {
+            this.show(b, shown, tree.frame);
+            return;
+        }
+        motion.look after = motion.look_of(s.c, s.own, s.passed);
+        motion.look from = above ?? motion.look_of(parent, parent_own, parent_passed);
+        fn(?css.decl_set): motion.look run = fn(?css.decl_set over): motion.look {
+            s.run(set, mine, from.c, motion.own_in(from), motion.passed_in(from), over);
+            return motion.look_of(s.c, s.own, s.passed);
+        } using (s, set, mine, from);
+        if (above is motion.look) {
+            after = run(null);
+        }
+        css.decl_set over = new css.decl_set();
+        bool only_trips = true;
+        if (asks || had is motion.moves) {
+            if (e.hidden) {
+                css.decl_set none = new css.decl_set();
+                none.add(css.declaration(property: css.property.display, value: css.word("none")), 3);
+                after = run(none);
+            }
+            motion.moves m = had ?? new motion.moves();
+            if (had is null) {
+                m.seen = motion.look_of(e.computed, b.own, b.passed);
+                b.mine().moves = m;
+            }
+            m.enter(tree.frame);
+            motion.look was = m.before(tree.now);
+            bool begins = this.fresh || b.since == 0 || b.since == tree.frame;
+            if (begins) {
+                m.stop();
+                m.no_plays();
+            }
+            element of = part == "" ? e : e.parent ?? e;
+            motion.look plain = after;
+            if (!this.shows || after.c.display == css.display.none) {
+                m.no_plays();
+            } elseif (plays || m.has_plays()) {
+                m.play(plain, from, [s.width, s.height, s.scale, s.root_size], tree.now, s.properties, fn(string name) => this.frames_of(name, around), fn(css.at_rule r) => this.keys_of(r, run), fn() => s.touched([set, mine], true));
+                over = m.played(tree.now, after.c.zoom);
+                if (!over.is_empty()) {
+                    after = run(over);
+                    only_trips = false;
+                }
+            }
+            if (begins) {
+                was = after;
+                array<hit> first = this.start_hits(of, part, around);
+                // One that does not show starts from nothing.
+                if (asks && !first.is_empty() && this.shows && after.c.display != css.display.none) {
+                    array<hit> all = css_table.chain(hits, first);
+                    all.sort(fn(hit x, hit y) => earlier(x, y));
+                    s.run(part == "" ? this.book.set_of(all) : this.part_set(of, part, around, first) ?? set, mine, from.c, motion.own_in(from), motion.passed_in(from));
+                    was = motion.look_of(s.c, s.own, s.passed);
+                }
+            }
+            m.change(was, after, tree.now, s.properties, fn(css.property p) => s.side_of(p));
+            foreach (m.declarations(tree.now, after.c.zoom).all as d) {
+                over.add(d.d, 3);
+                only_trips = true;
+            }
+            if (m.is_moving(tree.now) && !tree.trips.contains(e)) {
+                tree.trips.push(e);
+            }
+            s.run(set, mine, parent, parent_own, parent_passed, over.is_empty() ? null : over);
+            if (e.hidden && !m.trips.any(fn(motion.trip r) => r.property == css.property.display)) {
+                m.stop();
+                s.c.display = css.display.none;
+            }
+            m.seen = motion.look_of(s.c, s.own, s.passed);
+            if (!this.shows || s.c.display == css.display.none) {
+                m.stop();
+            }
+            if ((b.rare?.gone_on ?? 0) != tree.frame && m.goes_on(tree.now)) {
+                b.mine().gone_on = tree.frame;
+                tree.going.push(e);
+            }
+            shown = this.shows && s.c.display != css.display.none;
+            if (m.trips.is_empty() && !asks) {
+                if (b.has_rare()) {
+                    b.mine().moves = null;
+                }
+            }
+        } else {
+            s.run(set, mine, parent, parent_own, parent_passed);
+        }
+        this.show(b, shown, tree.frame);
+        // What the children have from it is the same, most of the time.
+        this.settled = (over.is_empty() || !only_trips) && above is null || motion.look_of(s.c, s.own, s.passed) == after ? null : after;
+    }
+
+    // `@keyframes` of a name: those of the nearest sheet that an element is in.
+    private fn frames_of(string name, array<held> around): ?css.at_rule {
+        array<rule_book> books = css_table.chain([this.book], around.map(fn(held h) => h.book));
+        for (int i = books.length - 1; i >= 0; i--) {
+            foreach (books.get(i)?.frames ?? [] as n => r) {
+                if (n == name) {
+                    return r;
+                }
+            }
+        }
+        return null;
+    }
+
+    // What an element looks like at each moment of `@keyframes`; `run` styles it with
+    // more declarations.
+    private fn keys_of(css.at_rule rule, fn(?css.decl_set): motion.look run): array<motion.key> {
+        css.styler s = this.styler;
+        array<motion.key> out = [];
+        // Those of one moment that go on in the same way are one.
+        array<css.key_frame> frames = [];
+        array<string> ways = [];
+        foreach (rule.frames as f) {
+            fn(css.property): string said = fn(css.property p) => f.declarations.filter(fn(css.declaration d) => d.property == p).map(fn(css.declaration d) => css.written(d.value)).last() ?? "";
+            string way = "{f.at} " + said(css.property.animation_timing_function) + "/" + said(css.property.animation_composition);
+            ?int at = ways.index_of(way);
+            if (at is int) {
+                css.key_frame known = frames.get(at) ?? f;
+                known.declarations.push(...f.declarations);
+                discard frames[at] = known;
+            } else {
+                frames.push(f);
+                ways.push(way);
+            }
+        }
+        frames.sort(fn(css.key_frame a, css.key_frame b) => a.at <=> b.at);
+        foreach (frames as f) {
+            motion.key k = motion.key(at: f.at);
+            // `em` goes by the size of the font that is there without this.
+            foreach ([true, false] as sizes) {
+                css.decl_set says = new css.decl_set();
+                foreach (f.declarations as d) {
+                    if ((d.property == css.property.font_size) == sizes) {
+                        says.add(d, 3);
+                    }
+                }
+                if (says.is_empty()) {
+                    continue;
+                }
+                motion.look now = run(says);
+                foreach (s.touched([says]) as n) {
+                    ?css.property p = css.property.from(n);
+                    if (p is null) {
+                        continue;
+                    }
+                    if (p == css.property.animation_timing_function) {
+                        k.how = css.pieces(now.at(p)).first();
+                    } elseif (p == css.property.animation_composition) {
+                        k.mixes = css.pieces(now.at(p)).first()?.word ?? "";
+                    } elseif (!between.is_fixed(p)) {
+                        k.says[n] = now.at(p);
+                    }
+                }
+                foreach (says.all as d) {
+                    if (d.d.property == css.property.custom && now.c.vars.has(d.d.name)) {
+                        k.vars[d.d.name] = now.c.vars.get(d.d.name, d.d.value);
+                    }
+                }
+            }
+            out.push(k);
+        }
+        return out;
+    }
+
+    private fn show(css_box b, bool shown, int frame) {
+        if (!shown) {
+            b.since = 0;
+        } elseif (b.since == 0 || this.fresh) {
+            b.since = frame;
+        }
+        this.shows = shown;
+        this.fresh = shown && b.since == frame;
+    }
+
+    private fn start_hits(element e, string part, array<held> around): array<hit> {
+        array<hit> out = this.book.start_hits(e, part);
+        tree_state all = tree_of(e);
+        ?element had = all.scoped;
+        foreach (around as i => h) {
+            all.scoped = h.holder;
+            out.push(...h.book.start_hits(e, part, i + 1));
+        }
+        all.scoped = had;
+        return out;
+    }
+
+    // Tells the children of an element which one each is.
+    private fn number(element e) {
+        int n = 0;
+        foreach (e.children as i => c) {
+            c.css_box.at = i;
+            if (c.tag != "#text") {
+                n++;
+            }
+            c.css_box.place = n;
+        }
+        e.css_box.count = n;
+    }
+
+    // Gives an element the style that was worked out last. It is a large record, so one
+    // that equals that of an element before takes no memory of its own (section 9.1). What
+    // is beside it is the same object then: nothing changes one that an element has.
+    private fn give(element e) {
+        css.styler s = this.styler;
+        css_box b = e.css_box;
+        b.own = s.own;
+        b.passed = s.passed;
+        for (int i = this.styles.length - 1; i >= 0; i--) {
+            ?element k = this.styles.get(i);
+            if (k is element && k.computed == this.styler.c) {
+                e.computed = k.computed;
+                ?css.own_style own = k.css_box.own;
+                ?css.own_style mine = s.own;
+                if (own is css.own_style && mine is css.own_style && own.given == mine.given) {
+                    b.own = own;
+                }
+                ?css.passed_style passed = k.css_box.passed;
+                ?css.passed_style its = s.passed;
+                if (passed is css.passed_style && its is css.passed_style && passed != its && passed.web == its.web && passed.given == its.given) {
+                    b.passed = passed;
+                }
+                if (i < this.styles.length - 1) {
+                    discard this.styles.remove(i);
+                    this.styles.push(k);
+                }
+                return;
+            }
+        }
+        if (this.styles.length >= STYLES) {
+            discard this.styles.remove(0);
+        }
+        this.styles.push(e);
+        e.computed = this.styler.c;
+    }
+
+    // A text has what its parent passes on.
+    private fn style_text(element t, element parent) {
+        this.styler.run(new css.decl_set(), new css.decl_set(), parent.computed, null, parent.css_box.passed);
+        ?css.passed_style now = parent.css_box.passed;
+        ?css.passed_style was = t.css_box.passed;
+        if (t.computed != this.styler.c || (now is css.passed_style ? !(was is css.passed_style && was == now) : was is css.passed_style)) {
+            t.css_box.look = null;
+        }
+        this.give(t);
+        t.css_box.own = null;
+        t.css_box.passed = parent.css_box.passed;
+        t.css_box.lined = parent.css_box.lined;
+        if (t.css_box.has_rare()) {
+            t.css_box.mine().split = [];
+            t.css_box.mine().on_first = null;
+        }
+        t.styled = true;
+    }
+
+    // What the style makes beside the element itself: counters, and the text
+    // that `::before` puts first.
+    private fn boxes_of(element e, array<held> around) {
+        css_box b = e.css_box;
+        ?css.own_style o = b.own;
+        ?css.passed_style p = b.passed;
+        bool web = p is css.passed_style && p.web;
+        if (web && e.parent is null) {
+            e.computed.display = as_block(e.computed.display);
+        }
+        bool item = e.computed.display == css.display.list_item;
+        if (o is css.own_style) {
+            if (o.given.has(css.property.position.value) && (o.is(css.property.position, "absolute") || o.is(css.property.position, "fixed")) || o.given.has(css.property.float.value) && !o.is(css.property.float, "none")) {
+                b.was_inline = as_block(e.computed.display) != e.computed.display;
+                e.computed.display = as_block(e.computed.display);
+            }
+            if (e.computed.display != css.display.none && e.computed.display != css.display.contents && (item || o.given.has(css.property.counter_reset.value) || o.given.has(css.property.counter_increment.value) || o.given.has(css.property.counter_set.value))) {
+                this.counts = true;
+                this.counting.enter(e, o, item);
+            }
+        } elseif (item) {
+            this.counts = true;
+            this.counting.count_item(e);
+        }
+        if (web && (e.tag == "ol" || e.tag == "li")) {
+            this.count_list(e);
+        }
+        if (b.has_rare()) {
+            b.mine().first_before = b.rare?.first;
+            b.mine().last_before = b.rare?.last;
+            b.mine().first = null;
+            b.mine().last = null;
+            b.mine().raised = 0.0;
+        }
+        b.indented = false;
+        if (b.has_rare()) {
+            b.mine().marker = null;
+            b.mine().words = null;
+            b.mine().shown = null;
+        }
+        ?css.value instead = o is css.own_style ? o.value_of(css.property.content) : null;
+        if (web && instead is css.value && e.computed.display != css.display.contents && !(e is widget.image)) {
+            this.replace(e, instead);
+        }
+        if (item) {
+            b.mine().marker = this.marker_of(e, around);
+        }
+        if (o is css.own_style && o.given.has(css.property.contain.value) && e.computed.display != css.display.contents && css.pieces(o.value_of(css.property.contain) ?? css.word("none")).any(fn(css.value v) => ["style", "content", "strict"].contains(v.word))) {
+            this.counts = true;
+            this.counting.close_in(e);
+        }
+        if (this.makes) {
+            ?element before = this.part_of(e, "before", around);
+            if (before is element || b.has_rare()) {
+                b.mine().first = before;
+            }
+        }
+    }
+
+    // `start`, `reversed` and `value` of lists in HTML.
+    private fn count_list(element e) {
+        if (e.tag == "ol" && e.attributes.has("reversed")) {
+            // Without `start` the sheet of the page says it.
+            if (e.attributes.has("start")) {
+                this.counting.turn_list(e, number_in(e.attribute("start"), 0));
+            }
+        } elseif (e.tag == "ol" && e.attributes.has("start")) {
+            this.counting.set("list-item", number_in(e.attribute("start"), 1) - 1, e);
+        }
+        if (e.tag == "li" && e.attributes.has("value")) {
+            this.counting.set("list-item", number_in(e.attribute("value"), 0), e);
+        }
+    }
+
+    // The rules for a part of an element, or null when it has none.
+    private fn part_set(element e, string part, array<held> around, array<hit> more = []): ?css.decl_set {
+        array<hit> hits = this.book.part_hits(e, part);
+        tree_state tree = tree_of(e);
+        ?element had = tree.scoped;
+        foreach (around as i => h) {
+            tree.scoped = h.holder;
+            hits.push(...h.book.part_hits(e, part, i + 1));
+        }
+        tree.scoped = had;
+        hits.push(...more);
+        if (hits.is_empty()) {
+            return null;
+        }
+        hits.sort(fn(hit a, hit b) => earlier(a, b));
+        css.decl_set out = new css.decl_set();
+        out.add(css.declaration(property: css.property.display, value: css.word("inline")), 0, -1);
+        foreach (hits as h) {
+            foreach (h.declarations as d) {
+                out.add(d, h.origin, h.level * NO_LAYER + h.layer, h.level * NO_LAYER + h.order);
+            }
+        }
+        return out;
+    }
+
+    // `::placeholder`, `::selection` and `::backdrop`: the widgets paint those with
+    // colors of the theme, so these get other values here.
+    private fn tint(element e, array<held> around) {
+        foreach (["placeholder", "selection", "backdrop"] as part) {
+            ?css.decl_set set = this.part_set(e, part, around);
+            if (set is null) {
+                continue;
+            }
+            css.styler s = this.styler;
+            s.attributes = e.attributes;
+            s.id = e.id;
+            s.classes = e.classes;
+            s.run(set, new css.decl_set(), e.computed, e.css_box.own, e.css_box.passed);
+            if (part == "placeholder") {
+                e.computed.vars["placeholder"] = css.argb(draw.fade(s.c.color, s.c.opacity));
+            } elseif ((s.c.background >> 24) & 255 != 0) {
+                e.computed.vars[part] = css.argb(s.c.background);
+                if (part == "selection") {
+                    e.computed.vars["selection-inactive"] = css.argb(s.c.background);
+                }
+            }
+            if (part == "selection" && s.c.color != e.computed.color) {
+                e.computed.vars["selection-text"] = css.argb(s.c.color);
+            }
+        }
+    }
+
+    // An element for a part, styled by `set`.
+    private fn made(element e, string tag, css.decl_set set): element {
+        element out = new element(tag);
+        e.hold(out);
+        css.styler s = this.styler;
+        s.place = 1;
+        s.count = 1;
+        s.attributes = e.attributes;
+        s.id = e.id;
+        s.classes = e.classes;
+        s.run(set, new css.decl_set(), e.computed, e.css_box.own, e.css_box.passed);
+        out.computed = s.c;
+        out.css_box.own = s.own;
+        out.css_box.passed = s.passed;
+        out.css_box.lined = is_lined(out);
+        out.styled = true;
+        return out;
+    }
+
+    private fn part_of(element e, string part, array<held> around): ?element {
+        ?css.decl_set set = this.part_set(e, part, around);
+        if (set is null) {
+            return null;
+        }
+        element out = this.made(e, "#" + part, set);
+        ?element old = part == "before" ? e.css_box.rare?.first_before : e.css_box.rare?.last_before;
+        if (motion.asks(out.css_box.own) || motion.plays(out.css_box.own) || old is element && old.css_box.rare?.moves is motion.moves || this.settled is motion.look) {
+            if (old is element) {
+                out.css_box.mine().moves = old.css_box.rare?.moves;
+                out.css_box.since = old.css_box.since;
+                out.css_box.last_frame = old.css_box.last_frame;
+                out.computed = old.computed;
+                out.css_box.own = old.css_box.own;
+                out.css_box.passed = old.css_box.passed;
+            }
+            ?motion.look settled = this.settled;
+            bool shows = this.shows;
+            bool fresh = this.fresh;
+            css.styler s = this.styler;
+            this.settle(out, [], set, new css.decl_set(), part, around, e.computed, e.css_box.own, e.css_box.passed);
+            this.settled = settled;
+            this.shows = shows;
+            this.fresh = fresh;
+            out.computed = s.c;
+            out.css_box.own = s.own;
+            out.css_box.passed = s.passed;
+            out.css_box.lined = is_lined(out);
+        } elseif (old is element) {
+            out.css_box.since = old.css_box.since;
+            out.css_box.last_frame = tree_of(e).frame;
+        } else {
+            out.css_box.since = tree_of(e).frame;
+            out.css_box.last_frame = tree_of(e).frame;
+        }
+        ?css.own_style o = out.css_box.own;
+        ?css.value what = o is css.own_style ? o.value_of(css.property.content) : null;
+        if (what is null || what.word == "none" || what.word == "normal" || out.computed.display == css.display.none) {
+            return null;
+        }
+        if (o is css.own_style) {
+            this.counts = true;
+            this.counting.enter(out, o, out.computed.display == css.display.list_item);
+            if (out.computed.display == css.display.list_item) {
+                out.css_box.mine().marker = this.marker_of(out, around);
+            }
+            if (o.is(css.property.position, "absolute") || o.is(css.property.position, "fixed") || o.given.has(css.property.float.value) && !o.is(css.property.float, "none")) {
+                out.css_box.was_inline = as_block(out.computed.display) != out.computed.display;
+                out.computed.display = as_block(out.computed.display);
+            }
+        }
+        ?css.passed_style p = out.css_box.passed;
+        this.fill(out, what, e, p is css.passed_style ? p.value_of(css.property.quotes) : null);
+        this.finish(out);
+        return out;
+    }
+
+    // `content` of an element itself: one picture in place of all that is in it.
+    private fn replace(element e, css.value what) {
+        ?css.value image = css.pieces(what).first();
+        if (image is null || !is_image(image)) {
+            return;
+        }
+        element out = this.made(e, "#content", new css.decl_set());
+        this.add_image(out, image, 300.0, 150.0);
+        ?element k = out.children.first();
+        if (k is null) {
+            return;
+        }
+        css.computed c = e.computed;
+        c.display = c.display == css.display.inline ? css.display.inline_block : c.display;
+        k.computed.display = css.display.block;
+        css.size all = css.size(value: 100.0, unit: css.unit.percent);
+        bool wide = c.width.is_length() || c.display == css.display.block && k.tag == "#picture";
+        k.computed.width = wide ? all : k.computed.width;
+        k.computed.height = c.height.is_length() ? all : k.computed.height;
+        e.hold(k);
+        e.css_box.mine().shown = [k];
+    }
+
+    // Puts what `content` says into a part: a text, or texts and pictures.
+    private fn fill(element out, css.value what, element e, ?css.value quotes) {
+        array<css.value> ps = css.pieces(what);
+        if (!ps.any(fn(css.value p) => is_image(p))) {
+            out.text = this.counting.text_of(what, e, quotes);
+            return;
+        }
+        foreach (ps as p) {
+            if (p.kind == css.kind.mark && p.word == "/") {
+                break;
+            }
+            if (is_image(p)) {
+                css.size w = out.computed.width;
+                css.size h = out.computed.height;
+                bool alone = ps.length == 1 && out.computed.display != css.display.inline;
+                this.add_image(out, p, alone && w.is_length() && !w.has_percent() ? w.px(0.0) : 300.0, alone && h.is_length() && !h.has_percent() ? h.px(0.0) : 150.0);
+                continue;
+            }
+            string words = this.counting.text_of(p, e, quotes);
+            if (words != "") {
+                element t = new element("#text");
+                t.text = words;
+                discard out.append(t);
+                this.style_text(t, out);
+            }
+        }
+    }
+
+    // A picture in a part; a gradient gets the size that is given.
+    private fn add_image(element out, css.value image, float w, float h) {
+        ?picture shows = pictures.oriented(pictures.of_value(tree_of(out).pictures, image), out.css_box.passed);
+        bool drawn = shows is null && (gradients.is_gradient(image) || image.kind == css.kind.call);
+        if (shows is null && !drawn) {
+            return;
+        }
+        element k = drawn ? new element("#picture") : new widget.image(shows);
+        discard out.append(k);
+        css.styler s = this.styler;
+        s.place = 1;
+        s.count = 1;
+        s.run(new css.decl_set(), new css.decl_set(), out.computed, out.css_box.own, out.css_box.passed);
+        k.computed = s.c;
+        k.css_box.own = s.own;
+        k.css_box.passed = s.passed;
+        k.computed.display = drawn ? css.display.inline_block : css.display.inline;
+        k.css_box.flows = true;
+        k.styled = true;
+        float dense = pictures.density(tree_of(out).pictures, image);
+        if (shows is picture && dense > 0.0 && dense != 1.0) {
+            k.computed.width = css.size(value: float(shows.width) / dense, unit: css.unit.px);
+        }
+        if (drawn) {
+            k.computed.width = css.size(value: w, unit: css.unit.px);
+            k.computed.height = css.size(value: h, unit: css.unit.px);
+            css.own_style own = new css.own_style();
+            own.given[css.property.background_image.value] = image;
+            k.css_box.own = own;
+        }
+    }
+
+    // What stands before an item of a list.
+    private fn marker_of(element e, array<held> around): ?element {
+        ?css.decl_set set = this.makes ? this.part_set(e, "marker", around) : null;
+        element out = this.made(e, "#marker", set ?? new css.decl_set());
+        ?css.passed_style like = out.css_box.passed;
+        if (like is css.passed_style && like.web && like.given.has(css.property.text_transform.value) && !(set is css.decl_set && set.all.any(fn(css.placed d) => d.d.property == css.property.text_transform))) {
+            // The number itself stays as it is in a list in capitals.
+            css.passed_style own = new css.passed_style();
+            own.given = like.given;
+            own.web = like.web;
+            discard own.given.remove(css.property.text_transform.value);
+            out.css_box.passed = own;
+        }
+        ?css.passed_style p = e.css_box.passed;
+        ?css.value kind = p is css.passed_style ? p.value_of(css.property.list_style_type) : null;
+        ?css.own_style o = out.css_box.own;
+        ?css.value what = o is css.own_style ? o.value_of(css.property.content) : null;
+        int n = this.counting.value("list-item");
+        if (what is css.value && what.word != "normal") {
+            if (what.word == "none") {
+                return null;
+            }
+            out.text = this.counting.text_of(what, e, p is css.passed_style ? p.value_of(css.property.quotes) : null);
+        } elseif (p is css.passed_style && this.marks_with_image(out, p.value_of(css.property.list_style_image))) {
+            css.size apart = css.size(value: 7.0, unit: css.unit.px);
+            if (p.is(css.property.direction, "rtl")) {
+                out.computed.margin_left = apart;
+            } else {
+                out.computed.margin_right = apart;
+            }
+        } elseif (kind is css.value && kind.kind == css.kind.text) {
+            out.text = kind.word;
+        } elseif (kind is css.value && kind.word == "none") {
+            return null;
+        } else {
+            out.text = counters.marker(kind is css.value ? counters.style_name(kind, this.counting) : "disc", n, this.counting.styles);
+        }
+        out.css_box.flows = true;
+        if (!out.children.is_empty() && !(p is css.passed_style && p.is(css.property.list_style_position, "inside"))) {
+            out.computed.display = css.display.block;
+        }
+        return out;
+    }
+
+    private fn marks_with_image(element out, ?css.value image): bool {
+        if (image is null || image.word == "none") {
+            return false;
+        }
+        float side = out.computed.font_size;
+        this.add_image(out, image, side, side);
+        return !out.children.is_empty();
+    }
+
+    // What the children say about how the element is laid out, once they have
+    // their styles.
+    private fn finish(element e) {
+        css_box b = e.css_box;
+        if (this.makes && e.tag != "#before" && e.tag != "#after" && e.tag != "#marker") {
+            ?element after = this.part_of(e, "after", this.around_now(e));
+            if (after is element || b.has_rare()) {
+                b.mine().last = after;
+            }
+        }
+        if (this.counts) {
+            this.counting.leave(e);
+        }
+        ?css.own_style o = b.own;
+        ?css.passed_style p = b.passed;
+        css.display d = e.computed.display;
+        bool web = p is css.passed_style && p.web;
+        bool flows = web || !(d == css.display.block || d == css.display.flex || d == css.display.inline_block || d == css.display.none);
+        if (!flows && o is css.own_style) {
+            foreach (o.given as key => v) {
+                if (LAYOUT_OWN.has(key)) {
+                    flows = true;
+                    break;
+                }
+            }
+        }
+        if (!flows && p is css.passed_style) {
+            foreach (p.given as key => v) {
+                if (LAYOUT_PASSED.has(key)) {
+                    flows = true;
+                    break;
+                }
+            }
+        }
+        flows = flows || css.asks_words(e.computed) || b.in_columns || b.rare?.first is element || b.rare?.last is element;
+        bool layered = false;
+        ?css.own_style mine = b.own;
+        bool lined = mine is css.own_style && mine.given.has(css.property.outline_style.value);
+        array<element> kids = e.children;
+        foreach ([b.rare?.first, b.rare?.last] as part) {
+            if (part is element) {
+                kids.push(part);
+            }
+        }
+        foreach (kids as k) {
+            css_box kb = k.css_box;
+            css.display kd = k.computed.display;
+            if (k.tag == "#text" || !(kd == css.display.block || kd == css.display.flex || kd == css.display.inline_block || kd == css.display.none) || css.asks_words(k.computed)) {
+                flows = true;
+            }
+            ?css.own_style ko = kb.own;
+            if (ko is css.own_style) {
+                if (!flows) {
+                    foreach (ko.given as key => v) {
+                        if (LAYOUT_CHILD.has(key)) {
+                            flows = true;
+                            break;
+                        }
+                    }
+                }
+                layered = layered || layers.may_lift(k, ko);
+                if (ko.given.has(css.property.mix_blend_mode.value)) {
+                    tree_of(e).blends = true;
+                }
+            }
+            layered = layered || kb.layered;
+            lined = lined || kb.outlined;
+        }
+        b.flows = flows;
+        b.outlined = lined;
+        b.layered = layered || flows && kids.any(fn(element k) => k.computed.opacity < 1.0);
+        if (flows && !e.children.is_empty() && (d == css.display.flex || d == css.display.inline_flex || d == css.display.grid || d == css.display.inline_grid)) {
+            foreach (kids as k) {
+                if (k.tag != "#text") {
+                    k.computed.display = as_block(k.computed.display);
+                }
+            }
+        }
+        if (e.text != "" && e.children.is_empty() && (kids.length > 0 || [css.display.table, css.display.inline_table, css.display.table_row, css.display.row_group, css.display.header_group, css.display.footer_group].contains(d))) {
+            element words = new element("#text");
+            words.text = e.text;
+            e.hold(words);
+            this.style_text(words, e);
+            b.mine().words = words;
+        }
+        if (this.makes && !e.tag.starts_with("#") && [css.display.block, css.display.list_item, css.display.inline_block, css.display.flow_root, css.display.table_cell, css.display.caption].contains(d)) {
+            ?css.decl_set set = this.part_set(e, "first-letter", this.around_now(e));
+            if (set is css.decl_set) {
+                discard this.split_first(e, set);
+            }
+            ?css.decl_set line = this.part_set(e, "first-line", this.around_now(e));
+            if (line is css.decl_set) {
+                this.shade_first(e, line);
+            }
+        }
+    }
+
+    // Says how the first line of a block looks: that of the first block in it when
+    // it starts with one.
+    private fn shade_first(element e, css.decl_set set) {
+        foreach (flow.kids_of(e) as k) {
+            css.display d = k.computed.display;
+            ?css.own_style o = k.css_box.own;
+            if (d == css.display.none || k.tag == "#text" && text.is_blank(k.text) || o is css.own_style && (o.is(css.property.position, "absolute") || o.is(css.property.position, "fixed") || o.given.has(css.property.float.value) && !o.is(css.property.float, "none"))) {
+                continue;
+            }
+            if (d == css.display.block || d == css.display.list_item) {
+                if (k.css_box.rare?.on_first is null) {
+                    this.shade_first(k, set);
+                }
+                return;
+            }
+            break;
+        }
+        element line = this.made(e, "#first-line", set);
+        e.css_box.mine().on_first = line;
+        this.shade_kids(e, line);
+    }
+
+    private fn shade_kids(element e, element line) {
+        foreach (flow.kids_of(e) as k) {
+            css.display d = k.computed.display;
+            bool words = k.tag == "#text";
+            if (!words && !(d == css.display.inline || d == css.display.ruby || d == css.display.ruby_base || d == css.display.contents) || flow.is_atom(k)) {
+                continue;
+            }
+            element shade = new element(k.tag);
+            shade.css_box.tree = this.tree;
+            if (words) {
+                this.style_text(shade, line);
+            } else {
+                css.styler s = this.styler;
+                css.decl_set mine = new css.decl_set();
+                foreach (k.style.own as one) {
+                    mine.add(one, 2);
+                }
+                s.attributes = k.attributes;
+                s.id = k.id;
+                s.classes = k.classes;
+                s.run(k.tag.starts_with("#") ? this.part_set(e, k.tag.slice(1), this.around_now(e)) ?? new css.decl_set() : this.set_for(k), mine, line.computed, line.css_box.own, line.css_box.passed);
+                shade.computed = s.c;
+                shade.css_box.own = s.own;
+                shade.css_box.passed = s.passed;
+            }
+            shade.css_box.flows = true;
+            shade.styled = true;
+            line.hold(shade);
+            shade.css_box.lined = is_lined(shade);
+            k.css_box.mine().on_first = shade;
+            this.shade_kids(k, shade);
+        }
+    }
+
+    // What the rules say for an element that has its style.
+    private fn set_for(element e): css.decl_set {
+        array<hit> hits = this.book.hits_of(e);
+        array<held> inner = this.around_now(e);
+        tree_state all = tree_of(e);
+        ?element had = all.scoped;
+        foreach (inner as i => h) {
+            all.scoped = h.holder;
+            hits.push(...h.book.hits_of(e, i + 1));
+        }
+        all.scoped = had;
+        hits.sort(fn(hit a, hit b) => earlier(a, b));
+        return this.book.set_of(hits);
+    }
+
+    // Makes an element of the first letter in `e`; false when there may be one
+    // after it, true when there is none to look for any more.
+    private fn split_first(element e, css.decl_set set): bool {
+        css_box b = e.css_box;
+        ?element first = b.rare?.first;
+        if (first is element && this.split_first(first, set)) {
+            return true;
+        }
+        if (e.text != "" && e.children.is_empty() && b.rare?.words is null) {
+            element made = new element("#text");
+            made.text = e.text;
+            e.hold(made);
+            this.style_text(made, e);
+            b.mine().words = made;
+            b.flows = true;
+        }
+        ?element words = b.rare?.words;
+        if (words is element) {
+            return this.split_text(e, words, set);
+        }
+        foreach (e.children as c) {
+            if (c.tag == "#text") {
+                if (this.split_text(e, c, set)) {
+                    return true;
+                }
+                continue;
+            }
+            css.display d = c.computed.display;
+            ?css.own_style o = c.css_box.own;
+            if (d == css.display.none || o is css.own_style && (o.is(css.property.position, "absolute") || o.is(css.property.position, "fixed") || o.is(css.property.float, "left") || o.is(css.property.float, "right"))) {
+                continue;
+            }
+            if (c.tag == "br" || !(d == css.display.inline || d == css.display.block || d == css.display.list_item || d == css.display.contents) || flow.is_atom(c)) {
+                return true;
+            }
+            if (this.split_first(c, set)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // `initial-letter`: a first letter that is several lines high floats at the
+    // start of them, with its foot on the last one.
+    private fn make_initial(element e, element one, string letter) {
+        ?css.own_style o = one.css_box.own;
+        ?css.value v = o is css.own_style ? o.value_of(css.property.initial_letter) : null;
+        if (!(o is css.own_style) || v is null || v.word == "normal") {
+            return;
+        }
+        array<css.value> two = css.pieces(v);
+        float lines = (two.find(fn(css.value x) => x.kind == css.kind.length) ?? v).number;
+        ?css.value second = two.filter(fn(css.value x) => x.kind == css.kind.length).get(1);
+        float sinks = second is css.value ? second.number : (two.any(fn(css.value x) => x.word == "raise") ? 1.0 : lines.floor());
+        ?element block = e;
+        while (block is element && block.computed.display == css.display.inline && block.parent is element) {
+            block = block.parent;
+        }
+        element root = block ?? e;
+        text.look around = text.look_of(root);
+        root.css_box.look = null;
+        int face = text.face(one.computed);
+        float cap = platform.font_length(around.face, around.size, platform.font_part.cap_height);
+        float part = platform.font_length(face, 100.0, platform.font_part.cap_height) / 100.0;
+        float high = (lines - 1.0) * around.line + cap;
+        high = high > css.LARGEST_FONT * part ? css.LARGEST_FONT * part : high;
+        sinks = css.in_reach(sinks);
+        if (part <= 0.0 || lines < 1.0) {
+            return;
+        }
+        one.computed.font_size = high / part;
+        one.computed.line_height = high / part;
+        way goes = facts_of(root).way;
+        // As far as the letter itself goes, also below the line that it stands on.
+        float deep = high + platform.ink_below(face, one.computed.font_size, letter);
+        float over = lines > sinks ? (lines - sinks) * around.line : 0.0;
+        float before = around.half + around.up - cap - over;
+        // One that sinks further than it is high keeps the lines beside it short.
+        float after = lines < sinks ? sinks * around.line - before - deep : 0.0;
+        css.size long = css.size(value: deep, unit: css.unit.px);
+        // What its rule says of margins is added.
+        if (goes.vertical) {
+            bool right = goes.first == RIGHT;
+            css.size a = css.size(value: one.computed.margin_right.px(0.0) + (right ? before : after), unit: css.unit.px);
+            css.size b = css.size(value: one.computed.margin_left.px(0.0) + (right ? after : before), unit: css.unit.px);
+            one.computed.margin_right = a;
+            one.computed.margin_left = b;
+            one.computed.width = one.computed.width.unit == css.unit.auto ? long : one.computed.width;
+        } else {
+            one.computed.margin_top = css.size(value: one.computed.margin_top.px(0.0) + before, unit: css.unit.px);
+            one.computed.margin_bottom = css.size(value: one.computed.margin_bottom.px(0.0) + after, unit: css.unit.px);
+            one.computed.height = one.computed.height.unit == css.unit.auto ? long : one.computed.height;
+        }
+        float indent = around.indent.unit == css.unit.px ? around.indent.value : 0.0;
+        if (indent != 0.0 && !around.indent_hangs && !goes.vertical) {
+            bool back = goes.backward;
+            css.size had_side = back ? one.computed.margin_right : one.computed.margin_left;
+            css.size side = css.size(value: had_side.px(0.0) + indent, unit: css.unit.px);
+            if (back) {
+                one.computed.margin_right = side;
+            } else {
+                one.computed.margin_left = side;
+            }
+            root.css_box.indented = true;
+        }
+        root.css_box.mine().raised = over;
+        one.computed.display = css.display.block;
+        o.given[css.property.float.value] = css.word("inline-start");
+        o.given[css.property.text_box_trim.value] = css.word("trim-both");
+        css.passed_style p = new css.passed_style();
+        ?css.passed_style had = one.css_box.passed;
+        if (had is css.passed_style) {
+            p.given = had.given;
+            p.web = had.web;
+        }
+        discard p.given.remove(css.property.text_indent.value);
+        p.given[css.property.text_box_edge.value] = css.list([css.word("cap"), css.word("alphabetic")]);
+        one.css_box.passed = p;
+    }
+
+    private fn split_text(element e, element t, css.decl_set set): bool {
+        array<string> cs = t.text.chars();
+        int from = 0;
+        while (from < cs.length && text.is_blank(cs.get(from) ?? "")) {
+            from++;
+        }
+        if (from == cs.length) {
+            return false;
+        }
+        int to = letters.first_part(cs, from);
+        // Only signs: the letter is in what comes next.
+        bool more = cs.slice(from).all(fn(string x) => letters.is_sign(letters.code_of(x)));
+        element one = this.made(e, "#first-letter", set);
+        one.text = cs.slice(from, to).join("");
+        this.make_initial(e, one, one.text);
+        this.finish(one);
+        element rest = new element("#text");
+        rest.text = cs.slice(to).join("");
+        e.hold(rest);
+        this.style_text(rest, e);
+        t.css_box.mine().split = rest.text == "" ? [one] : [one, rest];
+        return !more;
+    }
+
+    // The sheets of the elements around `e`, and its own.
+    fn around_now(element e): array<held> {
+        array<held> out = [];
+        ?element at = e;
+        while (at is element) {
+            ?held h = at.css_box.rare?.rules;
+            if (h is held && !at.style.rules.is_empty()) {
+                out.insert(0, h);
+            }
+            at = at.parent;
+        }
+        return out;
+    }
+}
+
+
+
+// Whether `text-decoration` puts lines at the text of `e`: its own, or those of
+// what is around it, which what stands apart does not get.
+fn is_lined(element e): bool {
+    ?css.own_style o = e.css_box.own;
+    if (o is css.own_style && !(o.value_of(css.property.text_decoration_line) is null) && !o.is(css.property.text_decoration_line, "none")) {
+        return true;
+    }
+    ?element p = e.parent;
+    if (p is null || !p.css_box.lined) {
+        return false;
+    }
+    css.display d = e.computed.display;
+    if (d == css.display.inline_block || d == css.display.inline_flex || d == css.display.inline_grid || d == css.display.inline_table) {
+        return false;
+    }
+    if (d == css.display.contents) {
+        return true;
+    }
+    return !(o is css.own_style) || !(o.is(css.property.position, "absolute") || o.is(css.property.position, "fixed") || o.is(css.property.float, "left") || o.is(css.property.float, "right") || o.is(css.property.float, "inline-start") || o.is(css.property.float, "inline-end"));
+}
+
+fn is_image(css.value v): bool {
+    return v.kind == css.kind.url || gradients.is_gradient(v) || v.kind == css.kind.call && ["image-set", "cross-fade", "image"].contains(v.word);
+}
+
+fn number_in(string s, int otherwise): int {
+    if (n = int.parse(s) is) {
+        error: return otherwise;
+        default: return n.clamp(-2147483647, 2147483647);
+    }
+}
+
+// What an element is that does not stand in a line of text.
+public fn as_block(css.display d): css.display {
+    if (d ==) {
+        css.display.inline, css.display.inline_block, css.display.ruby_base, css.display.ruby_text, css.display.ruby, css.display.row_group, css.display.header_group, css.display.footer_group, css.display.table_row, css.display.table_cell, css.display.column_group, css.display.table_column, css.display.caption: return css.display.block;
+        css.display.inline_flex: return css.display.flex;
+        css.display.inline_grid: return css.display.grid;
+        css.display.inline_table: return css.display.table;
+        default: return d;
+    }
+}
+
+// The properties with which an element is laid out by std.ui.flow: of its own,
+// of its parent, and of a child.
+static map<int, bool> LAYOUT_OWN = numbers([css.property.position, css.property.float, css.property.clear, css.property.box_sizing, css.property.aspect_ratio, css.property.flex_wrap, css.property.flex_direction, css.property.flex_basis, css.property.align_content, css.property.align_items, css.property.justify_items, css.property.justify_content, css.property.grid_template_rows, css.property.grid_template_columns, css.property.grid_template_areas, css.property.grid_auto_rows, css.property.grid_auto_columns, css.property.grid_auto_flow, css.property.column_count, css.property.column_width, css.property.row_gap, css.property.column_gap, css.property.overflow_x, css.property.overflow_y, css.property.text_overflow, css.property.line_clamp, css.property.contain, css.property.container_type, css.property.content_visibility, css.property.width, css.property.height, css.property.min_width, css.property.min_height, css.property.max_width, css.property.max_height]);
+static map<int, bool> LAYOUT_PASSED = numbers([css.property.writing_mode, css.property.direction, css.property.letter_spacing, css.property.word_spacing, css.property.text_indent, css.property.text_transform, css.property.text_align, css.property.text_align_last, css.property.text_justify, css.property.white_space_collapse, css.property.text_wrap_mode, css.property.tab_size, css.property.word_break, css.property.overflow_wrap, css.property.line_break, css.property.hyphens]);
+static map<int, bool> LAYOUT_CHILD = numbers([css.property.position, css.property.float, css.property.clear, css.property.order, css.property.vertical_align, css.property.align_self, css.property.justify_self, css.property.column_span]);
+
+fn numbers(array<css.property> all): map<int, bool> {
+    map<int, bool> out = [];
+    foreach (all as p) {
+        out[p.value] = true;
+    }
+    return out;
+}
+
+// The same for an element that is a page of its own: declarations outside
+// rules in the sheets are for it, and `rem` is its font size.
+fn cascade_page(element e, rule_book book) {
+    css.sheet saved = e.style;
+    css.sheet own = css.sheet(rules: saved.rules);
+    foreach (book.sheets as g) {
+        own.own.push(...g.own);
+    }
+    own.own.push(...saved.own);
+    css.computed top = css.computed();
+    float size = top.font_size;
+    e.style = own;
+    cascade_by(e, book, top, size);
+    if (e.computed.font_size != size) {
+        cascade_by(e, book, top, e.computed.font_size);
+    }
+    e.style = saved;
+}

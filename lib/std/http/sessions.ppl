@@ -1,0 +1,163 @@
+// std.http.sessions (section 19.12): what a site remembers about each visitor
+// between requests, in an SQLite database. It is apart from std.http, so only
+// a program with sessions links SQLite.
+@hosting_safe;
+
+import std.encoding;
+import std.fs;
+import std.hash;
+import std.http;
+import std.json;
+import std.random;
+import std.sql;
+import std.sql.sqlite;
+import std.time;
+
+// One session, for a page that shows a user where they are signed in.
+public record seen {
+    string address;
+    string agent;
+    time.instant started;
+    time.instant written;
+}
+
+// `id` is the SHA-256 of what the cookie has, `data` is JSON, and the times are in UTC.
+const string TABLE = "create table if not exists session (id text primary key, user text not null, address text not null, agent text not null, started text not null, written text not null, ends text not null, data text not null) without rowid; create index if not exists session_user on session (user) where user <> ''; create index if not exists session_ends on session (ends);";
+
+// Whether `id` is one that `write` gives out: 32 hex digits.
+fn is_id(string id): bool {
+    return id.length == 32 && id.chars().all(fn(string c) => "0123456789abcdef".contains(c));
+}
+
+fn hashed(string id): string {
+    return encoding.hex(hash.sha256(id.bytes()));
+}
+
+fn in_utc(time.instant t): string {
+    return t.format("Y-m-d H:i:s");
+}
+
+fn from_utc(string s): time.instant {
+    !time.datetime t = time.parse_datetime(s);
+    return t is time.datetime ? time.utc().instant_of(t) : time.from_unix(0);
+}
+
+// Where and how sessions are kept. A program makes one and uses it for every
+// request; it is a record, so every thread can use the same one.
+public record store {
+    string file;
+    // How long a session lasts after it was last written.
+    duration life = 24h;
+    string cookie_name = "sid";
+    // Whether the cookie is sent over HTTPS only. Turn it off only to try a
+    // site on a computer of your own without HTTPS.
+    bool secure = true;
+
+    fn open(): !sqlite.database {
+        bool fresh = !fs.exists(this.file);
+        sqlite.database db = try sqlite.reuse(this.file);
+        if (fresh || (try db.get(sql.raw(int, "select count(*) from sqlite_master where name = 'session'"))) == 0) {
+            // Readers and a writer do not wait for each other then.
+            discard db.get(sql.raw(string, "pragma journal_mode = wal"));
+            try db.exec(TABLE);
+        }
+        // What is lost when the power fails is the last moment of a visit.
+        try db.exec("pragma synchronous = normal");
+        return db;
+    }
+
+    // The id that `req` carries, as the database has it; "" without one.
+    fn sent(http.request req): string {
+        string id = req.cookie(this.cookie_name) ?? "";
+        return is_id(id) ? hashed(id) : "";
+    }
+
+    // The data of the visitor who sent `req`; `null` for a visitor without a
+    // session, with one that is past its time, or with data that no longer
+    // fits `target`.
+    public fn read<T>(http.request req, type<T> target): !?T {
+        string id = this.sent(req);
+        if (id == "") {
+            return null;
+        }
+        sqlite.database db = try this.open();
+        ?sql.any_row row = try db.fetch_one(sql.raw(sql.any_row, "select data from session where id = ? and ends > ?", [id, in_utc(time.now())]));
+        if (row is null) {
+            return null;
+        }
+        if (item = json.decode(row.text("data"), target) is) {
+            error: return null;
+            default: return item;
+        }
+    }
+
+    // Keeps `data` for the visitor who sent `req`. A visitor without a session
+    // gets a new one, and `to` gets the cookie that names it. `new_id` gives a
+    // new id also to a visitor who has one: do that when a visitor signs in,
+    // so that an id from before is worth nothing. `user` says whose session it
+    // is from now on; "" leaves that as it was.
+    public fn write<T>(http.request req, http.response to, T data, bool new_id = false, string user = ""): !void {
+        string text = try json.encode(data);
+        string agent = (req.header("user-agent") ?? "").slice(0, 300);
+        time.instant at = time.now();
+        string now = in_utc(at);
+        string ends = in_utc(at.add(this.life));
+        string old = this.sent(req);
+        string fresh = random.token();
+        sqlite.database db = try this.open();
+        if (old != "") {
+            sql.done d = try db.run(sql.raw(sql.any_row, "update session set id = ?, user = case ? when '' then user else ? end, address = ?, agent = ?, written = ?, ends = ?, data = ? where id = ? and ends > ?", [new_id ? hashed(fresh) : old, user, user, req.remote_address, agent, now, ends, text, old, now]));
+            if (d.affected > 0) {
+                if (new_id) {
+                    this.give(to, fresh, this.life);
+                }
+                return;
+            }
+        }
+        discard try db.run(sql.raw(sql.any_row, "delete from session where ends <= ?", [now]));
+        discard try db.run(sql.raw(sql.any_row, "insert into session (id, user, address, agent, started, written, ends, data) values (?, ?, ?, ?, ?, ?, ?, ?)", [hashed(fresh), user, req.remote_address, agent, now, now, ends, text]));
+        this.give(to, fresh, this.life);
+    }
+
+    fn give(http.response to, string id, duration life) {
+        to.set_cookie(http.cookie(name: this.cookie_name, value: id, max_age: life, http_only: true, secure: this.secure, same_site: "Lax"));
+    }
+
+    // Ends the session of the visitor who sent `req`, and tells the browser to
+    // forget the cookie.
+    public fn end(http.request req, http.response to): !void {
+        this.give(to, "", 0s);
+        string id = this.sent(req);
+        if (id != "") {
+            sqlite.database db = try this.open();
+            discard try db.run(sql.raw(sql.any_row, "delete from session where id = ?", [id]));
+        }
+    }
+
+    // Ends the sessions of a user on every device, but that of the request
+    // `but`, and gives how many there were. A new password is a good moment.
+    public fn end_all(string user, ?http.request but = null): !int {
+        if (user == "") {
+            return 0;
+        }
+        sqlite.database db = try this.open();
+        return (try db.run(sql.raw(sql.any_row, "delete from session where user = ? and user <> '' and id <> ?", [user, but is http.request ? this.sent(but) : ""]))).affected;
+    }
+
+    // The sessions of a user, the last written first.
+    public fn of_user(string user): !array<seen> {
+        sqlite.database db = try this.open();
+        array<seen> out = [];
+        foreach (try db.fetch_all(sql.raw(sql.any_row, "select address, agent, started, written from session where user = ? and user <> '' and ends > ? order by written desc, started desc", [user, in_utc(time.now())])) as r) {
+            out.push(seen(address: r.text("address"), agent: r.text("agent"), started: from_utc(r.text("started")), written: from_utc(r.text("written"))));
+        }
+        return out;
+    }
+
+    // Removes the sessions that are past their time, and gives how many. A
+    // `write` that starts one does it too.
+    public fn sweep(): !int {
+        sqlite.database db = try this.open();
+        return (try db.run(sql.raw(sql.any_row, "delete from session where ends <= ?", [in_utc(time.now())]))).affected;
+    }
+}

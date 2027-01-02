@@ -1,0 +1,498 @@
+// Arrays, maps, sets and fixed-size arrays (sections 3.7, 7.8, 9.1 and
+// 19.2). `place.ppl` has how they are changed in place.
+import sema.types;
+import sema.types.{ty};
+import sema.hir.{hx, X_SET, X_BUILTIN};
+import sema.matrix;
+import jsgen.matrix as mats;
+import jsgen.gen;
+import jsgen.gen.{gen, code, conv, share_fn, cow, eq_fn, key_plain, key_fn, empty_map};
+import jsgen.expr.{expr, operands, operands_in, in_order, simple, node_reads, root_of};
+import jsgen.place.{steps, place_temps, place_ty, own_place, elem_ty, index_error, key_error};
+import jsgen.prim.{binop};
+import jsgen.names.{js_str};
+
+fn array_lit(gen g, hx e): string {
+    int et = elem_ty(g, e.ty);
+    array<string> v = operands_in(g, e.xs, in_order(e.xs.length), e.xs.map(fn(int x) => true));
+    array<string> out = [];
+    foreach (v as i => c) {
+        out.push(conv(g, c, g.h(e.xs.get(i) ?? -1).ty, et));
+    }
+    return "[" + out.join(", ") + "]";
+}
+
+// `[k => v]`, or `set(a, b)`.
+fn map_lit(gen g, hx e): string {
+    if (e.xs.is_empty()) {
+        return empty_map(g, e.ty);
+    }
+    ty x = g.t.get(g.t.based(e.ty));
+    bool is_set = e.k == X_SET;
+    array<string> v = operands_in(g, e.xs, in_order(e.xs.length), e.xs.map(fn(int y) => true));
+    array<string> out = [];
+    for (int i = 0; i < v.length; i += is_set ? 1 : 2) {
+        string k = conv(g, v.get(i) ?? "", g.h(e.xs.get(i) ?? -1).ty, x.a);
+        if (is_set) {
+            out.push(k);
+        } else {
+            out.push("[{k}, " + conv(g, v.get(i + 1) ?? "", g.h(e.xs.get(i + 1) ?? -1).ty, x.b) + "]");
+        }
+    }
+    string list = "[" + out.join(", ") + "]";
+    if (key_plain(g, x.a)) {
+        return is_set ? "new Set({list})" : "new Map({list})";
+    }
+    return (is_set ? "$mks(" : "$mkm(") + key_fn(g, x.a) + ", {list})";
+}
+
+// `a[i]` read as a value.
+fn index_read(gen g, hx e): code {
+    if (mats.is_at(g, e.b)) {
+        return code(c: mats.read(g, e, g.at(e)));
+    }
+    bool proven = e.iv == 1;
+    ty y = g.t.get(g.t.based(g.h(e.a).ty));
+    int et = elem_ty(g, g.h(e.a).ty);
+    array<string> v = operands(g, [e.a, e.b]);
+    string a = v.get(0) ?? "";
+    string i = v.get(1) ?? "";
+    if (y.k == types.K_MAP) {
+        i = conv(g, i, g.h(e.b).ty, y.a);
+        if (proven) {
+            return code(c: conv(g, "{a}.get({i})", et, e.ty));
+        }
+        a = simple(a) ? a : g.keep(a);
+        i = simple(i) ? i : g.keep(i);
+        return code(c: "({a}.has({i}) ? " + conv(g, "{a}.get({i})", et, e.ty) + " : " + key_error(g, i, y.a, g.at(e)) + ")");
+    }
+    if (proven) {
+        return code(c: conv(g, "{a}[{i}]", et, e.ty));
+    }
+    a = simple(a) ? a : g.keep(a);
+    i = simple(i) ? i : g.keep(i);
+    return code(c: "({i} >= 0 && {i} < {a}.length ? " + conv(g, "{a}[{i}]", et, e.ty) + " : " + index_error(g, i, "{a}.length", g.at(e)) + ")");
+}
+
+static readonly set<string> fn_colls = set("map_fn", "filter", "reduce", "find", "any", "all");
+static readonly set<string> borrows = set("first", "last", "get", "get_or", "find");
+
+fn is_from_end(gen g, int x): bool {
+    hx e = g.h(x);
+    return e.k == X_BUILTIN && e.s == "from_end";
+}
+
+// The bounds of a `slice` of something `n` long.
+fn slice_ends(gen g, hx x, string n, array<string> v): string {
+    string a = v.get(1) ?? "0";
+    if (is_from_end(g, x.xs.get(1) ?? -1)) {
+        a = "{n} - {a}";
+    }
+    int e = x.xs.get(2) ?? -1;
+    if (e < 0) {
+        return a;
+    }
+    string b = v.get(2) ?? "";
+    if (is_from_end(g, e)) {
+        b = "{n} - {b}";
+    }
+    return b == "null" ? a : "{a}, {b}";
+}
+
+// A method that reads a collection: expression `x`.
+fn coll(gen g, int x): code {
+    hx e = g.h(x);
+    string op = e.s;
+    int o = e.xs.first() ?? -1;
+    int ot = g.h(o).ty;
+    ty y = g.t.get(g.t.based(ot));
+    bool mapped = y.k == types.K_MAP || y.k == types.K_SET;
+    if (op == "len" || op == "is_empty") {
+        string n = expr(g, o) + (mapped ? ".size" : ".length");
+        return code(c: op == "len" ? n : "({n} === 0)", own: true);
+    }
+    if (fn_colls.has(op)) {
+        return fn_op(g, e, mapped);
+    }
+    array<string> v = operands(g, e.xs);
+    string c = v.first() ?? "";
+    string v1 = v.get(1) ?? "";
+    int a1 = g.h(e.xs.get(1) ?? -1).ty;
+    int et = elem_ty(g, ot);
+    if (mapped) {
+        if (op == "has" || op == "contains") {
+            return code(c: "{c}.has(" + conv(g, v1, a1, y.a) + ")", own: true);
+        } elseif (op == "get_or") {
+            string k = conv(g, v1, a1, y.a);
+            string d = conv(g, v.get(2) ?? "", g.h(e.xs.get(2) ?? -1).ty, y.b);
+            return code(c: conv(g, "$gor({c}, {k}, {d})", y.b, e.ty));
+        } elseif (op == "keys" || op == "to_array") {
+            return code(c: listed(g, "[...{c}" + (op == "keys" ? ".keys()]" : "]"), y.a), own: true);
+        } elseif (op == "values") {
+            return code(c: listed(g, "[...{c}.values()]", y.b), own: true);
+        }
+        // `union`, `intersect` and `difference`.
+        return code(c: "$z{op}({c}, {v1})", own: true);
+    }
+    if (op == "first" || op == "last" || op == "get") {
+        string plain = conv(g, "x", et, e.ty);
+        if (plain == "x") {
+            return code(c: op == "get" ? "$get({c}, {v1})" : "${op}({c})");
+        }
+        c = simple(c) ? c : g.keep(c);
+        string i = op == "first" ? "0" : op == "last" ? "{c}.length - 1" : simple(v1) ? v1 : g.keep(v1);
+        string has = op == "get" ? "{i} >= 0 && {i} < {c}.length" : "{c}.length";
+        return code(c: "({has} ? " + conv(g, "{c}[{i}]", et, e.ty) + " : null)");
+    } elseif (op == "contains" || op == "index_of") {
+        string w = conv(g, v1, a1, et);
+        string i = "$iof({c}, {w}, " + eq_fn(g, et) + ")";
+        return code(c: op == "contains" ? "({i} >= 0)" : "$orno({i})", own: true);
+    } elseif (op == "slice") {
+        string n = "";
+        if (is_from_end(g, e.xs.get(1) ?? -1) || is_from_end(g, e.xs.get(2) ?? -1)) {
+            c = simple(c) ? c : g.keep(c);
+            n = "{c}.length";
+        }
+        return code(c: listed(g, "$slice({c}, " + slice_ends(g, e, n, v) + ")", et), own: true);
+    } elseif (op == "sorted") {
+        string copy = listed(g, "{c}.slice()", et);
+        return code(c: sort(g, copy, et, v1, e.xs.length > 1 ? a1 : -1), own: true);
+    } elseif (op == "reversed") {
+        return code(c: listed(g, "{c}.slice()", et) + ".reverse()", own: true);
+    } elseif (op == "join") {
+        return code(c: g.kind(et) == types.K_BYTES ? "$bjoin({c}, {v1})" : "{c}.join({v1})", own: true);
+    }
+    panic("no JavaScript for `{op}` on a collection");
+}
+
+// A new array `c` whose items of type `t` something else holds too.
+fn listed(gen g, string c, int t): string {
+    return cow(g, t) ? "$mark({c}, " + share_fn(g, t) + ")" : c;
+}
+
+// Sorts the array `c` in place, and gives it: with the function value `f`
+// of type `ft`, or by the order of its items.
+fn sort(gen g, string c, int et, string f, int ft): string {
+    if (ft < 0) {
+        return "{c}.sort(" + cmp_fn(g, et) + ")";
+    }
+    if (g.r.waits.has(g.r.fn_node(ft))) {
+        return "(yield* $sort_w({c}, {f}))";
+    }
+    return "{c}.sort($by({f}))";
+}
+
+// `<=>` on two values of type `t`, for a sort.
+fn cmp_fn(gen g, int t0): string {
+    int t = g.t.based(t0);
+    ty x = g.t.get(t);
+    if (x.k == types.K_STRING) {
+        return "$scmp";
+    } elseif (x.k == types.K_DECIMAL) {
+        return "$dcmp";
+    } elseif (x.k == types.K_RECORD) {
+        return "$by(" + gen.fn_js(g, g.rec(x.a).compare) + ")";
+    } elseif (x.k == types.K_ENUM) {
+        string name = "$o{t}";
+        if (g.first(name)) {
+            g.helpers += "const {name} = (a, b) => " + binop(g, "<=>", t, "a", "b", "0") + ";\n";
+        }
+        return name;
+    }
+    return "$cmp";
+}
+
+// `map`, `filter`, `reduce`, `find`, `any` and `all`.
+fn fn_op(gen g, hx e, bool mapped): code {
+    string op = e.s == "map_fn" ? "map" : e.s;
+    int o = e.xs.first() ?? -1;
+    int ot = g.h(o).ty;
+    int et = elem_ty(g, ot);
+    int fx = e.xs.last() ?? -1;
+    int n = g.r.fn_node(g.h(fx).ty);
+    bool waits = g.r.waits.has(n);
+    array<bool> own = e.xs.map(fn(int x) => false);
+    if (op == "reduce") {
+        discard own[1] = true;
+    }
+    array<string> v = operands_in(g, e.xs, in_order(e.xs.length), own);
+    string c = v.first() ?? "";
+    string f = v.last() ?? "";
+    // The function may change what the collection lies in.
+    bool hold = cow(g, ot) && root_of(g, o) == -1 && g.r.may_change(n, ot);
+    if (hold) {
+        c = g.keep(c);
+        f = simple(f) ? f : g.keep(f);
+        g.emit("$pin({c});");
+    }
+    if (cow(g, et) && !node_reads(g, n, op == "reduce" || mapped ? 1 : 0)) {
+        // The function changes its own copy of an item.
+        c = simple(c) ? c : g.keep(c);
+        g.emit(mapped ? "for (const x of {c}.values()) " + share_fn(g, et) + "(x);" : "$mark({c}, " + share_fn(g, et) + ");");
+    }
+    string name = (mapped ? "$m" : "$") + op + (waits ? "_w" : "");
+    string args = op == "reduce" ? "{c}, " + conv(g, v.get(1) ?? "", g.h(e.xs.get(1) ?? -1).ty, e.ty) + ", {f}" : "{c}, {f}";
+    bool boxes = op == "find" && conv(g, "x", et, e.ty) != "x";
+    if (boxes) {
+        name = "$findi" + (waits ? "_w" : "");
+        c = simple(c) ? c : g.keep(c);
+        args = "{c}, {f}";
+    }
+    string r = waits ? "(yield* {name}({args}))" : "{name}({args})";
+    if (op == "filter" && cow(g, et)) {
+        r = mapped ? "$mall({r}, " + share_fn(g, et) + ")" : listed(g, r, et);
+    }
+    if (hold || boxes) {
+        r = g.keep(r);
+    }
+    if (hold) {
+        g.emit("$unpin({c});");
+    }
+    if (boxes) {
+        r = "({r} < 0 ? null : " + conv(g, "{c}[{r}]", et, e.ty) + ")";
+    }
+    return code(c: r, own: op != "find");
+}
+
+// ------------------------------------------------------- changes in place
+
+record change {
+    // The collection's variable, and the arguments.
+    string c;
+    array<string> v;
+    int ty;
+}
+
+fn begin_change(gen g, hx e): change {
+    int pt = place_ty(g, e.a);
+    ty y = g.t.get(g.t.based(pt));
+    steps st = new steps(g.at(e), 0);
+    place_temps(g, e.a, st);
+    array<string> v = operands_in(g, e.xs, in_order(e.xs.length), e.xs.map(fn(int x) => true));
+    bool seq = y.k == types.K_ARRAY || y.k == types.K_FIXED;
+    array<string> out = [];
+    foreach (v as i => c0) {
+        int at = g.h(e.xs.get(i) ?? -1).ty;
+        string c = c0;
+        if (!seq || e.s == "push" || e.s == "insert" && i == 1) {
+            c = conv(g, c0, at, y.a);
+        }
+        out.push(simple(c) || is_literal(c) ? c : g.keep(c));
+    }
+    string c = own_place(g, e.a, st);
+    int rr = g.t.rule_of(pt);
+    if (rr >= 0 && g.t.rule(rr).kind == types.R_LENGTH && y.k == types.K_ARRAY) {
+        // An array of a type with `@rule.length`: the length it would get is
+        // tested before anything changes (section 3.12).
+        types.rule r = g.t.rule(rr);
+        string a0 = out.first() ?? "0";
+        string next = e.s == "push" ? "{c}.length + " + out.length : e.s == "push_all" ? "{c}.length + {a0}.length" : e.s == "insert" ? "{c}.length + 1" : e.s == "pop" || e.s == "remove" ? "Math.max({c}.length - 1, 0)" : e.s == "clear" ? "0" : e.s == "truncate" ? "Math.min(Math.max({a0}, 0), {c}.length)" : "";
+        if (next != "") {
+            g.emit("$rule_len({next}, {r.lo}, {r.hi}, " + js_str("{r.lo}..{r.hi} for `{r.name}`") + ", " + g.at(e) + ");");
+        }
+    }
+    return change(c: c, v: out, ty: pt);
+}
+
+fn is_literal(string c): bool {
+    return c.starts_with("\"") && !c.slice(1, c.length - 1).contains("\"");
+}
+
+// A method that changes a collection, as a statement.
+fn coll_change(gen g, hx e) {
+    string op = e.s;
+    if (op == "mat_set_row" || op == "mat_set_column") {
+        discard mats.set(g, e);
+        return;
+    }
+    ty y = g.t.get(g.t.based(place_ty(g, e.a)));
+    bool map = y.k == types.K_MAP || y.k == types.K_SET;
+    change c = begin_change(g, e);
+    string v = c.c;
+    string a = c.v.join(", ");
+    if (map) {
+        g.emit(op == "clear" ? "{v}.clear();" : op == "remove" ? "{v}.delete({a});" : "{v}.add({a});");
+        return;
+    }
+    if (op == "push") {
+        g.emit("{v}.push({a});");
+    } elseif (op == "pop") {
+        g.emit("{v}.pop();");
+    } else {
+        string made = seq_change(g, e, c, y);
+        if (made != "") {
+            g.emit("{made};");
+        }
+    }
+}
+
+fn seq_change(gen g, hx e, change c, ty y): string {
+    string op = e.s;
+    string v = c.c;
+    string a = c.v.join(", ");
+    string at = g.at(e);
+    if (op == "push_all") {
+        return "$pusha({v}, {a}, " + share_fn(g, y.a) + ")";
+    } elseif (op == "insert") {
+        return "$insert({v}, {a}, {at})";
+    } elseif (op == "remove") {
+        return "$remove({v}, {a}, {at})";
+    } elseif (op == "clear") {
+        return "{v}.length = 0";
+    } elseif (op == "truncate") {
+        return "$trunc({v}, {a}, {at})";
+    } elseif (op == "reverse") {
+        return "{v}.reverse()";
+    }
+    int t = g.t.based(place_ty(g, e.a));
+    int ft = e.xs.is_empty() ? -1 : g.h(e.xs.first() ?? -1).ty;
+    if (ft < 0 || !cow(g, t) || !g.r.may_change(g.r.fn_node(ft), t)) {
+        return sort(g, v, y.a, a, ft);
+    }
+    // The function of the program that compares may change the array, which
+    // then gets a copy.
+    string held = simple(v) ? v : g.keep(v);
+    string done = g.tmp();
+    return "($pin({held}), {done} = " + sort(g, held, y.a, a, ft) + ", $unpin({held}), {done})";
+}
+
+// The same, where its value is used.
+fn coll_mut(gen g, hx e): string {
+    string op = e.s;
+    if (op == "mat_set_row" || op == "mat_set_column") {
+        return mats.set(g, e);
+    }
+    ty y = g.t.get(g.t.based(place_ty(g, e.a)));
+    change c = begin_change(g, e);
+    string v = c.c;
+    string a = c.v.join(", ");
+    if (y.k == types.K_MAP || y.k == types.K_SET) {
+        if (op == "clear") {
+            return "{v}.clear()";
+        } elseif (y.k == types.K_MAP) {
+            return conv(g, "$mdel({v}, {a})", g.t.union([y.b, types.NULL]), e.ty);
+        }
+        return op == "remove" ? "{v}.delete({a})" : "$zadd({v}, {a})";
+    }
+    if (op == "push") {
+        g.emit("{v}.push({a});");
+        return "undefined";
+    } elseif (op == "pop") {
+        return conv(g, "x", y.a, e.ty) == "x" ? "$pop({v})" : "({v}.length ? " + conv(g, "{v}.pop()", y.a, e.ty) + " : null)";
+    } elseif (op == "remove") {
+        return conv(g, seq_change(g, e, c, y), y.a, e.ty);
+    }
+    g.emit(seq_change(g, e, c, y) + ";");
+    return "undefined";
+}
+
+// ------------------------------------------------- arithmetic on arrays
+
+// `vec_map`: a new array whose items the postfix work in its first
+// argument gives, reading the other arguments (Numeric work, B3).
+fn vec_map(gen g, hx e, string at): string {
+    string prog = g.h(e.xs.first() ?? -1).s;
+    array<int> leaves = e.xs.slice(1);
+    array<string> v = operands(g, leaves);
+    int whole = matrix.held(g.b.c, e.ty);
+    int r = whole >= 0 ? whole : elem_ty(g, e.ty);
+    // The first matrix, whose rows and columns the result has.
+    string first = "";
+    int first_t = -1;
+    string n = g.tmp();
+    string i = g.tmp();
+    string out = g.tmp();
+    array<string> names = [];
+    bool have_n = false;
+    foreach (leaves as k => x) {
+        int lt = g.h(x).ty;
+        int lk = g.kind(g.t.based(lt));
+        string c = v.get(k) ?? "";
+        if (matrix.held(g.b.c, lt) >= 0) {
+            string a = simple(c) ? c : g.keep(c);
+            string cells = mats.part(g, a, lt, 2);
+            if (have_n) {
+                g.emit("$mat_same(" + mats.sizes(g, first, first_t) + ", " + mats.sizes(g, a, lt) + ", {at});");
+            } else {
+                g.emit("{n} = {cells}.length;");
+                have_n = true;
+                first = a;
+                first_t = lt;
+            }
+            names.push(conv(g, "{cells}[{i}]", matrix.held(g.b.c, lt), r));
+        } elseif (lk == types.K_ARRAY || lk == types.K_FIXED) {
+            string a = simple(c) ? c : g.keep(c);
+            if (have_n) {
+                g.emit("if ({a}.length !== {n}) $lens({n}, {a}.length, {at});");
+            } else {
+                g.emit("{n} = {a}.length;");
+                have_n = true;
+            }
+            names.push(conv(g, "{a}[{i}]", elem_ty(g, lt), r));
+        } else {
+            names.push(conv(g, simple(c) ? c : g.keep(c), lt, r));
+        }
+    }
+    array<string> stack = [];
+    foreach (prog.split(" ") as tk) {
+        if (k = int.parse(tk) is) {
+            int: stack.push(names.get(k) ?? "");
+            default: {
+                string b = stack.pop() ?? "";
+                if (tk == "wneg") {
+                    int uk = g.t.get(g.t.based(r)).a;
+                    stack.push("$wrapi({uk}, \"-\", 0, {b}, {at})");
+                } elseif (tk == "neg") {
+                    ty u = g.t.get(g.t.based(r));
+                    stack.push(u.k == types.K_INT ? "$negk({u.a}, {b}, {at})" : u.k == types.K_DECIMAL ? "$dneg({b})" : u.k == types.K_COMPLEX ? "$cneg({b})" : "(-{b})");
+                } else {
+                    string a = stack.pop() ?? "";
+                    stack.push(binop(g, tk, r, a, b, at));
+                }
+            }
+        }
+    }
+    g.emit("{out} = [];");
+    g.emit("for ({i} = 0; {i} < {n}; {i}++) {out}.push(" + (stack.pop() ?? "") + ");");
+    if (first != "") {
+        return mats.made(g, e.ty, mats.part(g, first, first_t, 0), mats.part(g, first, first_t, 1), out);
+    }
+    return out;
+}
+
+// `vec_reduce`: `sum`, `product`, `min`, `max` or `dot` of an array.
+fn vec_reduce(gen g, hx e, string at): string {
+    string m = g.h(e.xs.first() ?? -1).s;
+    array<int> arrays = e.xs.slice(1);
+    array<string> v = operands(g, arrays);
+    string acc = g.tmp();
+    string i = g.tmp();
+    array<string> ds = [];
+    array<string> firsts = [];
+    string n = "";
+    foreach (arrays as k => x) {
+        string c = v.get(k) ?? "";
+        string a = simple(c) ? c : g.keep(c);
+        int el = elem_ty(g, g.h(x).ty);
+        if (k == 0) {
+            n = "{a}.length";
+        } else {
+            g.emit("if ({a}.length !== {n}) $lens({n}, {a}.length, {at});");
+        }
+        ds.push(conv(g, "{a}[{i}]", el, e.ty));
+        firsts.push(conv(g, "{a}[0]", el, e.ty));
+    }
+    string d0 = ds.first() ?? "";
+    bool dec = g.kind(g.t.based(e.ty)) == types.K_DECIMAL;
+    if (m == "min" || m == "max") {
+        g.emit("if ({n} === 0) $panic(\"{m}() of an empty array\", {at});");
+        g.emit("{acc} = " + (firsts.first() ?? "") + ";");
+        g.emit("for ({i} = 1; {i} < {n}; {i}++) if (" + binop(g, m == "min" ? "<" : ">", e.ty, d0, acc, at) + ") {acc} = {d0};");
+        return acc;
+    }
+    string start = m == "product" ? "1" : "0";
+    g.emit("{acc} = " + (dec ? "$dl(\"{start}\", 0)" : g.kind(g.t.based(e.ty)) == types.K_COMPLEX ? "new $C({start}, 0)" : start) + ";");
+    string item = m == "dot" ? binop(g, "*", e.ty, d0, ds.get(1) ?? "", at) : d0;
+    g.emit("for ({i} = 0; {i} < {n}; {i}++) {acc} = " + binop(g, m == "product" ? "*" : "+", e.ty, acc, item, at) + ";");
+    return acc;
+}

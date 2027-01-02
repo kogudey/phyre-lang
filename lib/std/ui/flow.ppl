@@ -1,0 +1,4304 @@
+// std.ui.flow: the layout of CSS: blocks, floats, what is positioned, and the
+// ways into lines (std.ui.lines), flex boxes (std.ui.flex), grids
+// (std.ui.grid) and tables (std.ui.tables).
+//
+// std.ui.layout places what uses nothing of that, and asks this one for an
+// element whose `css_box.flows` is set. Here an element is laid out first,
+// which gives each one inside a place in its parent, and as often as needed: the
+// last time counts. When all is known `settle` gives everything its place in
+// the window.
+//
+// All is told along the lines of text (std.ui.boxes): `l` is how far something
+// is from the left of the lines and `b` how far down from the first of them,
+// `w` and `h` how large it is that way.
+
+import std.ui.anchors;
+import std.ui.boxes;
+import std.ui.code;
+import std.ui.dock;
+import std.ui.widget;
+import std.ui.boxes.{facts, facts_of, place, way};
+import std.ui.css;
+import std.ui.css_math;
+import std.ui.css.{property, size, unit, value};
+import std.ui.dom;
+import std.ui.dom.{css_box, element, extent, has_focus, rect, tree_of, tree_state};
+import std.ui.flex;
+import std.ui.fragments;
+import std.ui.fragments.{paging};
+import std.ui.glides.{glide};
+import std.ui.grid;
+import std.ui.layout;
+import std.ui.lines;
+import std.ui.platform;
+import std.ui.ruby;
+import std.ui.scrolling;
+import std.ui.shapes;
+import std.ui.shapes.{outline};
+import std.ui.snap;
+import std.ui.tables;
+import std.ui.text;
+
+const float INF = boxes.INF;
+
+// ---- what the layout makes ----
+
+// A part of an element that is in more than one: on two lines, or in two
+// columns. `first` and `last` tell which has the start and the end.
+public record piece {
+    float l;
+    float b;
+    float w;
+    float h;
+    bool first = true;
+    bool last = true;
+    int line = 0;
+}
+
+// Some text of an element on one line: `b` is where its baseline is.
+public record text_run {
+    string s;
+    float l;
+    float b;
+    float w;
+    int line = 0;
+    // How much wider each space is, for text that fills its line.
+    float more = 0.0;
+    bool backward = false;
+    // "small" for the small capitals of its look, "up" for letters that stand
+    // upright in a line that goes down; after "line" on a first line that has a
+    // style of its own.
+    string how = "";
+}
+
+// Margins that become one: the largest, and the lowest below 0.
+public record strut {
+    float up = 0.0;
+    float down = 0.0;
+}
+
+public fn with_margin(strut s, float m): strut {
+    return strut(up: m > s.up ? m : s.up, down: m < s.down ? m : s.down);
+}
+
+public fn with_strut(strut s, strut t): strut {
+    return strut(up: t.up > s.up ? t.up : s.up, down: t.down < s.down ? t.down : s.down);
+}
+
+public fn length_of(strut s): float {
+    return s.up + s.down;
+}
+
+// How high something is for what it was asked.
+record answer {
+    bool vertical;
+    float w;
+    float h;
+    float of;
+    float ph;
+    float high;
+}
+
+// What the layout made of an element, beside `laid`, for the few that have some of it. All
+// others of a window have one together, in which nothing is ever set.
+public class laid_more {
+    // With `line-clamp`: how many lines its blocks have in all, and after how
+    // many of them they end, or -1.
+    public int lines_all = 0;
+    public int lines_most = -1;
+    // What is behind the cells of a row or a column of a table that has room
+    // between them, or that they stand out of.
+    public ?array<element> behind = null;
+    public ?way moves_in = null;
+    public float moves_w = 0.0;
+    public float moves_h = 0.0;
+    // The baselines of an element whose lines go across those around it: from where its
+    // own lines start.
+    public float own_base = -1.0;
+    public float own_base_last = -1.0;
+    // Boxes around texts that stand between items, which no program made.
+    public array<element> made = [];
+    // What stands for text that is over the end of a line.
+    public array<text_run> dots = [];
+    // Of its first line, when that has a style of its own.
+    public ?piece first_piece = null;
+    // Where something with `position: absolute` would be without it.
+    public float static_l = 0.0;
+    public float static_b = 0.0;
+    public float static_w = 0.0;
+    public float static_h = 0.0;
+    public ?element static_in = null;
+    // Of what is placed by it, once it has its place.
+    public array<element> waiting = [];
+    // Whether the scrollbars are wanted, after what is positioned has its place.
+    public ?bool wants_v = null;
+    public ?bool wants_h = null;
+    public ?tables.table_look table = null;
+    // Of a table: what is out of the flow in it. Of a cell: how far its
+    // content was moved down.
+    public array<element> outs = [];
+    public float shifted = 0.0;
+    public ?grid.grid_look grid = null;
+    // The tracks that a grid has from the one that it is in.
+    public ?grid.lent lent = null;
+
+    construct(public readonly bool is_none) {}
+}
+
+// What the layout made of an element.
+public class laid {
+    // Whether its height is one that percentages in it do not go by.
+    public bool loose = false;
+    // Whether what stands out of it is not shown, whatever its style says.
+    public bool cut = false;
+    // Its place in the content of the box that it is in, and its size with the
+    // border.
+    public float l = 0.0;
+    public float b = 0.0;
+    public float w = 0.0;
+    public float h = 0.0;
+    // How high it is going to be when that is known before its width, or below 0.
+    public float sure_h = -1.0;
+    // How far `position: relative` moves it, and in how large a box, whose lines go
+    // as `moves_in`.
+    public float dl = 0.0;
+    public float db = 0.0;
+    // From its top to the first and the last baseline, or below 0.
+    public float base = -1.0;
+    public float base_last = -1.0;
+    // Whether its lines, which go across those around it, are as long as its content.
+    public bool by_content = false;
+    // The margins at its end, when they are one with those of its children.
+    public strut after = strut();
+    // How much of its height is the last margin in it.
+    public float tail = 0.0;
+    // Whether nothing in it keeps its margins apart, and when that was found: it is so
+    // until something may change what is in an element, see `tree_state.prepared`.
+    bool hollow = false;
+    int hollow_at = -1;
+    // What it was asked for the last time.
+    float in_w = -1.0;
+    float in_h = -1.0;
+    float in_of = -1.0;
+    float in_ph = -1.0;
+    int pass = -1;
+    // What was found for other questions in this layout.
+    array<answer> known = [];
+    int known_pass = -1;
+    // Its narrowest and widest.
+    float least = 0.0;
+    float most = 0.0;
+    int widths_pass = -1;
+    // Its content: where it starts and how large it is, along its own lines.
+    public float cw = 0.0;
+    public float ch = 0.0;
+    // How far what is in it reaches.
+    public float reach_l = 0.0;
+    public float reach_b = 0.0;
+    // How far the boxes and texts in it reach, those that stand out of boxes in it too, and
+    // without margins; and that from its own border box, where it lets them be seen, or 0.
+    public float far_l = 0.0;
+    public float far_b = 0.0;
+    public float over_l = 0.0;
+    public float over_b = 0.0;
+    // The room for a scrollbar that is in `least` and `most`.
+    float wide_bar = 0.0;
+    // Those that have a place in it, in their order.
+    public array<element> inside = [];
+    // Parts on lines, and texts.
+    public array<piece> pieces = [];
+    public array<text_run> runs = [];
+    public array<lines.line_box> line_boxes = [];
+    // Whether its first and its last line are cut for `text-box-trim` of what is
+    // around it.
+    public bool trims_first = false;
+    public bool trims_last = false;
+    // Whether it is on lines, so that its place is that of its parts.
+    public bool on_line = false;
+    // Where the content is that its place is in, when that is not its parent:
+    // of what is in several columns.
+    public ?element loose_in = null;
+    public ?element container = null;
+    // The element that `position: absolute` goes by.
+    public ?element holder = null;
+    // The parts of the long column that it is laid out in, and where it is there;
+    // see std.ui.fragments.
+    public ?paging page = null;
+    public float page_at = 0.0;
+    // Of what is in columns: where it is in the long one.
+    public ?strip_place strip = null;
+    // The parts that its own columns are, and whether it stands over all of those
+    // that it is in.
+    public ?paging columns = null;
+    public bool across = false;
+    // Lines between columns, as places in the content.
+    public array<piece> rules = [];
+    // Where the content is that they are placed in, when that is not its own.
+    public ?element rules_in = null;
+    // What only some elements need, see `laid_more`; to write to it goes through `mine`.
+    public laid_more more;
+
+    construct(laid_more none) {
+        this.more = none;
+    }
+
+    // Its own, made when it has none yet.
+    fn mine(): laid_more {
+        if (this.more.is_none) {
+            this.more = new laid_more(false);
+        }
+        return this.more;
+    }
+}
+
+// Where a box is in the long column that is cut into `pages`.
+public class strip_place {
+    // How far `position: relative` moves it, once it is cut.
+    public float dl = 0.0;
+    public float db = 0.0;
+
+    construct(public readonly paging pages, public readonly float l, public readonly float b, public readonly float w, public readonly float h) {}
+
+    fn moved(float dl, float db): strip_place {
+        this.dl = dl;
+        this.db = db;
+        return this;
+    }
+}
+
+// How large the window is that an element is in.
+public fn window_of(element e): rect {
+    tree_state t = tree_of(e);
+    return rect(w: t.screen_w, h: t.screen_h);
+}
+
+// Before and after a layout of `root`.
+public fn start(element root) {
+    tree_state t = tree_of(root);
+    if (t.depth == 0) {
+        t.pass++;
+        t.prepared++;
+        t.views = [];
+        t.holders = [root];
+        t.tied = false;
+        if (!laid_of(root).more.is_none) {
+            laid_of(root).more.waiting = [];
+        }
+    }
+    t.depth++;
+}
+
+public fn end(element any) {
+    tree_state t = tree_of(any);
+    t.depth--;
+    if (t.depth == 0) {
+        ?element root = t.holders.first();
+        if (root is element) {
+            settle_waiting(root, facts_of(root), laid_of(root));
+        }
+        t.holders = [];
+    }
+}
+
+// Whether something with `content-visibility: auto` came near to what the window
+// shows, or went away from there, so that all is to be laid out again.
+public fn has_new_views(element root): bool {
+    tree_state t = tree_of(root);
+    if (t.views.is_empty() && !t.drawn_new || t.depth > 0) {
+        return false;
+    }
+    bool out = t.drawn_new;
+    t.drawn_new = false;
+    foreach (t.views as e) {
+        rect r = e.frame;
+        // Half a window more on each side.
+        bool near = t.screen_h <= 0.0 || r.x < t.screen_w * 1.5 && r.x + r.w > -t.screen_w * 0.5 && r.y < t.screen_h * 1.5 && r.y + r.h > -t.screen_h * 0.5 || has_focus(e);
+        int now = near ? 1 : 2;
+        css_box x = e.css_box;
+        if (near && (x.rare?.view ?? 0) == 1) {
+            x.mine().seen_w = e.content.w;
+            x.mine().seen_h = e.content.h;
+        }
+        if ((x.rare?.view ?? 0) != now) {
+            x.mine().view = now;
+            facts f = facts_of(e);
+            out = out || f.skipped == near;
+            f.skipped = !near;
+        }
+    }
+    return out;
+}
+
+// What `contain-intrinsic-width` or `-height` says, for a box that goes by its
+// content no more; with `auto` how large that was the last time.
+fn stated(element e, facts f, bool wide): float {
+    ?value v = f.value_of(wide ? property.contain_intrinsic_width : property.contain_intrinsic_height);
+    if (v is null) {
+        return 0.0;
+    }
+    array<value> all = css.pieces(v);
+    float had = wide ? (e.css_box.rare?.seen_w ?? -1.0) : (e.css_box.rare?.seen_h ?? -1.0);
+    if (f.may_skip && had >= 0.0 && (all.first() ?? v).word == "auto") {
+        return had;
+    }
+    return css.size_of(all.last() ?? css.px(0.0)).px(0.0);
+}
+
+public fn this_pass(element e): int {
+    return tree_of(e).pass;
+}
+
+public fn laid_of(element e): laid {
+    css_box x = e.css_box;
+    ?laid had = x.laid;
+    if (had is laid) {
+        return had;
+    }
+    laid made = new laid(tree_of(e).no_more);
+    x.laid = made;
+    return made;
+}
+
+// ---- floats ----
+
+record float_box {
+    bool left;
+    float l0;
+    float l1;
+    float b0;
+    float b1;
+}
+
+// What floats beside the content of a box, in the coordinates of that box.
+public class floats {
+    array<float_box> all = [];
+    // What of each the text goes around, when that is not all.
+    array<?outline> shapes = [];
+    // How many lines are there, and how many there can be, or -1.
+    public int count = 0;
+    public int most = -1;
+    // The columns: nothing stands over the end of one.
+    public ?paging page = null;
+    // Whether something in it may stand over all columns.
+    public bool spans = false;
+    // Where the box of these floats is in the long column.
+    public float origin = 0.0;
+
+    fn is_empty(): bool {
+        return this.all.is_empty();
+    }
+
+    // Whether the last line that shows is there: `line-clamp`.
+    fn is_over(): bool {
+        return this.most >= 0 && this.count >= this.most;
+    }
+
+    // How far the floats at the left reach between two places.
+    fn left_at(float b, float h, float otherwise): float {
+        float out = otherwise;
+        foreach (this.all as f) {
+            if (f.left && f.l1 > f.l0 && f.b0 < b + h && f.b1 > b && f.l1 > out) {
+                out = f.l1;
+            }
+        }
+        return out;
+    }
+
+    fn right_at(float b, float h, float otherwise): float {
+        float out = otherwise;
+        foreach (this.all as f) {
+            if (!f.left && f.l1 > f.l0 && f.b0 < b + h && f.b1 > b && f.l0 < out) {
+                out = f.l0;
+            }
+        }
+        return out;
+    }
+
+    // The same for lines of text, which go around the shape of a float.
+    fn left_in(float b, float h, float otherwise): float {
+        float out = otherwise;
+        foreach (this.all as i => f) {
+            if (f.left && f.b0 < b + h && f.b1 > b) {
+                ?outline o = this.shapes.get(i);
+                float to = f.l1;
+                if (o is outline) {
+                    ?float x = o.reach(b - f.b0, b + h - f.b0, true);
+                    if (x is null) {
+                        continue;
+                    }
+                    to = f.l0 + x;
+                }
+                out = to > out ? to : out;
+            }
+        }
+        return out;
+    }
+
+    fn right_in(float b, float h, float otherwise): float {
+        float out = otherwise;
+        foreach (this.all as i => f) {
+            if (!f.left && f.b0 < b + h && f.b1 > b) {
+                ?outline o = this.shapes.get(i);
+                float to = f.l0;
+                if (o is outline) {
+                    ?float x = o.reach(b - f.b0, b + h - f.b0, false);
+                    if (x is null) {
+                        continue;
+                    }
+                    to = f.l0 + x;
+                }
+                out = to < out ? to : out;
+            }
+        }
+        return out;
+    }
+
+    fn next_in(float b): float {
+        float next = this.next_after(b);
+        foreach (this.all as i => f) {
+            if (this.shapes.get(i) is outline && f.b0 <= b && f.b1 > b) {
+                // Not in more than some thousand steps.
+                float step = (f.b1 - f.b0) / 4000.0;
+                step = b + (step < 1.0 ? 1.0 : step);
+                return step < next ? step : next;
+            }
+        }
+        return next;
+    }
+
+    fn shape_last(?outline shape) {
+        if (shape is null) {
+            return;
+        }
+        while (this.shapes.length < this.all.length - 1) {
+            this.shapes.push(null);
+        }
+        this.shapes.push(shape);
+    }
+
+    // The next place below `b` where a float ends.
+    fn next_after(float b): float {
+        float out = INF;
+        foreach (this.all as f) {
+            if (f.b1 > b && f.b1 < out) {
+                out = f.b1;
+            }
+        }
+        return out;
+    }
+
+    // Below the floats of a side: 1 left, 2 right, 3 both.
+    fn below(int sides, float b): float {
+        float out = b;
+        foreach (this.all as f) {
+            if ((sides & (f.left ? 1 : 2)) != 0 && f.b1 > out) {
+                out = f.b1;
+            }
+        }
+        return out;
+    }
+
+    // The first place from `b` on where something `w` wide and `h` high fits
+    // between `l0` and `l1`.
+    fn fits_at(float b, float w, float h, float l0, float l1, int side = 0): float {
+        float at = b;
+        while (true) {
+            float left = this.left_at(at, h, l0);
+            float right = this.right_at(at, h, l1);
+            if (right - left >= w - 0.01 || left <= l0 && right >= l1 && !(side != 0 && this.meets(side == 1, at, w, h, l0, l1))) {
+                return at;
+            }
+            float next = this.next_after(at);
+            if (next >= INF) {
+                return at;
+            }
+            at = next;
+        }
+    }
+
+    // Whether one that is wider than its place would stand beside another one of
+    // its side, or over one of the other side.
+    private fn meets(bool left, float b, float w, float h, float l0, float l1): bool {
+        return this.all.any(fn(float_box f) => f.b0 < b + h && f.b1 > b && f.l1 > f.l0 && (f.left == left || (left ? l0 + w > f.l0 + 0.01 : l1 - w < f.l1 - 0.01)));
+    }
+
+    // Puts one there, no higher than the last one; returns its place.
+    fn put(bool left, float w, float h, float b, float l0, float l1, int clears): array<float> {
+        float at = b;
+        foreach (this.all as f) {
+            at = f.b0 > at ? f.b0 : at;
+        }
+        if (clears != 0) {
+            at = this.below(clears, at);
+        }
+        at = this.fits_at(at, w, h > 0.0 ? h : 0.01, l0, l1, left ? 1 : 2);
+        ?paging page = this.page;
+        if (page is paging && h > 0.0) {
+            at = page.fit(this.origin + at, h) - this.origin;
+        }
+        float l = left ? this.left_at(at, h > 0.0 ? h : 0.01, l0) : this.right_at(at, h > 0.0 ? h : 0.01, l1) - w;
+        this.all.push(float_box(left: left, l0: l, l1: l + w, b0: at, b1: at + h));
+        return [l, at];
+    }
+
+    fn bottom(): float {
+        float out = 0.0;
+        foreach (this.all as f) {
+            out = f.b1 > out ? f.b1 : out;
+        }
+        return out;
+    }
+}
+
+// ---- the children ----
+
+// Whether the element shows what it is by itself, as a text field: what is in
+// it is not laid out here.
+public fn is_atom(element e): bool {
+    int known = e.css_box.widget;
+    if (known == 0) {
+        known = !e.is_flowing() || is_widget(e) ? 1 : (has_own_size(e) ? 3 : 2);
+        e.css_box.widget = known;
+    }
+    return known == 1 || known == 3 && layout.shown(e).is_empty() || !(e.icon is null) || e.places_children();
+}
+
+// Whether its class says how large what it draws is.
+fn has_own_size(element e): bool {
+    dom.css_box b = e.css_box;
+    b.asks = true;
+    bool out = e.min_content() != dom.NOT_OWN || e.measure(INF).w != dom.NOT_OWN;
+    b.asks = false;
+    return out;
+}
+
+// The widgets that measure and paint what they show.
+fn is_widget(element e): bool {
+    return e is widget.image || e is widget.delayed_button || e is widget.checkbox || e is widget.input || e is widget.radio || e is widget.toggle || e is widget.dropdown || e is widget.progress || e is widget.slider || e is widget.color_control || e is widget.tab || e is widget.textview || e is widget.menubar || e is widget.multi_select || e is widget.typed_filter || e is widget.tree || e is widget.table || e is code.code_editor || e is dock.dock;
+}
+
+// Whether it is painted as one thing among the text or blocks around it.
+public fn stands_alone(element e): bool {
+    css.display d = e.computed.display;
+    return d == css.display.inline_block || d == css.display.inline_flex || d == css.display.inline_grid || d == css.display.inline_table || is_item(e);
+}
+
+fn is_item(element e): bool {
+    ?element p = laid_of(e).container;
+    if (p is null) {
+        return false;
+    }
+    css.display d = p.computed.display;
+    return d == css.display.flex || d == css.display.inline_flex || d == css.display.grid || d == css.display.inline_grid;
+}
+
+// The children that are shown, with `::before` and `::after`, and with those of
+// `display: contents` in its place.
+public fn kids_of(element e): array<element> {
+    array<element> out = [];
+    css_box x = e.css_box;
+    ?array<element> only = x.rare?.shown;
+    if (only is array<element>) {
+        return only;
+    }
+    ?element first = x.rare?.first;
+    ?element last = x.rare?.last;
+    ?element marker = x.rare?.marker;
+    if (marker is element && is_marker_inside(e)) {
+        out.push(marker);
+    }
+    if (first is element) {
+        out.push(...shown_for(first));
+    }
+    ?element words = x.rare?.words;
+    if (words is element) {
+        out.push(...shown_for(words));
+    }
+    foreach (e.children as c) {
+        // Nearly each stands for itself.
+        if (c.computed.display != css.display.none && c.computed.display != css.display.contents && (c.css_box.rare?.split ?? []).is_empty()) {
+            out.push(c);
+        } else {
+            out.push(...shown_for(c));
+        }
+    }
+    if (last is element) {
+        out.push(...shown_for(last));
+    }
+    return out;
+}
+
+fn is_marker_inside(element e): bool {
+    ?css.passed_style p = e.css_box.passed;
+    return p is css.passed_style && p.is(property.list_style_position, "inside");
+}
+
+// What the layout has for an element: mostly itself.
+fn shown_for(element c): array<element> {
+    css.display d = c.computed.display;
+    if (c.tag == "#text" && !(c.css_box.rare?.split ?? []).is_empty()) {
+        array<element> out = [];
+        foreach ((c.css_box.rare?.split ?? []) as part) {
+            out.push(...shown_for(part));
+        }
+        return out;
+    }
+    if (d == css.display.none && c.tag != "#text") {
+        gone(c);
+        return [];
+    }
+    if (d == css.display.contents && c.tag != "#text") {
+        c.frame = rect();
+        c.content = rect();
+        return c.text != "" ? [c] : kids_of(c);
+    }
+    return [c];
+}
+
+// A box around `kids`, or around the text of `e`, that has the style that `e`
+// passes on.
+public fn anonymous(element e, array<element> kids): element {
+    element part = new element("#box");
+    css.computed c = e.computed;
+    part.computed = css.computed();
+    part.computed.display = css.display.block;
+    part.computed.color = c.color;
+    part.computed.font_family = c.font_family;
+    part.computed.font_size = c.font_size;
+    part.computed.font_weight = c.font_weight;
+    part.computed.italic = c.italic;
+    part.computed.line_height = c.line_height;
+    part.computed.text_align = c.text_align;
+    part.computed.white_space = c.white_space;
+    part.css_box.tree = tree_of(e);
+    part.css_box.passed = e.css_box.passed;
+    part.css_box.lined = e.css_box.lined;
+    part.css_box.flows = true;
+    part.css_box.mine().shown = kids;
+    part.css_box.layered = e.css_box.layered;
+    part.css_box.outlined = e.css_box.outlined;
+    part.styled = true;
+    return part;
+}
+
+// The same with a table around rows and cells that have none.
+public fn whole_tables(element e, array<element> kids, laid x, bool in_text = false): array<element> {
+    if (!kids.any(fn(element k) => tables.is_part(k))) {
+        return kids;
+    }
+    array<element> out = [];
+    array<element> parts = [];
+    bool mixed = in_text || e.computed.display == css.display.inline;
+    foreach (kids as k) {
+        if (tables.is_part(k) || !parts.is_empty() && k.tag == "#text" && text.is_blank(k.text)) {
+            parts.push(k);
+            continue;
+        }
+        if (!parts.is_empty()) {
+            // A blank after the last part is not in the table.
+            ?element blank = tables.is_part(parts.last() ?? k) ? null : parts.pop();
+            element t = tables.around(e, parts, mixed);
+            x.mine().made.push(t);
+            out.push(t);
+            if (blank is element) {
+                out.push(blank);
+            }
+            parts = [];
+        }
+        out.push(k);
+    }
+    if (!parts.is_empty()) {
+        element t = tables.around(e, parts, mixed);
+        x.mine().made.push(t);
+        out.push(t);
+    }
+    return out;
+}
+
+public fn gone(element e) {
+    e.frame = rect();
+    e.content = rect();
+}
+
+// Whether an element goes on a line with its neighbours. Without
+// `--defaults: web` an `inline-block` does when something beside it does.
+public fn is_on_line(element e, bool mixed): bool {
+    if (e.tag == "#text") {
+        return true;
+    }
+    css.display d = e.computed.display;
+    if (d == css.display.inline || d == css.display.inline_flex || d == css.display.inline_grid || d == css.display.inline_table || d == css.display.ruby || d == css.display.ruby_text || d == css.display.ruby_base) {
+        return true;
+    }
+    return d == css.display.contents || d == css.display.inline_block && mixed;
+}
+
+public fn is_mixed(array<element> kids, bool web): bool {
+    return web || kids.any(fn(element k) => k.computed.display != css.display.inline_block && is_on_line(k, false));
+}
+
+// ---- how large ----
+
+// The padding and the border at the four sides, and the room of scrollbars.
+public record inset {
+    float from = 0.0;
+    float to = 0.0;
+    float first = 0.0;
+    float last = 0.0;
+
+    public fn along(): float {
+        return this.from + this.to;
+    }
+
+    public fn down(): float {
+        return this.first + this.last;
+    }
+}
+
+fn is_table_part(css.display d): bool {
+    if (d ==) {
+        css.display.table, css.display.inline_table, css.display.row_group, css.display.header_group, css.display.footer_group, css.display.table_row, css.display.table_cell, css.display.column_group, css.display.table_column, css.display.caption: return true;
+        default: return false;
+    }
+}
+
+// Along the lines of `w`: `from` is at the left of them.
+public fn inset_of(facts f, way w, float of): inset {
+    css.display d = f.c.display;
+    if (is_table_part(d)) {
+        if (d != css.display.table && d != css.display.inline_table && d != css.display.caption && d != css.display.table_cell) {
+            return inset();
+        }
+        ?element t = f.joins;
+        if (t is element && f.edges is null) {
+            // They are known once the table is read.
+            tables.read(t, f);
+        }
+        ?tables.cell_edges e = tables.edges_of(f);
+        if (e is tables.cell_edges && d != css.display.table_cell) {
+            return inset(from: e.side(w.left), to: e.side(w.right), first: e.side(w.first), last: e.side(w.last));
+        }
+        if (e is tables.cell_edges) {
+            return inset(from: f.padding(w.left, of) + e.side(w.left), to: f.padding(w.right, of) + e.side(w.right), first: f.padding(w.first, of) + e.side(w.first), last: f.padding(w.last, of) + e.side(w.last));
+        }
+    }
+    return inset(from: f.padding(w.left, of) + f.border(w.left), to: f.padding(w.right, of) + f.border(w.right), first: f.padding(w.first, of) + f.border(w.first), last: f.padding(w.last, of) + f.border(w.last));
+}
+
+public record margins {
+    float from = 0.0;
+    float to = 0.0;
+    float first = 0.0;
+    float last = 0.0;
+    bool auto_from = false;
+    bool auto_to = false;
+    bool auto_first = false;
+    bool auto_last = false;
+
+    public fn along(): float {
+        return this.from + this.to;
+    }
+
+    public fn down(): float {
+        return this.first + this.last;
+    }
+}
+
+public fn margins_of(facts f, way w, float of): margins {
+    size a = f.margin(w.left);
+    size b = f.margin(w.right);
+    size c = f.margin(w.first);
+    size d = f.margin(w.last);
+    return margins(from: a.px(of), to: b.px(of), first: c.px(of), last: d.px(of), auto_from: a.is_auto(), auto_to: b.is_auto(), auto_first: c.is_auto(), auto_last: d.is_auto());
+}
+
+// A size with the border, of one that `width` or another property gives; below 0
+// when it gives none. `around` is the padding and the border that way.
+public fn given(facts f, size s, float of, float around): float {
+    if (!s.is_length() || s.has_percent() && of < 0.0) {
+        return -1.0;
+    }
+    float v = s.px(of) + (f.bordered ? 0.0 : around);
+    return v < around ? around : v;
+}
+
+// Whether a word such as `min-content` says the size.
+public fn is_word_size(size s): bool {
+    return s.unit == unit.min_content || s.unit == unit.max_content || s.unit == unit.fit_content || s.unit == unit.stretch;
+}
+
+// The size along the lines that a word asks for, when `room` is there.
+fn worded(element e, size s, float room, float around, float of): float {
+    if (s.unit == unit.stretch) {
+        return room;
+    }
+    widths x = widths_of(e);
+    if (s.unit == unit.min_content) {
+        return x.least;
+    }
+    if (s.unit == unit.max_content) {
+        return x.most;
+    }
+    float upto = css.fit_most(s, of);
+    float most = upto < 0.0 ? room : upto + (facts_of(e).bordered ? 0.0 : around);
+    return clamp(most, x.least, x.most);
+}
+
+public fn clamp(float v, float lo, float hi): float {
+    float out = v > hi ? hi : v;
+    return out < lo ? lo : out;
+}
+
+// How high it is by its content, `wide` along the lines, for a word such as
+// `min-content`; below 0 when that is not known.
+public fn by_content(element e, size s, way w, float of, float wide): float {
+    return wide < 0.0 || s.unit == unit.stretch || !e.css_box.flows || e.computed.display == css.display.table || e.computed.display == css.display.inline_table ? -1.0 : ask(e, w, wide, -2.0, of, -1.0);
+}
+
+// Keeps a size between `min-width` and `max-width`, or the heights without
+// `along`; `room` is what there is, or for a height how wide it is.
+public fn limited(element e, facts f, float v, bool along, way w, float of, float around, float room): float {
+    bool tall = w.vertical == along;
+    size most = f.most(tall);
+    size least = f.least(tall);
+    float out = f.mixed_wide(tall, v, of, around);
+    float hi = given(f, most, of, around);
+    if (hi < 0.0 && is_word_size(most)) {
+        hi = along ? worded(e, most, room, around, of) : by_content(e, most, w, of, room);
+        hi = f.mixed_most(tall, hi, of, around);
+    }
+    if (hi >= 0.0 && out > hi) {
+        out = hi;
+    }
+    float lo = given(f, least, of, around);
+    if (lo < 0.0 && is_word_size(least)) {
+        lo = along ? worded(e, least, room, around, of) : by_content(e, least, w, of, room);
+    }
+    // `calc-size(auto, …)` starts from none of it.
+    lo = lo >= 0.0 || least.is_auto() ? f.mixed_least(tall, lo, of, around) : lo;
+    if (lo >= 0.0 && out < lo) {
+        out = lo;
+    }
+    return out < around ? around : out;
+}
+
+// The narrowest and the widest that an element is by its content, with its
+// border.
+public record widths {
+    float least = 0.0;
+    float most = 0.0;
+}
+
+// Of the element with its own content; `width` is not looked at.
+// The room that a scrollbar takes from the lines of an element, one that shows or whose
+// room is kept.
+fn bar_along(element e, facts f): float {
+    string how = f.way.vertical ? f.over_x : f.over_y;
+    float room = f.way.vertical ? layout.bar_high() : layout.bar_wide();
+    if (!f.web) {
+        return how == "scroll" ? room : 0.0;
+    }
+    if (how == "visible" || how == "clip" || f.word_of(property.scrollbar_width, "auto") == "none") {
+        return 0.0;
+    }
+    ?value gutter = f.value_of(property.scrollbar_gutter);
+    if (gutter is value && gutter.word != "auto") {
+        return css.pieces(gutter).any(fn(value v) => v.word == "both-edges") ? 2.0 * room : room;
+    }
+    return how == "scroll" || how == "auto" && (f.way.vertical ? e.bar_h : e.bar_v) ? room : 0.0;
+}
+
+public fn widths_of(element e): widths {
+    laid x = laid_of(e);
+    if (x.widths_pass == this_pass(e)) {
+        return widths(least: x.least, most: x.most);
+    }
+    facts f = facts_of(e);
+    inset p = inset_of(f, f.way, 0.0);
+    widths out = widths();
+    if (!e.css_box.flows || is_atom(e)) {
+        bool leaf = is_atom(e) || layout.shown(e).is_empty();
+        if (f.own_w > 0.0) {
+            float ph = -1.0;
+            ?element box = e.parent;
+            if (f.web && f.by_height && !f.way.vertical && box is element) {
+                ph = room_down(box);
+            }
+            float w = picture_along(e, f, f.way, -1.0, ph) - p.along();
+            out = widths(least: w, most: w);
+        } elseif (leaf) {
+            out = f.way.vertical ? widths(least: e.measure(INF).h, most: e.measure(INF).h) : widths(least: e.min_content(), most: e.measure(INF).w);
+        } else {
+            out = widths(least: layout.content_width(e, true), most: layout.content_width(e, false));
+        }
+    } elseif (f.contains("size") || f.contains("inline-size")) {
+        float w = stated(e, f, !f.way.vertical);
+        out = widths(least: w, most: w);
+    } else {
+        css.display d = f.c.display;
+        if (e.tag == "#ruby") {
+            out = ruby.widths_in(e);
+        } elseif (d == css.display.flex || d == css.display.inline_flex) {
+            out = flex.widths_in(e, f);
+        } elseif (d == css.display.grid || d == css.display.inline_grid) {
+            out = grid.widths_in(e, f);
+        } elseif (d == css.display.table || d == css.display.inline_table) {
+            out = tables.widths_in(e, f);
+        } else {
+            out = block_widths(e, f);
+        }
+    }
+    float bar = bar_along(e, f);
+    x.wide_bar = bar;
+    out.least += p.along() + bar;
+    out.most += p.along() + bar;
+    x.least = out.least;
+    x.most = out.most;
+    x.widths_pass = this_pass(e);
+    return out;
+}
+
+// What an element adds to the width of what it is in, with its margins: `w` is
+// the way of that.
+public fn part_widths(element e, way w): widths {
+    facts f = facts_of(e);
+    margins m = margins_of(f, w, 0.0);
+    float around = inset_of(f, w, 0.0).along();
+    bool tall = w.vertical;
+    size s = f.wide(tall);
+    float v = given(f, s, -1.0, around);
+    widths out = widths();
+    if (v >= 0.0) {
+        out = widths(least: v, most: v);
+        if (f.web && f.own_w > 0.0 && f.most(tall).has_percent()) {
+            // A picture with `max-width: 100%` gets as narrow as it has to.
+            out.least = around;
+        }
+        if (f.c.display == css.display.table || f.c.display == css.display.inline_table) {
+            // Never less than its cells need.
+            float need = widths_of(e).least;
+            out = need > v ? widths(least: need, most: need) : out;
+        }
+    } else {
+        float by = ratio_wide(e, f, w, f.web && f.by_height && !tall ? high_of(e, f) : -1.0);
+        if (by >= 0.0 && (s.is_auto() || f.web && s.has_percent() && !is_atom(e) || is_word_size(s) && s.unit != unit.stretch)) {
+            out = widths(least: by, most: by);
+        } elseif (f.way.vertical != w.vertical) {
+            float h = lay_own(e, -1.0, -1.0, 0.0, -1.0);
+            out = widths(least: h, most: h);
+        } else {
+            widths own = widths_of(e);
+            float upto = s.unit == unit.fit_content ? css.fit_most(s, -1.0) : -1.0;
+            if (upto >= 0.0) {
+                float fits = clamp(upto + (f.bordered ? 0.0 : around), own.least, own.most);
+                own = widths(least: fits, most: fits);
+            }
+            out = s.unit == unit.min_content ? widths(least: own.least, most: own.least) : (s.unit == unit.max_content ? widths(least: own.most, most: own.most) : own);
+            if ((s.has_percent() || f.web && f.most(tall).has_percent()) && is_atom(e) && e.tag == "img") {
+                out.least = around;
+            }
+        }
+        if (f.mixes) {
+            out = widths(least: f.mixed_wide(tall, out.least, -1.0, around), most: f.mixed_wide(tall, out.most, -1.0, around));
+        }
+        if (f.ratio > 0.0) {
+            out = widths(least: tied(e, f, w, out.least, -1.0), most: tied(e, f, w, out.most, -1.0));
+        }
+    }
+    float hi = given(f, f.most(tall), -1.0, around);
+    float lo = given(f, f.least(tall), -1.0, around);
+    if (f.web && f.way.vertical == w.vertical) {
+        if (hi < 0.0 && is_word_size(f.most(tall)) && f.most(tall).unit != unit.stretch) {
+            float upto = f.most(tall).unit == unit.fit_content ? css.fit_most(f.most(tall), -1.0) : -1.0;
+            hi = f.most(tall).unit == unit.min_content ? widths_of(e).least : widths_of(e).most;
+            hi = upto >= 0.0 ? clamp(upto + (f.bordered ? 0.0 : around), widths_of(e).least, hi) : hi;
+            hi = f.mixed_most(tall, hi, -1.0, around);
+        }
+        if (lo < 0.0 && is_word_size(f.least(tall)) && f.least(tall).unit != unit.stretch) {
+            float upto = f.least(tall).unit == unit.fit_content ? css.fit_most(f.least(tall), -1.0) : -1.0;
+            lo = f.least(tall).unit == unit.max_content ? widths_of(e).most : widths_of(e).least;
+            lo = upto >= 0.0 ? clamp(upto + (f.bordered ? 0.0 : around), lo, widths_of(e).most) : lo;
+        }
+    }
+    lo = lo >= 0.0 || f.least(tall).is_auto() ? f.mixed_least(tall, lo, -1.0, around) : lo;
+    if (hi >= 0.0) {
+        out = widths(least: out.least > hi ? hi : out.least, most: out.most > hi ? hi : out.most);
+    }
+    if (lo >= 0.0) {
+        float lo_most = f.web && f.way.vertical == w.vertical && f.least(tall).unit == unit.fit_content && css.fit_most(f.least(tall), -1.0) < 0.0 && f.least(tall).value > -10.0 ? f.mixed_least(tall, widths_of(e).most, -1.0, around) : lo;
+        out = widths(least: out.least < lo ? lo : out.least, most: out.most < lo_most ? lo_most : out.most);
+    }
+    return widths(least: out.least + m.along(), most: out.most + m.along());
+}
+
+fn block_widths(element e, facts f): widths {
+    array<element> kids = whole_tables(e, kids_of(e), new laid(tree_of(e).no_more));
+    ?columns_ask cols = columns_of(e, f);
+    bool mixed = is_mixed(kids, f.web);
+    widths out = widths();
+    array<element> group = [];
+    float floated = 0.0;
+    if (e.text != "" && kids.is_empty()) {
+        return lines.widths_in(e, f, [e]);
+    }
+    foreach (group_of(kids, mixed) as g) {
+        element k = g.first() ?? e;
+        if (is_on_line(k, mixed) && !facts_of(k).is_out() && facts_of(k).floats == 0 || g.length > 1) {
+            widths w = lines.widths_in(e, f, g);
+            out = widths(least: w.least > out.least ? w.least : out.least, most: w.most + floated > out.most ? w.most + floated : out.most);
+            floated = 0.0;
+            continue;
+        }
+        facts kf = facts_of(k);
+        if (kf.is_out()) {
+            continue;
+        }
+        widths w = part_widths(k, f.way);
+        out.least = w.least > out.least ? w.least : out.least;
+        if (kf.floats != 0) {
+            floated = kf.clears != 0 ? w.most : floated + w.most;
+            out.most = floated > out.most ? floated : out.most;
+        } else {
+            float most = kf.is_apart() ? w.most + floated : w.most;
+            out.most = most > out.most ? most : out.most;
+            floated = 0.0;
+        }
+    }
+    if (cols is columns_ask) {
+        float gaps = cols.gap * float(cols.count > 1 ? cols.count - 1 : 0);
+        if (cols.count > 0) {
+            float each = cols.width > 0.0 ? cols.width : out.most;
+            return widths(least: (cols.width > 0.0 ? cols.width : out.least) * float(cols.count) + gaps, most: each * float(cols.count) + gaps);
+        }
+        out.least = cols.width < out.least ? cols.width : out.least;
+        out.most = cols.width > out.most ? cols.width : out.most;
+    }
+    return out;
+}
+
+// The size along the lines of `w` that `aspect-ratio` gives, when the other one
+// is known: `other`, or what the style says; below 0 for none.
+public fn ratio_along(element e, facts f, way w, float other): float {
+    float r = f.ratio;
+    if (r <= 0.0 || f.ratio_auto && is_atom(e) && e.tag == "img" && f.own_w < 0.0) {
+        return -1.0;
+    }
+    inset p = inset_of(f, w, 0.0);
+    float h = other;
+    if (h < 0.0) {
+        h = given(f, f.wide(!w.vertical), -1.0, p.down());
+        h = h >= 0.0 ? limited(e, f, h, false, w, -1.0, p.down(), -1.0) : h;
+    }
+    if (h < 0.0) {
+        return -1.0;
+    }
+    float by = w.vertical ? 1.0 / r : r;
+    return f.bordered && !f.ratio_auto ? h * by : (h - p.down()) * by + p.along();
+}
+
+// The same, but no smaller than what is in it when `min-width` is `auto`.
+fn ratio_wide(element e, facts f, way w, float other): float {
+    float v = ratio_along(e, f, w, other);
+    if (v < 0.0 || !f.web || is_atom(e) || !e.css_box.flows || !f.least(w.vertical).is_auto() || f.over_x != "visible" || f.over_y != "visible") {
+        return v;
+    }
+    if (f.way.vertical != w.vertical) {
+        if (other < 0.0) {
+            return v;
+        }
+        float own = lay_box(e, other, -2.0, 0.0, -1.0);
+        return own > v ? own : v;
+    }
+    float least = widths_of(e).least;
+    return least > v ? least : v;
+}
+
+// How high the content of `p` will be, for a percentage in it; below 0 when that
+// is not known. In a grid it would be of the cell.
+fn room_down(element p): float {
+    facts pf = facts_of(p);
+    css.display d = p.computed.display;
+    if (!pf.web || pf.way.vertical || d == css.display.grid || d == css.display.inline_grid || d == css.display.table_cell || boxes.is_row_like(d)) {
+        return -1.0;
+    }
+    float h = high_of(p, pf);
+    return h < 0.0 ? h : positive(h - inset_of(pf, boxes.USUAL, 0.0).down());
+}
+
+// The height with the border that an element will have before anything of it is
+// laid out, also by what it is in; below 0 when only its content says it.
+fn high_of(element e, facts f): float {
+    laid x = laid_of(e);
+    if (x.sure_h >= 0.0) {
+        return x.sure_h;
+    }
+    size s = f.c.height;
+    bool part = s.has_percent() || f.c.max_height.has_percent() || f.c.min_height.has_percent();
+    ?element p = e.parent;
+    float of = -1.0;
+    if (part && p is element && f.place != place.absolute && f.place != place.fixed) {
+        of = room_down(p);
+    }
+    float down = inset_of(f, boxes.USUAL, 0.0).down();
+    float h = given(f, s, of, down);
+    if (h < 0.0 && f.ratio > 0.0 && s.is_auto() && !is_atom(e)) {
+        float wide = given(f, f.c.width, -1.0, inset_of(f, boxes.USUAL, 0.0).along());
+        h = wide < 0.0 ? wide : ratio_down(e, f, boxes.USUAL, wide, 0.0);
+    }
+    return h < 0.0 ? h : limited(e, f, h, false, boxes.USUAL, of, down, -1.0);
+}
+
+// The limits of the size down the lines of `w` count for the one along them too,
+// when `aspect-ratio` ties the two: `v` within them.
+public fn tied(element e, facts f, way w, float v, float ph): float {
+    if (f.ratio <= 0.0 || !f.web || is_atom(e)) {
+        return v;
+    }
+    float down = inset_of(f, w, 0.0).down();
+    float hi = given(f, f.most(!w.vertical), ph, down);
+    float lo = given(f, f.least(!w.vertical), ph, down);
+    float out = v;
+    if (hi >= 0.0) {
+        hi = ratio_along(e, f, w, hi > lo ? hi : lo);
+        out = hi < out ? hi : out;
+    }
+    if (lo >= 0.0) {
+        lo = ratio_along(e, f, w, lo);
+        out = lo > out ? lo : out;
+    }
+    return out;
+}
+
+public fn ratio_down(element e, facts f, way w, float along, float of): float {
+    float r = f.ratio;
+    if (r <= 0.0 || f.ratio_auto && is_atom(e) && e.tag == "img" && f.own_w < 0.0) {
+        return -1.0;
+    }
+    inset p = inset_of(f, w, of);
+    float by = w.vertical ? r : 1.0 / r;
+    return f.bordered && !f.ratio_auto ? along * by : (along - p.along()) * by + p.down();
+}
+
+// The height with the border that the style gives, or below 0: `ph` is the
+// height that a percentage is of.
+public fn height_given(element e, facts f, way w, float along, float of, float ph): float {
+    inset p = inset_of(f, w, of);
+    float h = given(f, f.wide(!w.vertical), ph, p.down());
+    if (f.web && ph >= 0.0 && f.wide(!w.vertical).unit == unit.stretch) {
+        h = positive(ph - margins_of(f, w, of).down());
+    }
+    if (h < 0.0 && f.mixes && f.own_h > 0.0 && f.c.height.is_mixed() && f.c.width.is_auto() && !w.vertical) {
+        h = f.own_h + p.down();
+    } elseif (h < 0.0 && !is_word_size(f.wide(!w.vertical))) {
+        h = ratio_down(e, f, w, along, of);
+        if (h >= 0.0 && f.over_y == "visible" && f.least(!w.vertical).is_auto() && f.web && !flex.wraps_down(f)) {
+            // Its content may make it higher.
+            float own = f.way.vertical == w.vertical ? lay_box(e, along, -2.0, of, ph) - laid_of(e).tail : h;
+            h = own > h ? own : h;
+        }
+    }
+    return h < 0.0 ? h : limited(e, f, h, false, w, ph, p.down(), along);
+}
+
+// How wide a block is in `room`, without its margins.
+public fn width_in(element e, facts f, way w, float room, float of, float ph): float {
+    inset p = inset_of(f, w, of);
+    size s = f.wide(w.vertical);
+    float v = given(f, s, of, p.along());
+    if (v < 0.0) {
+        if (f.own_w > 0.0 && s.unit != unit.stretch) {
+            v = picture_along(e, f, w, of, ph);
+        } else {
+            float h = given(f, f.wide(!w.vertical), ph, p.down());
+            h = h >= 0.0 ? limited(e, f, h, false, w, ph, p.down(), -1.0) : h;
+            v = h >= 0.0 && s.unit != unit.stretch ? ratio_wide(e, f, w, h) : -1.0;
+            if (v < 0.0 && is_word_size(s)) {
+                v = tied(e, f, w, worded(e, s, room, p.along(), of), ph);
+            } elseif (v < 0.0) {
+                css.display d = f.c.display;
+                bool shrinks = d == css.display.table || d == css.display.inline_table || f.web && is_atom(e) || d == css.display.inline_block && !f.web;
+                bool across = f.way.vertical != w.vertical && f.web && e.css_box.flows && !is_atom(e);
+                v = across ? lay_own(e, -1.0, -1.0, of, ph) : (shrinks ? shrunk(e, room) : room);
+                v = tied(e, f, w, v, ph);
+            }
+        }
+    }
+    float out = limited(e, f, v, true, w, of, p.along(), room);
+    if ((f.c.display == css.display.table || f.c.display == css.display.inline_table) && f.way.vertical == w.vertical) {
+        // Never less than its cells need.
+        float least = widths_of(e).least;
+        return out < least ? least : out;
+    }
+    return out;
+}
+
+// How wide a picture is when `width` does not say it: as CSS 2.2 10.4 has it.
+public fn picture_along(element e, facts f, way w, float of, float ph): float {
+    inset p = inset_of(f, w, of);
+    float g = given(f, f.wide(!w.vertical), ph, p.down());
+    if (f.mixes && g < 0.0 && (w.vertical ? f.c.width : f.c.height).is_mixed()) {
+        g = (w.vertical ? f.own_w : f.own_h) + p.down();
+    }
+    if (g >= 0.0) {
+        float high = limited(e, f, g, false, w, ph, p.down(), -1.0);
+        return ratio_along(e, f, w, high);
+    }
+    float ow = w.vertical ? f.own_h : f.own_w;
+    float oh = w.vertical ? f.own_w : f.own_h;
+    float r = w.vertical ? 1.0 / f.ratio : f.ratio;
+    if (oh * r != ow) {
+        // `aspect-ratio` has another one.
+        oh = ow / r;
+    }
+    fn(size, float, float, float): float limit = fn(size s, float base, float around, float otherwise): float {
+        float v = given(f, s, base, around);
+        return v < 0.0 ? otherwise : v - around;
+    } using (f);
+    float lo_w = limit(f.least(w.vertical), of, p.along(), 0.0);
+    float hi_w = limit(f.most(w.vertical), of, p.along(), 1.0e9);
+    float lo_h = limit(f.least(!w.vertical), ph, p.down(), 0.0);
+    float hi_h = limit(f.most(!w.vertical), ph, p.down(), 1.0e9);
+    hi_w = hi_w < lo_w ? lo_w : hi_w;
+    hi_h = hi_h < lo_h ? lo_h : hi_h;
+    float v = ow;
+    if (ow > hi_w && oh > hi_h) {
+        v = hi_w / ow <= hi_h / oh ? hi_w : (lo_w > hi_h * r ? lo_w : hi_h * r);
+    } elseif (ow < lo_w && oh < lo_h) {
+        v = lo_w / ow <= lo_h / oh ? (hi_w < lo_h * r ? hi_w : lo_h * r) : lo_w;
+    } elseif (ow > hi_w) {
+        v = hi_w;
+    } elseif (ow < lo_w) {
+        v = lo_w;
+    } elseif (oh > hi_h) {
+        v = lo_w > hi_h * r ? lo_w : hi_h * r;
+    } elseif (oh < lo_h) {
+        v = hi_w < lo_h * r ? hi_w : lo_h * r;
+    }
+    return v + p.along();
+}
+
+// As wide as the content asks for, within `room`.
+public fn shrunk(element e, float room): float {
+    widths x = widths_of(e);
+    return clamp(room, x.least, x.most);
+}
+
+// ---- laying out one element ----
+
+// Lays out an element whose lines go as `outer`, `w` by `h` with its border
+// that way; `h` below 0 for as high as it needs. Returns how high it is. `of` is
+// the width that percentages are of, and `ph` the height, or below 0.
+public fn lay(element e, way outer, float w, float h, float of, float ph): float {
+    laid x = laid_of(e);
+    forget_last(e, x);
+    float got = lay_now(e, x, outer, w, h, of, ph);
+    x.known.push(answer(vertical: outer.vertical, w: w, h: h, of: of, ph: ph, high: got));
+    return got;
+}
+
+// What the last layout knew of it.
+fn forget_last(element e, laid x) {
+    if (x.known_pass == this_pass(e)) {
+        return;
+    }
+    x.known = [];
+    x.known_pass = this_pass(e);
+    x.loose = false;
+    if (facts_of(e).may_skip) {
+        tree_of(e).views.push(e);
+    }
+}
+
+// What is known of it is not so any more.
+public fn forget(laid x) {
+    x.pass = -1;
+    x.known = [];
+}
+
+// How high it would be. It may be laid out in another way after this, so its
+// places count only after `lay`.
+public fn ask(element e, way outer, float w, float h, float of, float ph): float {
+    laid x = laid_of(e);
+    if (x.known_pass == this_pass(e)) {
+        foreach (x.known as a) {
+            if (a.w == w && a.h == h && a.of == of && a.ph == ph && a.vertical == outer.vertical) {
+                return a.high;
+            }
+        }
+    }
+    return lay(e, outer, w, h, of, ph);
+}
+
+fn lay_now(element e, laid x, way outer, float w, float h, float of, float given_ph): float {
+    facts f = facts_of(e);
+    float ph = f.by_height || f.way.vertical != outer.vertical ? given_ph : -1.0;
+    if (f.way.vertical == outer.vertical || !e.css_box.flows) {
+        float got = lay_box(e, w, h, of, ph);
+        x.w = w;
+        x.h = got;
+        return got;
+    }
+    // Its lines go across those around it: what is wide for one is high for
+    // the other.
+    float along = h;
+    x.by_content = h < 0.0 && f.wide(true).is_auto();
+    if (h < 0.0) {
+        along = own_along(e, f, of, ph, w);
+    }
+    discard lay_box(e, along, w, of, -1.0);
+    x.w = w;
+    x.h = along;
+    if (x.base >= 0.0) {
+        x.mine().own_base = x.base;
+        x.mine().own_base_last = x.base_last;
+    }
+    x.base = -1.0;
+    x.base_last = -1.0;
+    return along;
+}
+
+// How long the lines are of something whose lines go across those around it.
+fn own_along(element e, facts f, float of, float ph, float high = -1.0): float {
+    inset p = inset_of(f, f.way, of);
+    float room = ph >= 0.0 ? ph : (f.way.vertical ? window_of(e).h : window_of(e).w);
+    // In a row whose height goes by it, a part of that height is none.
+    float part = ph < -1.5 ? -1.0 : room;
+    float v = given(f, f.wide(f.way.vertical), part, p.along());
+    size down = f.wide(!f.way.vertical);
+    if (v < 0.0 && f.web && f.ratio > 0.0 && high >= 0.0 && down.is_length() && !(down.has_percent() && of < 0.0)) {
+        v = ratio_wide(e, f, f.way, high);
+    }
+    if (v < 0.0) {
+        widths own = widths_of(e);
+        // Parts of a width in its padding count now.
+        float more = p.along() - inset_of(f, f.way, 0.0).along();
+        v = clamp(positive(room - margins_of(f, f.way, of).along()), own.least + more, own.most + more);
+    }
+    if (f.c.display == css.display.table || f.c.display == css.display.inline_table) {
+        // Never less than its cells need.
+        float least = widths_of(e).least;
+        v = v < least ? least : v;
+    }
+    return limited(e, f, v, true, f.way, part, p.along(), room);
+}
+
+// How high it is along its own lines, as wide as its content.
+fn lay_own(element e, float w, float h, float of, float ph): float {
+    facts f = facts_of(e);
+    float along = w >= 0.0 ? w : own_along(e, f, of, ph);
+    return lay_box(e, along, h, of, ph);
+}
+
+// The same along its own lines. With `ctx` the element is in the flow of that
+// box, and what floats there is beside its lines; its content starts at
+// (`ol`, `ob`) there. `h` of -2 is as high as the content needs, whatever the
+// style says.
+public fn lay_box(element e, float w, float h, float of, float ph, ?floats ctx = null, float ol = 0.0, float ob = 0.0): float {
+    laid x = laid_of(e);
+    if (x.pass == this_pass(e) && ctx is null && x.in_w == w && x.in_h == h && x.in_of == of && x.in_ph == ph) {
+        return x.h;
+    }
+    facts f = facts_of(e);
+    forget_last(e, x);
+    x.pass = ctx is null ? this_pass(e) : -1;
+    x.in_w = w;
+    x.in_h = h;
+    x.in_of = of;
+    x.in_ph = ph;
+    x.after = strut();
+    x.base = -1.0;
+    x.base_last = -1.0;
+    if (!x.more.is_none) {
+        x.more.own_base = -1.0;
+        x.more.own_base_last = -1.0;
+        x.more.shifted = 0.0;
+    }
+    x.w = w;
+    if (!e.css_box.flows || is_atom(e)) {
+        x.h = lay_old(e, f, x, w, h, of, ph);
+        return x.h;
+    }
+    css.display d = f.c.display;
+    if (d == css.display.table || d == css.display.inline_table) {
+        x.h = tables.lay_table(e, f, x, w, h, of, ph);
+        return x.h;
+    }
+    inset p = inset_of(f, f.way, of);
+    if (!f.scrolls()) {
+        e.bar_v = false;
+        e.bar_h = false;
+        p = f.word_of(property.scrollbar_gutter, "auto") == "auto" ? p : with_bars(e, f, p);
+        x.h = lay_inside(e, f, x, w, h, of, ph, p, ctx, ol, ob);
+        if (f.web) {
+            note_over(e, f, x, w, x.h, of);
+        }
+        return x.h;
+    }
+    x.over_l = 0.0;
+    x.over_b = 0.0;
+    // The bars take room from the content; see `layout.place`.
+    e.bar_v = f.over_y == "scroll" || e.bar_v && f.over_y == "auto";
+    e.bar_h = f.over_x == "scroll" || e.bar_h && f.over_x == "auto";
+    float out = 0.0;
+    for (int i = 0; i < 4; i++) {
+        inset q = with_bars(e, f, p);
+        out = lay_inside(e, f, x, w, h, of, ph, q, ctx, ol, ob);
+        float iw = w - q.along();
+        float ih = out - q.down();
+        bool along = x.reach_l > iw + 0.5 || f.web && x.far_l > iw + f.padding(f.way.right, of) + 0.5;
+        bool down = x.reach_b > ih + 0.5 || f.web && x.far_b > ih + f.padding(f.way.last, of) + 0.5;
+        bool v = f.way.vertical ? along : down;
+        bool a = f.way.vertical ? down : along;
+        v = f.over_y == "scroll" || f.over_y == "auto" && (v || i > 0 && e.bar_v);
+        a = f.over_x == "scroll" || f.over_x == "auto" && (a || i > 0 && e.bar_h);
+        if (v == e.bar_v && a == e.bar_h) {
+            break;
+        }
+        e.bar_v = v;
+        e.bar_h = a;
+    }
+    if (f.web && x.widths_pass == this_pass(e) && bar_along(e, f) != x.wide_bar) {
+        // What is as wide as its content had no room for the bar, or for one that is gone.
+        tree_of(e).drawn_new = true;
+    }
+    x.h = out;
+    return out;
+}
+
+// Whether the bars of an element show: they take no room when they are off.
+fn with_bars(element e, facts f, inset p): inset {
+    inset q = p;
+    if (f.word_of(property.scrollbar_width, "auto") == "none") {
+        return q;
+    }
+    ?value gutter = f.value_of(property.scrollbar_gutter);
+    if (gutter is value && gutter.word != "auto" && !f.way.vertical && f.over_y != "visible" && f.over_y != "clip") {
+        // Its room is there without the bar too, and at the other side.
+        bool both = css.pieces(gutter).any(fn(value v) => v.word == "both-edges");
+        float room = layout.bar_wide();
+        q.to += e.bar_v ? 0.0 : room;
+        q.from += both ? room : 0.0;
+    } elseif (gutter is value && gutter.word != "auto" && f.web && f.way.vertical && f.way.right == boxes.BOTTOM && f.over_x != "visible" && f.over_x != "clip") {
+        bool both = css.pieces(gutter).any(fn(value v) => v.word == "both-edges");
+        q.to += e.bar_h ? 0.0 : layout.bar_high();
+        q.from += both ? layout.bar_high() : 0.0;
+    }
+    if (e.bar_v) {
+        float wide = layout.bar_wide();
+        if (f.way.right == boxes.RIGHT) {
+            q.to += wide;
+        } elseif (f.way.last == boxes.RIGHT) {
+            q.last += wide;
+        } else {
+            q.first += wide;
+        }
+    }
+    if (e.bar_h) {
+        float high = layout.bar_high();
+        if (f.way.last == boxes.BOTTOM) {
+            q.last += high;
+        } elseif (f.way.right == boxes.BOTTOM) {
+            q.to += high;
+        } else {
+            q.from += high;
+        }
+    }
+    return q;
+}
+
+// An element that std.ui.layout lays out, or that measures itself.
+fn lay_old(element e, facts f, laid x, float w, float h, float of, float ph): float {
+    if (h >= 0.0) {
+        x.base = old_base(e, f, w, h);
+        x.base_last = x.base;
+        return h;
+    }
+    float out = 0.0;
+    if (e.css_box.flows) {
+        inset p = inset_of(f, boxes.USUAL, of);
+        float cw = w - p.along();
+        out = (f.own_w > 0.0 ? (f.mixes && f.c.height.is_mixed() && f.c.width.is_auto() ? f.own_h : positive(cw) / f.ratio) : e.measure(cw < 0.0 ? 0.0 : cw).h) + p.down();
+        if (h > -1.5) {
+            float g = given(f, f.c.height, ph, p.down());
+            out = limited(e, f, g >= 0.0 ? g : out, false, boxes.USUAL, ph, p.down(), -1.0);
+        }
+    } else {
+        out = layout.height_for(e, w, ph);
+    }
+    x.base = old_base(e, f, w, out);
+    x.base_last = x.base;
+    return out;
+}
+
+// Where the first line of text of such an element is.
+fn old_base(element e, facts f, float w, float h): float {
+    if (e.text == "" && e.children.is_empty() || e.tag == "img") {
+        return -1.0;
+    }
+    inset p = inset_of(f, boxes.USUAL, w);
+    if (e.text != "" || is_atom(e)) {
+        float lh = text.line_height(e.computed);
+        float room = h - p.down();
+        // A widget has its text in the middle.
+        float top = is_atom(e) && room > lh ? (room - lh) / 2.0 : 0.0;
+        return p.first + top + text.baseline(e.computed, lh);
+    }
+    element k = layout.shown(e).first() ?? e;
+    if (k == e) {
+        return -1.0;
+    }
+    facts kf = facts_of(k);
+    float kh = layout.height_for(k, w - p.along(), -1.0);
+    float b = old_base(k, kf, w - p.along(), kh);
+    float top = css.align.center == e.computed.align_items && e.computed.display == css.display.flex ? (h - p.down() - kh) / 2.0 : k.computed.margin_top.px(w);
+    return b < 0.0 ? b : p.first + top + b;
+}
+
+fn lay_inside(element e, facts f, laid x, float w, float h, float of, float ph, inset p, ?floats ctx, float ol, float ob): float {
+    float cw = w - p.along();
+    cw = cw < 0.0 ? 0.0 : cw;
+    float ch = h < 0.0 ? -1.0 : h - p.down();
+    ch = h >= 0.0 && ch < 0.0 ? 0.0 : ch;
+    x.cw = cw;
+    e.css_box.shift = 0.0;
+    // It may have been on lines before, or cut into columns.
+    x.on_line = false;
+    x.loose_in = null;
+    x.pieces = [];
+    x.runs = [];
+    x.reach_l = 0.0;
+    x.reach_b = 0.0;
+    x.far_l = 0.0;
+    x.far_b = 0.0;
+    x.inside = [];
+    if (!x.more.is_none) {
+        x.more.made = [];
+    }
+    x.line_boxes = [];
+    if (!x.more.is_none) {
+        x.more.dots = [];
+        x.more.first_piece = null;
+    }
+    x.rules = [];
+    x.rules_in = null;
+    x.columns = null;
+    x.across = false;
+    // A widget may still change its children here, as a splitter does.
+    if (!e.children.is_empty()) {
+        e.content = f.way.vertical ? rect(x: e.content.x, y: e.content.y, w: ch < 0.0 ? 0.0 : ch, h: cw) : rect(x: e.content.x, y: e.content.y, w: cw, h: ch < 0.0 ? 0.0 : ch);
+        e.prepare();
+        tree_of(e).prepared++;
+    }
+    css.display d = f.c.display;
+    float need = 0.0;
+    if (f.is_empty_box()) {
+        need = 0.0;
+    } elseif (e.tag == "#ruby") {
+        need = ruby.lay(e, f, x, cw);
+    } elseif (d == css.display.flex || d == css.display.inline_flex) {
+        need = flex.lay_flex(e, f, x, cw, ch, h < 0.0 ? most_of(f, ph, p) : -1.0, h < 0.0 ? least_of(f, ph, p) : -1.0);
+    } elseif (d == css.display.grid || d == css.display.inline_grid) {
+        need = grid.lay_grid(e, f, x, cw, ch, h < 0.0 ? least_of(f, ph, p) : -1.0);
+    } else {
+        ?columns_ask cols = columns_of(e, f);
+        if (cols is columns_ask) {
+            need = lay_columns(e, f, x, cols, cw, ch, h < 0.0 ? most_of(f, ph, p) : -1.0);
+        } else {
+            int most = ctx is null ? f.clamp() : 0;
+            if (!x.more.is_none) {
+                x.more.lines_most = -1;
+            }
+            need = lay_flow(e, f, x, cw, x.loose ? -1.0 : ch, ctx, ol, ob);
+            if (most > 0 && x.more.lines_all > most) {
+                // Again, up to the last line that shows.
+                x.reach_l = 0.0;
+                x.reach_b = 0.0;
+                x.far_l = 0.0;
+                x.far_b = 0.0;
+                x.inside = [];
+                x.line_boxes = [];
+                if (!x.more.is_none) {
+                    x.more.dots = [];
+                    x.more.first_piece = null;
+                }
+                x.base = -1.0;
+                x.base_last = -1.0;
+                x.mine().lines_most = most;
+                need = lay_flow(e, f, x, cw, x.loose ? -1.0 : ch, ctx, ol, ob);
+            }
+        }
+    }
+    if (f.contains("size") && h < 0.0) {
+        need = stated(e, f, f.way.vertical);
+    }
+    float out = h;
+    if (h < 0.0) {
+        out = need + p.down();
+        if (h > -1.5) {
+            // The bars are inside of what `height` is about.
+            float around = inset_of(f, f.way, of).down();
+            out = limited(e, f, out, false, f.way, ph, around, -1.0);
+            if (f.mixes) {
+                // What `min-content` is in a limit is how high it is now.
+                bool tall = !f.way.vertical;
+                float hi = is_word_size(f.most(tall)) ? f.mixed_most(tall, need + p.down(), ph, around) : out;
+                float lo = is_word_size(f.least(tall)) ? f.mixed_least(tall, need + p.down(), ph, around) : 0.0;
+                out = out > hi ? hi : out;
+                out = out < lo ? lo : out;
+            }
+            out = out < p.down() ? p.down() : out;
+        }
+    }
+    x.ch = out - p.down();
+    if (out > need + p.down() + 0.001 || h >= 0.0) {
+        // Its last margin does not get out of a box that is higher.
+        x.after = strut();
+    }
+    if (f.contains("layout")) {
+        // Its lines are nothing to go by for what is around it.
+        x.base = -1.0;
+        x.base_last = -1.0;
+    }
+    x.base = x.base < 0.0 ? x.base : x.base + p.first;
+    x.base_last = x.base_last < 0.0 ? x.base_last : x.base_last + p.first;
+    if (f.web && f.cuts_off()) {
+        // A line that is scrolled away or cut off counts at the edge.
+        x.base = x.base > out ? out : x.base;
+        x.base_last = x.base_last > out ? out : x.base_last;
+    }
+    // `align-content` of a block moves all of its content.
+    if (ch >= 0.0 && d != css.display.flex && d != css.display.inline_flex && d != css.display.grid && d != css.display.inline_grid && need < ch) {
+        string how = d == css.display.table_cell ? "" : f.align_content().how;
+        float down = how == "center" || how == "space-around" || how == "space-evenly" ? (ch - need) / 2.0 : (how == "end" || how == "flex-end" ? ch - need : 0.0);
+        if (down > 0.0) {
+            move_down(e, down);
+        }
+    }
+    return out;
+}
+
+// Gives a part of a table its place and size.
+public fn set_box(element e, float l, float b, float w, float h) {
+    laid x = laid_of(e);
+    e.css_box.flows = true;
+    x.l = l;
+    x.b = b;
+    x.w = w;
+    x.h = h;
+    x.cw = w;
+    x.ch = h;
+    x.in_of = w;
+    x.pieces = [];
+    x.runs = [];
+    x.on_line = false;
+}
+
+// Moves all that an element has in it: what is on its lines too, however deep, since the
+// places of that are in the same content.
+public fn move_down(element e, float by) {
+    if (by == 0.0) {
+        return;
+    }
+    laid x = laid_of(e);
+    foreach (x.inside as k) {
+        // Its own text stands for itself.
+        if (k != e) {
+            lower_in(k, e, by);
+        }
+    }
+    x.runs = lower(x.runs, by);
+    if (!x.more.is_none) {
+        x.more.dots = lower(x.more.dots, by);
+    }
+    x.line_boxes = x.line_boxes.map(fn(lines.line_box n) => n with { b: n.b + by });
+    ?piece first = x.more.first_piece;
+    if (first is piece) {
+        x.mine().first_piece = first with { b: first.b + by };
+    }
+    if (x.rules_in is null) {
+        x.rules = x.rules.map(fn(piece p) => p with { b: p.b + by });
+    }
+    x.base = x.base < 0.0 ? x.base : x.base + by;
+    x.base_last = x.base_last < 0.0 ? x.base_last : x.base_last + by;
+    x.reach_b += by;
+    x.far_b += by;
+}
+
+// Moves `c` down in the content of `box`, and what is in it and has its place there too:
+// what is on lines, or in the columns of `box`.
+fn lower_in(element c, element box, float by) {
+    laid z = laid_of(c);
+    z.b += by;
+    z.mine().static_b += by;
+    z.pieces = z.pieces.map(fn(piece p) => p with { b: p.b + by });
+    z.runs = lower(z.runs, by);
+    ?element lines_in = z.rules_in;
+    if (lines_in is element && lines_in == box) {
+        z.rules = z.rules.map(fn(piece p) => p with { b: p.b + by });
+    }
+    foreach (z.inside as d) {
+        ?element of = laid_of(d).loose_in;
+        if (d != c && (z.on_line || of is element && of == box)) {
+            lower_in(d, box, by);
+        }
+    }
+}
+
+fn lower(array<text_run> all, float by): array<text_run> {
+    return all.map(fn(text_run r) => r with { b: r.b + by });
+}
+
+// The most and the least that the content may be high, or below 0.
+fn most_of(facts f, float ph, inset p): float {
+    float v = given(f, f.most(!f.way.vertical), ph, p.down());
+    return v < 0.0 ? v : v - p.down();
+}
+
+fn least_of(facts f, float ph, inset p): float {
+    float v = given(f, f.least(!f.way.vertical), ph, p.down());
+    return v < 0.0 ? v : v - p.down();
+}
+
+// ---- blocks ----
+
+// The children in groups: each block alone, and those between two blocks that
+// go on lines together.
+public fn group_of(array<element> kids, bool mixed): array<array<element>> {
+    array<array<element>> out = [];
+    array<element> now = [];
+    foreach (kids as k) {
+        facts f = facts_of(k);
+        bool line = is_on_line(k, mixed) || (f.is_out() || f.floats != 0) && !now.is_empty();
+        if (line) {
+            now.push(k);
+            continue;
+        }
+        if (!now.is_empty()) {
+            out.push(now);
+            now = [];
+        }
+        out.push([k]);
+    }
+    if (!now.is_empty()) {
+        out.push(now);
+    }
+    return out;
+}
+
+// Whether the margin of the first child gets out of its top.
+fn opens(element e, facts f): bool {
+    return f.web && e.css_box.flows && !is_atom(e) && !f.is_apart() && f.border(f.way.first) == 0.0 && f.padding(f.way.first, 0.0) == 0.0;
+}
+
+// What floats around a block whose top margins are asked for: one that has to go
+// below it keeps its margins to itself, unless they bring it there anyway.
+class clearing {
+    // The sides that something floats at in the block itself, and how much of its
+    // width that takes.
+    public int sides = 0;
+    public float wide = 0.0;
+
+    // `at` is where what is before ends, and `w` how wide the block is.
+    construct(readonly floats ctx, readonly float at, public float w) {}
+
+    fn meets(element k, facts f, way w) {
+        this.sides |= f.floats;
+        this.wide += width_in(k, f, w, this.w, this.w, -1.0);
+    }
+
+    // Whether `k`, that would be after a margin of `m`, has to go further down.
+    fn needs(element k, facts f, way w, float m): bool {
+        float at = this.at + m;
+        if (f.clears != 0) {
+            return (f.clears & this.sides) != 0 || this.ctx.below(f.clears, at) > at + 0.01;
+        }
+        if (!f.is_apart() || this.sides == 0) {
+            return false;
+        }
+        return width_least(k, f, w, this.w, -1.0) + this.wide > this.w + 0.01;
+    }
+}
+
+// The margins that are one with the top margin of a block; `had` are those before.
+fn top_strut(element e, float of, ?way outer = null, ?clearing c = null, strut had = strut()): strut {
+    facts f = facts_of(e);
+    int first = outer is way ? outer.first : f.way.first;
+    strut out = with_margin(strut(), f.margin(first).px(of));
+    if (!opens(e, f) || first != f.way.first) {
+        return out;
+    }
+    if (e.text != "") {
+        return out;
+    }
+    if (c is clearing && !f.wide(f.way.vertical).is_auto()) {
+        c.w = width_in(e, f, f.way, c.w, c.w, -1.0);
+    }
+    // Parts of a width in it are of its own.
+    float inner = of;
+    if (!f.wide(f.way.vertical).is_auto() || !(f.most(f.way.vertical).unit == unit.none)) {
+        inner = width_in(e, f, f.way, of, of, -1.0) - inset_of(f, f.way, of).along();
+    }
+    array<element> kids = kids_of(e);
+    bool mixed = is_mixed(kids, f.web);
+    foreach (group_of(kids, mixed) as g) {
+        element k = g.first() ?? e;
+        facts kf = facts_of(k);
+        if (is_on_line(k, mixed) || g.length > 1) {
+            foreach (g as x) {
+                facts xf = facts_of(x);
+                if (c is clearing && xf.floats != 0 && !xf.is_out()) {
+                    c.meets(x, xf, f.way);
+                }
+            }
+            foreach (lines.parts_of(g) as b) {
+                if (b is null) {
+                    return out;
+                }
+                facts bf = facts_of(b);
+                strut own = top_strut(b, inner, f.way, c, with_strut(had, out));
+                if (bf.clears != 0 && (c is null || c.needs(b, bf, f.way, length_of(with_strut(with_strut(had, out), own))))) {
+                    return out;
+                }
+                out = with_strut(out, own);
+                if (!is_through(b)) {
+                    return out;
+                }
+                out = with_margin(out, bf.margin(f.way.last).px(inner));
+            }
+            continue;
+        }
+        if (kf.is_out()) {
+            continue;
+        }
+        if (kf.floats != 0) {
+            if (c is clearing) {
+                c.meets(k, kf, f.way);
+            }
+            continue;
+        }
+        strut own = top_strut(k, inner, f.way, c, with_strut(had, out));
+        if (kf.clears != 0 && c is null || c is clearing && c.needs(k, kf, f.way, length_of(with_strut(with_strut(had, out), own)))) {
+            return out;
+        }
+        out = with_strut(out, own);
+        if (!is_through(k)) {
+            return out;
+        }
+        out = with_margin(out, kf.margin(f.way.last).px(inner));
+    }
+    return out;
+}
+
+// Whether there is nothing of a block that keeps its margins apart.
+fn is_through(element e, float ph = -1.0): bool {
+    facts f = facts_of(e);
+    if (!opens(e, f) || f.border(f.way.last) != 0.0 || f.padding(f.way.last, 0.0) != 0.0 || e.text != "") {
+        return false;
+    }
+    size h = f.wide(!f.way.vertical);
+    size m = f.least(!f.way.vertical);
+    if (!(h.is_auto() || h.has_percent() && ph < 0.0 || h.unit == unit.px && h.value == 0.0) || m.unit == unit.px && m.value > 0.0 || f.ratio > 0.0 || f.c.display == css.display.list_item) {
+        return false;
+    }
+    // Asked again at each level around it.
+    laid x = laid_of(e);
+    int now = tree_of(e).prepared;
+    if (x.hollow_at != now) {
+        x.hollow = is_hollow(e, f);
+        x.hollow_at = now;
+    }
+    return x.hollow;
+}
+
+// Whether nothing in a block keeps its margins apart.
+fn is_hollow(element e, facts f): bool {
+    array<element> kids = kids_of(e);
+    bool mixed = is_mixed(kids, f.web);
+    foreach (group_of(kids, mixed) as g) {
+        element k = g.first() ?? e;
+        facts kf = facts_of(k);
+        if (is_on_line(k, mixed) || g.length > 1) {
+            if (!lines.parts_of(g).all(fn(?element b) => b is element && is_through(b))) {
+                return false;
+            }
+        } elseif (!kf.is_out() && kf.floats == 0 && !is_through(k)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Blocks one below the other, while they are laid out: where the next one goes
+// and the margin before it. Also for the blocks in a text, see std.ui.lines.
+public class block_stack {
+    public float cur = 0.0;
+    public strut before = strut();
+    // Whether nothing is there yet that keeps the margins of the first block in.
+    public bool at_top = false;
+    // Whether the margins before stay in: those of an empty block that went
+    // below what floats.
+    public bool stays = false;
+    bool broke = false;
+    // The block before.
+    ?element last = null;
+    readonly way w;
+
+    construct(readonly element e, readonly facts f, readonly laid x, readonly floats ctx, readonly float cw, readonly float ch, readonly float ol, readonly float ob) {
+        this.w = f.way;
+    }
+
+    // Where a box with the margins `m` starts and ends beside what floats, `high` high
+    // at `at`. Methods and no function values: what such a one holds may be in a
+    // cycle, as far as the compiler can tell, and so the floats would be.
+    private fn beside_left(float at, float high, margins m): float {
+        float v = this.ctx.left_at(this.ob + at, high, this.ol) - this.ol;
+        return v > 0.0 && v > m.from ? v : m.from;
+    }
+
+    private fn beside_right(float at, float high, margins m): float {
+        float v = this.ctx.right_at(this.ob + at, high, this.ol + this.cw) - this.ol;
+        return v < this.cw && v < this.cw - m.to ? v : this.cw - m.to;
+    }
+
+    // Where a line after what is there is.
+    fn top(): float {
+        return this.at_top ? 0.0 : this.cur + length_of(this.before);
+    }
+
+    // Lines are there up to `b`.
+    fn filled(float b) {
+        this.cur = b;
+        this.before = strut();
+        this.at_top = false;
+        this.stays = false;
+    }
+
+    // The margins that are one with the top margin of `k`, before it is laid out.
+    private fn tops_of(element k, bool apart, margins m): strut {
+        if (apart || !this.f.web) {
+            return with_margin(strut(), m.first);
+        }
+        return top_strut(k, this.cw, null, new clearing(this.ctx, this.ob + this.cur, this.cw), this.at_top ? strut() : this.before);
+    }
+
+    // Puts a block there. In a text it has the elements around it in `within`.
+    fn put(element k) {
+        element e = this.e;
+        facts f = this.f;
+        laid x = this.x;
+        floats ctx = this.ctx;
+        float cw = this.cw;
+        float ch = this.ch;
+        float ol = this.ol;
+        float ob = this.ob;
+        way w = this.w;
+        facts kf = facts_of(k);
+        laid y = laid_of(k);
+        if (kf.is_out()) {
+            y.mine().static_in = e;
+            if (!y.more.is_none) {
+                y.more.static_l = 0.0;
+            }
+            y.mine().static_b = this.top();
+            y.mine().static_w = cw;
+            if (!y.more.is_none) {
+                y.more.static_h = 0.0;
+            }
+            if (k.css_box.was_inline) {
+                float l0 = ctx.left_at(ob + y.more.static_b, 1.0, ol) - ol;
+                float l1 = ctx.right_at(ob + y.more.static_b, 1.0, ol + cw) - ol;
+                text.look o = text.look_of(e);
+                float in_by = x.line_boxes.is_empty() && !o.indent_hangs && lines.is_at_start(o.align, w.backward) ? o.indent.px(cw) : 0.0;
+                y.mine().static_l = lines.empty_at(o.align, w.backward, l0, l1) + (w.backward ? -in_by : in_by);
+                if (!y.more.is_none) {
+                    y.more.static_w = 0.0;
+                }
+            }
+            return;
+        }
+        margins m = margins_of(kf, w, cw);
+        if (ctx.spans && is_across(k, kf)) {
+            this.put_across(k);
+            return;
+        }
+        if (kf.floats != 0) {
+            float b = this.top();
+            put_float(e, f, k, ctx, cw, ch, ol, ob, b);
+            reach(x, y);
+            return;
+        }
+        bool apart = kf.is_apart() || !k.css_box.flows || is_atom(k) || kf.way.vertical != w.vertical || kf.way.first != w.first;
+        strut s = this.before;
+        // At the top of its parent the margins are above that, and were found there.
+        bool found = this.at_top && f.web;
+        strut tops = found ? strut() : this.tops_of(k, apart, m);
+        if (found) {
+            s = strut();
+        } elseif (f.web) {
+            s = with_strut(this.before, tops);
+        } else {
+            s = strut(up: length_of(this.before) + m.first);
+        }
+        float b = this.cur + length_of(s);
+        float in_long = ctx.origin + ob;
+        ?paging page = ctx.page;
+        bool forced = false;
+        if (page is paging && in_long + b > 0.0) {
+            forced = this.broke || fragments.asks(k, false) && !(this.at_top && in_long + b <= 0.01) && !(x.inside.is_empty() && f.contains("layout"));
+            if (forced) {
+                page.forced++;
+                // The margin before it stays after a break that is asked for.
+                tops = found ? this.tops_of(k, apart, m) : tops;
+                b = page.next(in_long + this.cur) - in_long + (f.web ? length_of(tops) : 0.0);
+            } elseif (page.moves(k, -1)) {
+                b = page.next(in_long + this.cur) - in_long;
+            } elseif (f.web) {
+                b = fragments.after_gap(in_long + this.cur + (this.cur > 0.0 ? 0.0 : 0.04), in_long + b, page) - in_long;
+            }
+        }
+        this.broke = page is paging && fragments.asks(k, true);
+        int gaps = page is paging ? page.gaps.length : 0;
+        int asked = page is paging ? page.forced : 0;
+        float ends = in_long + this.cur;
+        bool first = this.at_top || this.cur <= 0.0;
+        ?element prior = this.last;
+        this.last = k;
+        bool cleared = false;
+        if (kf.clears != 0) {
+            float to = ctx.below(kf.clears, ob + b) - ob;
+            if (to > b) {
+                tops = found ? this.tops_of(k, apart, m) : tops;
+                b = to;
+                cleared = true;
+                this.at_top = false;
+            }
+        }
+        float room = cw - m.along();
+        float l = 0.0;
+        float wide = 0.0;
+        float high = 0.0;
+        if (apart && !ctx.is_empty()) {
+            // Beside what floats, where it has the room.
+            // The margin at its end may go over what floats, and over the end.
+            float least = width_least(k, kf, w, cw, ch);
+            float l0 = w.backward ? 0.0 : m.from;
+            float l1 = w.backward ? cw - m.to : cw;
+            b = ctx.fits_at(ob + b, least, 1.0, ol + l0, ol + l1) - ob;
+            float left = this.beside_left(b, 1.0, m);
+            float right = this.beside_right(b, 1.0, m);
+            float free = right - left;
+            wide = width_in(k, kf, w, free, cw, ch);
+            float g_h = kf.way.vertical == w.vertical ? height_given(k, kf, w, wide, cw, ch) : -1.0;
+            high = lay(k, w, wide, g_h, cw, ch);
+            // Narrower or lower when it is too high for the place.
+            for (int i = 0; i < 4; i++) {
+                float tall = high > 1.0 ? high : 1.0;
+                float again = ctx.fits_at(ob + b, least, tall, ol + l0, ol + l1) - ob;
+                float to_l = this.beside_left(again, tall, m);
+                float to_r = this.beside_right(again, tall, m);
+                bool same = again == b && to_l == left && to_r == right;
+                b = again;
+                left = to_l;
+                right = to_r;
+                free = right - left;
+                if (same) {
+                    break;
+                }
+                float to = width_in(k, kf, w, free, cw, ch);
+                if (to == wide) {
+                    break;
+                }
+                wide = to;
+                high = lay(k, w, wide, g_h, cw, ch);
+            }
+            l = left + aside(f, kf, m, free - wide, k);
+        } else {
+            wide = width_in(k, kf, w, room, cw, ch);
+            l = m.from + aside(f, kf, m, room - wide, k);
+            float g_h = kf.way.vertical == w.vertical ? height_given(k, kf, w, wide, cw, ch) : -1.0;
+            if (apart) {
+                if (page is paging) {
+                    forget(y);
+                }
+                high = lay(k, w, wide, g_h, cw, ch);
+                if (page is paging && (high > 0.0 || y.columns is paging)) {
+                    fragments.placed got = fragments.lay_at(k, w, wide, high, g_h < 0.0, cw, ch, in_long + b, page);
+                    b += got.push;
+                    high = got.h;
+                }
+            } else {
+                inset p = inset_of(kf, w, cw);
+                bool spans = ctx.spans;
+                float extra = page is paging ? page.extra : 0.0;
+                // Not out of what `position: fixed` would go by.
+                ctx.spans = spans && !kf.holds(true);
+                if (page is paging && f.web && !this.at_top && p.first > 0.0 && in_long + b + p.first > page.end(in_long + b) + 0.01 && fragments.breaks(k, kf, w)) {
+                    // Its border starts in the next part.
+                    b = page.next(in_long + b) - in_long;
+                }
+                high = lay_box(k, wide, g_h, cw, ch, ctx, ol + l + p.from, ob + b + p.first);
+                if (page is paging && f.web && !this.at_top) {
+                    float late = fragments.late(k, kf, in_long + b, page);
+                    if (late > 0.0) {
+                        b += late;
+                        page.gaps = page.gaps.slice(0, gaps);
+                        high = lay_box(k, wide, g_h, cw, ch, ctx, ol + l + p.from, ob + b + p.first);
+                    }
+                }
+                bool cuts = fragments.breaks(k, kf, w);
+                if (page is paging && (!cuts || fragments.keeps(kf))) {
+                    float to = page.fit(in_long + b, high, cuts) - in_long;
+                    if (to > b) {
+                        b = to;
+                        page.gaps = page.gaps.slice(0, gaps);
+                        high = lay_box(k, wide, g_h, cw, ch, ctx, ol + l + p.from, ob + b + p.first);
+                    }
+                }
+                ctx.spans = spans;
+                if (page is paging && cuts) {
+                    if (g_h < 0.0 && f.web) {
+                        page.keeps_end(k, in_long + b + high - p.last, p.last);
+                    }
+                    if (g_h >= 0.0 && page.extra > extra) {
+                        high += page.extra - extra;
+                        y.h = high;
+                    }
+                    page.cuts(in_long + b, in_long + b + high, asked);
+                }
+            }
+        }
+        if (page is paging && !first && (high > 0.0 || apart || !is_through(k, ch))) {
+            page.gaps.push(new fragments.gap_at(k, -1, prior, ends, in_long + b, false));
+        }
+        y.l = l;
+        y.b = b;
+        moved(y, kf, w, cw, ch);
+        reach(x, y, f.web && m.last < 0.0 ? m.last : 0.0);
+        if (f.web && !apart && high <= 0.01 && is_through(k, ch)) {
+            // Its margins go on to be one with those after it.
+            if (cleared) {
+                // What comes next is below what floats too.
+                strut own = tops;
+                this.cur = b - length_of(own);
+                this.before = with_margin(own, m.last);
+                this.stays = true;
+            } elseif (page is paging && in_long + b > page.end(in_long + this.cur - 0.02) - 0.02 && (forced || this.broke)) {
+                this.cur = b;
+                this.before = strut();
+                this.at_top = false;
+            } elseif (!this.at_top) {
+                this.before = with_margin(with_strut(this.before, tops), m.last);
+            }
+            return;
+        }
+        if (y.base >= 0.0 && (kf.way.vertical == w.vertical)) {
+            x.base = x.base < 0.0 ? b + y.base : x.base;
+            // The last line of an `inline-block` is none that is cut off in it.
+            bool cut = f.web && kf.cuts_off() && (kf.c.display == css.display.block || kf.c.display == css.display.list_item);
+            x.base_last = cut ? x.base_last : (y.base_last < 0.0 ? x.base_last : b + y.base_last);
+        }
+        this.cur = b + high;
+        this.before = f.web ? with_margin(y.after, m.last) : strut(up: m.last);
+        this.at_top = false;
+        this.stays = false;
+    }
+
+    // One over all columns has a part of the long column for itself, once the
+    // columns before it are as high as they need to be.
+    private fn put_across(element k) {
+        ?paging page = this.ctx.page;
+        if (page is null) {
+            return;
+        }
+        float in_long = this.ctx.origin + this.ob;
+        array<fragments.part> known = page.parts.filter(fn(fragments.part p) => p.across);
+        ?fragments.part its = known.get(page.seen);
+        page.seen++;
+        if (its is null) {
+            page.found = k;
+            float to = this.ctx.bottom() - this.ob;
+            float top = this.top();
+            page.found_at = in_long + (to > top ? to : top);
+            return;
+        }
+        page.extra += its.from + its.h - in_long - this.top();
+        laid y = laid_of(k);
+        y.across = true;
+        y.l = 0.0;
+        y.b = its.from - in_long;
+        moved(y, facts_of(k), this.w, this.cw, this.ch);
+        if (y.base >= 0.0) {
+            this.x.base = this.x.base < 0.0 ? y.b + y.base : this.x.base;
+            this.x.base_last = y.b + y.base_last;
+        }
+        this.cur = its.from + its.h - in_long;
+        this.before = strut();
+        this.at_top = false;
+        this.stays = false;
+        this.broke = false;
+    }
+}
+
+// Whether it stands over all of the columns that it is in.
+fn is_across(element k, facts f): bool {
+    return f.word_of(property.column_span, "none") == "all" && !f.is_out() && f.floats == 0 && k.computed.display != css.display.inline;
+}
+
+fn lines_kept(element e, property which): int {
+    ?css.passed_style p = e.css_box.passed;
+    ?value v = p is css.passed_style ? p.value_of(which) : null;
+    return v is value ? css.as_int(css_math.at(v, 0.0)) : 2;
+}
+
+// Notes where a part may end between some lines.
+fn note_lines(element e, array<lines.line_box> all, float ob, paging page) {
+    int before = lines_kept(e, property.orphans);
+    int after = lines_kept(e, property.widows);
+    ?lines.line_box last = null;
+    int from = 0;
+    foreach (all as i => now) {
+        if (last is lines.line_box) {
+            bool breaks = page.index(ob + now.b) > page.index(ob + last.b);
+            page.gaps.push(new fragments.gap_at(e, i, null, ob + last.b + last.h, ob + now.b, i - from < before || all.length - i < after));
+            from = breaks ? i : from;
+        }
+        last = now;
+    }
+}
+
+// Before which line a column has to end, so that `orphans` lines are before the
+// end of one and `widows` after it; -1 when it is right as it is.
+fn bad_break(element e, array<lines.line_box> all, float ob, paging page): int {
+    int before = lines_kept(e, property.orphans);
+    int after = lines_kept(e, property.widows);
+    fn(lines.line_box): int at = fn(lines.line_box l): int => page.index(ob + l.b);
+    int from = 0;
+    for (int i = 1; i < all.length; i++) {
+        lines.line_box a = all.get(i - 1) ?? lines.line_box(l: 0.0, b: 0.0, w: 0.0, h: 0.0, base: 0.0);
+        lines.line_box b = all.get(i) ?? a;
+        if (at(a) == at(b)) {
+            continue;
+        }
+        float start = page.at(at(all.first() ?? a)).from - ob;
+        if (from == 0 && i < before && (all.first() ?? a).b > start + 0.5) {
+            return 0;
+        }
+        if (all.length - i < after && at(all.last() ?? a) == at(b)) {
+            int to = all.length - after;
+            return to - from >= before && to > from ? to : from > 0 && from + before < i ? from + before : (from == 0 && (all.first() ?? a).b > start + 0.5 ? 0 : -1);
+        }
+        from = i;
+    }
+    return -1;
+}
+
+// Whether it lays out blocks and lines one below the other.
+public fn is_flow(element k): bool {
+    css.display d = k.computed.display;
+    return k.css_box.flows && !is_atom(k) && (d == css.display.block || d == css.display.list_item || d == css.display.flow_root || d == css.display.table_cell);
+}
+
+fn is_plain_block(element k): bool {
+    css.display d = k.computed.display;
+    return k.css_box.flows && (d == css.display.block || d == css.display.list_item || d == css.display.flow_root);
+}
+
+// Lays out blocks and lines, one below the other; returns how high they are.
+fn lay_flow(element e, facts f, laid x, float cw, float ch, ?floats around, float ol, float ob): float {
+    floats ctx = around ?? new floats();
+    if (around is null) {
+        ctx.most = x.more.lines_most;
+    }
+    if (around is null && x.page is paging) {
+        ctx.page = x.page;
+        ctx.origin = x.page_at + inset_of(f, f.way, cw).first;
+    }
+    array<element> kids = whole_tables(e, kids_of(e), x);
+    bool mixed = is_mixed(kids, f.web);
+    block_stack all = new block_stack(e, f, x, ctx, cw, ch, ol, ob);
+    all.at_top = opens(e, f) && !(around is null);
+    all.cur = (e.css_box.rare?.raised ?? 0.0);
+    way w = f.way;
+    array<array<element>> groups = e.text != "" && kids.is_empty() ? [[e]] : group_of(kids, mixed);
+    string cut = f.word_of(property.text_box_trim, "none");
+    bool cuts_first = x.trims_first || cut == "trim-start" || cut == "trim-both";
+    bool cuts_last = x.trims_last || cut == "trim-end" || cut == "trim-both";
+    int last_group = -1;
+    if (cuts_last) {
+        foreach (groups as i => g) {
+            facts gf = facts_of(g.first() ?? e);
+            if (g.length > 1 || !gf.is_out() && gf.floats == 0 && !(g.first() is element && lines.is_blank(g))) {
+                last_group = i;
+            }
+        }
+    }
+    if (kids.is_empty() && e.text == "") {
+        // An element of a program that says how large its content is.
+        extent own = e.measure(cw);
+        all.cur = w.vertical ? own.w : own.h;
+    }
+    foreach (groups as number => g) {
+        element k = g.first() ?? e;
+        if (ctx.spans && ctx.page?.found is element) {
+            // The columns before this are laid out first.
+            break;
+        }
+        if (ctx.is_over()) {
+            // It is after the last line that shows, but for what has a place of
+            // its own.
+            foreach (g as c) {
+                facts cf = facts_of(c);
+                if (cf.is_out() && !(cf.inset(w.first).is_auto() && cf.inset(w.last).is_auto())) {
+                    x.inside.push(c);
+                    all.put(c);
+                } else {
+                    gone(c);
+                }
+            }
+            continue;
+        }
+        facts kf = facts_of(k);
+        if (g.length > 1 || k == e || is_on_line(k, mixed) && !kf.is_out() && kf.floats == 0) {
+            lines.line_maker made = new lines.line_maker(e, f, x, ctx, cw, ch, ol, ob, all);
+            made.cuts_first = cuts_first;
+            made.cuts_last = cuts_last && number == last_group;
+            ?paging page = ctx.page;
+            if (page is null) {
+                made.run(g);
+            } else {
+                // Again, when a column would have too few of its lines.
+                float cur = all.cur;
+                strut margin = all.before;
+                bool top = all.at_top;
+                int boxes_had = x.line_boxes.length;
+                int inside_had = x.inside.length;
+                int floats_had = ctx.all.length;
+                float reached = x.reach_b;
+                array<text_run> runs = x.runs;
+                made.run(g);
+                int bad = page.moved_line(e);
+                bad = bad >= 0 ? bad : bad_break(e, x.line_boxes.slice(boxes_had), ctx.origin + ob, page);
+                if (bad >= 0) {
+                    all.cur = cur;
+                    all.before = margin;
+                    all.at_top = top;
+                    x.line_boxes = x.line_boxes.slice(0, boxes_had);
+                    x.inside = x.inside.slice(0, inside_had);
+                    ctx.all = ctx.all.slice(0, floats_had);
+                    ctx.shapes = ctx.shapes.slice(0, floats_had);
+                    x.reach_b = reached;
+                    x.runs = runs;
+                    lines.line_maker again = new lines.line_maker(e, f, x, ctx, cw, ch, ol, ob, all);
+                    again.breaks_at = boxes_had + bad;
+                    again.run(g);
+                }
+                note_lines(e, x.line_boxes.slice(boxes_had), ctx.origin + ob, page);
+            }
+            cuts_first = cuts_first && x.line_boxes.is_empty();
+            continue;
+        }
+        x.inside.push(k);
+        if (!kf.is_out() && kf.floats == 0) {
+            laid y = laid_of(k);
+            y.trims_first = cuts_first && is_plain_block(k);
+            y.trims_last = cuts_last && number == last_group && is_plain_block(k);
+            cuts_first = false;
+        }
+        all.put(k);
+    }
+    float cur = all.cur;
+    strut before = all.before;
+    bool at_top = all.at_top;
+    ?element marker = e.css_box.rare?.marker;
+    if (marker is element && !is_marker_inside(e)) {
+        // It stands before the first line, outside of the content.
+        text.look o = text.look_of(marker);
+        laid y = laid_of(marker);
+        float wide = o.width(marker.text);
+        // Outside of the border too, on a page.
+        inset q = f.web ? inset_of(f, w, cw) : inset();
+        float base = x.base < 0.0 ? o.half + o.up : x.base;
+        if (x.base < 0.0 && cur < o.line) {
+            cur = o.line;
+            x.base = base;
+            x.base_last = base;
+        }
+        if (!marker.children.is_empty()) {
+            // A picture stands on the baseline.
+            float side = part_widths(marker, w).most;
+            float high = lay(marker, w, side, -1.0, cw, ch);
+            float apart = 7.0;
+            y.l = w.backward ? cw + apart + q.to : -side - apart - q.from;
+            y.b = base - (laid_of(marker).base_last < 0.0 ? high : laid_of(marker).base_last);
+            y.w = side;
+            y.h = high;
+        }
+        y.on_line = marker.children.is_empty();
+        y.pieces = [];
+        y.inside = y.on_line ? [] : y.inside;
+        y.runs = !y.on_line ? [] : [text_run(s: marker.text, l: w.backward ? cw + q.to : -wide - q.from, b: base, w: wide)];
+        x.inside.push(marker);
+    }
+    bool closes = f.web && !f.is_apart() && !(around is null) && f.border(w.last) == 0.0 && f.padding(w.last, cw) == 0.0 && ch < 0.0;
+    float out = cur;
+    x.tail = 0.0;
+    if (closes && !all.stays) {
+        x.after = before;
+    } else {
+        out = at_top ? cur : cur + length_of(before);
+        x.tail = f.is_apart() || f.border(w.last) + f.padding(w.last, cw) > 0.0 ? 0.0 : out - cur;
+    }
+    if (around is null) {
+        if (f.clamp() > 0) {
+            x.mine().lines_all = ctx.count;
+        }
+        float low = ctx.is_over() ? 0.0 : ctx.bottom();
+        x.tail = low > out - x.tail ? 0.0 : x.tail;
+        out = low > out ? low : out;
+    }
+    x.reach_b = !closes && out > x.reach_b ? out : x.reach_b;
+    return out < 0.0 ? 0.0 : out;
+}
+
+// The least room beside a float that a block needs.
+fn width_least(element k, facts f, way w, float cw, float ch): float {
+    size s = f.wide(w.vertical);
+    if (!s.is_auto()) {
+        return width_in(k, f, w, cw, cw, ch);
+    }
+    // A block takes what is there, however wide its content is; not so a table.
+    css.display d = k.computed.display;
+    bool takes = f.web && k.css_box.flows && !is_atom(k) && (is_flow(k) || d == css.display.flex || d == css.display.grid) || is_flow(k) && f.scrolls();
+    float own = takes ? inset_of(f, w, cw).along() : widths_of(k).least;
+    return f.way.vertical != w.vertical ? 0.0 : limited(k, f, own, true, w, cw, 0.0, cw);
+}
+
+// Where a block starts in the room that it leaves: by its `auto` margins, and
+// at the side where lines start.
+fn aside(facts f, facts kf, margins m, float free, element k): float {
+    if (free > 0.0) {
+        if (m.auto_from && m.auto_to) {
+            return free / 2.0;
+        }
+        if (m.auto_from) {
+            return free;
+        }
+        if (m.auto_to) {
+            return 0.0;
+        }
+        string side = kf.justify_self().how;
+        if (side == "center") {
+            return free / 2.0;
+        }
+        if (side == "end" || side == "flex-end") {
+            return f.way.backward ? 0.0 : free;
+        }
+        if (!f.web && kf.c.display == css.display.inline_block && f.c.text_align != css.text_align.left) {
+            return f.c.text_align == css.text_align.center ? free / 2.0 : free;
+        }
+    }
+    return f.way.backward ? free : 0.0;
+}
+
+// Remembers how far a child reaches; `less` is a margin below 0 at its end.
+public fn reach(laid x, laid y, float less = 0.0) {
+    float l = y.l + y.w + (y.dl > 0.0 ? y.dl : 0.0);
+    float b = y.b + y.h + less + (y.db > 0.0 ? y.db : 0.0);
+    x.reach_l = l > x.reach_l ? l : x.reach_l;
+    x.reach_b = b > x.reach_b ? b : x.reach_b;
+    float far_l = y.l + y.dl + (y.over_l > y.w ? y.over_l : y.w);
+    float far_b = y.b + y.db + (y.over_b > y.h ? y.over_b : y.h);
+    x.far_l = far_l > x.far_l ? far_l : x.far_l;
+    x.far_b = far_b > x.far_b ? far_b : x.far_b;
+}
+
+// Notes how far what stands out of `e` is seen, once it is laid out `w` by `h`: a box
+// around it that scrolls has to reach that.
+fn note_over(element e, facts f, laid x, float w, float h, float of) {
+    x.over_l = 0.0;
+    x.over_b = 0.0;
+    way own = f.way;
+    inset p = inset_of(f, own, of);
+    float l = p.from + x.far_l;
+    float b = p.first + x.far_b;
+    // In columns its parts have other places than in the long one.
+    if (l <= w && b <= h || f.contains("layout") || x.columns is paging) {
+        return;
+    }
+    string along = own.vertical ? f.over_y : f.over_x;
+    string down = own.vertical ? f.over_x : f.over_y;
+    bool paint = f.contains("paint");
+    float more = along == "clip" || down == "clip" || paint ? boxes.clip_margin(f) : 0.0;
+    float most_l = w - f.border(own.right) + more;
+    float most_b = h - f.border(own.last) + more;
+    fn(string, float, float): float seen = fn(string how, float far, float most): float {
+        if (how == "visible" && !paint) {
+            return far;
+        }
+        // Nothing of it, where it scrolls or hides.
+        return how != "visible" && how != "clip" ? 0.0 : (far < most ? far : most);
+    } using (paint);
+    x.over_l = seen(along, l, most_l);
+    x.over_b = seen(down, b, most_b);
+}
+
+public fn reach_with(laid x, laid y, margins m) {
+    reach(x, y);
+    x.reach_l = y.l + y.w + m.to > x.reach_l ? y.l + y.w + m.to : x.reach_l;
+    x.reach_b = y.b + y.h + m.last > x.reach_b ? y.b + y.h + m.last : x.reach_b;
+}
+
+// Puts an element that floats at the first place from `b` on.
+public fn put_float(element e, facts f, element k, floats ctx, float cw, float ch, float ol, float ob, float b) {
+    facts kf = facts_of(k);
+    way w = f.way;
+    margins m = margins_of(kf, w, cw);
+    laid y = laid_of(k);
+    float room = cw - m.along();
+    inset p = inset_of(kf, w, cw);
+    size s = kf.wide(w.vertical);
+    float wide = 0.0;
+    if (s.is_auto() || s.has_percent() && cw < 0.0) {
+        float g = given(kf, kf.wide(!w.vertical), ch, p.down());
+        g = g >= 0.0 ? limited(k, kf, g, false, w, ch, p.down(), -1.0) : g;
+        float by = g >= 0.0 ? ratio_wide(k, kf, w, g) : -1.0;
+        wide = by >= 0.0 ? by : (kf.way.vertical != w.vertical ? lay_own(k, -1.0, -1.0, cw, ch) : shrunk(k, room));
+        wide = by >= 0.0 ? wide : tied(k, kf, w, wide, ch);
+        wide = limited(k, kf, wide, true, w, cw, p.along(), room);
+    } else {
+        wide = width_in(k, kf, w, room, cw, ch);
+    }
+    float high = lay(k, w, wide, kf.way.vertical == w.vertical ? height_given(k, kf, w, wide, cw, ch) : -1.0, cw, ch);
+    ?paging page = ctx.page;
+    bool cuts = page is paging && fragments.breaks(k, kf, w);
+    ctx.page = cuts ? null : page;
+    array<float> at = ctx.put(kf.floats == 1, wide + m.along(), high + m.down(), ob + b, ol, ol + cw, kf.clears);
+    ctx.page = page;
+    if (cuts && page is paging) {
+        float start = at.get(1) ?? 0.0;
+        if (ctx.origin + start + m.first + high <= page.end(ctx.origin + start) + 0.01) {
+            // Its margins count for whether it fits.
+            start = page.fit(ctx.origin + start, high + m.down()) - ctx.origin;
+        }
+        fragments.placed got = fragments.lay_at(k, w, wide, high, kf.wide(!w.vertical).is_auto(), cw, ch, ctx.origin + start + m.first, page);
+        ?float_box last = ctx.all.pop();
+        if (last is float_box) {
+            ctx.all.push(last with { b0: start + got.push, b1: start + got.push + got.h + m.down() });
+        }
+        high = got.h;
+        at = [at.get(0) ?? 0.0, start + got.push];
+    }
+    if (f.web || k.css_box.own is css.own_style) {
+        ctx.shape_last(shapes.of(k, w, m, wide, high));
+    }
+    y.l = (at.get(0) ?? 0.0) - ol + m.from;
+    y.b = (at.get(1) ?? 0.0) - ob + m.first;
+    moved(y, kf, w, cw, ch);
+}
+
+// Takes `position: relative` into account.
+public fn moved(laid y, facts f, way w, float cw, float ch) {
+    y.dl = 0.0;
+    y.db = 0.0;
+    if (f.place != place.relative) {
+        return;
+    }
+    y.mine().moves_in = w;
+    y.mine().moves_w = cw;
+    y.mine().moves_h = ch;
+    size l = f.inset(w.left);
+    size r = f.inset(w.right);
+    size t = f.inset(w.first);
+    size b = f.inset(w.last);
+    if (!l.is_auto() && (r.is_auto() || !w.backward)) {
+        y.dl = l.px(cw);
+    } elseif (!r.is_auto()) {
+        y.dl = -r.px(cw);
+    }
+    if (!t.is_auto() && !(t.has_percent() && ch < 0.0)) {
+        y.db = t.px(ch);
+    } elseif (!b.is_auto()) {
+        y.db = -b.px(ch);
+    }
+}
+
+// ---- columns ----
+
+// How many columns there are at most beside each other, as in Firefox.
+const float MOST_COLUMNS = 1000.0;
+
+public record columns_ask {
+    int count = 0;
+    float width = 0.0;
+    float gap = 0.0;
+    bool fills = false;
+}
+
+fn columns_of(element e, facts f): ?columns_ask {
+    ?css.own_style o = f.own;
+    if (o is null || !o.given.has(property.column_count.value) && !o.given.has(property.column_width.value)) {
+        return null;
+    }
+    css.display d = f.c.display;
+    if (d == css.display.inline || d == css.display.table_row || is_atom(e)) {
+        return null;
+    }
+    ?value n = o.value_of(property.column_count);
+    ?value w = o.value_of(property.column_width);
+    columns_ask out = columns_ask();
+    if (n is value && n.word != "auto") {
+        out.count = css.as_int(css.size_of(n).value.clamp(0.0, MOST_COLUMNS));
+    }
+    if (w is value && w.word != "auto") {
+        out.width = css.size_of(w).px(0.0);
+        out.width = out.width < 1.0 ? 1.0 : out.width;
+    }
+    if (out.count == 0 && out.width == 0.0) {
+        return null;
+    }
+    ?value g = o.value_of(property.column_gap);
+    out.gap = g is value && g.word != "normal" ? css.size_of(g).px(0.0) : (f.web ? f.c.font_size : f.c.gap);
+    out.fills = f.word_of(property.column_fill, "balance") == "auto";
+    return out;
+}
+
+// Lays out the content in one long column and cuts it into some beside each
+// other. What spans all of them stands between two such rows, and a box that is
+// in columns itself has a row in each of those that it is in.
+fn lay_columns(element e, facts f, laid x, columns_ask ask, float cw, float ch, float most): float {
+    int n = ask.count;
+    if (ask.width > 0.0) {
+        int fit = css.as_int(((cw + ask.gap) / (ask.width + ask.gap)).floor().clamp(1.0, MOST_COLUMNS));
+        fit = fit < 1 ? 1 : fit;
+        n = n == 0 || fit < n ? fit : n;
+    }
+    float wide = (cw - ask.gap * float(n - 1)) / float(n);
+    wide = wide < 0.0 ? 0.0 : wide;
+    array<element> kids = kids_of(e);
+    element long = anonymous(e, kids);
+    long.text = kids.is_empty() ? e.text : "";
+    laid y = laid_of(long);
+    bool back = f.way.backward;
+    ?paging outer = x.page;
+    float under = x.page_at + inset_with(e, f, cw).first;
+    paging pages = new paging();
+    pages.whole = e;
+    pages.step = (wide + ask.gap) * (back ? -1.0 : 1.0);
+    float side = back ? float(n - 1) * (wide + ask.gap) : 0.0;
+    float limit = ch >= 0.0 ? ch : (most >= 0.0 ? most : INF);
+    array<piece> rules = [];
+    // Where the row starts, in the box and in the long column.
+    float top = 0.0;
+    float start = 0.0;
+    // Whether the one over all columns before it asks for a break after it.
+    bool breaks = false;
+    for (int row = 0; row < 1000; row++) {
+        float room = INF;
+        if (outer is paging) {
+            top = breaks && !(row == 0) ? outer.next(under + top) - under : top;
+            room = outer.end(under + top) - under - top;
+        }
+        float rest = limit >= INF ? INF : positive(limit - top);
+        float high = room < rest ? room : rest;
+        column_row now = new column_row(n, start, top, side);
+        // How high it is in one column, which says how high several are.
+        pages.counts = !ask.fills || high >= INF;
+        float all = now.took(pages, long, f, wide, INF);
+        ?element over = pages.found;
+        pages.counts = !ask.fills || over is element || high >= INF;
+        bool even = !ask.fills || over is element;
+        float h = high;
+        if (even) {
+            h = all / float(n);
+            h = h < high ? h : high;
+            h = h < 1.0 ? 1.0 : h;
+            for (int i = 0; i < 300; i++) {
+                all = now.took(pages, long, f, wide, h);
+                if (all <= h * float(n) + 0.05 && pages.burst >= INF && !pages.bad || h >= high || pages.lacks >= INF) {
+                    break;
+                }
+                h += pages.lacks < 0.02 ? 0.02 : pages.lacks;
+                h = h > high ? high : h;
+            }
+        } else {
+            if (h >= INF && pages.forced > 0) {
+                // As high as what is the highest between two breaks.
+                h = 1.0;
+                for (int i = 0; i < 300; i++) {
+                    all = now.took(pages, long, f, wide, h);
+                    if (pages.lacks >= INF) {
+                        break;
+                    }
+                    h += pages.lacks < 0.02 ? 0.02 : pages.lacks;
+                }
+            }
+            h = h >= INF ? all : h;
+            h = h < 1.0 ? 1.0 : h;
+            all = now.took(pages, long, f, wide, h);
+        }
+        over = pages.found;
+        bool goes_on = outer is paging && room < rest - 0.01 && h >= room - 0.01;
+        float later = outer is paging ? outer.at(outer.index(under + top) + 1).h : 0.0;
+        if (goes_on && (pages.burst <= start + 0.02 || pages.bad && start <= 0.0 && !fragments.avoided(e, false)) && room < later - 0.01 && row < 900) {
+            // Not even its first thing has the room here.
+            pages.late = start <= 0.0 ? top + room : pages.late;
+            top += room;
+            continue;
+        }
+        if (pages.burst < INF && h < INF) {
+            all = now.grown(pages, long, f, wide, h);
+            over = pages.found;
+        }
+        int used = now.used(all, h);
+        if (goes_on && used > n) {
+            int had = pages.parts.length;
+            now.keep(pages, n, h);
+            pages.parts = pages.parts.slice(0, had + n);
+            rules = now.rules(rules, n, h, ask.gap, back, wide);
+            start = pages.at(had + n).from;
+            top += room;
+            continue;
+        }
+        float took = over is null && ch >= 0.0 ? rest : (all < h ? all : h);
+        if (over is null || used > 0) {
+            now.keep(pages, used > n ? used : n, h);
+            rules = now.rules(rules, used, over is null && ch >= 0.0 ? rest : h, ask.gap, back, wide);
+            ?fragments.part last = pages.parts.last();
+            start = last is fragments.part ? last.from + last.h : start;
+            top += took;
+        }
+        if (over is null) {
+            break;
+        }
+        breaks = breaks && used == 0;
+        // The one over all columns.
+        facts kf = facts_of(over);
+        margins m = margins_of(kf, f.way, cw);
+        float kw = width_in(over, kf, f.way, cw - m.along(), cw, ch);
+        float given_h = height_given(over, kf, f.way, kw, cw, ch);
+        forget(laid_of(over));
+        float kh = lay(over, f.way, kw, given_h, cw, ch);
+        float at = top + m.first;
+        if (outer is paging && (breaks || fragments.asks(over, false)) && under + top > 0.01) {
+            at = outer.next(under + top) - under + m.first;
+        }
+        breaks = fragments.asks(over, true);
+        if (outer is paging && kh > 0.0) {
+            fragments.placed got = fragments.lay_at(over, f.way, kw, kh, given_h < 0.0, cw, ch, under + at, outer);
+            at += got.push;
+            kh = got.h;
+        }
+        pages.parts.push(fragments.part(from: start, h: kh, l: m.from + aside(f, kf, m, cw - m.along() - kw, over), b: at, across: true));
+        start += kh;
+        top = at + kh + m.last;
+    }
+    foreach (y.inside as k) {
+        if (k == long) {
+            // Its own text, which has no element.
+            continue;
+        }
+        mark(k, 0.0, 0.0, pages);
+        cut_up(k, pages);
+    }
+    if (kids.is_empty() && e.text != "") {
+        cut_runs(y, pages);
+        x.runs = y.runs;
+    }
+    x.inside = y.inside;
+    x.rules = rules;
+    x.columns = pages;
+    x.base = seen_base(y.base, pages);
+    x.base_last = seen_base(y.base_last, pages);
+    foreach (x.inside as k) {
+        reach(x, laid_of(k));
+    }
+    return top;
+}
+
+fn seen_base(float base, paging pages): float {
+    if (base < 0.0) {
+        return base;
+    }
+    fragments.part p = pages.at(pages.index(base - 0.02));
+    return base + p.b - p.from;
+}
+
+// Some columns beside each other: `n` from `from` on in the long one.
+class column_row {
+    // How much of the long column each has, where that is not the same: more than
+    // its height when something in one piece is higher.
+    array<float> highs = [];
+
+    construct(int n, float from, float top, float side) {
+        this.n = n;
+        this.from = from;
+        this.top = top;
+        this.side = side;
+    }
+
+    readonly int n;
+    readonly float from;
+    readonly float top;
+    readonly float side;
+
+    // Lays all out with these `h` high after the parts that are known, and gives
+    // how much of the long column is in them.
+    fn took(paging pages, element long, facts f, float wide, float h): float {
+        this.highs = [];
+        return this.lays(pages, long, f, wide, h);
+    }
+
+    // The same with room in them for what is higher than a column.
+    fn grown(paging pages, element long, facts f, float wide, float h): float {
+        float all = this.took(pages, long, f, wide, h);
+        for (int i = 0; i < 100 && pages.burst < INF && h < INF; i++) {
+            array<fragments.part> had = pages.parts;
+            this.keep(pages, this.n, h);
+            int at = pages.index(pages.burst);
+            fragments.part p = pages.at(at);
+            pages.parts = had;
+            at -= had.length;
+            if (at < 0) {
+                break;
+            }
+            while (this.highs.length <= at) {
+                this.highs.push(h);
+            }
+            discard this.highs[at] = pages.burst_to - p.from;
+            all = this.lays(pages, long, f, wide, h);
+        }
+        return all;
+    }
+
+    private fn lays(paging pages, element long, facts f, float wide, float h): float {
+        array<fragments.part> had = pages.parts;
+        this.keep(pages, h >= INF ? 1 : this.n, h);
+        pages.moved = [];
+        float all = strip(long, f, wide, pages);
+        for (int i = 0; i < 30 && h < INF; i++) {
+            ?fragments.gap_at to = pages.better();
+            if (to is null) {
+                break;
+            }
+            pages.moved.push(to);
+            float lacks = pages.lacks;
+            all = strip(long, f, wide, pages);
+            pages.lacks = lacks < pages.lacks ? lacks : pages.lacks;
+        }
+        pages.parts = had;
+        return positive((pages.found is element ? pages.found_at : all) - this.from);
+    }
+
+    // How many of them something `all` high in the long column takes.
+    fn used(float all, float h): int {
+        float at = 0.05;
+        int i = 0;
+        while (all > at && i < 1000) {
+            at += this.highs.get(i) ?? h;
+            i++;
+        }
+        return i;
+    }
+
+    fn keep(paging pages, int n, float h) {
+        float from = this.from;
+        int many = n > this.highs.length ? n : this.highs.length;
+        // The last one tells how high those after it are.
+        many += this.highs.length >= many && !this.highs.is_empty() ? 1 : 0;
+        for (int i = 0; i < many; i++) {
+            float high = this.highs.get(i) ?? h;
+            pages.parts.push(fragments.part(from: from, h: high, l: this.side + float(i) * pages.step, b: this.top));
+            from += high;
+        }
+    }
+
+    // The lines between the `used` ones, after those that are known.
+    fn rules(array<piece> known, int used, float h, float gap, bool back, float wide): array<piece> {
+        array<piece> out = known;
+        for (int i = 1; i < used && i < 200; i++) {
+            float l = this.side + float(i) * (wide + gap) * (back ? -1.0 : 1.0) + (back ? wide + gap / 2.0 : -gap / 2.0);
+            out.push(piece(l: l, b: this.top, w: 0.0, h: h));
+        }
+        return out;
+    }
+}
+
+fn strip(element long, facts f, float wide, paging pages): float {
+    laid y = laid_of(long);
+    y.inside = [];
+    y.line_boxes = [];
+    y.runs = [];
+    y.base = -1.0;
+    y.base_last = -1.0;
+    pages.begin();
+    floats ctx = new floats();
+    ctx.page = pages;
+    ctx.spans = true;
+    float h = lay_flow(long, facts_of(long), y, wide, -1.0, ctx, 0.0, 0.0);
+    float low = ctx.bottom();
+    ?element found = pages.found;
+    foreach (y.inside as k) {
+        laid z = laid_of(k);
+        bool over = found is element && found == k;
+        if (!over && !z.on_line && !z.across && !facts_of(k).is_out()) {
+            float to = z.b + fragments.low_before(k, found);
+            low = to > low ? to : low;
+        }
+    }
+    pages.found_at = low > pages.found_at ? low : pages.found_at;
+    if (pages.counts) {
+        float outs = low_of_outs(y.inside, f, pages, 0.0, null);
+        low = outs > low ? outs : low;
+    }
+    return low > h ? low : h;
+}
+
+// What `position: absolute` in some columns goes by, in the long one.
+record held_box {
+    float b;
+    float w;
+    float h;
+    bool fixed;
+}
+
+// How far down what is out of the flow reaches in a long column. What it goes by
+// has to be in there too.
+fn low_of_outs(array<element> inside, facts f, paging pages, float b, ?held_box by): float {
+    float out = 0.0;
+    way w = f.way;
+    foreach (inside as c) {
+        laid y = laid_of(c);
+        facts cf = facts_of(c);
+        if (!c.css_box.flows && !cf.is_out() || y.across) {
+            continue;
+        }
+        if (cf.is_out()) {
+            if (by is null || cf.place == place.fixed && !by.fixed || anchors.uses(c) || is_atom(c)) {
+                continue;
+            }
+            margins m = margins_of(cf, w, by.w);
+            size t = cf.inset(w.first);
+            size z = cf.inset(w.last);
+            float wide = given(cf, cf.wide(w.vertical), by.w, inset_of(cf, w, by.w).along());
+            wide = wide >= 0.0 ? wide : (cf.inset(w.left).is_auto() || cf.inset(w.right).is_auto() ? shrunk(c, by.w) : by.w);
+            float high = height_given(c, cf, w, wide, by.w, by.h);
+            if (high < 0.0 && !t.is_auto() && !z.is_auto()) {
+                continue;
+            }
+            if (y.columns is paging) {
+                forget(y);
+            }
+            high = lay(c, w, wide, high, by.w, by.h);
+            float at = t.is_auto() ? (z.is_auto() ? b + y.more.static_b : by.b + by.h - z.px(by.h) - high) : by.b + t.px(by.h);
+            at += m.first;
+            if (!fragments.breaks(c, cf, w)) {
+                at = pages.fit(at, high);
+            } else {
+                pages.cuts(at, at + high);
+            }
+            out = at + high > out ? at + high : out;
+            float low = low_of_outs(y.inside.filter(fn(element d) => d != c), cf, pages, at + inset_of(cf, w, by.w).first, held_box(b: at + cf.border(w.first), w: wide, h: high, fixed: cf.holds(true)));
+            out = low > out ? low : out;
+            continue;
+        }
+        if (y.on_line || y.columns is paging || !fragments.breaks(c, cf, w)) {
+            continue;
+        }
+        float at = b + y.b;
+        ?held_box its = cf.holds(false) ? held_box(b: at + cf.border(w.first), w: y.w, h: y.h, fixed: cf.holds(true)) : by;
+        float low = low_of_outs(y.inside.filter(fn(element d) => d != c), cf, pages, at + inset_with(c, cf, y.in_of).first, its);
+        out = low > out ? low : out;
+    }
+    return out;
+}
+
+// The same as `inset_of`, with the captions of a table.
+public fn inset_with(element k, facts f, float of): inset {
+    inset p = inset_of(f, f.way, of);
+    ?tables.table_look t = laid_of(k).more.table;
+    if (t is tables.table_look) {
+        p.first += t.before;
+        p.last += t.after;
+    }
+    return p;
+}
+
+// Keeps where things are in the long column, for what is placed by them later:
+// (`l`, `b`) is where the content is that `k` is in, which moves by (`dl`, `db`).
+fn mark(element k, float l, float b, paging pages, float dl = 0.0, float db = 0.0) {
+    laid y = laid_of(k);
+    facts f = facts_of(k);
+    tree_of(k).cut = true;
+    if (f.is_out()) {
+        y.strip = (new strip_place(pages, l + y.more.static_l, b + y.more.static_b, y.more.static_w, y.more.static_h)).moved(dl, db);
+        return;
+    }
+    float x = dl + y.dl;
+    float u = db + y.db;
+    if (y.on_line) {
+        // From where its first part starts to where its last one ends.
+        ?piece p = y.pieces.first();
+        ?piece q = y.pieces.last();
+        y.strip = p is piece && q is piece ? (new strip_place(pages, l + p.l, b + p.b, q.l + q.w - p.l, q.b + q.h - p.b)).moved(x, u) : null;
+        foreach (y.inside as c) {
+            if (c != k) {
+                mark(c, l, b, pages, x, u);
+            }
+        }
+        return;
+    }
+    if (!fragments.breaks(k, f, f.way)) {
+        return;
+    }
+    mark_box(k, f, pages, l + y.l, b + y.b, x, u);
+}
+
+// The same for a box and what is in it, once it has its place.
+fn mark_box(element k, facts f, paging pages, float l, float b, float dl, float db) {
+    laid y = laid_of(k);
+    y.strip = (new strip_place(pages, l, b, y.w, y.h)).moved(dl, db);
+    inset p = inset_with(k, f, y.in_of);
+    ?paging own = y.columns;
+    if (own is paging) {
+        // What is in it has a place in its own long column.
+        own.up = (new strip_place(pages, l + p.from, b + p.first, 0.0, 0.0)).moved(dl, db);
+        return;
+    }
+    foreach (y.inside as c) {
+        if (c != k) {
+            mark(c, l + p.from, b + p.first, pages, dl, db);
+        }
+    }
+}
+
+// Moves what is in a long column to the ones that it is in.
+fn cut_up(element k, paging pages) {
+    laid y = laid_of(k);
+    // The text of a box itself goes with the box.
+    bool own = !y.on_line && y.inside.contains(k);
+    if (y.runs.length + y.pieces.length > 0 && !own) {
+        cut_runs(y, pages);
+    }
+    if (y.on_line) {
+        // What is in it is where it is.
+        foreach (y.inside as c) {
+            if (c != k) {
+                cut_up(c, pages);
+            }
+        }
+        return;
+    }
+    int first = pages.index(y.b);
+    first = first < 0 ? 0 : first;
+    // What stands over its end is cut as well.
+    int last = pages.index(y.b + fragments.low_of(k) - 0.02);
+    last = last > first + 1000 ? first + 1000 : last;
+    last = y.across || last < first ? first : last;
+    fragments.part a = pages.at(first);
+    if (last > first && k.css_box.flows && k.tag != "#first-letter" && !is_atom(k) && !facts_of(k).contains("size")) {
+        array<piece> parts = [];
+        for (int i = first; i <= last; i++) {
+            fragments.part p = pages.at(i);
+            float from = i == first ? y.b - p.from : 0.0;
+            float to = y.b + y.h - p.from;
+            if (to <= 0.01 && i > first) {
+                break;
+            }
+            if (p.across) {
+                // It is not behind what stands over all columns.
+                continue;
+            }
+            parts.push(piece(l: y.l + p.l, b: p.b + from, w: y.w, h: (to > p.h ? p.h : to) - from, first: i == first, last: to <= p.h + 0.01, line: i));
+        }
+        y.pieces = parts;
+        // What is in it is cut too: its places go by the long column.
+        facts f = facts_of(k);
+        inset p = inset_with(k, f, y.in_of);
+        foreach (y.inside.filter(fn(element c) => c != k) as c) {
+            if (y.columns is paging) {
+                carry_all(c, k, y.dl, y.db);
+                lift(c, k, pages, y.l + p.from, y.b + p.first);
+                continue;
+            }
+            carry(c, y.dl, y.db);
+            shift_in(c, y.l + p.from, y.b + p.first);
+            cut_up(c, pages);
+            laid_of(c).loose_in = pages.whole;
+        }
+        if (!y.rules.is_empty()) {
+            y.rules = moved_rules(y.rules, pages, y.l + p.from, y.b + p.first);
+            y.rules_in = pages.whole;
+        }
+        if (own) {
+            array<piece> kept = y.pieces;
+            y.runs = y.runs.map(fn(text_run r) => r with { l: r.l + y.l + p.from, b: r.b + y.b + p.first });
+            cut_runs(y, pages);
+            y.pieces = kept;
+            y.loose_in = pages.whole;
+        }
+    } else {
+        y.pieces = k.computed.display == css.display.inline ? y.pieces : [];
+    }
+    y.l += a.l;
+    y.b += a.b - a.from;
+}
+
+// Moves something that has its place in the columns of `inner` to the ones that
+// `inner` is in itself: its content is at (`dl`, `db`) in that long column.
+fn lift(element c, element inner, paging pages, float dl, float db) {
+    laid y = laid_of(c);
+    if (y.across) {
+        shift_in(c, dl, db);
+        y.across = false;
+        cut_up(c, pages);
+        y.loose_in = pages.whole;
+        return;
+    }
+    fn(float, float, float): fragments.part to = fn(float l, float b, float mid): fragments.part {
+        fragments.part p = pages.at(pages.index(mid));
+        return p with { l: l + p.l, b: b + p.b - p.from };
+    } using (pages);
+    y.pieces = y.pieces.map(fn(piece p): piece {
+        fragments.part q = to(p.l + dl, p.b + db, p.b + db + p.h / 2.0 - 0.01);
+        return p with { l: q.l, b: q.b };
+    } using (to, dl, db));
+    y.runs = y.runs.map(fn(text_run r): text_run {
+        fragments.part q = to(r.l + dl, r.b + db, r.b + db - 0.02);
+        return r with { l: q.l, b: q.b };
+    } using (to, dl, db));
+    if (!y.on_line) {
+        fragments.part q = to(y.l + dl, y.b + db, y.b + db);
+        y.l = q.l;
+        y.b = q.b;
+    }
+    y.loose_in = pages.whole;
+    ?element lines_in = y.rules_in;
+    if (lines_in is element && lines_in == inner) {
+        y.rules = moved_rules(y.rules, pages, dl, db);
+        y.rules_in = pages.whole;
+    }
+    foreach (y.inside as d) {
+        ?element of = laid_of(d).loose_in;
+        if (d != c && (y.on_line || of is element && of == inner)) {
+            lift(d, inner, pages, dl, db);
+        }
+    }
+}
+
+fn moved_rules(array<piece> rules, paging pages, float dl, float db): array<piece> {
+    return rules.map(fn(piece r): piece {
+        fragments.part p = pages.at(pages.index(r.b + db));
+        return r with { l: r.l + dl + p.l, b: r.b + db + p.b - p.from };
+    } using (pages, dl, db));
+}
+
+// `position: relative` moves what is in a box with it.
+fn carry(element c, float dl, float db) {
+    if (dl == 0.0 && db == 0.0) {
+        return;
+    }
+    laid z = laid_of(c);
+    z.dl += dl;
+    z.db += db;
+    if (z.on_line) {
+        foreach (z.inside as d) {
+            if (d != c) {
+                carry(d, dl, db);
+            }
+        }
+    }
+}
+
+// The same with all that has its place in `inner`.
+fn carry_all(element c, element inner, float dl, float db) {
+    if (dl == 0.0 && db == 0.0) {
+        return;
+    }
+    laid y = laid_of(c);
+    y.dl += dl;
+    y.db += db;
+    foreach (y.inside as d) {
+        ?element of = laid_of(d).loose_in;
+        if (d != c && (y.on_line || of is element && of == inner)) {
+            carry_all(d, inner, dl, db);
+        }
+    }
+}
+
+fn shift_in(element c, float l, float b) {
+    laid z = laid_of(c);
+    z.l += l;
+    z.b += b;
+    z.pieces = z.pieces.map(fn(piece p) => p with { l: p.l + l, b: p.b + b });
+    z.runs = z.runs.map(fn(text_run r) => r with { l: r.l + l, b: r.b + b });
+    if (z.on_line) {
+        foreach (z.inside as d) {
+            if (d != c) {
+                shift_in(d, l, b);
+            }
+        }
+    }
+}
+
+fn cut_runs(laid y, paging pages) {
+    y.runs = y.runs.map(fn(text_run r): text_run {
+        fragments.part p = pages.at(pages.index(r.b - 0.02));
+        return r with { l: r.l + p.l, b: r.b + p.b - p.from };
+    } using (pages));
+    y.pieces = y.pieces.map(fn(piece q): piece {
+        fragments.part p = pages.at(pages.index(q.b + q.h / 2.0 - 0.01));
+        return q with { l: q.l + p.l, b: q.b + p.b - p.from };
+    } using (pages));
+}
+
+// Of what stands over all columns: where it is in the long column that those are
+// in, as what is in it is cut by that.
+fn raised(strip_place m): strip_place {
+    strip_place at = m;
+    for (int i = 0; i < 100; i++) {
+        ?strip_place up = at.pages.up;
+        if (up is null || !at.pages.at(at.pages.index(at.b)).across) {
+            break;
+        }
+        at = above(at, up);
+    }
+    return at;
+}
+
+fn above(strip_place m, strip_place up): strip_place {
+    int n = m.pages.index(m.b);
+    fragments.part p = m.pages.at(n < 0 ? 0 : n);
+    return (new strip_place(up.pages, m.l + p.l + up.l, m.b + p.b - p.from + up.b, m.w, m.h)).moved(m.dl + up.dl, m.db + up.db);
+}
+
+// Where a place in a long column is in the window.
+fn seen_at(strip_place m, element otherwise): rect {
+    strip_place at = m;
+    for (int i = 0; i < 100; i++) {
+        ?strip_place up = at.pages.up;
+        if (up is null) {
+            break;
+        }
+        at = above(at, up);
+    }
+    int n = at.pages.index(at.b);
+    fragments.part p = at.pages.at(n < 0 ? 0 : n);
+    return in_window(at.pages.whole ?? otherwise, at.l + p.l + at.dl, at.b + p.b - p.from + at.db, m.w, m.h);
+}
+
+// ---- places in the window ----
+
+// Where something in the content of `e` is in the window.
+public fn in_window(element e, float l, float b, float w, float h): rect {
+    facts f = facts_of(e);
+    return in_rect(e.content, f.way, l, b, w, h, e.scroll_x, e.scroll_y);
+}
+
+// A place and a size with all of it within what a length may be: far out all is at the
+// end, as in other browsers.
+fn within(rect r): rect {
+    return rect(x: css.in_reach(r.x), y: css.in_reach(r.y), w: css.in_reach(r.w), h: css.in_reach(r.h));
+}
+
+public fn in_rect(rect c, way w, float l, float b, float wide, float high, float sx, float sy): rect {
+    if (!w.vertical) {
+        return within(rect(x: c.x + l - sx, y: c.y + b - sy, w: wide, h: high));
+    }
+    float x = w.first == boxes.RIGHT ? c.x + c.w - b - high : c.x + b;
+    float y = w.left == boxes.TOP ? c.y + l : c.y + c.h - l - wide;
+    return within(rect(x: x - sx, y: y - sy, w: high, h: wide));
+}
+
+// The elements that hold what is `position: absolute` in them.
+
+// Whether one on lines has a filter: a transform does nothing there.
+fn filters(element e): bool {
+    ?css.own_style o = e.css_box.own;
+    return o is css.own_style && [property.filter, property.backdrop_filter].any(fn(property p) => o.given.has(p.value) && !o.is(p, "none"));
+}
+
+fn holder_of(element k, bool fixed): ?element {
+    array<element> holders = tree_of(k).holders;
+    ?element at = k.parent;
+    while (at is element) {
+        if (at.css_box.flows && facts_of(at).holds(fixed)) {
+            laid x = laid_of(at);
+            bool on_line = x.on_line && !is_atom(at) && !stands_alone(at);
+            if (on_line ? !fixed && facts_of(at).place != place.static || filters(at) : holders.contains(at)) {
+                return at;
+            }
+        }
+        at = at.parent;
+    }
+    return holders.first();
+}
+
+// Gives `e`, which was laid out, its place in the window: the border box starts
+// at (x, y) and is `w` by `h` there.
+public fn settle(element e, float x0, float y0, float w0, float h0) {
+    float x = css.in_reach(x0);
+    float y = css.in_reach(y0);
+    float w = css.in_reach(w0);
+    float h = css.in_reach(h0);
+    e.frame = rect(x: x, y: y, w: w, h: h);
+    if (platform.in_cells()) {
+        float left = snap.x_of(x);
+        float top = snap.y_of(y);
+        e.frame = rect(x: left, y: top, w: snap.x_of(x + w) - left, h: snap.y_of(y + h) - top);
+    }
+    if (!e.css_box.flows || is_atom(e)) {
+        layout.place(e, e.frame.x, e.frame.y, e.frame.w, e.frame.h);
+        return;
+    }
+    laid me = laid_of(e);
+    facts f = facts_of(e);
+    // The padding box without the bars, and in it the content.
+    float of = me.in_of;
+    inset p = with_bars(e, f, inset_of(f, f.way, of));
+    ?tables.table_look t = me.more.table;
+    if (t is tables.table_look) {
+        p.first += t.before;
+        p.last += t.after;
+    }
+    if (f.way.vertical) {
+        bool right = f.way.first == boxes.RIGHT;
+        bool top = f.way.left == boxes.TOP;
+        e.content = rect(x: x + (right ? p.last : p.first), y: y + (top ? p.from : p.to), w: positive(w - p.down()), h: positive(h - p.along()));
+    } else {
+        e.content = rect(x: x + p.from, y: y + p.first, w: positive(w - p.along()), h: positive(h - p.down()));
+    }
+    tree_of(e).holders.push(e);
+    bool scrolls = e.computed.overflow != css.overflow.visible;
+    if (scrolls) {
+        bool across = f.way.vertical;
+        // The padding at the end is part of what can be scrolled.
+        float full_l = me.reach_l + (me.reach_l > me.cw ? f.padding(f.way.right, of) : 0.0);
+        float full_b = me.reach_b + (me.reach_b > me.ch ? f.padding(f.way.last, of) : 0.0);
+        if (f.web) {
+            full_l = me.far_l > full_l ? me.far_l : full_l;
+            full_b = me.far_b > full_b ? me.far_b : full_b;
+        }
+        e.scroll_w = css.in_reach(across ? full_b : full_l);
+        e.scroll_h = css.in_reach(across ? full_l : full_b);
+        scrolling.begin(e, false);
+        discard scrolling.finish(e, false);
+    } else {
+        e.scroll_x = 0.0;
+        e.scroll_y = 0.0;
+        e.scroll_w = 0.0;
+        e.scroll_h = 0.0;
+    }
+    e.lines = [];
+    if (e.css_box.widget == 2 && e.text == "" && layout.shown(e).is_empty()) {
+        // One that draws by itself gets to know its place.
+        e.css_box.asks = true;
+        e.arrange();
+        if (e.css_box.asks) {
+            // Its class has its own way to do that, and says there how far it can
+            // be scrolled.
+            e.css_box.asks = false;
+            e.css_box.widget = 3;
+            forget(me);
+            tree_of(e).drawn_new = true;
+        }
+    }
+    if (!me.more.is_none) {
+        me.more.waiting = [];
+    }
+    int owed = tree_of(e).owed.length;
+    foreach (me.inside as k) {
+        settle_in(e, f, k);
+    }
+    if (tree_of(e).owed.length > owed) {
+        array<element> its = tree_of(e).owed.slice(owed);
+        tree_of(e).owed = tree_of(e).owed.slice(0, owed);
+        foreach (its as k) {
+            settle_waiting(k, facts_of(k), laid_of(k));
+        }
+    }
+    settle_waiting(e, f, me);
+    me.strip = null;
+    discard tree_of(e).holders.pop();
+}
+
+fn positive(float v): float {
+    return v < 0.0 ? 0.0 : v;
+}
+
+fn settle_in(element parent, facts parent_facts, element k) {
+    laid y = laid_of(k);
+    facts kf = facts_of(k);
+    element e = y.loose_in ?? parent;
+    facts f = e == parent ? parent_facts : facts_of(e);
+    y.container = e;
+    if (k == e || k == parent) {
+        return;
+    }
+    if (kf.is_out()) {
+        y.mine().static_in = e;
+        ?element to = holder_of(k, kf.place == place.fixed);
+        if (to is element) {
+            laid by = laid_of(to);
+            if (by.on_line && by.more.waiting.is_empty()) {
+                // Placed when all lines around it are.
+                tree_of(k).owed.push(to);
+            }
+            by.mine().waiting.push(k);
+        }
+        return;
+    }
+    if (k.tag == "#text" || y.on_line) {
+        // On lines: its place is that of its parts.
+        settle_line(e, f, k, y);
+        return;
+    }
+    rect r = in_window(e, y.l + y.dl, y.b + y.db, y.w, y.h);
+    settle(k, r.x, r.y, r.w, r.h);
+    if (kf.place == place.sticky) {
+        stick(k, kf, e);
+    }
+}
+
+// An element or a text that is on lines.
+fn settle_line(element e, facts f, element k, laid y) {
+    rect all = rect();
+    bool any = false;
+    foreach (y.pieces as p) {
+        rect r = in_window(e, p.l + y.dl, p.b + y.db, p.w, p.h);
+        all = any ? around(all, r) : r;
+        any = true;
+    }
+    if (y.pieces.is_empty()) {
+        foreach (y.runs as t) {
+            float size = k.computed.font_size;
+            rect r = in_window(e, t.l + y.dl, t.b - size + y.db, t.w, size * 1.3);
+            all = any ? around(all, r) : r;
+            any = true;
+        }
+    }
+    k.frame = all;
+    k.content = all;
+    foreach (y.inside as c) {
+        // One that was a box with a text of its own before holds itself.
+        if (c != k) {
+            settle_in(e, f, c);
+        }
+    }
+}
+
+public fn around(rect a, rect b): rect {
+    float x = a.x < b.x ? a.x : b.x;
+    float y = a.y < b.y ? a.y : b.y;
+    float r = a.x + a.w > b.x + b.w ? a.x + a.w : b.x + b.w;
+    float u = a.y + a.h > b.y + b.h ? a.y + a.h : b.y + b.h;
+    return rect(x: x, y: y, w: r - x, h: u - y);
+}
+
+// Moves an element and all that is in it.
+public fn shift(element e, float dx, float dy) {
+    if (dx == 0.0 && dy == 0.0) {
+        return;
+    }
+    e.frame = rect(x: e.frame.x + dx, y: e.frame.y + dy, w: e.frame.w, h: e.frame.h);
+    e.content = rect(x: e.content.x + dx, y: e.content.y + dy, w: e.content.w, h: e.content.h);
+    ?element first = e.css_box.rare?.first;
+    ?element last = e.css_box.rare?.last;
+    ?element marker = e.css_box.rare?.marker;
+    foreach ([first, last, marker] as c) {
+        if (c is element) {
+            shift(c, dx, dy);
+        }
+    }
+    foreach (e.css_box.laid?.more.made ?? [] as c) {
+        c.frame = rect(x: c.frame.x + dx, y: c.frame.y + dy, w: c.frame.w, h: c.frame.h);
+        c.content = rect(x: c.content.x + dx, y: c.content.y + dy, w: c.content.w, h: c.content.h);
+    }
+    foreach (e.children as c) {
+        shift(c, dx, dy);
+    }
+}
+
+// `position: sticky`: stays in sight as far as its parent goes.
+fn stick(element k, facts f, element parent) {
+    ?element at = parent;
+    while (at is element && at.computed.overflow == css.overflow.visible && !(at.parent is null)) {
+        at = at.parent;
+    }
+    element box = at ?? parent;
+    rect view = box.computed.overflow == css.overflow.visible ? window_of(box) : box.content;
+    float dx = 0.0;
+    float dy = 0.0;
+    size t = f.inset(boxes.TOP);
+    size b = f.inset(boxes.BOTTOM);
+    size l = f.inset(boxes.LEFT);
+    size r = f.inset(boxes.RIGHT);
+    css.computed c = k.computed;
+    rect p = parent.content;
+    p = parent == box ? rect(x: p.x - box.scroll_x, y: p.y - box.scroll_y, w: box.scroll_w > p.w ? box.scroll_w : p.w, h: box.scroll_h > p.h ? box.scroll_h : p.h) : p;
+    if (!b.is_auto()) {
+        float to = view.y + view.h - b.px(view.h) - k.frame.h;
+        dy = k.frame.y > to ? to - k.frame.y : 0.0;
+        float most = p.y + c.margin_top.px(p.w) - k.frame.y;
+        dy = dy < 0.0 && dy < most ? (most > 0.0 ? 0.0 : most) : dy;
+    }
+    if (!t.is_auto()) {
+        float to = view.y + t.px(view.h);
+        if (k.frame.y + dy < to) {
+            float most = p.y + p.h - c.margin_bottom.px(p.w) - k.frame.y - k.frame.h;
+            dy = to - k.frame.y;
+            dy = dy > most ? positive(most) : dy;
+        }
+    }
+    if (!r.is_auto()) {
+        float to = view.x + view.w - r.px(view.w) - k.frame.w;
+        dx = k.frame.x > to ? to - k.frame.x : 0.0;
+        float most = p.x + c.margin_left.px(p.w) - k.frame.x;
+        dx = dx < 0.0 && dx < most ? (most > 0.0 ? 0.0 : most) : dx;
+    }
+    if (!l.is_auto()) {
+        float to = view.x + l.px(view.w);
+        if (k.frame.x + dx < to) {
+            float most = p.x + p.w - c.margin_right.px(p.w) - k.frame.x - k.frame.w;
+            dx = to - k.frame.x;
+            dx = dx > most ? positive(most) : dx;
+        }
+    }
+    shift(k, dx, dy);
+}
+
+// ---- what is positioned ----
+
+// Places those that wait for `e`, in the order of the tree.
+fn settle_waiting(element e, facts f, laid me) {
+    // Those that stand beside another one wait for the others.
+    array<element> late = [];
+    int i = 0;
+    while (i < me.more.waiting.length || !late.is_empty()) {
+        ?element k = me.more.waiting.get(i);
+        i++;
+        if (k is null) {
+            k = late.first();
+            late = late.slice(1);
+        } elseif (anchors.uses(k)) {
+            late.push(k);
+            continue;
+        }
+        if (k is element) {
+            place_out(e, f, k);
+        }
+    }
+    me.strip = null;
+    if (!me.more.is_none) {
+        me.more.waiting = [];
+    }
+}
+
+// The box that something `position: absolute` in `e` goes by: that inside the
+// border.
+fn hold_rect(element e, facts f, element k): rect {
+    css.computed c = e.computed;
+    if (e.parent is null && (facts_of(k).place == place.fixed || f.web && !f.holds(false))) {
+        return window_of(e);
+    }
+    rect a = e.frame;
+    laid x = laid_of(e);
+    if (x.on_line && x.pieces.is_empty()) {
+        // One with nothing in it but this.
+        laid y = laid_of(k);
+        rect at = in_window(y.more.static_in ?? e, y.more.static_l, y.more.static_b, y.more.static_w, y.more.static_h);
+        return rect(x: at.x, y: at.y, w: 0.0, h: 0.0);
+    }
+    if (x.on_line && x.pieces.length > 1) {
+        // From where its first part starts to where its last one ends.
+        piece p = x.pieces.first() ?? piece(l: 0.0, b: 0.0, w: 0.0, h: 0.0);
+        piece q = x.pieces.last() ?? p;
+        element box = x.container ?? e;
+        bool back = f.way.backward != facts_of(box).way.backward;
+        rect r = back ? in_window(box, q.l + x.dl, p.b + x.db, p.l + p.w - q.l, q.b + q.h - p.b) : in_window(box, p.l + x.dl, p.b + x.db, q.l + q.w - p.l, q.b + q.h - p.b);
+        return rect(x: r.x + c.border_left, y: r.y + c.border_top, w: r.w - c.border_left - c.border_right, h: r.h - c.border_top - c.border_bottom);
+    }
+    if (x.on_line) {
+        return rect(x: a.x + c.border_left, y: a.y + c.border_top, w: positive(a.w - c.border_left - c.border_right), h: positive(a.h - c.border_top - c.border_bottom));
+    }
+    // The room that is kept for a bar.
+    ?value gutter = f.value_of(property.scrollbar_gutter);
+    float kept_l = 0.0;
+    float kept_r = e.bar_v ? layout.bar_wide() : 0.0;
+    if (gutter is value && gutter.word != "auto" && !f.way.vertical && e.css_box.flows) {
+        inset q = with_bars(e, f, inset());
+        kept_l = f.way.backward ? q.to : q.from;
+        kept_r = f.way.backward ? q.from : q.to;
+    }
+    rect out = rect(x: a.x + c.border_left + kept_l, y: a.y + c.border_top, w: positive(a.w - c.border_left - c.border_right - kept_l - kept_r), h: positive(a.h - c.border_top - c.border_bottom - (e.bar_h ? layout.bar_high() : 0.0)));
+    if (facts_of(k).place != place.fixed) {
+        out.x -= e.scroll_x;
+        out.y -= e.scroll_y;
+    }
+    return grid.area_for(e, k, out);
+}
+
+// Lays out and places an element that is out of the flow.
+fn place_out(element e, facts f, element k) {
+    laid_of(k).holder = e;
+    rect box = hold_rect(e, f, k);
+    ?strip_place held = laid_of(e).strip;
+    if (held is strip_place) {
+        held = raised(held);
+        laid_of(e).strip = held;
+        way w = f.way;
+        box = in_rect(rect(), w, held.l + f.border(w.left), held.b + f.border(w.first), positive(held.w - f.border(w.left) - f.border(w.right)), positive(held.h - f.border(w.first) - f.border(w.last)), 0.0, 0.0);
+    }
+    if (anchors.uses(k)) {
+        tree_of(k).tied = true;
+        anchors.put(e, k, box, fn(rect at, ?float mid_x, ?float mid_y) {
+            place_by(e, f, k, at, box, mid_x, mid_y);
+        } using (e, f, k, box));
+        return;
+    }
+    place_by(e, f, k, box, box, null, null);
+}
+
+// The same in a box that is known, a part of `whole`: over (mid_x, mid_y) with
+// `anchor-center`.
+fn place_by(element e, facts f, element k, rect box, rect whole, ?float mid_x, ?float mid_y) {
+    facts kf = facts_of(k);
+    laid y = laid_of(k);
+    // Where it would be without `position`, in the window.
+    element from = y.more.static_in ?? e;
+    facts ff = facts_of(from);
+    rect at = in_window(from, y.more.static_l, y.more.static_b, y.more.static_w, y.more.static_h);
+    ?strip_place held = laid_of(e).strip;
+    if (from == e && (ff.c.display == css.display.grid || ff.c.display == css.display.inline_grid)) {
+        // In a grid, in its place there.
+        at = box;
+    }
+    ?strip_place mine = y.strip;
+    if (mine is strip_place) {
+        if (held is strip_place) {
+            strip_place now = raised(mine);
+            for (int i = 0; i < 100 && now.pages != held.pages; i++) {
+                ?strip_place up = now.pages.up;
+                if (up is strip_place) {
+                    now = above(now, up);
+                }
+            }
+            at = in_rect(rect(), f.way, now.l, now.b, now.w, now.h, 0.0, 0.0);
+        } else {
+            at = seen_at(mine, e);
+        }
+    }
+    y.strip = null;
+    way w = f.way;
+    bool turned = kf.way.vertical != w.vertical;
+    float bw = w.vertical ? box.h : box.w;
+    float bh = w.vertical ? box.w : box.h;
+    margins m = margins_of(kf, w, bw);
+    inset p = inset_of(kf, w, bw);
+    size l = kf.inset(w.left);
+    size r = kf.inset(w.right);
+    size t = kf.inset(w.first);
+    size b = kf.inset(w.last);
+    // The static place along the lines of the box: at its start side.
+    float sl = side_far(box, w.left, at, ff);
+    float st = side_far(box, w.first, at, ff);
+    float il = l.is_auto() ? 0.0 : l.px(bw);
+    float ir = r.is_auto() ? 0.0 : r.px(bw);
+    float it = t.is_auto() ? 0.0 : t.px(bh);
+    float ib = b.is_auto() ? 0.0 : b.px(bh);
+    bool free_l = l.is_auto() && r.is_auto();
+    bool free_t = t.is_auto() && b.is_auto();
+    float static_w = w.vertical ? at.h : at.w;
+    float static_h = w.vertical ? at.w : at.h;
+    size s = kf.wide(w.vertical);
+    if (free_l) {
+        // From the static place to the end of the box.
+        il = ff.way.backward && !w.backward ? 0.0 : sl;
+        ir = 0.0;
+        if (w.backward || ff.way.backward) {
+            il = 0.0;
+            ir = bw - sl - static_w;
+        }
+        if (kf.web && s.is_auto() || s.unit == unit.stretch) {
+            // As far as it can go both ways from its middle, or from the side that it
+            // stands at.
+            int side = static_side(kf, ff, w.vertical, static_w);
+            if (side < 0) {
+                float mid = sl + static_w / 2.0;
+                float half = positive(mid < bw - mid ? mid : bw - mid);
+                il = mid - half;
+                ir = bw - mid - half;
+            } elseif (side == w.left) {
+                il = sl;
+                ir = 0.0;
+            } else {
+                il = 0.0;
+                ir = bw - sl - static_w;
+            }
+        }
+    }
+    float room = bw - il - ir - m.along();
+    boxes.putting jput = kf.justify_self();
+    boxes.putting aput = kf.align_self();
+    string jself = jput.how;
+    string aself = aput.how;
+    float wide = 0.0;
+    float gh = given(kf, kf.wide(!w.vertical), bh, p.down());
+    float gw = given(kf, s, bw, p.along());
+    if (gw >= 0.0) {
+        wide = gw;
+    } elseif (is_word_size(s)) {
+        wide = worded(k, s, room, p.along(), bw);
+    } else {
+        float by = gh >= 0.0 ? ratio_wide(k, kf, w, limited(k, kf, gh, false, w, bh, p.down(), -1.0)) : -1.0;
+        bool fills = !l.is_auto() && !r.is_auto() && !is_atom(k) && (jself == "auto" || jself == "normal" || jself == "stretch") && kf.c.display != css.display.table;
+        if (by >= 0.0) {
+            wide = by;
+        } elseif (fills) {
+            wide = room;
+        } elseif (turned) {
+            wide = lay_own(k, -1.0, -1.0, bw, bh);
+        } else {
+            bool high = kf.web && kf.ratio > 0.0 && !t.is_auto() && !b.is_auto() && !is_atom(k) && (aself == "auto" || aself == "normal" || aself == "stretch") && kf.wide(!w.vertical).is_auto();
+            laid_of(k).sure_h = turned || gh < 0.0 ? -1.0 : limited(k, kf, gh, false, w, bh, p.down(), -1.0);
+            if (gh < 0.0 && !turned && kf.web && !t.is_auto() && !b.is_auto() && kf.wide(!w.vertical).is_auto()) {
+                // It will be as high as there is room, which its content may go by.
+                laid_of(k).sure_h = limited(k, kf, bh - it - ib - m.down(), false, w, bh, p.down(), -1.0);
+            }
+            wide = high ? ratio_along(k, kf, w, bh - it - ib - m.down()) : shrunk(k, room);
+        }
+        wide = by >= 0.0 ? wide : tied(k, kf, w, wide, bh);
+    }
+    wide = limited(k, kf, wide, true, w, bw, p.along(), room);
+    float room_h = bh - it - ib - m.down();
+    float high = -1.0;
+    if (gh >= 0.0) {
+        high = limited(k, kf, gh, false, w, bh, p.down(), wide);
+    } elseif (turned && !t.is_auto() && !b.is_auto() && !is_atom(k) && (kf.c.display != css.display.table || aself == "stretch") && (aself == "auto" || aself == "normal" || aself == "stretch") && kf.wide(!w.vertical).is_auto()) {
+        high = limited(k, kf, room_h, false, w, bh, p.down(), wide);
+    } elseif (!turned || kf.web && kf.ratio > 0.0 && !is_atom(k)) {
+        float by = kf.wide(!w.vertical).is_auto() ? ratio_down(k, kf, w, wide, bw) : -1.0;
+        if (by >= 0.0 && kf.web && kf.over_y == "visible" && kf.least(!w.vertical).is_auto() && k.css_box.flows) {
+            float own = ask(k, w, wide, -2.0, bw, bh);
+            by = own > by ? own : by;
+        }
+        if (by >= 0.0) {
+            high = limited(k, kf, by, false, w, bh, p.down(), wide);
+        } elseif (!t.is_auto() && !b.is_auto() && !is_atom(k) && (kf.c.display != css.display.table || aself == "stretch") && (aself == "auto" || aself == "normal" || aself == "stretch") && kf.wide(!w.vertical).is_auto() || kf.wide(!w.vertical).unit == unit.stretch) {
+            high = limited(k, kf, room_h, false, w, bh, p.down(), wide);
+        }
+    }
+    high = lay(k, w, wide, high, bw, bh);
+    float left = 0.0;
+    float free = bw - il - ir - m.along() - wide;
+    if (free_l) {
+        if (jself == "anchor-center" && static_w == 0.0) {
+            // As there is no anchor: in the middle of what it is in.
+            rect inner = from.content;
+            left = side_far(box, w.left, inner, ff) + ((w.vertical ? inner.h : inner.w) - wide - m.along()) / 2.0 + m.from;
+        } else {
+            // Without `position` it would start at a side of what it is in.
+            int side = static_side(kf, ff, w.vertical, static_w);
+            left = side < 0 ? sl + (static_w - wide - m.along()) / 2.0 + m.from : (side == w.left ? sl + m.from : sl + static_w - m.to - wide);
+            if (is_static_safe(kf, ff, w.vertical)) {
+                // Its start stays inside.
+                float end = bw - m.to - wide;
+                left = w.backward ? (left > end ? end : left) : (left < m.from ? m.from : left);
+            }
+        }
+    } elseif (l.is_auto()) {
+        left = bw - ir - m.to - wide;
+    } elseif (r.is_auto()) {
+        left = il + m.from;
+    } else {
+        left = il + m.from;
+        if (m.auto_from && m.auto_to) {
+            left += free > 0.0 ? free / 2.0 : (w.backward ? free : 0.0);
+        } elseif (m.auto_from) {
+            left += free;
+        } elseif (!m.auto_to) {
+            left += put_in(jself == "auto" ? "normal" : jself, free, w.backward);
+            ?float mid = w.vertical ? mid_y : mid_x;
+            if (mid is float) {
+                left = mid - (w.vertical ? box.y : box.x) - (wide + m.along()) / 2.0 + m.from;
+            }
+            if (mid is float || jself != "auto" && jself != "normal" && jself != "stretch") {
+                float near = w.vertical ? whole.y - box.y : whole.x - box.x;
+                // The window goes on where it can be scrolled to.
+                float past = e.parent is null ? 1.0e9 : 0.0;
+                left = m.from + kept(left - m.from, wide + m.along(), il, bw - ir, near - (w.backward ? past : 0.0), near + (w.vertical ? whole.h : whole.w) + (w.backward ? 0.0 : past), jput, w.backward);
+            }
+        }
+    }
+    float top = 0.0;
+    float free_h = bh - it - ib - m.down() - high;
+    if (free_t) {
+        int side = static_side(kf, ff, !w.vertical, static_h, y.more.static_w <= 0.0);
+        top = side < 0 ? st + (static_h - high - m.down()) / 2.0 + m.first : (side == w.first ? st + m.first : st + static_h - m.last - high);
+        if (is_static_safe(kf, ff, !w.vertical) && top < m.first) {
+            top = m.first;
+        }
+    } elseif (t.is_auto()) {
+        top = bh - ib - m.last - high;
+    } elseif (b.is_auto()) {
+        top = it + m.first;
+    } else {
+        top = it + m.first;
+        if (m.auto_first && m.auto_last) {
+            top += free_h > 0.0 || f.web ? free_h / 2.0 : 0.0;
+        } elseif (m.auto_first) {
+            top += free_h;
+        } elseif (!m.auto_last) {
+            top += put_in(aself == "auto" ? "normal" : aself, free_h, false);
+            ?float mid = w.vertical ? mid_x : mid_y;
+            bool right = w.first == boxes.RIGHT;
+            if (mid is float) {
+                top = (!w.vertical ? mid - box.y : (right ? box.x + box.w - mid : mid - box.x)) - (high + m.down()) / 2.0 + m.first;
+            }
+            if (mid is float || aself != "auto" && aself != "normal" && aself != "stretch") {
+                float near = !w.vertical ? whole.y - box.y : (right ? box.x + box.w - whole.x - whole.w : whole.x - box.x);
+                top = m.first + kept(top - m.first, high + m.down(), it, bh - ib, near, near + (w.vertical ? whole.w : whole.h) + (e.parent is null ? 1.0e9 : 0.0), aput, false);
+            }
+        }
+    }
+    if (held is strip_place) {
+        // In the long column, and then in the ones that it is in.
+        paging pages = held.pages;
+        float start = (w.vertical ? (w.first == boxes.RIGHT ? -box.x - box.w : box.x) : box.y) + top;
+        bool cuts = fragments.breaks(k, kf, w);
+        if (cuts) {
+            fragments.placed got = fragments.lay_at(k, w, wide, high, kf.wide(!w.vertical).is_auto() && (t.is_auto() || b.is_auto()), bw, bh, start, pages);
+            start += got.push;
+            high = got.h;
+        }
+        y.l = (w.vertical ? (w.left == boxes.TOP ? box.y : -box.y - box.h) : box.x) + left;
+        y.b = start;
+        y.dl = held.dl;
+        y.db = held.db;
+        y.w = wide;
+        y.h = high;
+        y.pieces = [];
+        y.on_line = false;
+        if (cuts) {
+            mark_box(k, kf, pages, y.l, y.b, y.dl, y.db);
+        }
+        cut_up(k, pages);
+        element inner = pages.whole ?? e;
+        for (int i = 0; i < 100; i++) {
+            ?strip_place up = pages.up;
+            if (up is null) {
+                break;
+            }
+            carry_all(k, inner, up.dl, up.db);
+            lift(k, inner, up.pages, up.l, up.b);
+            pages = up.pages;
+            inner = pages.whole ?? inner;
+        }
+        y.loose_in = inner;
+        y.container = inner;
+        rect out = in_window(inner, y.l + y.dl, y.b + y.db, y.w, y.h);
+        settle(k, out.x, out.y, out.w, out.h);
+        return;
+    }
+    rect out = in_rect(box, w, left, top, wide, high, 0.0, 0.0);
+    settle(k, out.x, out.y, out.w, out.h);
+    // It counts for how far one that scrolls goes.
+    if (kf.place != place.fixed) {
+        grow_scroll(e, k);
+    }
+}
+
+// ---- one box again ----
+
+// The box to lay out again when only `e` is of another size, or stands somewhere
+// else when `moves`: one whose size and place nothing around it goes by. Null when
+// that is the whole window.
+public fn apart_of(element e, bool moves): ?element {
+    if (moves && facts_of(e).place == place.relative) {
+        return e;
+    }
+    ?element at = e;
+    while (at is element) {
+        if (at.css_box.own is css.own_style && facts_of(at).is_out()) {
+            return at;
+        }
+        at = at.parent;
+    }
+    return null;
+}
+
+// Lays out only `k` and what is in it, and gives it its place, after a layout of all
+// around it that still holds; `same` when it has the size that it had. False when it
+// takes the whole window.
+public fn place_again(element k, bool same): bool {
+    tree_state t = tree_of(k);
+    laid y = laid_of(k);
+    facts f = facts_of(k);
+    ?element box = y.container;
+    if (t.depth > 0 || t.cut || t.tied || k.css_box.in_columns || k.computed.display == css.display.none || !t.views.is_empty()) {
+        return false;
+    }
+    ?element holder = f.is_out() ? y.holder : null;
+    ?way w = y.more.moves_in;
+    if (f.is_out() ? holder is null : f.place != place.relative || w is null || box is null || y.on_line || !box.css_box.flows) {
+        return false;
+    }
+    // What is around it, the outermost first. How far one of these scrolls may go by
+    // where it is.
+    array<element> around = [];
+    ?element at = k.parent;
+    while (at is element) {
+        if (at.computed.display == css.display.none || at.scroll_x != 0.0 || at.scroll_y != 0.0 || at.computed.overflow == css.overflow.scroll) {
+            return false;
+        }
+        if (at.parent is null || at.css_box.flows) {
+            facts g = facts_of(at);
+            if (g.may_skip || g.over_x == "scroll" || g.over_x == "auto" || g.over_y == "scroll" || g.over_y == "auto") {
+                return false;
+            }
+            if (at.parent is null || !laid_of(at).on_line && !is_atom(at)) {
+                around.insert(0, at);
+            }
+        }
+        at = at.parent;
+    }
+    if (around.is_empty()) {
+        return false;
+    }
+    if (!same) {
+        t.pass++;
+        t.prepared++;
+    }
+    t.depth++;
+    t.holders = around;
+    if (holder is element) {
+        place_out(holder, facts_of(holder), k);
+    } elseif (w is way && box is element) {
+        moved(y, f, w, y.more.moves_w, y.more.moves_h);
+        rect r = in_window(box, y.l + y.dl, y.b + y.db, y.w, y.h);
+        settle(k, r.x, r.y, r.w, r.h);
+    }
+    for (int i = around.length - 1; i >= 0; i--) {
+        ?element h = around.get(i);
+        if (h is element && !laid_of(h).more.waiting.is_empty()) {
+            settle_waiting(h, facts_of(h), laid_of(h));
+        }
+    }
+    t.depth--;
+    t.holders = [];
+    return t.views.is_empty() && !t.drawn_new && !t.cut && !t.tied;
+}
+
+// Puts what is in `e` where it is seen when `e` is scrolled to another place, after a
+// layout that still holds else. False when that takes the whole window.
+public fn scroll_again(element e): bool {
+    tree_state t = tree_of(e);
+    if (t.depth > 0 || t.cut || t.tied || e.css_box.in_columns || e.computed.display == css.display.none || !t.views.is_empty()) {
+        return false;
+    }
+    if (slides(e, t)) {
+        return true;
+    }
+    array<element> around = [];
+    ?element at = e.parent;
+    while (at is element) {
+        if (at.computed.display == css.display.none || at.css_box.in_columns) {
+            return false;
+        }
+        if (at.parent is null || at.css_box.flows && !laid_of(at).on_line && !is_atom(at)) {
+            around.insert(0, at);
+            if (!laid_of(at).more.is_none) {
+                laid_of(at).more.waiting = [];
+            }
+        }
+        at = at.parent;
+    }
+    t.depth++;
+    t.holders = around;
+    settle(e, e.frame.x, e.frame.y, e.frame.w, e.frame.h);
+    t.depth--;
+    t.holders = [];
+    // What waits there has another box around it, which may be anywhere.
+    bool waits = around.any(fn(element h) => !laid_of(h).more.waiting.is_empty());
+    return !waits && t.views.is_empty() && !t.drawn_new && !t.cut && !t.tied && t.owed.is_empty();
+}
+
+// Moves all that is in `e` along when that is all there is to do.
+fn slides(element e, tree_state t): bool {
+    ?glide g = e.css_box.rare?.glide;
+    if (g is null || e.places_children() || layout.shown(e).is_empty()) {
+        return false;
+    }
+    if (g.asked != t.whole) {
+        g.asked = t.whole;
+        g.even = moves_along(e, e);
+    }
+    if (!g.even) {
+        return false;
+    }
+    float x = e.scroll_x;
+    float y = e.scroll_y;
+    scrolling.begin(e, false);
+    discard scrolling.finish(e, false);
+    rect frame = e.frame;
+    rect content = e.content;
+    shift(e, x - e.scroll_x, y - e.scroll_y);
+    e.frame = frame;
+    e.content = content;
+    return true;
+}
+
+// Whether nothing in `e` goes by where the box `of` is scrolled to.
+fn moves_along(element e, element of): bool {
+    css_box b = e.css_box;
+    foreach ([b.rare?.first, b.rare?.last, b.rare?.marker] as k) {
+        if (k is element && !goes_along(k, of)) {
+            return false;
+        }
+    }
+    return e.children.all(fn(element k) => goes_along(k, of));
+}
+
+fn goes_along(element k, element of): bool {
+    if (k.computed.display == css.display.none) {
+        return true;
+    }
+    if ((k.css_box.rare?.view ?? 0) != 0 || k.css_box.in_columns || k.places_children()) {
+        return false;
+    }
+    if (k.css_box.own is css.own_style) {
+        facts f = facts_of(k);
+        if (f.place == place.sticky || f.place == place.fixed || anchors.uses(k)) {
+            return false;
+        }
+        if (f.is_out()) {
+            ?element h = laid_of(k).holder;
+            if (h is null || h != of && !of.contains(h)) {
+                return false;
+            }
+        }
+    }
+    return moves_along(k, of);
+}
+
+// Where something `long` that would be at `at` goes: between `lo` and `hi`, or as
+// far as it has to between `from` and `to`, the box that it is in.
+fn kept(float at, float long, float lo, float hi, float from, float to, boxes.putting p, bool backward): float {
+    if (p.spills || at >= lo - 0.01 && at + long <= hi + 0.01) {
+        return at;
+    }
+    if (p.safe) {
+        return backward ? hi - long : lo;
+    }
+    float a = from < lo ? from : lo;
+    float b = to > hi ? to : hi;
+    if (long > b - a) {
+        return backward ? b - long : a;
+    }
+    return at < a ? a : (at + long > b ? b - long : at);
+}
+
+// How far the side `side` of `at` is from that side of `box`.
+fn side_far(rect box, int side, rect at, facts f): float {
+    return side == boxes.LEFT ? at.x - box.x : (side == boxes.TOP ? at.y - box.y : (side == boxes.RIGHT ? box.x + box.w - at.x - at.w : box.y + box.h - at.y - at.h));
+}
+
+// Where a free amount goes: how much of it is before.
+public fn put_in(string how, float free, bool backward): float {
+    if (how == "center" || how == "anchor-center") {
+        return free / 2.0;
+    }
+    if (how == "end" || how == "flex-end" || how == "self-end") {
+        return backward ? 0.0 : free;
+    }
+    if (how == "right") {
+        return free;
+    }
+    if (how == "left") {
+        return 0.0;
+    }
+    return backward ? free : 0.0;
+}
+
+// Whether the start of something that is out of the flow, and has no place given,
+// stays inside of what it goes by: `safe`.
+fn is_static_safe(facts kf, facts parent, bool tall): bool {
+    css.display d = parent.c.display;
+    bool flexes = d == css.display.flex || d == css.display.inline_flex;
+    bool along = parent.way.vertical == tall;
+    if (flexes && (parent.c.direction == css.direction.column) != along) {
+        return parent.justify_content().safe;
+    }
+    bool block = flexes || !along;
+    boxes.putting put = block ? kf.align_self() : kf.justify_self();
+    if (put.how == "auto" && (flexes || d == css.display.grid || d == css.display.inline_grid)) {
+        put = block ? parent.align_items() : parent.justify_items();
+    }
+    return put.safe;
+}
+
+// The side of what it would be in, without `position`, that something stands at,
+// going down (`tall`) or across; -1 for its middle.
+fn static_side(facts kf, facts parent, bool tall, float room, bool on_line = false): int {
+    way p = parent.way;
+    bool along = p.vertical == tall;
+    int start = along ? p.from : p.first;
+    int end = along ? p.to : p.last;
+    css.display d = parent.c.display;
+    bool flexes = d == css.display.flex || d == css.display.inline_flex;
+    if (!flexes && d != css.display.grid && d != css.display.inline_grid) {
+        // In a block, a line across it where it would be.
+        boxes.putting own = along ? kf.justify_self() : kf.align_self();
+        if (!kf.web || own.how == "auto" || own.how == "normal" || own.how == "stretch" || along && room <= 0.0 || on_line) {
+            return start;
+        }
+    }
+    boxes.putting put = boxes.putting();
+    int flex_start = start;
+    int flex_end = end;
+    bool main = flexes && (parent.c.direction == css.direction.column) != along;
+    if (main) {
+        put = parent.justify_content();
+        if (parent.word_of(property.flex_direction, "").ends_with("reverse")) {
+            flex_start = end;
+            flex_end = start;
+        }
+        put.how = put.how == "space-around" || put.how == "space-evenly" ? "center" : (put.how == "normal" || put.how == "space-between" || put.how == "stretch" ? "flex-start" : put.how);
+    } else {
+        bool block = flexes || !along;
+        put = block ? kf.align_self() : kf.justify_self();
+        if (put.how == "auto") {
+            put = block ? parent.align_items() : parent.justify_items();
+        }
+        if (flexes && flex.wrap_words(parent).contains("wrap-reverse")) {
+            flex_start = end;
+            flex_end = start;
+        }
+        if (flexes && (put.how == "normal" || put.how == "stretch" || put.how == "baseline")) {
+            put.how = "flex-start";
+        }
+    }
+    // Its own start and end.
+    way own = kf.way;
+    int own_start = own.vertical == tall ? own.from : own.first;
+    int own_end = own.vertical == tall ? own.to : own.last;
+    if (put.how == "left" || put.how == "right") {
+        return !along && !main || along && tall && p.vertical && !main ? start : (tall ? (along ? (put.how == "left" ? p.left : p.right) : start) : (put.how == "left" ? boxes.LEFT : boxes.RIGHT));
+    }
+    if (put.how == "last baseline") {
+        return flexes ? flex_end : end;
+    }
+    if (put.how == "center" || put.how == "anchor-center") {
+        return -1;
+    }
+    if (put.how == "end") {
+        return end;
+    }
+    if (put.how == "flex-end") {
+        return flex_end;
+    }
+    if (put.how == "flex-start") {
+        return flex_start;
+    }
+    if (put.how == "self-start") {
+        return own_start;
+    }
+    if (put.how == "self-end") {
+        return own_end;
+    }
+    return start;
+}
+
+// Makes the content that scrolls as large as something placed in it needs.
+fn grow_scroll(element e, element k) {
+    ?element at = e;
+    while (at is element) {
+        if (at.computed.overflow != css.overflow.visible && at.css_box.flows) {
+            float right = k.frame.x + k.frame.w - (at.content.x - at.scroll_x);
+            float low = k.frame.y + k.frame.h - (at.content.y - at.scroll_y);
+            if (right > at.scroll_w + 0.01 || low > at.scroll_h + 0.01) {
+                at.scroll_w = right > at.scroll_w ? right : at.scroll_w;
+                at.scroll_h = low > at.scroll_h ? low : at.scroll_h;
+                laid x = laid_of(at);
+                facts f = facts_of(at);
+                bool v = f.over_y == "scroll" || f.over_y == "auto" && at.scroll_h > at.content.h + 0.5;
+                bool h = f.over_x == "scroll" || f.over_x == "auto" && at.scroll_w > at.content.w + 0.5;
+                if (v != at.bar_v || h != at.bar_h) {
+                    x.mine().wants_v = v;
+                    x.mine().wants_h = h;
+                }
+            }
+            return;
+        }
+        at = at.parent;
+    }
+}
+
+// Lays out `e`, whose place and size in the window are known, and places it.
+// Lays out a whole page, whose root is a box in the window as any block is.
+public fn place_page(element root, float w, float h) {
+    lay_page(root, w, h);
+    for (int i = 0; i < 3 && has_new_views(root); i++) {
+        lay_page(root, w, h);
+    }
+}
+
+fn lay_page(element root, float w, float h) {
+    start(root);
+    facts f = facts_of(root);
+    if (!root.css_box.flows || !f.web) {
+        end(root);
+        layout.place_at(root, 0.0, 0.0, w, h);
+        return;
+    }
+    give_window(root);
+    f = facts_of(root);
+    margins m = margins_of(f, boxes.USUAL, w);
+    if (f.way.vertical) {
+        inset p = inset_of(f, f.way, h);
+        float along = given(f, f.c.height, h, p.along());
+        along = limited(root, f, along < 0.0 ? h - m.down() : along, true, f.way, h, p.along(), h - m.down());
+        float wide = given(f, f.c.width, w, p.down());
+        float high = lay_box(root, along, wide, h, w);
+        settle(root, f.way.first == boxes.RIGHT ? w - m.to - high : m.from, m.first, high, along);
+        end(root);
+        return;
+    }
+    float room = w - m.along();
+    float wide = width_in(root, f, boxes.USUAL, room, w, h);
+    float left = m.from;
+    if (m.auto_from) {
+        left = m.auto_to ? positive((room - wide) / 2.0) : positive(room - wide);
+    } elseif (f.way.backward && !m.auto_to) {
+        left = w - m.to - wide;
+    }
+    float high = lay(root, boxes.USUAL, wide, height_given(root, f, boxes.USUAL, wide, w, h), w, h);
+    settle(root, left, m.first, wide, high);
+    end(root);
+}
+
+// What overflows the root, or `body` when the root says nothing, does so in the
+// window and not in them.
+fn give_window(element root) {
+    element from = root;
+    if (facts_of(root).over_x == "visible" && facts_of(root).over_y == "visible" && !boxes.is_contained(root)) {
+        foreach (root.children as k) {
+            if (k.tag == "body" && k.computed.display != css.display.none && !boxes.is_contained(k)) {
+                from = k;
+                break;
+            }
+        }
+    }
+    facts f = facts_of(from);
+    f.over_x = "visible";
+    f.over_y = "visible";
+    css.computed c = from.computed;
+    c.overflow = css.overflow.visible;
+    from.computed = c;
+}
+
+public fn place_in(element e, float x, float y, float w, float h) {
+    facts f = facts_of(e);
+    float of = f.way.vertical ? h : w;
+    discard lay(e, boxes.USUAL, w, h, of, h);
+    settle(e, x, y, w, h);
+}

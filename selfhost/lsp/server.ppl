@@ -1,0 +1,842 @@
+// `pplc lsp`: the language server of section 15.8, speaking the Language
+// Server Protocol over standard input and output.
+//
+// The server does one thing at a time. A program is checked for errors a
+// moment after the last change, when no message is waiting; a request that
+// needs the program checks it on the spot when the last result is older
+// than the text.
+import std.fs;
+import std.process;
+import cli.dsl;
+import cli.generate;
+import cli.host;
+import cli.messages.{say};
+import cli.paths;
+import cli.text;
+import cli.trust;
+import cli.version.{VERSION};
+
+import sema.load;
+import sema.pulse;
+import lsp.analysis;
+import lsp.analysis.{analysis as checked, unit, found, doc};
+import lsp.features;
+import lsp.json;
+import lsp.json.{jv};
+import lsp.pos;
+import lsp.work.{job, now_ms, send, work};
+
+// How long to wait after a change before checking, in milliseconds.
+const int SETTLE = 150;
+
+// The longest message taken; a longer one can only be a broken length.
+const int MAX_MESSAGE = 1073741824;
+
+fn seen_json(trust.seen s): jv {
+    return json.obj().set("name", json.text(s.name)).set("shown", json.text(s.shown)).set("file", json.text(s.file)).set("sha256", json.text(s.sha256)).set("about", json.text(s.about));
+}
+
+fn asked_json(?trust.seen s): jv {
+    return s is trust.seen ? json.obj().set("ask", seen_json(s)) : json.obj();
+}
+
+// The button that trusts plugins, in editors without a window for it.
+const string TRUST = "Trust and run them";
+
+const int PARSE_ERROR = -32700;
+const int METHOD_NOT_FOUND = -32601;
+const int NOT_INITIALIZED = -32002;
+const int INVALID_REQUEST = -32600;
+
+// The longest answer to a message of the server's own that is looked for
+// while a check runs.
+const int SHORT = 1000;
+
+// The messages on standard input.
+class inbox {
+    // What was read and not used yet starts at `at`.
+    bytes held = b"";
+    int at = 0;
+    // The messages that were read while a check ran, and that wait.
+    array<bytes> waiting = [];
+    construct() {}
+
+    // Whether something is there within `ms` milliseconds.
+    fn within(int ms): bool {
+        return !this.waiting.is_empty() || this.at < this.held.length || host.input_within(ms);
+    }
+
+    // Reads what came and waits for nothing. A message that `mine` takes is
+    // done with, though others came before it. Whether there is another one,
+    // or the end of the input.
+    fn came(fn(jv): bool mine): bool {
+        while (host.input_within(0)) {
+            if (!this.more()) {
+                return true;
+            }
+        }
+        while (true) {
+            ?bytes b = this.whole();
+            if (b is null) {
+                break;
+            }
+            if (b.length <= SHORT) {
+                if (m = json.parse(text.lossy(b)) is) {
+                    error: {}
+                    jv: {
+                        if (mine(m)) {
+                            continue;
+                        }
+                    }
+                }
+            }
+            this.waiting.push(b);
+        }
+        return !this.waiting.is_empty() || this.at < this.held.length;
+    }
+
+    // The next message, when all of it is there; one with a head that is not
+    // as it should be stays for `read_message`.
+    fn whole(): ?bytes {
+        int length = -1;
+        int from = this.at;
+        for (int i = this.at; i < this.held.length; i++) {
+            if (this.held[i] != 10) {
+                continue;
+            }
+            string l = text.lossy(this.held.slice(from, i)).trim_end();
+            from = i + 1;
+            if (l != "") {
+                length = length_in(l) ?? length;
+                continue;
+            }
+            if (length < 0 || length > this.held.length - from) {
+                return null;
+            }
+            this.at = from + length;
+            return this.held.slice(from, from + length);
+        }
+        return null;
+    }
+
+    // Reads more; false at the end of the input.
+    fn more(): bool {
+        bytes b = host.input_now();
+        if (b.is_empty()) {
+            return false;
+        }
+        this.held = this.held.slice(this.at) + b;
+        this.at = 0;
+        return true;
+    }
+
+    // The next line without its end, or nothing at the end of the input.
+    fn line(): ?string {
+        int i = this.at;
+        while (true) {
+            while (i < this.held.length) {
+                if (this.held[i] == 10) {
+                    bytes b = this.held.slice(this.at, i);
+                    this.at = i + 1;
+                    if (s = string.from_utf8(b) is) {
+                        error: return null;
+                        string: return s.trim_end();
+                    }
+                }
+                i++;
+            }
+            i -= this.at;
+            if (!this.more()) {
+                return null;
+            }
+        }
+    }
+
+    // The next `n` bytes, or nothing when the input ends before.
+    fn take(int n): ?bytes {
+        array<bytes> parts = [];
+        int have = 0;
+        while (true) {
+            bytes b = this.held.slice(this.at, (this.at + n - have).min(this.held.length));
+            this.at += b.length;
+            have += b.length;
+            parts.push(b);
+            if (have == n) {
+                break;
+            }
+            if (!this.more()) {
+                return null;
+            }
+        }
+        return host.joined(parts);
+    }
+}
+
+// The number in the line `Content-Length` of a message's head; null for
+// another line.
+fn length_in(string l): ?int {
+    int colon = l.find(":") ?? 0;
+    return l.slice(0, colon).lower() == "content-length" ? host.number(l.slice(colon + 1).trim()) ?? -1 : null;
+}
+
+// One message, or an error when it cannot be read; nothing at the end.
+fn read_message(inbox input): ?!jv {
+    if (!input.waiting.is_empty()) {
+        bytes first = input.waiting.remove(0);
+        return json.parse(text.lossy(first));
+    }
+    int length = -1;
+    while (true) {
+        ?string l = input.line();
+        if (l is null) {
+            return null;
+        }
+        if (l == "") {
+            break;
+        }
+        length = length_in(l) ?? length;
+    }
+    if (length < 0) {
+        return error("a message without Content-Length");
+    }
+    if (length > MAX_MESSAGE) {
+        // Nothing after this can be told apart any more.
+        say("pplc lsp: a message of {length} bytes is too long");
+        return null;
+    }
+    ?bytes b = input.take(length);
+    return b is bytes ? json.parse(text.lossy(b)) : null;
+}
+
+// The server: what the editor has open and what is known about it.
+class server {
+    // Whether positions count bytes rather than UTF-16 units.
+    bool utf8 = false;
+    map<string, doc> docs = [];
+    // The newest analysis of each unit, and the files each unit last sent
+    // messages for, so fixed ones are cleared; by the unit's key.
+    map<string, checked> cache = [];
+    map<string, set<string>> published = [];
+    // The units to check once nothing changed for a moment.
+    array<found> pending = [];
+    int due = 0;
+    bool shut_down = false;
+    // Whether the editor has a window of its own for the plugins that a
+    // project brings; else it is asked with a message.
+    bool own_question = false;
+    // Whether the editor shows panels of plugins, and what it was last told
+    // of them for each project.
+    bool shows_panels = false;
+    // Whether it shows previews in the text too.
+    bool shows_previews = false;
+    map<string, array<dsl.ready_view>> views = [];
+    // The same for the blocks that it can put into a text.
+    bool puts_blocks = false;
+    map<string, array<dsl.ready_insert>> inserts = [];
+    // The plugins that the editor was last told of, for each project, and
+    // those in each message that has no answer yet.
+    map<string, array<trust.seen>> told = [];
+    map<string, array<trust.seen>> questions = [];
+    int last_question = 0;
+    inbox input = new inbox();
+    // What the editor hears of while it takes long, and the check of each
+    // unit there, by the unit's key.
+    work work = new work();
+    map<string, job> checking = [];
+    construct(public dsl.open_plugins plugins) {
+        pulse.pulse.look = fn(): bool => this.look();
+        dsl.watcher.begins = fn(string name) => this.work.plugin_begins(name);
+        dsl.watcher.waits = fn() {
+            discard this.look();
+        };
+        dsl.watcher.ends = fn(string name) => this.work.plugin_ends(name);
+    }
+
+    // ------------------------------------------------------------ answers
+
+    fn send(jv msg) {
+        send(msg);
+    }
+
+    fn diagnostics(string uri, jv version, array<jv> all) {
+        jv params = json.obj().set("uri", json.text(uri)).set("diagnostics", json.list(all));
+        if (version.k != json.J_STR) {
+            params = params.set("version", version);
+        }
+        this.send(json.obj().set("method", json.text("textDocument/publishDiagnostics")).set("params", params));
+    }
+
+    fn clear(string uri) {
+        // No version: a text stands for "leave it out" here.
+        this.diagnostics(uri, json.text(""), []);
+    }
+
+    fn reply(jv id, jv result) {
+        this.send(json.obj().set("id", id).set("result", result));
+    }
+
+    fn fail(jv id, int code, string message) {
+        this.send(json.obj().set("id", id).set("error", json.obj().set("code", json.num(code)).set("message", json.text(message))));
+    }
+
+    // ------------------------------------------------------------ checking
+
+    fn unit_for(string key): found {
+        return analysis.unit_of(key, this.cache);
+    }
+
+    // The files as they were parsed, so only a changed one is parsed again.
+    load.parse_cache parsed = new load.parse_cache();
+
+    // What was checked last, for a check after an edit to go on from.
+    analysis.checks checks = new analysis.checks();
+
+    // Runs now and then while something takes long. Whether the editor sent
+    // something that waits.
+    fn look(): bool {
+        this.work.look();
+        return this.input.came(fn(jv m) => m.get("method").k == json.J_NULL && this.work.answered(m.get("id").str() ?? "", m.get("error").k == json.J_NULL));
+    }
+
+    // The check of a unit is over, and its messages are sent.
+    fn checked_all(string k) {
+        if (this.checking.has(k)) {
+            this.work.end(this.checking.get(k, new job("", 0)));
+            discard this.checking.remove(k);
+        }
+    }
+
+    // Checks a unit now and keeps the result.
+    fn check(unit u): checked {
+        checked a = this.check_all(u);
+        this.checked_all(u.key());
+        return a;
+    }
+
+    // The same; the editor hears that it is over from `checked_all`. With
+    // `yields`, the check stops when the editor sends something, and nothing is
+    // kept.
+    fn check_all(unit u, bool yields = false): checked {
+        string k = u.key();
+        // One that made way for a request goes on.
+        if (!this.checking.has(k)) {
+            this.checking[k] = this.work.begin(about(u));
+        }
+        // The plugins have run once the files are read, long before a large
+        // project is checked: the editor can show their panels from then on.
+        checked a = analysis.analyze(u, this.docs, this.plugins, "", yields, this.parsed, fn() {
+            this.work.plugins_over();
+            this.tell_views(u.root);
+        } using (u), this.checks);
+        if (a.stopped) {
+            if (a.spoiled) {
+                discard this.cache.remove(k);
+            }
+            return a;
+        }
+        this.cache[k] = a;
+        this.tell_made(u.root, a.made);
+        this.tell_views(u.root);
+        this.ask_trust(u.root);
+        // It looked at the folder too, so what waits need not.
+        this.pending = this.pending.map(fn(found f) => f.u.key() == k ? f with { again: false } : f);
+        return a;
+    }
+
+    // A look at a unit with other texts, or at the file `only`, for one
+    // request; it is not kept.
+    fn try_out(unit u, map<string, doc> docs, string only = ""): checked {
+        job j = this.work.begin(about(u));
+        checked a = analysis.analyze(u, docs, this.plugins, only, keep: this.parsed);
+        this.work.end(j);
+        return a;
+    }
+
+    // The inputs of plugins that the editor has mistakes of, by project.
+    map<string, array<string>> marked = [];
+
+    // Shows what plugins said of the files that they make source files of,
+    // such as `.sql` files (section 14.12).
+    fn tell_made(string root, array<generate.trouble> all) {
+        map<string, array<jv>> by_file = [];
+        foreach (this.marked.get(root, []) as uri) {
+            by_file[uri] = [];
+        }
+        foreach (all as t) {
+            // One without a place is about project.ini.
+            string uri = this.uri_of(paths.file_key(paths.joined(root, t.file == "" ? "project.ini" : t.file)));
+            jv from = json.obj().set("line", json.num((t.line - 1).max(0))).set("character", json.num((t.column - 1).max(0)));
+            jv to = json.obj().set("line", json.num((t.line - 1).max(0))).set("character", json.num((t.column - 1).max(0) + t.length));
+            array<jv> list = by_file.get(uri, []);
+            list.push(json.obj().set("range", json.obj().set("start", from).set("end", to)).set("severity", json.num(t.warning ? 2 : 1)).set("source", json.text("pplc")).set("message", json.text(t.message)));
+            by_file[uri] = list;
+        }
+        array<string> now = [];
+        foreach (by_file as uri => list) {
+            this.diagnostics(uri, json.text(""), list);
+            if (!list.is_empty()) {
+                now.push(uri);
+            }
+        }
+        this.marked[root] = now;
+    }
+
+    // ------------------------------------------------------------ trust
+
+    // Tells the editor what the plugins have to show beside a block
+    // (section 14.20), when that is new.
+    fn tell_views(string root) {
+        if (!this.shows_panels) {
+            return;
+        }
+        dsl.plugins p = this.plugins.by_root.get(root, new dsl.plugins(dsl.config(), root, true));
+        array<dsl.ready_view> all = p.views().filter(fn(dsl.ready_view r) => r.v.kind == "panel" || this.shows_previews);
+        if (all == this.views.get(root, [])) {
+            return;
+        }
+        this.views[root] = all;
+        array<jv> items = all.map(fn(dsl.ready_view r) => asked_json(r.ask).set("dsl", json.text(r.of)).set("name", json.text(r.v.name)).set("kind", json.text(r.v.kind)).set("title", json.text(r.v.title)).set("modes", json.list(r.v.modes.map(fn(string m) => json.text(m)))).set("file", json.flag(r.v.file)).set("files", json.flag(r.v.files)).set("program", json.text(r.v.program)).set("there", json.flag(r.there)));
+        this.send(json.obj().set("method", json.text("pplc/views")).set("params", json.obj().set("root", json.text(root)).set("views", json.list(items))));
+    }
+
+    // Tells the editor what blocks it can put into a text (section 14.21), when that is new.
+    fn tell_inserts(string root) {
+        if (!this.puts_blocks) {
+            return;
+        }
+        dsl.plugins p = this.plugins.by_root.get(root, new dsl.plugins(dsl.config(), root, true));
+        array<dsl.ready_insert> all = p.inserts();
+        if (all == this.inserts.get(root, [])) {
+            return;
+        }
+        this.inserts[root] = all;
+        array<jv> items = all.map(fn(dsl.ready_insert r) => json.obj().set("dsl", json.text(r.of)).set("mode", json.text(r.what.mode)).set("title", json.text(r.what.title)).set("shortcut", json.text(r.what.shortcut)));
+        this.send(json.obj().set("method", json.text("pplc/inserts")).set("params", json.obj().set("root", json.text(root)).set("inserts", json.list(items))));
+    }
+
+    // Tells the editor of plugins that did not run since the user does not
+    // trust them (section 14.11): once, until there are others.
+    fn ask_trust(string root) {
+        dsl.plugins p = this.plugins.by_root.get(root, new dsl.plugins(dsl.config(), root, true));
+        array<trust.seen> all = p.any_distrusted() ? p.untrusted() : [];
+        array<trust.seen> before = this.told.get(root, []);
+        if (all == before) {
+            return;
+        }
+        this.told[root] = all;
+        if (this.own_question) {
+            array<jv> items = all.map(fn(trust.seen s) => seen_json(s));
+            this.send(json.obj().set("method", json.text("pplc/untrusted")).set("params", json.obj().set("root", json.text(root)).set("plugins", json.list(items))));
+            return;
+        }
+        if (all.is_empty()) {
+            return;
+        }
+        this.last_question++;
+        string id = "trust-{this.last_question}";
+        this.questions[id] = all;
+        string about = "The project in " + trust.plain(root) + " brings its own plugins, which are programs that run with your rights:";
+        foreach (all as s) {
+            about += "\n\n{s.name}: {s.shown}\n{s.about}\nSHA-256 {s.sha256}";
+        }
+        jv actions = json.list([json.obj().set("title", json.text(TRUST)), json.obj().set("title", json.text("Do not run them"))]);
+        this.send(json.obj().set("id", json.text(id)).set("method", json.text("window/showMessageRequest")).set("params", json.obj().set("type", json.num(2)).set("message", json.text(about)).set("actions", actions)));
+    }
+
+    // The answer to a message.
+    fn answered(string id, jv result) {
+        array<trust.seen> all = this.questions.get(id, []);
+        discard this.questions.remove(id);
+        if ((result.get("title").str() ?? "") == TRUST && !all.is_empty()) {
+            if (e = this.trust_these(all, []) is) {
+                error: this.send(json.obj().set("method", json.text("window/showMessage")).set("params", json.obj().set("type", json.num(1)).set("message", json.text("The answer was not saved: " + e.message))));
+                default: {}
+            }
+        }
+    }
+
+    // What the editor's own window answers: the plugins by their SHA-256,
+    // which must be ones it was told of.
+    fn trusted(jv params): !jv {
+        array<trust.seen> all = [];
+        array<string> always = [];
+        foreach (params.get("plugins").items as x) {
+            string sum = x.get("sha256").str() ?? "";
+            string file = x.get("file").str() ?? "";
+            array<array<trust.seen>> lists = this.told.values();
+            foreach (this.views as all_views) {
+                foreach (all_views as r) {
+                    ?trust.seen one = r.ask;
+                    if (one is trust.seen) {
+                        lists.push([one]);
+                    }
+                }
+            }
+            foreach (lists as known) {
+                trust.seen|null s = known.find(fn(trust.seen y) => y.sha256 == sum && y.file == file);
+                if (s is trust.seen && !all.contains(s)) {
+                    all.push(s);
+                    jv any = x.get("always");
+                    if (any.k == json.J_BOOL && any.flag) {
+                        always.push(s.name);
+                    }
+                }
+            }
+        }
+        if (all.is_empty()) {
+            return error("there is no such plugin to trust");
+        }
+        try this.trust_these(all, always);
+        return json.null_value();
+    }
+
+    fn trust_these(array<trust.seen> all, array<string> always): !void {
+        try trust.allow(all, always);
+        foreach (this.docs.keys() as k) {
+            this.later(this.unit_for(k));
+        }
+    }
+
+    // The analysis of the unit holding a file, checked again if a file
+    // changed since.
+    fn analysis_for(string key): checked {
+        unit u = this.unit_for(key).u;
+        string k = u.key();
+        if (this.cache.has(k)) {
+            checked a = this.cache.get(k, new checked(u));
+            if (a.is_fresh(this.docs)) {
+                return a;
+            }
+        }
+        return this.check(u);
+    }
+
+    // The last analysis of the unit holding a file, also of an older text;
+    // one is made when there is none that has the file.
+    fn last_analysis(string key): checked {
+        unit u = this.unit_for(key).u;
+        checked a = this.cache.get(u.key(), new checked(u));
+        return a.file_of(key) >= 0 && !(a.program is null) ? a : this.analysis_for(key);
+    }
+
+    // The URI the editor uses for a file, or one made from its path.
+    fn uri_of(string key): string {
+        if (this.docs.has(key)) {
+            return this.docs.get(key, analysis.no_doc).uri;
+        }
+        return pos.path_uri(paths.joined(process.current_dir(), key));
+    }
+
+    // Sends the messages of an analysis, clearing files that had some
+    // before and have none now.
+    fn publish(checked a, string trouble) {
+        map<string, array<jv>> by_uri = [];
+        map<int, pos.lines> lines = [];
+        foreach (a.diags as d) {
+            if (d.in_file != "") {
+                if (src = fs.read_bytes(d.in_file) is) {
+                    bytes: {
+                        pos.lines there = new pos.lines(src);
+                        by_uri = with_one(by_uri, this.uri_of(paths.file_key(d.in_file)), there.range(d.in_lo, d.in_hi, this.utf8), d.warning ? 2 : 1, d.message);
+                        continue;
+                    }
+                    error: {}
+                }
+            }
+            if (!lines.has(d.file)) {
+                lines[d.file] = new pos.lines(a.text(d.file));
+            }
+            pos.lines l = lines.get(d.file, new pos.lines(b""));
+            string message = d.message;
+            foreach (d.notes as n) {
+                message += "\n" + n;
+            }
+            string k = a.keys.get(d.file) ?? "";
+            string uri = this.uri_of(k == "" ? a.file(d.file).shown : k);
+            by_uri = with_one(by_uri, uri, l.range(d.lo, d.hi, this.utf8), d.warning ? 2 : 1, message);
+        }
+        // Errors with no place go on the first line of the open files of
+        // the unit.
+        array<string> placeless = a.errors;
+        if (trouble != "") {
+            placeless.push(trouble);
+        }
+        foreach (this.docs as k => d) {
+            bool mine = a.keys.contains(k) || (a.u.start != "" && paths.file_key(a.u.start) == k) || (a.u.project && (k + "/").starts_with(a.u.root == "/" ? "/" : a.u.root + "/"));
+            foreach (placeless as e) {
+                if (mine) {
+                    by_uri = with_one(by_uri, d.uri, pos.range_of(pos.position(0, 0), pos.position(0, 0)), 1, e);
+                }
+            }
+        }
+        set<string> now = set();
+        foreach (by_uri.keys() as u) {
+            now.add(u);
+        }
+        string key = a.u.key();
+        set<string> before = this.published.get(key, set());
+        this.published[key] = now;
+        foreach (before.difference(now) as u) {
+            this.clear(u);
+        }
+        foreach (by_uri.keys().sorted() as u) {
+            jv version = json.null_value();
+            foreach (this.docs as d) {
+                if (d.uri == u) {
+                    version = json.num(d.version);
+                }
+            }
+            this.diagnostics(u, version, by_uri.get(u, []));
+        }
+        // Open files of this unit with nothing to say are cleared too, in
+        // case another unit had sent them messages.
+        foreach (a.keys as k) {
+            string u = this.docs.get(k, analysis.no_doc).uri;
+            if (k != "" && this.docs.has(k) && !now.has(u) && !before.has(u)) {
+                this.clear(u);
+            }
+        }
+        // And those that the check leaves out, as one in a hidden folder, so
+        // that an editor hears something of each file.
+        foreach (this.docs as k => d) {
+            if (!a.keys.contains(k) && !now.has(d.uri) && !before.has(d.uri) && this.unit_for(k).u.key() == key) {
+                this.clear(d.uri);
+            }
+        }
+    }
+
+    // Checks the units that changed and sends their messages.
+    fn run_pending() {
+        array<found> all = this.pending;
+        this.pending = [];
+        foreach (all as i => f) {
+            // A request may have checked this very text by now.
+            string k = f.u.key();
+            checked a = this.cache.get(k, new checked(f.u));
+            checked now = f.again || !a.is_fresh(this.docs) ? this.check_all(f.u, true) : a;
+            if (now.stopped) {
+                // The editor sent something while the check ran: it is
+                // answered first, and this unit and those after it wait
+                // again, so a list of words never waits for a whole check.
+                foreach (all.slice(i) as rest) {
+                    this.later(rest, rest.again);
+                }
+                return;
+            }
+            this.publish(now, f.trouble);
+            this.checked_all(k);
+            // Behind the messages: this may start plugins.
+            this.tell_inserts(f.u.root);
+            // The plugins that were asked for this may have panels too.
+            this.tell_views(f.u.root);
+        }
+    }
+
+    // Queues a check of a unit.
+    fn later(found f, bool again = true) {
+        string k = f.u.key();
+        bool before = this.pending.any(fn(found p) => p.u.key() == k && p.again);
+        this.pending = this.pending.filter(fn(found p) => p.u.key() != k);
+        this.pending.push(f with { again: again || before });
+        this.due = now_ms() + SETTLE;
+    }
+
+    // ------------------------------------------------------------ messages
+
+    fn initialize(jv params): jv {
+        this.utf8 = params.at("capabilities.general.positionEncodings").items.any(fn(jv e) => (e.str() ?? "") == "utf-8");
+        jv own = params.at("capabilities.experimental.pplcTrust");
+        this.own_question = own.k == json.J_BOOL && own.flag;
+        jv panels = params.at("capabilities.experimental.pplcViews");
+        this.shows_panels = panels.k == json.J_BOOL && panels.flag;
+        jv previews = params.at("capabilities.experimental.pplcPreviews");
+        this.shows_previews = previews.k == json.J_BOOL && previews.flag;
+        jv blocks = params.at("capabilities.experimental.pplcInserts");
+        this.puts_blocks = blocks.k == json.J_BOOL && blocks.flag;
+        jv progress = params.at("capabilities.window.workDoneProgress");
+        this.work.on = progress.k == json.J_BOOL && progress.flag;
+        jv yes = json.flag(true);
+        jv can = json.obj().set("positionEncoding", json.text(this.utf8 ? "utf-8" : "utf-16")).set("textDocumentSync", json.obj().set("openClose", yes).set("change", json.num(1)).set("save", json.obj().set("includeText", json.flag(false)))).set("hoverProvider", yes).set("definitionProvider", yes).set("referencesProvider", yes).set("documentHighlightProvider", yes).set("renameProvider", json.obj().set("prepareProvider", yes)).set("completionProvider", json.obj().set("triggerCharacters", json.list(features.signs.map(fn(string c) => json.text(c))))).set("documentSymbolProvider", yes).set("documentFormattingProvider", yes).set("codeActionProvider", json.obj().set("codeActionKinds", json.list([json.text("quickfix")]))).set("semanticTokensProvider", json.obj().set("legend", json.obj().set("tokenTypes", json.list(features.token_names.map(fn(string n) => json.text(n)))).set("tokenModifiers", json.list([]))).set("full", yes));
+        return json.obj().set("capabilities", can).set("serverInfo", json.obj().set("name", json.text("pplc")).set("version", json.text(VERSION)));
+    }
+
+    // The key of the document a message is about, or nothing. An open one
+    // keeps the key it was opened with, whatever happens to the file
+    // meanwhile.
+    fn doc_key(jv params): ?string {
+        ?string uri = params.at("textDocument.uri").str();
+        if (uri is null) {
+            return null;
+        }
+        foreach (this.docs as k => d) {
+            if (d.uri == uri) {
+                return k;
+            }
+        }
+        ?string path = pos.uri_path(uri);
+        return path is string ? paths.file_key(path) : null;
+    }
+
+    fn notification(string method, jv params) {
+        if (method == "workspace/didChangeWatchedFiles") {
+            foreach (this.docs.keys() as k) {
+                this.later(this.unit_for(k));
+            }
+            return;
+        }
+        ?string known = this.doc_key(params);
+        if (known is null) {
+            return;
+        }
+        string key = known;
+        if (method == "textDocument/didOpen") {
+            this.docs[key] = doc(uri: params.at("textDocument.uri").str() ?? "", text: params.at("textDocument.text").str() ?? "", version: params.at("textDocument.version").int_of() ?? 0);
+            found f = this.unit_for(key);
+            this.later(f, !this.cache.get(f.u.key(), new checked(f.u)).keys.contains(key));
+        } elseif (method == "textDocument/didChange") {
+            if (!this.docs.has(key)) {
+                return;
+            }
+            doc d = this.docs.get(key, analysis.no_doc);
+            string now = d.text;
+            foreach (params.get("contentChanges").items as ch) {
+                now = this.changed(now, ch);
+            }
+            this.docs[key] = d with { text: now, version: params.at("textDocument.version").int_of() ?? d.version };
+            this.later(this.unit_for(key), false);
+        } elseif (method == "textDocument/didSave") {
+            this.later(this.unit_for(key));
+        } elseif (method == "textDocument/didClose") {
+            discard this.docs.remove(key);
+            found f = this.unit_for(key);
+            string k = f.u.key();
+            checked a = this.cache.get(k, new checked(f.u));
+            if (f.u.project || a.keys.any(fn(string x) => this.docs.has(x))) {
+                this.later(f);
+                return;
+            }
+            // A start file nobody has open any more: forget it.
+            discard this.cache.remove(k);
+            foreach (this.published.get(k, set()) as u) {
+                this.clear(u);
+            }
+            discard this.published.remove(k);
+        }
+    }
+
+    // A text after one change: a whole new text, or one for a range, in
+    // case a client sends that anyway.
+    fn changed(string old, jv change): string {
+        string new_text = change.get("text").str() ?? "";
+        jv range = change.get("range");
+        if (range.k == json.J_NULL) {
+            return new_text;
+        }
+        bytes b = old.bytes();
+        pos.lines l = new pos.lines(b);
+        int lo = l.offset(range.at("start.line").int_of() ?? 0, range.at("start.character").int_of() ?? 0, this.utf8);
+        int hi = l.offset(range.at("end.line").int_of() ?? 0, range.at("end.character").int_of() ?? 0, this.utf8);
+        return host.text_of(b.slice(0, lo.min(hi))) + new_text + host.text_of(b.slice(hi.max(lo)));
+    }
+
+    fn request(string method, jv params): !jv {
+        if (method ==) {
+            "shutdown": {
+                this.shut_down = true;
+                return json.null_value();
+            }
+            "pplc/trust": return this.trusted(params);
+            "textDocument/hover": return features.hover(this, params);
+            "textDocument/definition": return features.definition(this, params);
+            "textDocument/references": return features.references(this, params);
+            "textDocument/documentHighlight": return features.highlight(this, params);
+            "textDocument/prepareRename": return features.prepare_rename(this, params);
+            "textDocument/rename": return features.rename(this, params);
+            "textDocument/completion": return features.completion(this, params);
+            "textDocument/documentSymbol": return features.document_symbols(this, params);
+            "textDocument/semanticTokens/full": return features.semantic_tokens(this, params);
+            "textDocument/formatting": return features.formatting(this, params);
+            "textDocument/codeAction": return features.fixes(this, params);
+            default: return features.refusal(code: METHOD_NOT_FOUND, message: "pplc lsp does not handle `{method}`");
+        }
+    }
+
+    // Serves one editor until it says `exit` or closes the input; gives the
+    // exit code.
+    fn serve(): int {
+        inbox input = this.input;
+        bool ready = false;
+        while (true) {
+            this.work.plugins_over();
+            this.work.look();
+            if (!this.pending.is_empty() && !input.within((this.due - now_ms()).max(0))) {
+                this.run_pending();
+                continue;
+            }
+            ?!jv got = read_message(input);
+            if (got is null) {
+                return 1;
+            }
+            if (got is error) {
+                this.fail(json.null_value(), PARSE_ERROR, got.message);
+                continue;
+            }
+            jv msg = got;
+            string method = msg.get("method").str() ?? "";
+            jv params = msg.get("params");
+            jv id = msg.get("id");
+            if (method == "exit") {
+                return this.shut_down ? 0 : 1;
+            }
+            if (id.k == json.J_NULL) {
+                if (ready && !this.shut_down) {
+                    this.notification(method, params);
+                }
+            } elseif (method == "initialize") {
+                this.reply(id, this.initialize(params));
+                ready = true;
+            } elseif (!ready) {
+                this.fail(id, NOT_INITIALIZED, "the server is not initialized yet");
+            } elseif (method == "") {
+                if (!this.work.answered(id.str() ?? "", msg.get("error").k == json.J_NULL)) {
+                    this.answered(id.str() ?? "", msg.get("result"));
+                }
+            } elseif (this.shut_down) {
+                this.fail(id, INVALID_REQUEST, "the server is shut down");
+            } else {
+                if (r = this.request(method, params) is) {
+                    features.refusal: this.fail(id, r.code, r.message);
+                    error: this.fail(id, INVALID_REQUEST, r.message);
+                    jv: this.reply(id, r);
+                }
+            }
+        }
+    }
+}
+
+// What the editor hears of the check of a unit: the name of its folder or of
+// its start file.
+fn about(unit u): string {
+    string path = u.project ? u.root : u.start;
+    return "Checking " + paths.file_name(host.real_path(path) ?? path);
+}
+
+// The same lists with one more message for `uri`.
+fn with_one(map<string, array<jv>> lists, string uri, jv range, int severity, string message): map<string, array<jv>> {
+    map<string, array<jv>> out = lists;
+    array<jv> one = out.get(uri, []);
+    one.push(json.obj().set("range", range).set("severity", json.num(severity)).set("source", json.text("pplc")).set("message", json.text(message)));
+    out[uri] = one;
+    return out;
+}
+
+fn command(array<string> args, dsl.config plugins): int {
+    if (args.any(fn(string a) => a != "--stdio")) {
+        say("usage: pplc lsp [--stdio]");
+        return 2;
+    }
+    server s = new server(new dsl.open_plugins(plugins with { ask: true }));
+    int code = s.serve();
+    s.plugins.finish();
+    return code;
+}

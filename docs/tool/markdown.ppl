@@ -1,0 +1,1178 @@
+// Reads Markdown: CommonMark's blocks and inlines, with GitHub's tables, task
+// lists, strikethrough, bare links, alerts and footnotes.
+//
+// `parse(text)` gives the blocks of a document. A block with text holds it as
+// `span`s, pieces that look the same throughout. HTML is not shown: of its
+// tags those are read that say how text looks, and the others are left out.
+
+public const int BOLD = 1;
+public const int ITALIC = 2;
+public const int CODE = 4;
+public const int STRIKE = 8;
+// Small and high, as a note's number, or low.
+public const int HIGH = 16;
+public const int LOW = 32;
+// A face of its own; see fonts.ppl.
+public const int SYMBOL = 64;
+public const int EMOJI = 128;
+
+public enum block_kind: string {
+    paragraph = "paragraph";
+    heading = "heading";
+    code = "code";
+    quote = "quote";
+    list = "list";
+    item = "item";
+    table = "table";
+    rule = "rule";
+}
+
+public enum side {
+    left;
+    center;
+    right;
+}
+
+public record span {
+    string text;
+    // BOLD, ITALIC and the others together.
+    int style = 0;
+    string link = "";
+    // The path or address of a picture; `text` is then what it shows.
+    string image = "";
+    // How wide the picture is to be, 0 for as it is.
+    int wide = 0;
+    // A new line starts here.
+    bool ends_line = false;
+}
+
+public record block {
+    block_kind kind;
+    // Of a heading, from 1 to 6.
+    int level = 0;
+    array<span> spans = [];
+    // What a quote, a list or an item holds.
+    array<block> parts = [];
+    // The lines of code, and its language.
+    array<string> code = [];
+    string language = "";
+    // What stands before an item: a bullet, a number, or a box.
+    string sign = "";
+    // Whether there is no room between the items of a list.
+    bool tight = false;
+    // "note", "tip", "important", "warning" or "caution" for a quote that is
+    // an alert.
+    string alert = "";
+    // The rows of a table, the head first, and the sides of its columns.
+    array<array<array<span>>> rows = [];
+    array<side> sides = [];
+    // What `#name` in a link means.
+    string id = "";
+}
+
+public record document {
+    array<block> blocks = [];
+}
+
+record target {
+    string link;
+}
+
+// The names that a document gives to links, and its notes.
+class names {
+    map<string, target> links = [];
+    map<string, array<string>> notes = [];
+    // The notes that are used, in order.
+    array<string> used = [];
+    map<string, int> ids = [];
+
+    // The name of a heading in links, as GitHub makes them.
+    fn id_of(array<span> spans): string {
+        string out = "";
+        foreach (plain(spans).lower().trim().chars() as c) {
+            if (c == " ") {
+                out += "-";
+            } elseif (c == "-" || c == "_" || c.is_letter() || is_digit(c)) {
+                out += c;
+            }
+        }
+        int seen = this.ids.get(out, 0);
+        this.ids[out] = seen + 1;
+        return seen == 0 ? out : "{out}-{seen}";
+    }
+}
+
+// What spans say, without how it looks.
+public fn plain(array<span> spans): string {
+    return spans.map(fn(span s) => s.ends_line ? " " : s.text).join("");
+}
+
+fn is_digit(string c): bool {
+    return c >= "0" && c <= "9" && c.length == 1;
+}
+
+// 0 for a text that is no number.
+fn number_of(string s): int {
+    if (n = int.parse(s) is) {
+        int: return n;
+        error: return 0;
+    }
+}
+
+fn is_blank(string line): bool {
+    return line.trim() == "";
+}
+
+fn indent_of(string line): int {
+    int n = 0;
+    foreach (line.chars() as c) {
+        if (c != " ") {
+            break;
+        }
+        n++;
+    }
+    return n;
+}
+
+// Tabs as the spaces that they stand for at the start of a line.
+fn untabbed(string line): string {
+    if (!line.contains("\t")) {
+        return line;
+    }
+    string out = "";
+    int col = 0;
+    foreach (line.chars() as c) {
+        if (c == "\t") {
+            int more = 4 - col % 4;
+            out += " ".repeat(more);
+            col += more;
+        } else {
+            out += c;
+            col++;
+        }
+    }
+    return out;
+}
+
+public fn parse(string source): document {
+    array<string> all = source.replace("\r\n", "\n").replace("\r", "\n").split("\n").map(untabbed);
+    if ((all.first() ?? "").starts_with("\u{feff}")) {
+        discard all[0] = (all.first() ?? "").slice(1);
+    }
+    array<block> out = [];
+    // The settings that some programs put before a document.
+    if ((all.first() ?? "") == "---") {
+        int end = 1;
+        while (end < all.length && (all.get(end) ?? "") != "---" && (all.get(end) ?? "") != "...") {
+            end++;
+        }
+        if (end < all.length && end > 1 && !is_blank(all.get(1) ?? "")) {
+            out.push(block(kind: block_kind.code, code: all.slice(1, end), language: "yaml"));
+            all = all.slice(end + 1);
+        }
+    }
+    names known = new names();
+    all = definitions(without_comments(all), known);
+    reader r = new reader(known);
+    foreach (r.blocks(all) as b) {
+        out.push(b);
+    }
+    // The notes, in the order they were used; one can use another.
+    array<block> notes = [];
+    for (int i = 0; i < known.used.length; i++) {
+        string name = known.used.get(i) ?? "";
+        array<block> parts = r.blocks(known.notes.get(name, []));
+        notes.push(block(kind: block_kind.item, sign: string(i + 1) + ".", parts: parts, id: "fn-" + name));
+    }
+    if (!notes.is_empty()) {
+        out.push(block(kind: block_kind.rule));
+        out.push(block(kind: block_kind.list, tight: true, parts: notes));
+    }
+    return document(blocks: out);
+}
+
+// The sign of the code block that a line starts, or "".
+fn fence_of(string line): string {
+    string t = line.trim_start();
+    if (indent_of(line) > 3 || !t.starts_with("```") && !t.starts_with("~~~")) {
+        return "";
+    }
+    string c = t.slice(0, 1);
+    int n = 0;
+    foreach (t.chars() as x) {
+        if (x != c) {
+            break;
+        }
+        n++;
+    }
+    return c == "`" && t.slice(n).contains("`") ? "" : c.repeat(n);
+}
+
+fn ends_fence(string line, string fence): bool {
+    string t = line.trim();
+    return t.starts_with(fence) && indent_of(line) <= 3 && t.replace(fence.slice(0, 1), "") == "";
+}
+
+// Leaves out `<!-- … -->`, but not in code.
+fn without_comments(array<string> all): array<string> {
+    array<string> out = [];
+    string fence = "";
+    bool inside = false;
+    foreach (all as line) {
+        if (inside) {
+            ?int end = line.find("-->");
+            if (end is int) {
+                inside = false;
+                out.push(line.slice(end + 3));
+            }
+            continue;
+        }
+        if (fence != "") {
+            if (ends_fence(line, fence)) {
+                fence = "";
+            }
+            out.push(line);
+            continue;
+        }
+        fence = fence_of(line);
+        string rest = line;
+        if (line.trim_start().starts_with("<!--")) {
+            ?int end = line.find("-->");
+            inside = end is null;
+            rest = end is int ? line.slice(end + 3) : "";
+            if (rest == "") {
+                // A line with only a comment ends no paragraph.
+                continue;
+            }
+        }
+        out.push(rest);
+    }
+    return out;
+}
+
+fn key_of(string name): string {
+    return name.trim().lower().split(" ").filter(fn(string w) => w != "").join(" ");
+}
+
+// Takes `[name]: address` and `[^name]: text` out of the lines.
+fn definitions(array<string> all, names known): array<string> {
+    array<string> out = [];
+    string fence = "";
+    int i = 0;
+    while (i < all.length) {
+        string line = all.get(i) ?? "";
+        i++;
+        if (fence != "") {
+            if (ends_fence(line, fence)) {
+                fence = "";
+            }
+            out.push(line);
+            continue;
+        }
+        fence = fence_of(line);
+        string t = line.trim();
+        ?int end = t.find("]:");
+        if (indent_of(line) > 3 || !t.starts_with("[") || !(end is int) || end < 2) {
+            out.push(line);
+            continue;
+        }
+        string name = t.slice(1, end);
+        string rest = t.slice(end + 2).trim();
+        if (name.starts_with("^")) {
+            array<string> lines = [rest];
+            while (i < all.length) {
+                string more = all.get(i) ?? "";
+                bool goes_on = more.starts_with("  ") || is_blank(more) && (all.get(i + 1) ?? "").starts_with("  ");
+                if (!goes_on) {
+                    break;
+                }
+                lines.push(more.slice(indent_of(more).min(4)));
+                i++;
+            }
+            known.notes[key_of(name.slice(1))] = lines;
+        } elseif (rest != "" && !name.contains("]")) {
+            string to = rest.starts_with("<") ? rest.slice(1).split(">").first() ?? "" : rest.split(" ").first() ?? "";
+            if (!known.links.has(key_of(name))) {
+                known.links[key_of(name)] = target(link: to);
+            }
+        } else {
+            out.push(line);
+        }
+    }
+    return out;
+}
+
+// What starts an item: its sign, and where its text begins.
+record marker {
+    // "-", "*" or "+", or "." or ")" after a number.
+    string kind;
+    int number = 0;
+    int text_at = 0;
+    bool empty = false;
+}
+
+fn marker_of(string line): ?marker {
+    int at = indent_of(line);
+    if (at > 3) {
+        return null;
+    }
+    string t = line.slice(at);
+    string c = t.slice(0, 1);
+    string kind = "";
+    int number = 0;
+    int size = 1;
+    if (c == "-" || c == "*" || c == "+") {
+        kind = c;
+    } elseif (is_digit(c)) {
+        array<string> head = t.slice(0, 11).chars();
+        int n = 0;
+        while (is_digit(head.get(n) ?? "")) {
+            n++;
+        }
+        string after = head.get(n) ?? "";
+        if (n > 9 || after != "." && after != ")") {
+            return null;
+        }
+        kind = after;
+        number = number_of(t.slice(0, n));
+        size = n + 1;
+    } else {
+        return null;
+    }
+    string rest = t.slice(size);
+    if (rest != "" && !rest.starts_with(" ")) {
+        return null;
+    }
+    if (is_blank(rest)) {
+        return marker(kind: kind, number: number, text_at: at + size + 1, empty: true);
+    }
+    int room = indent_of(rest);
+    return marker(kind: kind, number: number, text_at: at + size + (room > 4 ? 1 : room));
+}
+
+fn is_rule(string line): bool {
+    string t = line.replace(" ", "");
+    if (indent_of(line) > 3 || t.length < 3) {
+        return false;
+    }
+    string c = t.slice(0, 1);
+    return (c == "-" || c == "*" || c == "_") && t.replace(c, "") == "";
+}
+
+// The level of a line as `## Title`, or 0.
+fn heading_of(string line): int {
+    if (indent_of(line) > 3) {
+        return 0;
+    }
+    string t = line.trim();
+    int n = 0;
+    foreach (t.slice(0, 7).chars() as c) {
+        if (c != "#") {
+            break;
+        }
+        n++;
+    }
+    return n >= 1 && n <= 6 && (t.length == n || t.slice(n, n + 1) == " ") ? n : 0;
+}
+
+fn is_quote(string line): bool {
+    return indent_of(line) <= 3 && line.trim_start().starts_with(">");
+}
+
+// Whether a line ends the paragraph before it without an empty line.
+fn starts_block(string line): bool {
+    if (is_blank(line) || fence_of(line) != "" || heading_of(line) > 0 || is_rule(line) || is_quote(line)) {
+        return true;
+    }
+    ?marker m = marker_of(line);
+    return m is marker && !m.empty && (m.number == 1 || m.kind != "." && m.kind != ")");
+}
+
+// The cells of a line of a table.
+fn cells_of(string line): array<string> {
+    array<string> out = [];
+    string t = line.trim();
+    if (t.starts_with("|")) {
+        t = t.slice(1);
+    }
+    string cell = "";
+    bool escaped = false;
+    foreach (t.chars() as c) {
+        if (escaped) {
+            cell += c == "|" ? "|" : "\\" + c;
+            escaped = false;
+        } elseif (c == "\\") {
+            escaped = true;
+        } elseif (c == "|") {
+            out.push(cell.trim());
+            cell = "";
+        } else {
+            cell += c;
+        }
+    }
+    if (escaped) {
+        cell += "\\";
+    }
+    if (cell.trim() != "" || !t.ends_with("|")) {
+        out.push(cell.trim());
+    }
+    return out;
+}
+
+// The sides that the line under the head of a table gives, or none when it
+// is not such a line.
+fn sides_of(string line): array<side> {
+    array<side> out = [];
+    if (!line.contains("-") || !line.contains("|") && !line.contains(":") || line.trim().replace("|", "").replace("-", "").replace(":", "").replace(" ", "") != "") {
+        return [];
+    }
+    foreach (cells_of(line) as c) {
+        if (!c.contains("-")) {
+            return [];
+        }
+        bool left = c.starts_with(":");
+        bool right = c.ends_with(":");
+        out.push(left && right ? side.center : (right ? side.right : side.left));
+    }
+    return out;
+}
+
+const array<string> ALERTS = ["note", "tip", "important", "warning", "caution"];
+
+class reader {
+    construct(readonly names known) {}
+
+    fn spans(string text): array<span> {
+        return new inline_reader(text, this.known).read();
+    }
+
+    fn blocks(array<string> all): array<block> {
+        array<block> out = [];
+        int i = 0;
+        while (i < all.length) {
+            string line = all.get(i) ?? "";
+            if (is_blank(line)) {
+                i++;
+                continue;
+            }
+            string fence = fence_of(line);
+            if (fence != "") {
+                int cut = indent_of(line);
+                array<string> code = [];
+                i++;
+                while (i < all.length && !ends_fence(all.get(i) ?? "", fence)) {
+                    string l = all.get(i) ?? "";
+                    code.push(l.slice(indent_of(l).min(cut)));
+                    i++;
+                }
+                i++;
+                string about = line.trim().slice(fence.length).trim();
+                out.push(block(kind: block_kind.code, code: code, language: (about.split(" ").first() ?? "").replace("\{", "").replace("}", "").replace(".", "").lower()));
+                continue;
+            }
+            if (indent_of(line) >= 4) {
+                array<string> code = [];
+                while (i < all.length && (indent_of(all.get(i) ?? "") >= 4 || is_blank(all.get(i) ?? ""))) {
+                    code.push((all.get(i) ?? "").slice(4));
+                    i++;
+                }
+                while (is_blank(code.last() ?? "x")) {
+                    discard code.pop();
+                }
+                out.push(block(kind: block_kind.code, code: code));
+                continue;
+            }
+            int level = heading_of(line);
+            if (level > 0) {
+                string t = line.trim().slice(level).trim();
+                string cut = t;
+                while (cut.ends_with("#")) {
+                    cut = cut.slice(0, cut.length - 1);
+                }
+                if (cut == "" || cut.ends_with(" ")) {
+                    t = cut.trim();
+                }
+                out.push(this.heading(t, level));
+                i++;
+                continue;
+            }
+            if (is_rule(line)) {
+                out.push(block(kind: block_kind.rule));
+                i++;
+                continue;
+            }
+            if (is_quote(line)) {
+                array<string> inner = [];
+                bool text = false;
+                while (i < all.length) {
+                    string l = all.get(i) ?? "";
+                    if (is_quote(l)) {
+                        string rest = l.trim_start().slice(1);
+                        rest = rest.starts_with(" ") ? rest.slice(1) : rest;
+                        inner.push(rest);
+                        text = !starts_block(rest) || marker_of(rest) is marker;
+                    } elseif (text && !starts_block(l)) {
+                        inner.push(l);
+                    } else {
+                        break;
+                    }
+                    i++;
+                }
+                out.push(this.quote(inner));
+                continue;
+            }
+            ?marker m = marker_of(line);
+            if (m is marker) {
+                array<block> items = [];
+                bool loose = false;
+                int number = m.number;
+                while (i < all.length) {
+                    ?marker next = marker_of(all.get(i) ?? "");
+                    if (!(next is marker) || next.kind != m.kind || is_rule(all.get(i) ?? "")) {
+                        break;
+                    }
+                    array<string> inner = [(all.get(i) ?? "").slice(next.text_at)];
+                    i++;
+                    bool gap = false;
+                    // Inside code an empty line says nothing of the list.
+                    string code = fence_of(inner.first() ?? "");
+                    bool text = !is_blank(inner.first() ?? "");
+                    while (i < all.length) {
+                        string l = all.get(i) ?? "";
+                        if (is_blank(l)) {
+                            gap = true;
+                            text = false;
+                            inner.push("");
+                        } elseif (indent_of(l) >= next.text_at) {
+                            string rest = l.slice(next.text_at);
+                            if (gap && code == "") {
+                                // Room between the item's own blocks, and not
+                                // between those of a list in it.
+                                loose = loose || indent_of(rest) < 2 && !(marker_of(rest) is marker);
+                            }
+                            gap = false;
+                            if (code != "") {
+                                code = ends_fence(rest, code) ? "" : code;
+                            } else {
+                                code = fence_of(rest);
+                            }
+                            inner.push(rest);
+                            text = code == "" && (!starts_block(rest) || marker_of(rest) is marker);
+                        } elseif (text && !starts_block(l) && marker_of(l) is null) {
+                            inner.push(l.trim_start());
+                        } else {
+                            break;
+                        }
+                        i++;
+                    }
+                    if (gap) {
+                        ?marker more = marker_of(all.get(i) ?? "");
+                        loose = loose || more is marker && more.kind == m.kind && !is_rule(all.get(i) ?? "");
+                    }
+                    items.push(this.item(inner, m.kind == "." || m.kind == ")" ? "{number}{m.kind}" : "•"));
+                    number++;
+                }
+                out.push(block(kind: block_kind.list, tight: !loose, parts: items));
+                continue;
+            }
+            if (line.contains("|")) {
+                array<side> sides = sides_of(all.get(i + 1) ?? "");
+                array<string> head = cells_of(line);
+                if (!sides.is_empty() && sides.length == head.length) {
+                    array<array<array<span>>> rows = [head.map(fn(string c) => this.spans(c))];
+                    i += 2;
+                    while (i < all.length && !starts_block(all.get(i) ?? "")) {
+                        array<string> cells = cells_of(all.get(i) ?? "");
+                        array<array<span>> row = [];
+                        foreach (sides as at => s) {
+                            row.push(this.spans(cells.get(at) ?? ""));
+                        }
+                        rows.push(row);
+                        i++;
+                    }
+                    out.push(block(kind: block_kind.table, rows: rows, sides: sides));
+                    continue;
+                }
+            }
+            array<string> lines = [line.trim_start()];
+            i++;
+            int under = 0;
+            while (i < all.length) {
+                string l = all.get(i) ?? "";
+                string t = l.trim();
+                if (indent_of(l) <= 3 && t != "" && (t.replace("=", "") == "" || t.replace("-", "") == "")) {
+                    under = t.starts_with("=") ? 1 : 2;
+                    i++;
+                    break;
+                }
+                if (starts_block(l) || l.contains("|") && !sides_of(all.get(i + 1) ?? "").is_empty()) {
+                    break;
+                }
+                lines.push(l.trim_start());
+                i++;
+            }
+            if (under > 0) {
+                out.push(this.heading(lines.join("\n").trim(), under));
+                continue;
+            }
+            array<span> spans = this.spans(lines.join("\n").trim_end());
+            if (spans.any(fn(span s) => s.image != "" || s.text.trim() != "")) {
+                out.push(block(kind: block_kind.paragraph, spans: spans));
+            }
+        }
+        return out;
+    }
+
+    fn heading(string text, int level): block {
+        array<span> spans = this.spans(text);
+        return block(kind: block_kind.heading, level: level, spans: spans, id: this.known.id_of(spans));
+    }
+
+    fn quote(array<string> lines): block {
+        string first = (lines.first() ?? "").trim();
+        if (first.starts_with("[!") && first.ends_with("]")) {
+            string name = first.slice(2, first.length - 1).lower();
+            if (ALERTS.contains(name)) {
+                return block(kind: block_kind.quote, alert: name, parts: this.blocks(lines.slice(1)));
+            }
+        }
+        return block(kind: block_kind.quote, parts: this.blocks(lines));
+    }
+
+    fn item(array<string> lines, string sign): block {
+        string first = lines.first() ?? "";
+        string box = first.slice(0, 4).lower();
+        if (box == "[ ] " || box == "[x] ") {
+            array<string> rest = lines;
+            discard rest[0] = first.slice(4);
+            return block(kind: block_kind.item, sign: box == "[ ] " ? "[ ]" : "[x]", parts: this.blocks(rest));
+        }
+        return block(kind: block_kind.item, sign: sign, parts: this.blocks(lines));
+    }
+}
+
+// A run of `*`, `_` or `~` that can begin or end a style.
+record sign {
+    int node;
+    string kind;
+    int count;
+    // How many there were; the rule of three needs it.
+    int first;
+    bool opens;
+    bool closes;
+}
+
+// A `[` or `![` that may begin a link.
+record bracket {
+    int node;
+    int at;
+    int signs;
+    bool image;
+}
+
+const string MARKS = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`\{|}~";
+
+fn is_mark(string c): bool {
+    return c != "" && MARKS.contains(c);
+}
+
+fn is_space(string c): bool {
+    return c == "" || c == " " || c == "\n" || c == "\t" || c == "\u{a0}";
+}
+
+// What an address in a link or an entity means as text.
+const map<string, string> ENTITIES = ["amp" => "&", "lt" => "<", "gt" => ">", "quot" => "\"", "apos" => "'", "nbsp" => "\u{a0}", "copy" => "©", "reg" => "®", "trade" => "™", "hellip" => "…", "mdash" => "—", "ndash" => "–", "lsquo" => "‘", "rsquo" => "’", "ldquo" => "“", "rdquo" => "”", "laquo" => "«", "raquo" => "»", "bull" => "•", "middot" => "·", "times" => "×", "divide" => "÷", "deg" => "°", "plusmn" => "±", "larr" => "←", "rarr" => "→", "uarr" => "↑", "darr" => "↓", "harr" => "↔", "le" => "≤", "ge" => "≥", "ne" => "≠", "infin" => "∞", "euro" => "€", "pound" => "£", "yen" => "¥", "sect" => "§", "para" => "¶", "check" => "✓"];
+
+class inline_reader {
+    array<string> all;
+    int at = 0;
+    array<span> out = [];
+    array<sign> signs = [];
+    array<bracket> open = [];
+    // What the HTML tags around the place say.
+    int html = 0;
+    array<string> links = [];
+
+    construct(string text, readonly names known) {
+        this.all = text.chars();
+    }
+
+    fn here(int more = 0): string {
+        return this.all.get(this.at + more) ?? "";
+    }
+
+    fn part(int from, int to): string {
+        return this.all.slice(from, to).join("");
+    }
+
+    fn add(string text) {
+        ?span last = this.out.last();
+        int signed = this.signs.last()?.node ?? -1;
+        int opened = this.open.last()?.node ?? -1;
+        int end = this.out.length - 1;
+        if (last is span && signed != end && opened != end && last.image == "" && !last.ends_line && last.style == this.html && last.link == (this.links.last() ?? "")) {
+            span more = last;
+            more.text += text;
+            discard this.out[end] = more;
+        } else {
+            this.put(span(text: text));
+        }
+    }
+
+    fn put(span s) {
+        span made = s;
+        made.style = s.style | this.html;
+        if (made.link == "") {
+            made.link = this.links.last() ?? "";
+        }
+        this.out.push(made);
+    }
+
+    // Where `what` is next, from `from`, or -1.
+    fn next(string what, int from): int {
+        for (int i = from; i < this.all.length; i++) {
+            if ((this.all.get(i) ?? "") == what) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    fn read(): array<span> {
+        string word = "";
+        while (this.at < this.all.length) {
+            string c = this.here();
+            if (!is_mark(c) && c != "\n" && c != "h" && c != "w") {
+                word += c;
+                this.at++;
+                continue;
+            }
+            if (word != "") {
+                this.add(word);
+                word = "";
+            }
+            if (!this.special(c)) {
+                word = c;
+                this.at++;
+            }
+        }
+        if (word != "") {
+            this.add(word);
+        }
+        this.styles(0);
+        return this.out.filter(fn(span s) => s.text != "" || s.image != "" || s.ends_line);
+    }
+
+    // Reads what starts here; false when it is only text.
+    fn special(string c): bool {
+        if (c ==) {
+            "\n": {
+                ?span last = this.out.last();
+                if (last is span && last.text.ends_with("  ")) {
+                    this.put(span(text: "", ends_line: true));
+                } else {
+                    this.add(" ");
+                }
+                this.at++;
+                return true;
+            }
+            "\\": {
+                if (this.here(1) == "\n") {
+                    this.put(span(text: "", ends_line: true));
+                } elseif (is_mark(this.here(1))) {
+                    this.add(this.here(1));
+                } else {
+                    return false;
+                }
+                this.at += 2;
+                return true;
+            }
+            "`": return this.code();
+            "*", "_", "~": return this.styled(c);
+            "[": {
+                this.begin("[", false);
+                this.at++;
+                return true;
+            }
+            "!": {
+                if (this.here(1) != "[") {
+                    return false;
+                }
+                this.at++;
+                this.begin("![", true);
+                this.at++;
+                return true;
+            }
+            "]": return this.link();
+            "&": return this.entity();
+            "<": return this.tag();
+            "h", "w": return this.bare();
+            default: return false;
+        }
+    }
+
+    fn begin(string text, bool image) {
+        this.put(span(text: text));
+        this.open.push(bracket(node: this.out.length - 1, at: this.at + 1, signs: this.signs.length, image: image));
+    }
+
+    fn code(): bool {
+        int n = 0;
+        while (this.here(n) == "`") {
+            n++;
+        }
+        int i = this.at + n;
+        while (i < this.all.length) {
+            if ((this.all.get(i) ?? "") != "`") {
+                i++;
+                continue;
+            }
+            int m = 0;
+            while ((this.all.get(i + m) ?? "") == "`") {
+                m++;
+            }
+            if (m == n) {
+                string inner = this.part(this.at + n, i).replace("\n", " ");
+                if (inner.starts_with(" ") && inner.ends_with(" ") && inner.trim() != "") {
+                    inner = inner.slice(1, inner.length - 1);
+                }
+                this.put(span(text: inner, style: CODE));
+                this.at = i + n;
+                return true;
+            }
+            i += m;
+        }
+        this.add("`".repeat(n));
+        this.at += n;
+        return true;
+    }
+
+    fn styled(string c): bool {
+        int n = 0;
+        while (this.here(n) == c) {
+            n++;
+        }
+        string before = this.at == 0 ? "" : this.all.get(this.at - 1) ?? "";
+        string after = this.here(n);
+        bool left = !is_space(after) && (!is_mark(after) || is_space(before) || is_mark(before));
+        bool right = !is_space(before) && (!is_mark(before) || is_space(after) || is_mark(after));
+        bool opens = c == "_" ? left && (!right || is_mark(before)) : left;
+        bool closes = c == "_" ? right && (!left || is_mark(after)) : right;
+        this.put(span(text: c.repeat(n)));
+        this.at += n;
+        if ((opens || closes) && !(c == "~" && n > 2)) {
+            this.signs.push(sign(node: this.out.length - 1, kind: c, count: n, first: n, opens: opens, closes: closes));
+        }
+        return true;
+    }
+
+    // Gives what is between two signs its style, for the signs from `from` on.
+    fn styles(int from) {
+        int i = from;
+        while (i < this.signs.length) {
+            sign end = this.signs.get(i) ?? sign(node: 0, kind: "", count: 0, first: 0, opens: false, closes: false);
+            if (!end.closes || end.count == 0) {
+                i++;
+                continue;
+            }
+            int j = i - 1;
+            bool found = false;
+            while (j >= from) {
+                sign start = this.signs.get(j) ?? end;
+                bool three = (start.closes || end.opens) && (start.first + end.first) % 3 == 0 && !(start.first % 3 == 0 && end.first % 3 == 0);
+                if (start.kind == end.kind && start.opens && start.count > 0 && (end.kind == "~" ? start.count == end.count : !three)) {
+                    found = true;
+                    break;
+                }
+                j--;
+            }
+            if (!found) {
+                i++;
+                continue;
+            }
+            sign start = this.signs.get(j) ?? end;
+            int use_n = end.kind == "~" ? end.count : (start.count >= 2 && end.count >= 2 ? 2 : 1);
+            int style = end.kind == "~" ? STRIKE : (use_n == 2 ? BOLD : ITALIC);
+            for (int k = start.node + 1; k < end.node; k++) {
+                ?span s = this.out.get(k);
+                if (s is span) {
+                    span made = s;
+                    made.style = s.style | style;
+                    discard this.out[k] = made;
+                }
+            }
+            for (int k = j + 1; k < i; k++) {
+                // Signs between the two have no partner left.
+                this.use_sign(k, this.signs.get(k)?.count ?? 0, false);
+            }
+            this.use_sign(j, use_n, true);
+            this.use_sign(i, use_n, true);
+        }
+        this.signs = this.signs.slice(0, from);
+    }
+
+    fn use_sign(int i, int n, bool taken) {
+        ?sign s = this.signs.get(i);
+        if (!(s is sign)) {
+            return;
+        }
+        sign left = s;
+        left.count -= n;
+        discard this.signs[i] = left;
+        ?span at = this.out.get(s.node);
+        if (taken && at is span) {
+            span made = at;
+            made.text = at.text.slice(n);
+            discard this.out[s.node] = made;
+        }
+    }
+
+    // A `]`: the end of a link, a picture or a note, or only text.
+    fn link(): bool {
+        ?bracket b = this.open.pop();
+        if (!(b is bracket)) {
+            return false;
+        }
+        string inner = this.part(b.at, this.at);
+        int start = this.at;
+        this.at++;
+        string to = "";
+        bool found = false;
+        if (this.here() == "(") {
+            ?string given = this.address();
+            if (given is string) {
+                to = given;
+                found = true;
+            }
+        }
+        if (!found && inner.starts_with("^") && !b.image) {
+            string name = key_of(inner.slice(1));
+            if (this.known.notes.has(name)) {
+                if (!this.known.used.contains(name)) {
+                    this.known.used.push(name);
+                }
+                int n = (this.known.used.index_of(name) ?? 0) + 1;
+                this.out = this.out.slice(0, b.node);
+                this.signs = this.signs.slice(0, b.signs);
+                this.put(span(text: "[{n}]", style: HIGH, link: "#fn-" + name));
+                return true;
+            }
+        }
+        if (!found) {
+            string name = inner;
+            int end = this.here() == "[" ? this.next("]", this.at) : -1;
+            if (end > this.at + 1) {
+                name = this.part(this.at + 1, end);
+            }
+            if (this.known.links.has(key_of(name))) {
+                to = this.known.links.get(key_of(name), target(link: "")).link;
+                found = true;
+                this.at = end >= 0 ? end + 1 : this.at;
+            }
+        }
+        if (!found) {
+            this.at = start;
+            return false;
+        }
+        this.styles(b.signs);
+        if (b.image) {
+            string shown = plain(this.out.slice(b.node + 1));
+            this.out = this.out.slice(0, b.node);
+            this.put(span(text: shown, image: to));
+            return true;
+        }
+        for (int i = b.node + 1; i < this.out.length; i++) {
+            ?span s = this.out.get(i);
+            if (s is span) {
+                span made = s;
+                made.link = to;
+                discard this.out[i] = made;
+            }
+        }
+        discard this.out[b.node] = span(text: "");
+        // A link holds no other one.
+        this.open = this.open.filter(fn(bracket o) => o.image);
+        return true;
+    }
+
+    // `(address "title")` at the place, or null.
+    fn address(): ?string {
+        int i = this.at + 1;
+        while (is_space(this.all.get(i) ?? "x")) {
+            i++;
+        }
+        string to = "";
+        if ((this.all.get(i) ?? "") == "<") {
+            int end = this.next(">", i);
+            if (end < 0) {
+                return null;
+            }
+            to = this.part(i + 1, end);
+            i = end + 1;
+        } else {
+            int deep = 0;
+            while (i < this.all.length) {
+                string c = this.all.get(i) ?? "";
+                if (is_space(c) || c == ")" && deep == 0) {
+                    break;
+                }
+                deep += c == "(" ? 1 : (c == ")" ? -1 : 0);
+                if (c == "\\" && is_mark(this.all.get(i + 1) ?? "")) {
+                    i++;
+                    c = this.all.get(i) ?? "";
+                }
+                to += c;
+                i++;
+            }
+        }
+        while (i < this.all.length && is_space(this.all.get(i) ?? "x")) {
+            i++;
+        }
+        string quote = this.all.get(i) ?? "";
+        if (quote == "\"" || quote == "'") {
+            int end = this.next(quote, i + 1);
+            if (end < 0) {
+                return null;
+            }
+            i = end + 1;
+            while (i < this.all.length && is_space(this.all.get(i) ?? "x")) {
+                i++;
+            }
+        }
+        if ((this.all.get(i) ?? "") != ")") {
+            return null;
+        }
+        this.at = i + 1;
+        return to.replace("&amp;", "&");
+    }
+
+    fn entity(): bool {
+        int end = this.next(";", this.at);
+        if (end < 0 || end - this.at > 12) {
+            return false;
+        }
+        string name = this.part(this.at + 1, end);
+        string made = ENTITIES.get(name, "");
+        if (name.starts_with("#")) {
+            string digits = name.slice(1);
+            int n = 0;
+            if (digits.lower().starts_with("x")) {
+                foreach (digits.slice(1).lower().chars() as c) {
+                    ?int d = "0123456789abcdef".find(c);
+                    if (d is null) {
+                        return false;
+                    }
+                    n = n * 16 + d;
+                }
+            } else {
+                n = number_of(digits);
+            }
+            if (made_of = string.from_code_point(n) is) {
+                error: return false;
+                string: made = n == 0 ? "" : made_of;
+            }
+        }
+        if (made == "") {
+            return false;
+        }
+        this.add(made);
+        this.at = end + 1;
+        return true;
+    }
+
+    // `<https://…>`, or an HTML tag.
+    fn tag(): bool {
+        int end = this.next(">", this.at);
+        string first = this.here(1);
+        if (end < 0 || !(first == "/" || first == "!" || first.is_letter())) {
+            return false;
+        }
+        string inner = this.part(this.at + 1, end);
+        if (!inner.contains(" ") && (inner.contains("://") || inner.starts_with("mailto:") || inner.contains("@") && !inner.contains("="))) {
+            this.put(span(text: inner, link: inner.contains(":") ? inner : "mailto:" + inner));
+            this.at = end + 1;
+            return true;
+        }
+        bool closes = inner.starts_with("/");
+        string name = "";
+        foreach (inner.slice(closes ? 1 : 0).lower().chars() as c) {
+            if (!c.is_letter() && !is_digit(c)) {
+                break;
+            }
+            name += c;
+        }
+        this.at = end + 1;
+        int style = 0;
+        if (name ==) {
+            "b", "strong", "h1", "h2", "h3", "h4", "summary", "th": style = BOLD;
+            "i", "em", "cite", "var": style = ITALIC;
+            "code", "kbd", "samp", "tt": style = CODE;
+            "s", "del", "strike": style = STRIKE;
+            "sup": style = HIGH;
+            "sub": style = LOW;
+            "br": this.put(span(text: "", ends_line: true));
+            "a": {
+                if (closes) {
+                    discard this.links.pop();
+                } else {
+                    this.links.push(attribute_of(inner, "href"));
+                }
+            }
+            "img": {
+                string src = attribute_of(inner, "src");
+                if (src != "") {
+                    int wide = number_of(attribute_of(inner, "width").replace("px", ""));
+                    this.put(span(text: attribute_of(inner, "alt"), image: src, wide: wide));
+                }
+            }
+            default: {}
+        }
+        if (closes) {
+            // The next text has the style that was there before, or none.
+            this.html = this.html & ~style;
+        } else {
+            this.html = this.html | style;
+        }
+        return true;
+    }
+
+    // An address that is written without signs.
+    fn bare(): bool {
+        string before = this.at == 0 ? "" : this.all.get(this.at - 1) ?? "";
+        if (!is_space(before) && !"*_~(".contains(before) || this.open.any(fn(bracket b) => !b.image) || !this.links.is_empty()) {
+            return false;
+        }
+        string head = this.part(this.at, this.at + 8);
+        if (!head.starts_with("https://") && !head.starts_with("http://") && !head.starts_with("www.")) {
+            return false;
+        }
+        int end = this.at;
+        while (end < this.all.length && !is_space(this.all.get(end) ?? "") && (this.all.get(end) ?? "") != "<") {
+            end++;
+        }
+        string to = this.part(this.at, end);
+        while (to != "" && ("?!.,:*_~'\";".contains(to.slice(to.length - 1)) || to.ends_with(")") && to.split(")").length > to.split("(").length)) {
+            to = to.slice(0, to.length - 1);
+        }
+        if (to.length < 6) {
+            return false;
+        }
+        this.put(span(text: to, link: to.starts_with("www.") ? "http://" + to : to));
+        this.at += to.length;
+        return true;
+    }
+}
+
+// The value of an attribute in an HTML tag, or "".
+fn attribute_of(string tag, string name): string {
+    ?int at = tag.lower().find(name + "=");
+    if (!(at is int)) {
+        return "";
+    }
+    string rest = tag.slice(at + name.length + 1);
+    string quote = rest.slice(0, 1);
+    if (quote == "\"" || quote == "'") {
+        return rest.slice(1).split(quote).first() ?? "";
+    }
+    return rest.split(" ").first() ?? "";
+}

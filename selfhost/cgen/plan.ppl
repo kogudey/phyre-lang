@@ -1,0 +1,464 @@
+// How each object is freed (section 12.2): the decisions of the memory
+// managers `tiered` and `check`, which the rest of the code generator asks
+// for.
+//
+// Every object keeps its count, so code that does not use a decision stays
+// right: it only counts more than it has to. A decision leaves counting
+// out, where the whole-program passes in `sema/owned.ppl` and
+// `sema/groups.ppl` show that it changes nothing:
+//
+// - A variable or an expression that only looks at an object with one
+//   owner does not count it (`looks`, `looking`).
+// - A variable of a `foreach`, or a second name for a variable, that
+//   nothing writes does not count what it holds, whatever its type: the
+//   loop or the first name holds it longer (`looking` too).
+// - The last read of a variable takes the value out of it, in place of
+//   counting it once more and letting go of it later (`moves`).
+// - The objects of a group that never leaves its function are on the stack
+//   or in an arena. They start with one count more, so no count ever frees
+//   them; the group ends with its block (`group_of`, `on_stack`).
+// - A function value that nothing keeps has its captured values on the
+//   stack (`closures`).
+// - Objects of a class that is never part of a cycle are not noted for the
+//   cycle check (`in_cycles`), and those that no other thread can reach
+//   are counted without atomic operations (`plain`).
+//
+// `check` makes the same decisions, and code that stops the program when
+// one was wrong.
+import sema.types;
+import sema.types.{ty};
+import sema.body.{bodyck};
+import sema.owned;
+import sema.owned.{ownership, site, origin};
+import sema.groups.{groups, group};
+import sema.walk.{visitor, kept_locals, param_use, root};
+import sema.hir.{hx, plc, sx, armx, lcl, fnbody, fparam, X_LOCAL, X_OBJFIELD, X_STATIC, X_FIELD, X_CHECK, X_BUILTIN, X_STR, X_CONST, P_LOCAL, P_DEREF, S_LET, S_ASSIGN, S_ASSIGNOP, S_EXPR, S_IF, S_LOOP, S_FORRANGE, S_FORSTRING, S_FORCOLL, S_RETURN, S_ECHO, S_MATCH, S_CHECK, S_SELECT, S_BLOCK, S_LOCK};
+
+const int M_RC = 0;
+const int M_TIERED = 1;
+const int M_CHECK = 2;
+
+// An object with at most this many bytes may go on the stack, and the
+// objects of one function may take this many together.
+const int STACK_OBJECT = 256;
+const int STACK_FUNCTION = 1024;
+// A block with this many statements is split into several C functions
+// (`cgen/part.ppl`), so nothing in it stays on one function's stack.
+const int SPLIT = 64;
+
+// What frees the object of a `new` (section 12.2).
+const int T_STACK = 1;
+const int T_ARENA = 2;
+const int T_POINT = 3;
+const int T_COUNTED = 4;
+const int T_CYCLE = 5;
+
+class plan {
+    set<int> looks = set();
+    set<int> looking = set();
+    set<int> moves = set();
+    set<int> on_stack = set();
+    set<int> closures = set();
+    map<int, int> group_of = [];
+    // The groups that end with each block.
+    map<int, array<int>> ends = [];
+    array<group> groups = [];
+    // Classes of objects that may be in a cycle, and those that only one
+    // thread can reach.
+    set<int> in_cycles = set();
+    set<int> plain = set();
+    array<site> sites = [];
+    map<int, int> tiers = [];
+
+    construct(public int mode) {}
+
+    // The `new`s of group `i`.
+    fn group_news(int i): array<int> {
+        ?group y = this.groups.get(i);
+        return y is group ? y.news : [];
+    }
+
+    fn on(): bool {
+        return this.mode != M_RC;
+    }
+}
+
+fn no_plan(): plan {
+    return new plan(M_RC);
+}
+
+// About how many bytes a value of type `t` takes.
+fn size_of(bodyck b, int t): int {
+    ty x = b.c.t.get(t);
+    if (x.k == types.K_BOOL) {
+        return 1;
+    } elseif (x.k == types.K_STRING || x.k == types.K_BYTES) {
+        return 24;
+    } elseif (x.k == types.K_FUNC) {
+        return 16;
+    } elseif (x.k == types.K_FIXED) {
+        return (size_of(b, x.a) * x.n).min(1099511627776);
+    } elseif (x.k == types.K_UNION) {
+        int most = 0;
+        foreach (x.list as m) {
+            most = most.max(size_of(b, m));
+        }
+        return 8 + most;
+    } elseif (x.k == types.K_RECORD) {
+        int n = 0;
+        foreach (b.c.rec(x.a).fields as f) {
+            n = (n + size_of(b, f.ty).max(8)).min(1099511627776);
+        }
+        return n;
+    }
+    return 8;
+}
+
+fn object_size(bodyck b, int cls): int {
+    int n = 24;
+    int at = cls;
+    while (at >= 0) {
+        foreach (b.c.cls(at).fields as f) {
+            n = (n + size_of(b, f.ty).max(8)).min(1099511627776);
+        }
+        at = b.c.cls(at).parent;
+    }
+    return n;
+}
+
+// Makes the plan of the program.
+fn make(bodyck b, int mode, param_use uses): plan {
+    plan p = new plan(mode);
+    ownership o = owned.survey(b);
+    groups g = new groups(o, b);
+    g.run();
+    foreach (g.found as y) {
+        foreach (y.closures as x) {
+            discard o.stays.add(x);
+        }
+    }
+    o.know_stays();
+    owned.follow(o);
+    int main = b.c.sigs.length;
+    map<int, int> used = [];
+    foreach (g.found as y) {
+        fnbody f = y.f == main ? b.main : b.fun(y.f);
+        if (splits(b, f.block)) {
+            continue;
+        }
+        foreach (y.closures as x) {
+            discard p.closures.add(x);
+        }
+        if (y.news.is_empty()) {
+            continue;
+        }
+        int at = p.groups.length;
+        p.groups.push(y);
+        array<int> ends = p.ends.get(y.block, []);
+        ends.push(at);
+        p.ends[y.block] = ends;
+        foreach (y.news as x) {
+            p.group_of[x] = at;
+            int n = object_size(b, b.h(x).iv);
+            int all = used.get(y.f, 0);
+            if (!y.repeats.has(x) && n <= STACK_OBJECT && all + n <= STACK_FUNCTION) {
+                used[y.f] = all + n;
+                discard p.on_stack.add(x);
+            }
+        }
+    }
+    p.sites = owned.sites(o);
+    // A class may be in a cycle when one of its objects has no known owner
+    // and its fields can lead back to it.
+    foreach (p.sites as s) {
+        int tier = T_POINT;
+        if (p.on_stack.has(s.x)) {
+            tier = T_STACK;
+        } elseif (p.group_of.has(s.x)) {
+            tier = T_ARENA;
+        } elseif (s.kind == owned.R_COUNTED) {
+            tier = s.cyclic ? T_CYCLE : T_COUNTED;
+            if (s.cyclic) {
+                discard p.in_cycles.add(s.cls);
+            }
+        }
+        p.tiers[s.x] = tier;
+    }
+    foreach (b.c.classes as i => c) {
+        if (!o.thread_classes.has(i)) {
+            discard p.plain.add(i);
+        }
+    }
+    for (int i = 0; i <= main; i++) {
+        fnbody f = i == main ? b.main : b.fun(i);
+        if (f.block >= 0) {
+            (new chooser(p, o, uses, i, f)).run();
+        }
+    }
+    return p;
+}
+
+// Whether the start of some function is split into parts.
+fn splits(bodyck b, int bl): bool {
+    if (bl < 0) {
+        return false;
+    }
+    if (b.blk(bl).length >= SPLIT) {
+        return true;
+    }
+    foreach (b.blk(bl) as i) {
+        sx s = b.st(i);
+        if ((s.k == S_BLOCK || s.k == S_LOCK) && splits(b, s.a)) {
+            return true;
+        } elseif (s.k == S_IF && (splits(b, s.b) || splits(b, s.c))) {
+            return true;
+        } elseif (s.k == S_MATCH || s.k == S_CHECK) {
+            if (b.h(s.a).xs.any(fn(int a) => splits(b, b.ar(a).b))) {
+                return true;
+            }
+        } elseif (s.k == S_SELECT) {
+            if (s.xs.any(fn(int a) => splits(b, b.sel(a).b))) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Counts how often each local is named in one statement. A local that the
+// statement gives a new value is not counted for that.
+class mentions extends visitor {
+    map<int, int> n = [];
+    map<int, int> at = [];
+
+    construct(bodyck b) {
+        parent.construct(b);
+    }
+
+    fn on_expr(int x) {
+        hx e = this.b.h(x);
+        if (e.k == X_LOCAL) {
+            this.n[e.iv] = this.n.get(e.iv, 0) + 1;
+            this.at[e.iv] = x;
+        }
+    }
+
+    fn on_place(int p, bool whole) {
+        plc r = root(this.b, p);
+        if (r.k == P_LOCAL && !(whole && this.b.pl(p).k == P_LOCAL)) {
+            this.n[r.a] = this.n.get(r.a, 0) + 2;
+        }
+    }
+}
+
+// Chooses, for one function, the variables that only look and the reads
+// that take a value out of its variable.
+class chooser extends visitor {
+    // Locals that a `let` makes, and those that something else sets.
+    set<int> lets = set();
+    set<int> others = set();
+    set<int> taken = set();
+    // Locals that get another value or are changed in place.
+    set<int> wrote = set();
+    // Variables of a `foreach` that have the type of the elements.
+    set<int> walks = set();
+    // Locals that are another name for a value, and the local, or -1 for a
+    // constant, that the value is in.
+    map<int, int> names = [];
+
+    construct(public plan p, public ownership o, public param_use uses, public int f, public fnbody fun) {
+        parent.construct(o.b);
+    }
+
+    fn type_of(int l): int {
+        return (this.fun.locals.get(l) ?? lcl(name: "", ty: types.UNKNOWN)).ty;
+    }
+
+    // An object type, or a union of one and `null`.
+    fn is_object(int t): bool {
+        types.types ts = this.b.c.t;
+        int k = ts.kind(t);
+        if (k == types.K_CLASS || k == types.K_IFACE) {
+            return this.o.follows(t) && !ts.holds_resource(t);
+        }
+        return k == types.K_UNION && this.o.follows(t) && ts.members(t).all(fn(int m) => ts.kind(m) == types.K_NULL || ts.kind(m) == types.K_UNDEFINED || this.is_object(m));
+    }
+
+    // Whether everything in `from` is an object that something else owns
+    // while this function looks at it.
+    fn only_looks(set<int> from, int t): bool {
+        if (from.is_empty() || !this.o.kinds(t).intersect(this.o.thread_classes).is_empty()) {
+            return false;
+        }
+        foreach (from as i) {
+            origin a = this.o.org(i);
+            if (this.o.shared_by.has(this.o.first(a.spot)) || a.k == owned.O_OWNED) {
+                return false;
+            } elseif (a.k == owned.O_PARAM) {
+                // The caller holds it until the call ends, unless the
+                // function keeps it or changes its parameter.
+                fparam q = this.fun.params.get(a.x) ?? fparam(name: "", ty: types.UNKNOWN, local: -1);
+                set<int> none = set();
+                if (q.local < 0 || q.moved || a.x < this.uses.captures.get(this.f, 0) || this.uses.writes_local(this.f, q.local) || this.o.keeps.get(this.f, none).has(a.x)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    fn run() {
+        this.block(this.fun.block);
+        set<int> none = set();
+        set<int> seen = set();
+        foreach (this.lets as l) {
+            int t = this.type_of(l);
+            if (!this.others.has(l) && this.is_object(t) && this.only_looks(this.o.holds.get((this.f << 24) | l, none), t)) {
+                discard this.p.looking.add((this.f << 24) | l);
+                seen = seen.union(this.o.kinds(t));
+            }
+        }
+        foreach (this.walks as l) {
+            if (!this.wrote.has(l) && this.plain_value(this.type_of(l))) {
+                discard this.p.looking.add((this.f << 24) | l);
+            }
+        }
+        set<int> pinned = set();
+        foreach (this.names as l => from) {
+            bool ok = !this.wrote.has(l) && !this.wrote.has(from) && this.plain_value(this.type_of(l));
+            // An object that the first name only looks at may go once
+            // nothing reads that name any more.
+            ok = ok && !(this.lets.has(from) && this.p.looking.has((this.f << 24) | from) && !this.names.has(from));
+            if (ok) {
+                discard this.p.looking.add((this.f << 24) | l);
+                discard pinned.add(from);
+            }
+        }
+        // What a variable holds may go earlier when its last read takes it
+        // out, so that is left alone where something only looks at a part
+        // of it.
+        set<int> kept = (new kept_locals(this.b, this.fun.block)).found();
+        foreach (this.fun.params as i => q) {
+            if (i >= this.uses.captures.get(this.f, 0) && !q.moved && this.uses.writes_local(this.f, q.local)) {
+                discard this.lets.add(q.local);
+            }
+        }
+        foreach (this.taken as x) {
+            int l = this.b.h(x).iv;
+            int t = this.type_of(l);
+            types.types ts = this.b.c.t;
+            if (this.lets.has(l) && !pinned.has(l) && !this.p.looking.has((this.f << 24) | l) && !kept.has(l) && !ts.holds_resource(t) && !ts.joins(t) && !ts.is_handle(t) && this.o.reach(t).intersect(seen).is_empty()) {
+                discard this.p.moves.add(x);
+            }
+        }
+    }
+
+    // Whether a value of type `t` has no owner to keep track of.
+    fn plain_value(int t): bool {
+        types.types ts = this.b.c.t;
+        return !ts.holds_resource(t) && !ts.joins(t) && !ts.is_handle(t);
+    }
+
+    fn on_place(int p, bool whole) {
+        plc r = root(this.b, p);
+        if (r.k == P_LOCAL || r.k == P_DEREF) {
+            discard this.wrote.add(r.a);
+        }
+    }
+
+    // `let l = x`, where `x` is a constant, or a local or a record in one.
+    fn second_name(int l, int x) {
+        hx e = this.b.h(x);
+        if (e.ty != this.type_of(l)) {
+            return;
+        }
+        while (e.k == X_FIELD && this.b.c.t.kind(this.b.h(e.a).ty) == types.K_RECORD) {
+            e = this.b.h(e.a);
+        }
+        if (e.k == X_LOCAL) {
+            this.names[l] = e.iv;
+        } elseif (e.k == X_STR || e.k == X_CONST) {
+            this.names[l] = -1;
+        }
+    }
+
+    fn on_expr(int x) {
+        hx e = this.b.h(x);
+        if (e.k == X_CHECK) {
+            discard this.others.add(e.b);
+        } elseif (e.k == X_BUILTIN && e.s == "c_addr") {
+            foreach (e.xs as y) {
+                discard this.wrote.add(this.b.h(y).iv);
+            }
+        } elseif ((e.k == X_OBJFIELD || e.k == X_STATIC || e.k == X_FIELD || e.k == X_LOCAL) && this.is_object(e.ty)) {
+            owned.follower w = new owned.follower(this.o, this.f, this.fun);
+            if (this.only_looks(w.from(x), e.ty)) {
+                discard this.p.looks.add(x);
+            }
+        }
+    }
+
+    fn on_stmt(sx s) {
+        int k = s.k;
+        mentions m = new mentions(this.b);
+        if (k == S_LET) {
+            discard this.lets.add(s.a);
+            if (s.b >= 0) {
+                this.second_name(s.a, s.b);
+            }
+            m.expr(s.b);
+        } elseif (k == S_ASSIGN || k == S_ASSIGNOP) {
+            m.on_place(s.a, k == S_ASSIGN);
+            m.place(s.a);
+            m.expr(s.b);
+        } elseif (k == S_EXPR || k == S_RETURN || k == S_IF || k == S_LOOP) {
+            m.expr(s.a);
+        } elseif (k == S_MATCH || k == S_CHECK) {
+            this.on_expr(s.a);
+            hx e = this.b.h(s.a);
+            m.expr(e.a);
+            foreach (e.xs as i) {
+                armx a = this.b.ar(i);
+                m.exprs(a.values);
+                m.expr(a.x);
+            }
+        } elseif (k == S_FORRANGE) {
+            m.expr(s.b);
+            m.expr(s.c);
+            discard this.others.add(s.a);
+        } elseif (k == S_FORSTRING || k == S_FORCOLL) {
+            discard this.others.add(s.a);
+            discard this.others.add(s.b);
+            ty t = this.b.c.t.get(this.b.h(s.c).ty);
+            int item = k == S_FORSTRING ? types.STRING : t.k == types.K_MAP ? t.b : t.a;
+            // A byte is a number, which nothing holds.
+            if (t.k != types.K_BYTES && this.type_of(s.a) == item) {
+                discard this.walks.add(s.a);
+            }
+            if (t.k == types.K_MAP && s.b >= 0 && this.type_of(s.b) == t.a) {
+                discard this.walks.add(s.b);
+            }
+        } elseif (k == S_ECHO) {
+            m.exprs(s.xs);
+        } elseif (k == S_SELECT) {
+            foreach (s.xs as j) {
+                discard this.others.add(this.b.sel(j).bind);
+            }
+        }
+        foreach (m.n as l => n) {
+            int x = m.at.get(l, -1);
+            if (n == 1 && x >= 0 && this.o.last.has(x)) {
+                discard this.taken.add(x);
+            }
+        }
+    }
+}
+
+// The C names of what a group keeps on the stack.
+fn stack_name(int x): string {
+    return "_s{x}";
+}
+
+fn arena_name(int i): string {
+    return "_a{i}";
+}

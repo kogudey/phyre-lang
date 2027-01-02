@@ -1,0 +1,784 @@
+// std.net (section 19.11): Unix, TCP and UDP sockets.
+//
+// A `listener` waits for connections on a Unix socket file or a TCP port;
+// `connect_unix` and `connect_tcp` open a `connection` to one. A
+// connection is an `io.reader` and an `io.writer`, so code that takes any
+// stream takes a socket too. `bind_udp` opens a `udp_socket`, which sends
+// and receives datagrams, also to every machine of a network (broadcast)
+// and to a group of them (multicast). Every wait can have a time limit.
+// C only.
+
+@hosting_safe;
+
+import std.io;
+import std.time;
+
+// Nothing listens there: no socket file at the path, or the port refused.
+public error record refused {
+    string address;
+}
+
+// The address is taken, by another listener or by a file in the way.
+public error record address_in_use {
+    string address;
+}
+
+// The host name could not be looked up.
+public error record unknown_host {
+    string address;
+}
+
+// A wait ran past its time limit.
+public error record timed_out {
+    string address;
+}
+
+// The other side closed the connection before what was asked for came,
+// or while this side was still writing, or the connection broke off.
+// Where one end of a connection is: an IP address and a port, or for a
+// Unix socket the path of the socket file (or "" when that end has none)
+// and port 0.
+public record address {
+    string host;
+    port port;
+}
+
+// A port of TCP or UDP. 0 is no port of its own: where one is asked for to
+// listen on, the system picks one, and the end of a Unix socket has 0.
+// Connecting to 0 is an error of the system, as before.
+@rule.range(0, 65535)
+public type port = int;
+
+// What the system said the port is, and 0 where it said none.
+fn port_of(int n): port {
+    auto p = port.checked(n);
+    return p is port ? p : 0;
+}
+
+// Who is at the other end of a Unix socket, as the system saw it when
+// that process connected: its process id, user and group.
+public record credentials {
+    int pid;
+    int user;
+    int group;
+}
+
+// The other side is gone.
+public error record closed {
+    string address;
+}
+
+// What the system itself calls a socket: its descriptor on Linux, its SOCKET
+// on Windows. It is for the C code of a program, which opens a socket and
+// gives it to `adopt_connection` or `adopt_listener`, or gets one of a
+// connection, a listener or a UDP socket with `socket_of`,
+// `listener_socket_of` and `udp_socket_of`. Only a resource may hold one, and
+// only a function of an `unsafe` module may pass one on (section 9.6), so it
+// does not outlive its socket in some object.
+@rule.resource_only
+public type socket_handle = int;
+
+// Waits for connections. Closing a Unix listener removes its socket file,
+// unless another file has taken its place.
+public resource listener {
+    int handle;
+    string where;
+
+    construct(int handle, string where) {
+        this.handle = handle;
+        this.where = where;
+    }
+
+    // Waits for the next connection; `net.timed_out` after `timeout`.
+    public fn accept(?duration timeout = null): !connection {
+        int h = accept_c(this.handle, nanos(timeout));
+        if (h == 0) {
+            return failure(this.where);
+        }
+        return new connection(h);
+    }
+
+    // The TCP port it listens on, which is the one the system picked when
+    // `listen_tcp` was given 0. 0 for a Unix socket.
+    public fn port(): port {
+        return port_of(listener_port_c(this.handle));
+    }
+
+    // The socket's number, for C code. The listener still owns it.
+    public fn fd(): int {
+        return listener_fd_c(this.handle);
+    }
+
+    destruct {
+        listener_free_c(this.handle);
+    }
+}
+
+// An open socket to another program. `read` gives what has come so far,
+// up to `max`, and waits only when nothing has; writes go out at once.
+public resource connection implements io.reader, io.writer {
+    int handle;
+
+    construct(int handle) {
+        this.handle = handle;
+    }
+
+    // For the pool of `std.sql.mysql`: the socket goes on without this object.
+    fn give_away(): int {
+        int h = this.handle;
+        this.handle = 0;
+        return h;
+    }
+
+    fn take(int handle) {
+        this.handle = handle;
+    }
+
+    // What has come, up to `max` bytes; empty bytes once the other side
+    // has closed and everything was read.
+    // A connection that broke off gives `net.closed`, here and in the other
+    // reads, since some of the data may be missing.
+    public fn read(int max): !bytes {
+        bytes got = read_c(this.handle, max);
+        try done(this.handle);
+        return got;
+    }
+
+    // Exactly `count` bytes; `net.closed` if the connection ends first.
+    public fn read_exactly(int count): !bytes {
+        if (count < 0) {
+            return error("cannot read a negative number of bytes");
+        }
+        bytes got = read_exactly_c(this.handle, count);
+        try done(this.handle);
+        return got;
+    }
+
+    // A line without its `\n` or `\r\n`, as UTF-8 text; `null` at the end.
+    // A line longer than `limit` bytes is an error, so a peer cannot fill
+    // memory with one endless line.
+    public fn read_line(int limit = 1048576): !?string {
+        bytes line = read_line_c(this.handle, limit);
+        try done(this.handle);
+        if (at_end()) {
+            return null;
+        }
+        return string.from_utf8(line);
+    }
+
+    // Like `read_line`, without the UTF-8 check.
+    public fn read_line_bytes(int limit = 1048576): !?bytes {
+        bytes line = read_line_c(this.handle, limit);
+        try done(this.handle);
+        if (at_end()) {
+            return null;
+        }
+        return line;
+    }
+
+    public fn write(string text): !void {
+        write_c(this.handle, text.bytes());
+        try done(this.handle);
+    }
+
+    public fn write_bytes(bytes data): !void {
+        write_c(this.handle, data);
+        try done(this.handle);
+    }
+
+    // Sends bytes of an open file without bringing them into the program:
+    // `length` bytes from `offset`, or all that follow `offset` without a
+    // length. The file must be open for reading, and its own position does
+    // not move. When the file does not hold what was asked for, nothing is
+    // sent.
+    public fn send_file(io.file f, int offset = 0, ?int length = null): !void {
+        int count = -1;
+        if (length is int) {
+            count = length < 0 ? -2 : length;
+        }
+        send_file_c(this.handle, io.file_handle(f), offset, count);
+        try done(this.handle);
+    }
+
+    // Writes are not buffered, so there is nothing to flush.
+    public fn flush(): !void {}
+
+    // From now on a read or write that waits longer than `limit` gives
+    // `net.timed_out`; `null` waits as long as it takes.
+    public fn set_timeout(?duration limit) {
+        set_timeout_c(this.handle, nanos(limit));
+    }
+
+    // Tells the other side nothing more will be written, so its reads end,
+    // while this side can still read.
+    public fn close_write(): !void {
+        close_write_c(this.handle);
+        try done(this.handle);
+    }
+
+    // Who is on the other side: "host:port" for TCP, or the path this side
+    // connected to for a Unix socket.
+    public fn peer(): string {
+        return peer_c(this.handle);
+    }
+
+    // The socket's number, for C code. The connection still owns it.
+    public fn fd(): int {
+        return conn_fd_c(this.handle);
+    }
+
+    // This end's address, as the system has it: the address a server was
+    // reached at and its port, also when it listens on every address.
+    public fn local_address(): !address {
+        string host = address_c(this.handle, true);
+        try done(this.handle);
+        return address(host: host, port: port_of(address_port()));
+    }
+
+    // The other end's address and port.
+    public fn peer_address(): !address {
+        string host = address_c(this.handle, false);
+        try done(this.handle);
+        return address(host: host, port: port_of(address_port()));
+    }
+
+    // Who is at the other end of a Unix socket (SO_PEERCRED, Linux); an
+    // error for a TCP connection.
+    public fn peer_credentials(): !credentials {
+        credentials_c(this.handle);
+        try done(this.handle);
+        return credentials(pid: credential(0), user: credential(1), group: credential(2));
+    }
+
+    destruct {
+        conn_free_c(this.handle);
+    }
+}
+
+// Listens on a Unix socket file at `path`. With `replace`, an old socket
+// file there, left by a program that stopped, is removed first; a file
+// that is not a socket is never removed.
+@hosting_refused
+public fn listen_unix(string path, bool replace = false, int backlog = 128): !listener {
+    int h = listen_unix_c(path, replace, backlog);
+    if (h == 0) {
+        return failure(path);
+    }
+    return new listener(h, path);
+}
+
+// Listens on a TCP `port` of `host`: an address such as "127.0.0.1" or
+// "::1", a name, or "" for every address. Port 0 lets the system pick one.
+@hosting_refused
+public fn listen_tcp(string host, port port, int backlog = 128): !listener {
+    string where = host + ":" + port;
+    int h = listen_tcp_c(host, port, backlog);
+    if (h == 0) {
+        return failure(where);
+    }
+    return new listener(h, where);
+}
+
+// Connects to a Unix socket.
+public fn connect_unix(string path, ?duration timeout = null): !connection {
+    int h = connect_unix_c(path, nanos(timeout));
+    if (h == 0) {
+        return failure(path);
+    }
+    return new connection(h);
+}
+
+// Connects to `port` on `host`, trying each address the name has.
+public fn connect_tcp(string host, port port, ?duration timeout = null): !connection {
+    int h = connect_tcp_c(host, port, nanos(timeout));
+    if (h == 0) {
+        return failure(host + ":" + port);
+    }
+    return new connection(h);
+}
+
+// ------------------------------------------------------------ datagrams
+
+// One datagram that came, and who sent it.
+public record datagram {
+    bytes data;
+    address from;
+}
+
+// One address of a network interface of this machine. `broadcast` is the
+// address that reaches every machine of its network, or "" when it has
+// none (IPv6, a loopback or a point-to-point link).
+public record interface_address {
+    string name;
+    int index;
+    bool ipv6;
+    string address;
+    string netmask;
+    string broadcast;
+    bool up;
+    bool loopback;
+    bool multicast;
+}
+
+// A UDP socket. A datagram is sent and received whole or not at all;
+// nothing says whether one arrived, and two may arrive in another order
+// than they were sent in.
+public resource udp_socket {
+    int handle;
+    string where;
+
+    construct(int handle, string where) {
+        this.handle = handle;
+        this.where = where;
+    }
+
+    // Sends `data` as one datagram to `port` of `host`, an address or a
+    // name. A name is looked up when it differs from the last one sent
+    // to. More than 65507 bytes (IPv4) never fit; more than about 1200
+    // may be dropped on the way, since no path promises more.
+    public fn send_to(bytes data, string host, port port): !void {
+        udp_send_c(this.handle, data, host, port);
+        try this.done(host + ":" + port);
+    }
+
+    // The same, to the address that `connect` set.
+    public fn send(bytes data): !void {
+        udp_send_c(this.handle, data, "", -1);
+        try this.done(this.where);
+    }
+
+    // Waits for the next datagram; `net.timed_out` after `timeout`, or
+    // after the socket's own time limit when none is given. Of a datagram
+    // longer than `max` bytes, the rest is dropped.
+    public fn receive(int max = 65535, ?duration timeout = null): !datagram {
+        bytes data = udp_receive_c(this.handle, max, timeout is null ? -2 : nanos(timeout));
+        try this.done(this.where);
+        return datagram(data: data, from: address(host: udp_from_c(this.handle), port: port_of(udp_from_port_c(this.handle))));
+    }
+
+    // From now on the socket sends to `port` of `host` with `send`, and
+    // hears datagrams from there alone. `receive` then gives `net.refused`
+    // when the system learns that nothing listens there.
+    public fn connect(string host, port port): !void {
+        udp_connect_c(this.handle, host, port);
+        try this.done(host + ":" + port);
+    }
+
+    // Takes back what `connect` did.
+    public fn disconnect() {
+        udp_connect_c(this.handle, "", 0);
+    }
+
+    // From now on a `receive` without a time limit of its own, and a send
+    // that has to wait, give `net.timed_out` after `limit`; `null` waits
+    // as long as it takes.
+    public fn set_timeout(?duration limit) {
+        udp_set_timeout_c(this.handle, nanos(limit));
+    }
+
+    // The address and the port the socket is bound to: the port that the
+    // system picked when `bind_udp` was given 0.
+    public fn local_address(): !address {
+        string host = udp_address_c(this.handle);
+        try this.done(this.where);
+        return address(host: host, port: port_of(address_port()));
+    }
+
+    public fn port(): port {
+        discard udp_address_c(this.handle);
+        return port_of(address_port());
+    }
+
+    // Lets the socket send to a broadcast address, such as
+    // "255.255.255.255" or the `broadcast` of an interface. IPv4 only.
+    public fn set_broadcast(bool on): !void {
+        try this.option(1, on ? 1 : 0);
+    }
+
+    // How many routers a datagram may pass before it is dropped.
+    public fn set_hops(int hops): !void {
+        try this.option(2, hops);
+    }
+
+    // Joins a multicast group, such as "239.255.42.99" or "ff02::1234", so
+    // that datagrams sent to it come to this socket. `on` is the
+    // name of the interface to join on, or for IPv4 an address it has;
+    // "" lets the system choose.
+    public fn join_group(string group, string on = ""): !void {
+        udp_group_c(this.handle, group, on, 1);
+        try this.done(group);
+    }
+
+    public fn leave_group(string group, string on = ""): !void {
+        udp_group_c(this.handle, group, on, 0);
+        try this.done(group);
+    }
+
+    // The interface that datagrams to a multicast group leave by.
+    public fn set_multicast_interface(string name): !void {
+        udp_group_c(this.handle, "", name, 2);
+        try this.done(name);
+    }
+
+    // How many routers a datagram to a multicast group may pass: 1, which
+    // is what a socket starts with, keeps it on the local network.
+    public fn set_multicast_hops(int hops): !void {
+        try this.option(3, hops);
+    }
+
+    // Whether this machine's own sockets in a group hear what it sends to
+    // the group. They do unless this is turned off.
+    public fn set_multicast_loop(bool on): !void {
+        try this.option(4, on ? 1 : 0);
+    }
+
+    // How many bytes of datagrams the system keeps for the socket until
+    // they are received, and until they are sent. The system may give
+    // less than is asked for.
+    public fn set_receive_buffer(int size): !void {
+        try this.option(5, size);
+    }
+
+    public fn set_send_buffer(int size): !void {
+        try this.option(6, size);
+    }
+
+    // Opens a path to a peer behind a router that lets in only answers to
+    // what its own side sent (hole punching): sends `probe` to `port` of
+    // `host` every `every`, until a datagram comes from there, and gives
+    // that datagram. Both peers call it at about the same time, each with
+    // the other's public address, which a server that both reach tells
+    // them (see std.net.stun). `net.timed_out` when none came in
+    // `timeout`. Datagrams from other addresses are dropped meanwhile.
+    // Probes of the peer may still come after it.
+    public fn reach(string host, port port, bytes probe, duration timeout = 10s, duration every = 200ms): !datagram {
+        duration start = time.monotonic();
+        while (true) {
+            try this.send_to(probe, host, port);
+            duration sent = time.monotonic();
+            while (true) {
+                duration left = every - (time.monotonic() - sent);
+                if (left <= 0s) {
+                    break;
+                }
+                if (d = this.receive(65535, left) is) {
+                    timed_out: break;
+                    error: {
+                        // A router's "nothing here yet" is no answer.
+                        if (d is refused) {
+                            continue;
+                        }
+                        return d;
+                    }
+                    datagram: {
+                        if (udp_from_peer_c(this.handle)) {
+                            // The peer's router lets us in from now on, but
+                            // may have dropped every probe so far, and the
+                            // peer still waits for one.
+                            for (int i = 0; i < 3; i++) {
+                                try this.send_to(probe, host, port);
+                            }
+                            return d;
+                        }
+                    }
+                }
+            }
+            if (time.monotonic() - start >= timeout) {
+                return timed_out(address: host + ":" + port, message: "no datagram came from " + host + ":" + port + ": the time ran out");
+            }
+        }
+    }
+
+    // The socket's number, for C code. The socket still owns it.
+    public fn fd(): int {
+        return udp_fd_c(this.handle);
+    }
+
+    fn option(int which, int value): !void {
+        udp_option_c(this.handle, which, value);
+        try this.done(this.where);
+    }
+
+    fn done(string address): !void {
+        if (last_kind() != 0) {
+            return failure(address);
+        }
+    }
+
+    destruct {
+        udp_free_c(this.handle);
+    }
+}
+
+// Opens a UDP socket on `port` of `host`: an address of this machine, ""
+// for every IPv4 address, or "::" for every address, IPv6 and IPv4. Port
+// 0 lets the system pick one, which is what a socket that only asks and
+// hears answers needs. With `reuse`, other sockets may be bound to the
+// same port, as every program that hears one multicast group or one
+// broadcast port on a machine must be.
+@hosting_refused
+public fn bind_udp(string host = "", port port = 0, bool reuse = false): !udp_socket {
+    string where = host + ":" + port;
+    int h = udp_bind_c(host, port, reuse);
+    if (h == 0) {
+        return failure(where);
+    }
+    return new udp_socket(h, where);
+}
+
+// The addresses of this machine's network interfaces.
+public fn interfaces(): !array<interface_address> {
+    string text = interfaces_c();
+    if (last_kind() != 0) {
+        return failure("the network interfaces");
+    }
+    array<interface_address> out = [];
+    foreach (text.split("\n") as line) {
+        array<string> f = line.split("\t");
+        if (f.length < 7) {
+            continue;
+        }
+        string flags = f.get(6) ?? "";
+        int index = 0;
+        if (n = int.parse(f.get(1) ?? "") is) {
+            int: index = n;
+            default: {}
+        }
+        out.push(interface_address(name: f.get(0) ?? "", index: index, ipv6: (f.get(2) ?? "") == "6", address: f.get(3) ?? "", netmask: f.get(4) ?? "", broadcast: f.get(5) ?? "", up: flags.contains("u"), loopback: flags.contains("l"), multicast: flags.contains("m")));
+    }
+    return out;
+}
+
+fn nanos(?duration limit): int {
+    if (limit is duration) {
+        if (limit < 0s) {
+            return 0;
+        }
+        return limit.to_nanos();
+    }
+    return -1;
+}
+
+fn failure(string address): error {
+    int kind = last_kind();
+    string message = last_message();
+    if (kind == 1) {
+        return refused(address: address, message: message);
+    }
+    if (kind == 3) {
+        return address_in_use(address: address, message: message);
+    }
+    if (kind == 5) {
+        return timed_out(address: address, message: message);
+    }
+    if (kind == 6) {
+        return closed(address: address, message: message);
+    }
+    if (kind == 7) {
+        return unknown_host(address: address, message: message);
+    }
+    if (kind == 8) {
+        return time.cancelled_error(message);
+    }
+    return error(message);
+}
+
+fn done(int handle): !void {
+    if (last_kind() != 0) {
+        return failure(peer_c(handle));
+    }
+}
+
+// For std.http, whose threads all take connections from one listener:
+// the listener's number and name, and `accept` by that number. The
+// listener must stay open while the number is used.
+fn listener_handle(listener l): int {
+    return l.handle;
+}
+
+fn listener_where(listener l): string {
+    return l.where;
+}
+
+fn accept_on(int handle, string where, ?duration timeout): !connection {
+    int h = accept_c(handle, nanos(timeout));
+    if (h == 0) {
+        return failure(where);
+    }
+    return new connection(h);
+}
+
+// For std.http, whose streams write to a connection they do not own.
+fn handle_of(connection c): int {
+    return c.handle;
+}
+
+fn write_on(int handle, bytes data): !void {
+    write_c(handle, data);
+    try done(handle);
+}
+
+// For std.os.unix, which hands connections and listeners to other processes.
+fn buffered(connection c): int {
+    return buffered_c(c.handle);
+}
+
+fn take_buffer(connection c): bytes {
+    return take_buffer_c(c.handle);
+}
+
+fn connection_fd(connection c): int {
+    return conn_fd_c(c.handle);
+}
+
+// Takes over a connected stream socket that C code opened: from here on the
+// connection owns it and closes it. An error when `socket` is no open stream
+// socket, or one that listens; it is still the caller's then.
+@hosting_refused
+public fn adopt_connection(socket_handle socket): !connection {
+    int h = adopt_socket_c(int(socket), 1);
+    if (h == 0) {
+        return failure("socket " + int(socket));
+    }
+    return new connection(h);
+}
+
+// The same for a stream socket that listens.
+@hosting_refused
+public fn adopt_listener(socket_handle socket): !listener {
+    int h = adopt_socket_c(int(socket), 2);
+    if (h == 0) {
+        return failure("socket " + int(socket));
+    }
+    return new listener(h, "a listener handed over");
+}
+
+// The socket of a connection, for C code. The connection still owns it and
+// closes it, so the C code uses it only while the connection is open.
+public fn socket_of(connection c): socket_handle {
+    return socket_handle(conn_socket_c(c.handle));
+}
+
+// The number that the system has for a listener.
+public fn listener_socket_of(listener l): socket_handle {
+    return socket_handle(listener_socket_c(l.handle));
+}
+
+// The number that the system has for a UDP socket.
+public fn udp_socket_of(udp_socket u): socket_handle {
+    return socket_handle(udp_socket_c(u.handle));
+}
+
+// Both ends of a pair of connections. Each end is taken once; an end that
+// was not taken is closed with the pair.
+public resource connection_ends {
+    int first_end;
+    int second_end;
+
+    construct(int first_end, int second_end) {
+        this.first_end = first_end;
+        this.second_end = second_end;
+    }
+
+    public fn take_first(): connection {
+        if (this.first_end == 0) {
+            panic("net: the first end of the pair was already taken");
+        }
+        int h = this.first_end;
+        this.first_end = 0;
+        return new connection(h);
+    }
+
+    public fn take_second(): connection {
+        if (this.second_end == 0) {
+            panic("net: the second end of the pair was already taken");
+        }
+        int h = this.second_end;
+        this.second_end = 0;
+        return new connection(h);
+    }
+
+    destruct {
+        conn_free_c(this.first_end);
+        conn_free_c(this.second_end);
+    }
+}
+
+// Two connections of this program that are connected to each other: what one
+// writes, the other reads. One end can go to C code (`socket_of`), which
+// wakes a thread that waits in a read of the other, or to another thread. A
+// Unix socket pair on Linux; on Windows, which has none, a TCP connection
+// over 127.0.0.1 that only this program can be on.
+public fn pair(): !connection_ends {
+    int first = pair_c();
+    if (first == 0) {
+        return failure("a pair of connections");
+    }
+    return new connection_ends(first, pair_other_c(first));
+}
+
+fn detach(connection c): int {
+    return detach_c(c.handle);
+}
+
+fn adopt(int fd, bytes buffered): connection {
+    return new connection(adopt_c(fd, buffered));
+}
+
+fn adopt_listener_fd(int fd): listener {
+    int h = adopt_listener_c(fd);
+    return new listener(h, "a listener handed over");
+}
+
+extern c {
+    fn last_kind(): int;
+    fn last_message(): string;
+    fn at_end(): bool;
+    fn listen_unix_c(string path, bool replace, int backlog): int;
+    fn listen_tcp_c(string host, int port, int backlog): int;
+    fn listener_port_c(int handle): int;
+    fn listener_fd_c(int handle): int;
+    fn listener_free_c(int handle);
+    fn accept_c(int handle, int timeout_ns): int;
+    fn connect_unix_c(string path, int timeout_ns): int;
+    fn connect_tcp_c(string host, int port, int timeout_ns): int;
+    fn read_c(int handle, int max): bytes;
+    fn read_exactly_c(int handle, int count): bytes;
+    fn read_line_c(int handle, int limit): bytes;
+    fn write_c(int handle, bytes data);
+    fn send_file_c(int handle, int file, int offset, int length);
+    fn set_timeout_c(int handle, int ns);
+    fn close_write_c(int handle);
+    fn peer_c(int handle): string;
+    fn conn_fd_c(int handle): int;
+    fn buffered_c(int handle): int;
+    fn take_buffer_c(int handle): bytes;
+    fn detach_c(int handle): int;
+    fn adopt_c(int fd, bytes buffered): int;
+    fn adopt_listener_c(int fd): int;
+    fn adopt_socket_c(int number, int kind): int;
+    fn conn_socket_c(int handle): int;
+    fn listener_socket_c(int handle): int;
+    fn udp_socket_c(int handle): int;
+    fn pair_c(): int;
+    fn pair_other_c(int handle): int;
+    fn conn_free_c(int handle);
+    fn address_c(int handle, bool local): string;
+    fn address_port(): int;
+    fn credentials_c(int handle);
+    fn credential(int i): int;
+    fn udp_bind_c(string host, int port, bool reuse): int;
+    fn udp_send_c(int handle, bytes data, string host, int port);
+    fn udp_receive_c(int handle, int max, int timeout_ns): bytes;
+    fn udp_from_c(int handle): string;
+    fn udp_from_port_c(int handle): int;
+    fn udp_from_peer_c(int handle): bool;
+    fn udp_connect_c(int handle, string host, int port);
+    fn udp_set_timeout_c(int handle, int ns);
+    fn udp_address_c(int handle): string;
+    fn udp_group_c(int handle, string group, string iface, int how);
+    fn udp_option_c(int handle, int which, int value);
+    fn udp_fd_c(int handle): int;
+    fn udp_free_c(int handle);
+    fn interfaces_c(): string;
+}

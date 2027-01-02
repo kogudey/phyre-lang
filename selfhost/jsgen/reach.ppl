@@ -1,0 +1,406 @@
+// What of a checked program its JavaScript needs, and what may wait.
+//
+// A page downloads the program, so only what the start file can reach is
+// written: functions, classes, static properties and constants. A method
+// called through a class or an interface is reached in every class that the
+// program makes objects of.
+//
+// JavaScript in a page cannot stop and wait: the page would stand still. A
+// function that may wait, for a timer, an answer from a server or an event,
+// becomes a generator (`function*`), and a call of it `yield*`. Every other
+// function is a plain one, since generators cost time. A function may wait
+// when it calls a runtime function that waits, or a function that may. For
+// a call through a function value, an interface or an overridden method, all
+// functions that such a call can run are known, and one that may wait makes
+// the call one that waits.
+//
+// The third thing found here is `changes`: the types of the collections and
+// records that a function may change in place in an object or a static
+// property. An argument that lies in an object is held while a function
+// that may change values of its type runs (see `jsgen/gen.ppl`).
+import sema.types;
+import sema.types.{ty};
+import sema.body.{bodyck};
+import sema.checker.{clsinfo};
+import sema.walk;
+import sema.walk.{visitor};
+import sema.hir.{hx, plc, fnbody, X_CALL, X_CONST, X_CLOSURE, X_FNREF, X_NEW, X_VIRTUAL, X_IFACECALL, X_CALLVALUE, X_COLL, X_COLLMUT, X_STATIC, X_SPAWN, P_FIELD, OPENED, P_INDEX, P_STATIC, P_DEREF, P_LOCAL};
+
+class reach extends visitor {
+    // The functions, by number, in the order they were found, and the
+    // static setups and constants that are needed.
+    set<int> fns = set();
+    array<int> order = [];
+    set<int> consts = set();
+    set<int> classes = set();
+    set<int> static_classes = set();
+    // Methods called through the table of a class, by the function that
+    // declares the method, and through an interface, by `iface_key`.
+    set<int> roots = set();
+    set<int> iface_calls = set();
+    // Nodes of the graph of calls: a function's number, or `names`.
+    map<string, int> names = [];
+    int next = 0;
+    map<int, array<int>> callers = [];
+    map<int, set<int>> called = [];
+    set<int> waits = set();
+    // By function: the types it changes in objects, and later all that it
+    // may change through what it calls.
+    map<int, set<int>> changes = [];
+    // Types of values that are changed in place anywhere; a value of any
+    // other type never has to be copied.
+    set<int> changed = set();
+    // Where a function was first called from: the caller, and the place.
+    map<int, int> by = [];
+    map<int, hx> at = [];
+    array<int> todo = [];
+    int now = -1;
+    int main = 0;
+
+    // `waiting`: the names of the runtime functions that wait.
+    construct(bodyck b, set<string> waiting) {
+        parent.construct(b);
+        this.main = b.c.sigs.length;
+        this.next = this.main + 1;
+        this.now = this.main;
+        // What the start file's own modules set up runs even when nothing
+        // reads it, since it may print or register something; std's does
+        // not.
+        foreach (b.c.static_inits as f) {
+            int c = b.c.sig(f).owner;
+            if (!b.c.md(b.c.cls(c).file).name.starts_with("std.")) {
+                this.use_statics(c);
+            }
+        }
+        this.block(b.main.block);
+        foreach (b.main.locals as l) {
+            this.of_type(l.ty);
+        }
+        foreach (b.c.tests as t) {
+            this.need(t.func, -1);
+        }
+        while (!this.todo.is_empty()) {
+            int f = this.todo.pop() ?? 0;
+            this.now = f;
+            fnbody body = b.fun(f);
+            this.block(body.block);
+        }
+        foreach (b.c.extern_c as f => name) {
+            if (this.fns.has(f) && waiting.has(name)) {
+                this.wait(f);
+            }
+        }
+        this.spread();
+    }
+
+    fn node(string name): int {
+        int n = this.names.get(name, -1);
+        if (n < 0) {
+            n = this.next;
+            this.next += 1;
+            this.names[name] = n;
+        }
+        return n;
+    }
+
+    // Node `from` runs node `to`.
+    fn edge(int from, int to) {
+        array<int> cs = this.callers.get(to, []);
+        if (!cs.contains(from)) {
+            cs.push(from);
+            this.callers[to] = cs;
+            set<int> ts = this.called.get(from, set());
+            discard ts.add(to);
+            this.called[from] = ts;
+        }
+    }
+
+    fn need(int f, int x) {
+        if (f >= 0 && this.fns.add(f)) {
+            this.order.push(f);
+            this.todo.push(f);
+            this.by[f] = this.now;
+            if (x >= 0) {
+                this.at[f] = this.b.h(x);
+            }
+        }
+    }
+
+    fn call(int f, int x) {
+        this.need(f, x);
+        this.edge(this.now, f);
+    }
+
+    fn iface_key(int i, int k): int {
+        return (i << 20) | k;
+    }
+
+    // The node for calls of values of function type `t`.
+    fn fn_node(int t): int {
+        return this.node("t{t}");
+    }
+
+    fn slot_node(int root): int {
+        return this.node("s{root}");
+    }
+
+    fn iface_node(int i, int k): int {
+        return this.node("i{i}_{k}");
+    }
+
+    // The function that declares slot `slot` of class `c`.
+    fn root_of(int c, int slot): int {
+        return this.b.c.cls(c).slot_decl.get(slot) ?? -1;
+    }
+
+    fn use_class(int c) {
+        if (c < 0 || !this.classes.add(c)) {
+            return;
+        }
+        clsinfo k = this.b.c.cls(c);
+        if (k.is_res) {
+            // At its end an object is for a while one of the parent's.
+            this.use_class(k.parent);
+        }
+        foreach (k.vtable as slot => f) {
+            int root = k.slot_decl.get(slot) ?? -1;
+            if (f >= 0 && this.roots.has(root)) {
+                this.need(f, -1);
+                this.edge(this.slot_node(root), f);
+            }
+        }
+        for (int up = c; up >= 0; up = this.b.c.cls(up).parent) {
+            clsinfo u = this.b.c.cls(up);
+            foreach (u.itab_i as n => i) {
+                foreach (u.itab_f.get(n) ?? [] as j => f) {
+                    if (f >= 0 && this.iface_calls.has(this.iface_key(i, j))) {
+                        this.need(f, -1);
+                        this.edge(this.iface_node(i, j), f);
+                    }
+                }
+            }
+            if (u.dtor >= 0) {
+                this.need(u.dtor, -1);
+            }
+        }
+    }
+
+    fn use_root(int root, int x) {
+        this.edge(this.now, this.slot_node(root));
+        if (!this.roots.add(root)) {
+            return;
+        }
+        foreach (this.classes as c) {
+            clsinfo k = this.b.c.cls(c);
+            foreach (k.vtable as slot => f) {
+                if (f >= 0 && (k.slot_decl.get(slot) ?? -1) == root) {
+                    this.need(f, x);
+                    this.edge(this.slot_node(root), f);
+                }
+            }
+        }
+    }
+
+    fn use_iface(int i, int k, int x) {
+        this.edge(this.now, this.iface_node(i, k));
+        if (!this.iface_calls.add(this.iface_key(i, k))) {
+            return;
+        }
+        foreach (this.classes as c) {
+            for (int up = c; up >= 0; up = this.b.c.cls(up).parent) {
+                clsinfo u = this.b.c.cls(up);
+                foreach (u.itab_i as n => j) {
+                    int f = (u.itab_f.get(n) ?? []).get(k) ?? -1;
+                    if (j == i && f >= 0) {
+                        this.need(f, x);
+                        this.edge(this.iface_node(i, k), f);
+                    }
+                }
+            }
+        }
+    }
+
+    fn use_statics(int c) {
+        if (!this.static_classes.add(c)) {
+            return;
+        }
+        foreach (this.b.c.static_inits as f) {
+            if (this.b.c.sig(f).owner == c) {
+                this.need(f, -1);
+                // The setups run before the start file's statements.
+                this.edge(this.main, f);
+            }
+        }
+    }
+
+    // A record's own `compare`, for sorting.
+    fn use_compare(int t) {
+        ty x = this.b.c.t.get(t);
+        if (x.k == types.K_RECORD) {
+            int f = this.b.c.rec(x.a).compare;
+            if (f >= 0) {
+                this.call(f, -1);
+            }
+        } elseif (x.k == types.K_ARRAY || x.k == types.K_FIXED || x.k == types.K_SET || x.k == types.K_MAP) {
+            this.use_compare(x.a);
+        }
+    }
+
+    fn of_type(int t) {}
+
+    fn on_expr(int x) {
+        hx e = this.b.h(x);
+        int k = e.k;
+        if (k == X_CALL || k == X_SPAWN) {
+            this.call(e.iv, x);
+        } elseif (k == X_CLOSURE || k == X_FNREF) {
+            this.need(e.iv, x);
+            this.edge(this.fn_node(e.ty), e.iv);
+        } elseif (k == X_CALLVALUE) {
+            this.edge(this.now, this.fn_node(this.b.h(e.a).ty));
+        } elseif (k == X_NEW) {
+            this.use_class(e.iv);
+            this.call(this.b.c.cls(e.iv).ctor, x);
+        } elseif (k == X_VIRTUAL) {
+            this.use_root(this.root_of(e.b, e.iv), x);
+        } elseif (k == X_IFACECALL) {
+            this.use_iface(e.b, e.iv, x);
+        } elseif (k == X_CONST) {
+            if (this.consts.add(e.iv)) {
+                int was = this.now;
+                this.now = this.main;
+                this.expr(this.b.const_value(e.iv));
+                this.now = was;
+            }
+        } elseif (k == X_STATIC) {
+            this.use_statics(e.b);
+        } elseif (k == X_COLL || k == X_COLLMUT) {
+            foreach (e.xs as y) {
+                int t = this.b.h(y).ty;
+                if (this.b.c.t.kind(t) == types.K_FUNC) {
+                    this.edge(this.now, this.fn_node(t));
+                }
+            }
+            if (e.s == "sort" || e.s == "sorted") {
+                this.use_compare(k == X_COLL ? this.b.h(e.xs.first() ?? -1).ty : this.place_ty(e.a));
+            }
+        }
+    }
+
+    // The type of place `p` in the function being walked.
+    fn place_ty(int p): int {
+        plc x = this.b.pl(p);
+        types.types t = this.b.c.t;
+        if (x.k == P_LOCAL || x.k == P_DEREF) {
+            fnbody f = this.now == this.main ? this.b.main : this.b.fun(this.now);
+            int lt = types.UNKNOWN;
+            if (l = f.locals.get(x.a) is) {
+                null: {}
+                default: lt = l.ty;
+            }
+            return x.k == P_DEREF ? t.handle_inner(lt) : lt;
+        } elseif (x.k == P_FIELD && x.cls == OPENED) {
+            return x.elem;
+        } elseif (x.k == P_FIELD) {
+            int r = t.get(this.place_ty(x.a)).a;
+            int ft = types.UNKNOWN;
+            if (f = this.b.c.rec(r).fields.get(x.b) is) {
+                null: {}
+                default: ft = f.ty;
+            }
+            return ft;
+        } elseif (x.k == P_INDEX) {
+            ty b = t.get(this.place_ty(x.a));
+            return b.k == types.K_MAP ? b.b : b.a;
+        }
+        return x.elem;
+    }
+
+    // Notes that the value at `p` is changed in place, and the ones it lies
+    // in.
+    fn change(int p) {
+        bool heap = false;
+        array<int> ts = [];
+        int i = p;
+        while (true) {
+            plc x = this.b.pl(i);
+            ts.push(this.b.c.t.based(this.place_ty(i)));
+            if (x.k == P_FIELD || x.k == P_INDEX) {
+                i = x.a;
+                continue;
+            }
+            heap = x.k != P_LOCAL;
+            break;
+        }
+        set<int> here = this.changes.get(this.now, set());
+        foreach (ts as t) {
+            discard this.changed.add(t);
+            if (heap) {
+                discard here.add(t);
+            }
+        }
+        if (heap) {
+            this.changes[this.now] = here;
+        }
+    }
+
+    // `whole`: the place gets a new value; else it is changed in place.
+    fn on_place(int p, bool whole) {
+        plc x = this.b.pl(p);
+        if (x.k == P_FIELD || x.k == P_INDEX) {
+            this.change(x.a);
+        }
+        int k = this.b.c.t.kind(this.b.c.t.based(this.place_ty(p)));
+        if (!whole && (k == types.K_ARRAY || k == types.K_MAP || k == types.K_SET || k == types.K_FIXED)) {
+            this.change(p);
+        }
+        plc r = walk.root(this.b, p);
+        if (r.k == P_STATIC) {
+            this.use_statics(r.a);
+        }
+    }
+
+    // Function or node `f` waits, and so does all that runs it.
+    fn wait(int f) {
+        array<int> more = [f];
+        while (!more.is_empty()) {
+            int n = more.pop() ?? 0;
+            if (this.waits.add(n)) {
+                foreach (this.callers.get(n, []) as c) {
+                    more.push(c);
+                }
+            }
+        }
+    }
+
+    // Works out `changes` through calls.
+    fn spread() {
+        array<int> more = this.changes.keys();
+        while (!more.is_empty()) {
+            int n = more.pop() ?? 0;
+            set<int> mine = this.changes.get(n, set());
+            foreach (this.callers.get(n, []) as c) {
+                set<int> theirs = this.changes.get(c, set());
+                int had = theirs.length;
+                foreach (mine as t) {
+                    discard theirs.add(t);
+                }
+                if (theirs.length > had) {
+                    this.changes[c] = theirs;
+                    more.push(c);
+                }
+            }
+        }
+    }
+
+    // Whether running node `n` may change a value of type `t` that lies in
+    // an object.
+    fn may_change(int n, int t): bool {
+        set<int> all = this.changes.get(n, set());
+        if (all.is_empty()) {
+            return false;
+        }
+        types.types ts = this.b.c.t;
+        return ts.members(t).any(fn(int m) => all.has(ts.based(m)));
+    }
+}

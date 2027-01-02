@@ -1,0 +1,150 @@
+// std.http.sessions (section 19.12): data of the site's own for each
+// visitor, kept in an SQLite database, with an id in a cookie. The requests are made
+// here and given to the store directly, so no server runs.
+import std.env;
+import std.fs;
+import std.http;
+import std.http.sessions;
+import std.process;
+import std.random;
+import std.sql;
+import std.sql.sqlite;
+import std.time;
+
+record visitor {
+    string name;
+    int visits = 0;
+}
+
+// A newer shape of the same data.
+record visitor_v2 {
+    string name;
+    int visits;
+    string plan;
+}
+
+// A request with the cookie `sid`, or without one.
+fn asks(string sid): !http.request {
+    string cookie = sid == "" ? "" : "Cookie: other=1; sid=" + sid + "\r\n";
+    return http.parse_head(("GET / HTTP/1.1\r\nHost: t\r\n" + cookie + "\r\n").bytes());
+}
+
+// The id that a response sets, "" when it sets none, "forget" when it
+// tells the browser to drop the cookie.
+fn set_by(http.response r): string {
+    foreach (r.headers as h) {
+        if (h.name == "set-cookie" && h.value.starts_with("sid=")) {
+            if (h.value.contains("Max-Age=0")) {
+                return "forget";
+            }
+            return h.value.slice(4, h.value.find(";") ?? h.value.length);
+        }
+    }
+    return "";
+}
+
+fn shown(?visitor v): string {
+    return v is visitor ? v.name + " " + v.visits : "none";
+}
+
+fn rows(string file): !int {
+    sqlite.database db = try sqlite.open(file);
+    return try db.get(sql.raw(int, "select count(*) from session"));
+}
+
+fn run(string dir): !void {
+    string file = dir + "/s.db";
+    sessions.store store = sessions.store(file: file, life: 1h);
+
+    echo "a token has ", random.token().length, " hex digits, and two are different: ", random.token() != random.token(), "\n";
+
+    // A visitor without a cookie.
+    http.request first = try asks("");
+    echo "no cookie: ", shown(try store.read(first, visitor)), "\n";
+    http.response r1 = http.response.empty();
+    try store.write(first, r1, visitor(name: "ada", visits: 1));
+    string id = set_by(r1);
+    echo "the first write sets a cookie with an id of ", id.length, " characters\n";
+    foreach (r1.headers as h) {
+        echo "  ", h.name, ": ", h.value.replace(id, "ID"), "\n";
+    }
+    echo "rows in the database: ", try rows(file), "\n";
+    sqlite.database db = try sqlite.open(file);
+    echo "the id itself is not there: ", !(try db.fetch_all(sql.raw(sql.any_row, "select * from session"))).any(fn(sql.any_row r) => r.values.any(fn(sql.value v) => sql.text(v).contains(id))), "\n";
+
+    // The same visitor comes back.
+    http.request again = try asks(id);
+    echo "with the cookie: ", shown(try store.read(again, visitor)), "\n";
+    http.response r2 = http.response.empty();
+    try store.write(again, r2, visitor(name: "ada", visits: 2));
+    echo "a later write sets no cookie: ", set_by(r2) == "", "; now ", shown(try store.read(again, visitor)), "\n";
+
+    // An id that the server never gave out is not taken over.
+    string made_up = "0123456789abcdef0123456789abcdef";
+    http.request forged = try asks(made_up);
+    echo "an id of the visitor's own making: ", shown(try store.read(forged, visitor)), "\n";
+    http.response r3 = http.response.empty();
+    try store.write(forged, r3, visitor(name: "eve", visits: 1));
+    echo "writing for it gives another id: ", set_by(r3) != made_up && set_by(r3).length == 32, "\n";
+
+    // Ids that are no ids.
+    foreach (["../../etc/passwd", "ABCDEF0123456789abcdef0123456789", "0123", made_up + "0", "session-x"] as bad) {
+        http.request odd = try asks(bad);
+        echo "the id `", bad, "`: ", shown(try store.read(odd, visitor)), "\n";
+    }
+
+    // A new id at login; the old one is worth nothing afterwards.
+    http.response r4 = http.response.empty();
+    try store.write(again, r4, visitor(name: "ada", visits: 3), new_id: true);
+    string fresh = set_by(r4);
+    echo "new_id gives another id: ", fresh != id && fresh.length == 32, "; the old one: ", shown(try store.read(again, visitor)), "; the new one: ", shown(try store.read(try asks(fresh), visitor)), "\n";
+
+    // Data that no longer fits the type is no session.
+    ?visitor_v2 newer = try store.read(try asks(fresh), visitor_v2);
+    echo "read as a type it does not fit: ", newer is null ? "none" : "some", "\n";
+
+    // Ending a session.
+    http.response r5 = http.response.empty();
+    try store.end(try asks(fresh), r5);
+    echo "end tells the browser to ", set_by(r5), " the cookie; afterwards: ", shown(try store.read(try asks(fresh), visitor)), "\n";
+
+    // The sessions of one user.
+    array<string> ids = [];
+    foreach (["ada", "ada", "ada", "bob"] as user) {
+        http.response r = http.response.empty();
+        try store.write(first, r, visitor(name: user), user: user);
+        ids.push(set_by(r));
+    }
+    http.response r8 = http.response.empty();
+    try store.write(try asks(ids.get(0) ?? ""), r8, visitor(name: "ada", visits: 9));
+    echo "ada has ", (try store.of_user("ada")).length, ", nobody has ", (try store.of_user("")).length, "\n";
+    sessions.seen s = (try store.of_user("ada")).first() ?? sessions.seen(address: "?", agent: "?", started: time.from_unix(0), written: time.from_unix(0));
+    echo "seen just now: ", time.now().since(s.written) < 10s && time.now().since(s.started) < 10s, "\n";
+    echo "end_all ended ", try store.end_all("ada", but: try asks(ids.get(0) ?? "")), ", and then ", try store.end_all("ada"), "; bob: ", shown(try store.read(try asks(ids.get(3) ?? ""), visitor)), "\n";
+
+    // A session past its time, which counts in whole seconds.
+    sessions.store short = sessions.store(file: file, life: 1s, secure: false);
+    http.response r6 = http.response.empty();
+    try short.write(first, r6, visitor(name: "bob", visits: 1));
+    string brief = set_by(r6);
+    echo "a cookie for a site without HTTPS has no Secure: ", !(r6.headers.first() ?? http.field(name: "", value: "")).value.contains("Secure"), "\n";
+    time.sleep(2100ms);
+    echo "after its time: ", shown(try short.read(try asks(brief), visitor)), "; rows: ", try rows(file), "\n";
+    http.response r7 = http.response.empty();
+    try short.write(try asks(brief), r7, visitor(name: "cy", visits: 1));
+    echo "writing for it gives another id: ", set_by(r7).length == 32 && set_by(r7) != brief, "; rows: ", try rows(file), "\n";
+    time.sleep(2100ms);
+    echo "sweep removes ", try store.sweep(), ", rows left: ", try rows(file), "\n";
+}
+
+string dir = env.temp_dir() + "/ppl-sessions-" + process.id();
+if (made = fs.make_dir(dir) is) {
+    error: echo "error: ", made.message, "\n";
+    default: {
+        if (r = run(dir) is) {
+            error: echo "error: ", r.message, "\n";
+            default: {}
+        }
+        discard fs.remove_all(dir);
+    }
+}

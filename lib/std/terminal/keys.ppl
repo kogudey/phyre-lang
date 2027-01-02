@@ -1,0 +1,425 @@
+// std.terminal.keys: what the bytes from a terminal say: keys, text, pastes
+// and the mouse. Nothing here needs a terminal.
+
+public enum event_kind {
+    // `key`, `text` and `mods`.
+    key;
+    // `text`, whole, with `\n` at the end of its lines.
+    paste;
+    // `x`, `y`, `button`, `clicks` and `mods`.
+    mouse_down;
+    mouse_up;
+    mouse_move;
+    // `dx` and `dy`, down and right positive.
+    wheel;
+    // `width` and `height`.
+    resize;
+    focus_in;
+    focus_out;
+    // From `terminal.wake`.
+    wake;
+    // The terminal is gone, as when its window was closed.
+    closed;
+}
+
+// The keys held with an event, as bits of `mods`.
+public const int SHIFT = 1;
+public const int CTRL = 2;
+public const int ALT = 4;
+public const int META = 8;
+
+// One event. `key` has the names of the DOM ("Enter", "ArrowLeft", "F5"), and
+// for a character that character; with Ctrl or Alt a letter is a small one,
+// also with Shift. `text` is what the key types, "" for the others.
+public record event {
+    event_kind kind;
+    string key = "";
+    string text = "";
+    int mods = 0;
+    // The cell, from 0.
+    int x = 0;
+    int y = 0;
+    // 0 left, 1 middle, 2 right, -1 for a move with none.
+    int button = 0;
+    // 1 for a click, 2 for the second one at the same place.
+    int clicks = 0;
+    int dx = 0;
+    int dy = 0;
+    int width = 0;
+    int height = 0;
+}
+
+const int ESC = 27;
+
+// The longest time between two clicks that belong together.
+const int DOUBLE_MS = 400;
+
+// Turns bytes into events. They may come in any pieces.
+public class decoder {
+    // What has no end yet.
+    bytes rest = b"";
+    bool pasting = false;
+    array<bytes> pasted = [];
+    // The last press.
+    int click_ms = -10000;
+    int click_x = -1;
+    int click_y = -1;
+    int click_button = -1;
+    int clicks = 0;
+    int now_ms = 0;
+
+    construct() {}
+
+    // The events in these bytes; `now_ms` is any clock in milliseconds.
+    fn feed(bytes b, int now_ms): array<event> {
+        this.rest = this.rest + b;
+        this.now_ms = now_ms;
+        return this.read(false);
+    }
+
+    // Whether the start of something is there. It may be the Escape key, so
+    // after a short time without more `flush` gives what it is.
+    fn waits(): bool {
+        return !this.pasting && !this.rest.is_empty();
+    }
+
+    fn flush(): array<event> {
+        return this.read(true);
+    }
+
+    fn read(bool at_end): array<event> {
+        array<event> out = [];
+        bytes b = this.rest;
+        int i = 0;
+        while (i < b.length) {
+            if (this.pasting) {
+                ?int end = b.slice(i).find(b"\x1b[201~");
+                if (end is null) {
+                    // The end may be there in part.
+                    int safe = b.length - 5;
+                    if (safe > i) {
+                        this.pasted.push(b.slice(i, safe));
+                        i = safe;
+                    }
+                    break;
+                }
+                this.pasted.push(b.slice(i, i + end));
+                out.push(event(kind: event_kind.paste, text: lossy(joined(this.pasted)).replace("\r\n", "\n").replace("\r", "\n")));
+                this.pasted = [];
+                this.pasting = false;
+                i += end + 6;
+                continue;
+            }
+            step s = this.one(b, i, at_end);
+            if (s.used == 0) {
+                break;
+            }
+            i += s.used;
+            ?event e = s.e;
+            if (e is event) {
+                ?event last = out.last();
+                if (last is event && e.kind == event_kind.mouse_move && last.kind == e.kind && last.button == e.button && last.mods == e.mods) {
+                    // Of moves that came together only the last one counts.
+                    discard out.pop();
+                }
+                out.push(e);
+            }
+        }
+        this.rest = b.slice(i);
+        return out;
+    }
+
+    // Reads one key or code at `i`: how many bytes it has, 0 when it goes on
+    // in bytes that did not come yet, and its event, if it has one.
+    fn one(bytes b, int i, bool at_end): step {
+        int c = int(b.get(i) ?? byte(0));
+        if (c != ESC) {
+            return char_at(b, i, at_end);
+        }
+        ?byte second = b.get(i + 1);
+        if (second is null) {
+            return at_end ? press(1, "Escape", 0) : step(used: 0);
+        }
+        int n = int(second);
+        if (n == 0x5B) {
+            return this.csi(b, i, at_end);
+        }
+        if (n == 0x4F) {
+            ?byte third = b.get(i + 2);
+            if (third is null) {
+                return at_end ? press(2, "o", ALT | SHIFT) : step(used: 0);
+            }
+            string key = SS3.get(int(third), "");
+            return key == "" ? step(used: 3) : (key.length == 1 ? typed(3, key) : press(3, key, 0));
+        }
+        if (n == 0x5D || n == 0x50 || n == 0x5F || n == 0x5E || n == 0x58) {
+            // The answer to a question that nobody asked here.
+            int end = b.slice(i).find(b"\x1b\\") ?? -2;
+            int bell = b.slice(i).find(b"\x07") ?? -1;
+            if (bell >= 0 && (end < 0 || bell < end)) {
+                return step(used: bell + 1);
+            }
+            if (end >= 0) {
+                return step(used: end + 2);
+            }
+            if (!at_end) {
+                return step(used: 0);
+            }
+        }
+        if (n == ESC) {
+            ?byte third = b.get(i + 2);
+            if (third is null) {
+                return at_end ? press(2, "Escape", ALT) : step(used: 0);
+            }
+            if (third != 0x5B && third != 0x4F) {
+                return press(1, "Escape", 0);
+            }
+        }
+        // Alt with a key comes as Escape before it.
+        step s = this.one(b, i + 1, at_end);
+        if (s.used == 0) {
+            return s;
+        }
+        event e = s.e ?? event(kind: event_kind.key);
+        if (s.e is null || e.kind != event_kind.key) {
+            return step(used: s.used + 1, e: s.e);
+        }
+        bool capital = e.key.length == 1 && e.key != e.key.lower();
+        return press(s.used + 1, capital ? e.key.lower() : e.key, e.mods | ALT | (capital ? SHIFT : 0));
+    }
+
+    // `Escape [`, numbers with `;` between them, and a letter.
+    fn csi(bytes b, int i, bool at_end): step {
+        int at = i + 2;
+        if ((b.get(at) ?? byte(0)) == 0x5B) {
+            // The console of Linux: F1 to F5.
+            ?byte letter = b.get(at + 1);
+            if (letter is null) {
+                return step(used: at_end ? 3 : 0);
+            }
+            int f = int(letter) - 0x40;
+            return f >= 1 && f <= 5 ? press(4, "F" + f, 0) : step(used: 4);
+        }
+        while (at < b.length && b[at] >= 0x20 && b[at] < 0x40) {
+            at++;
+        }
+        ?byte last = b.get(at);
+        if (last is null) {
+            return at_end ? (at == i + 2 ? press(2, "[", ALT) : step(used: at - i)) : step(used: 0);
+        }
+        int used = at - i + 1;
+        if (last < 0x40 || last > 0x7E) {
+            // Something else began in the middle of it.
+            return step(used: used - 1);
+        }
+        string inner = lossy(b.slice(i + 2, at));
+        string end = lossy(b.slice(at, at + 1));
+        if (inner.starts_with("<") && (end == "M" || end == "m")) {
+            return step(used: used, e: this.mouse(numbers(inner.slice(1)), end == "m"));
+        }
+        if (inner != "" && !(inner.slice(0, 1) >= "0" && inner.slice(0, 1) <= ";")) {
+            return step(used: used);
+        }
+        array<int> n = numbers(inner);
+        int first = n.get(0) ?? 0;
+        int mods = mods_of(n.get(1) ?? 1);
+        if (end == "u") {
+            return coded(used, first, mods);
+        }
+        if (end == "~") {
+            if (first == 200) {
+                this.pasting = true;
+                return step(used: used);
+            }
+            if (first == 27) {
+                return coded(used, n.get(2) ?? 0, mods);
+            }
+            string key = TILDE.get(first, "");
+            return key == "" ? step(used: used) : press(used, key, mods);
+        }
+        if (inner == "" && (end == "I" || end == "O")) {
+            return step(used: used, e: event(kind: end == "I" ? event_kind.focus_in : event_kind.focus_out));
+        }
+        if (end == "Z") {
+            return press(used, "Tab", mods | SHIFT);
+        }
+        string key = LETTERS.get(end, "");
+        return key == "" ? step(used: used) : press(used, key, mods);
+    }
+
+    // The mouse, as mode 1006 tells it.
+    fn mouse(array<int> n, bool up): ?event {
+        if (n.length < 3) {
+            return null;
+        }
+        int b = n.get(0) ?? 0;
+        int x = (n.get(1) ?? 1) - 1;
+        int y = (n.get(2) ?? 1) - 1;
+        int mods = ((b & 4) != 0 ? SHIFT : 0) | ((b & 8) != 0 ? ALT : 0) | ((b & 16) != 0 ? CTRL : 0);
+        int button = b & 3;
+        if ((b & 128) != 0) {
+            // Back and forward.
+            return null;
+        }
+        if ((b & 64) != 0) {
+            return event(kind: event_kind.wheel, x: x, y: y, mods: mods, dx: button == 2 ? -1 : (button == 3 ? 1 : 0), dy: button == 0 ? -1 : (button == 1 ? 1 : 0));
+        }
+        if ((b & 32) != 0) {
+            return event(kind: event_kind.mouse_move, x: x, y: y, mods: mods, button: button == 3 ? -1 : button);
+        }
+        if (up) {
+            return event(kind: event_kind.mouse_up, x: x, y: y, mods: mods, button: button, clicks: this.clicks);
+        }
+        bool again = button == this.click_button && x == this.click_x && y == this.click_y && this.now_ms - this.click_ms < DOUBLE_MS;
+        this.clicks = again ? this.clicks + 1 : 1;
+        this.click_ms = this.now_ms;
+        this.click_x = x;
+        this.click_y = y;
+        this.click_button = button;
+        return event(kind: event_kind.mouse_down, x: x, y: y, mods: mods, button: button, clicks: this.clicks);
+    }
+}
+
+record step {
+    int used;
+    ?event e = null;
+}
+
+fn press(int used, string key, int mods): step {
+    return step(used: used, e: event(kind: event_kind.key, key: key, mods: mods));
+}
+
+fn typed(int used, string c): step {
+    return step(used: used, e: event(kind: event_kind.key, key: c, text: c));
+}
+
+const map<string, string> LETTERS = ["A" => "ArrowUp", "B" => "ArrowDown", "C" => "ArrowRight", "D" => "ArrowLeft", "H" => "Home", "F" => "End", "P" => "F1", "Q" => "F2", "R" => "F3", "S" => "F4"];
+
+const map<int, string> TILDE = [1 => "Home", 2 => "Insert", 3 => "Delete", 4 => "End", 5 => "PageUp", 6 => "PageDown", 7 => "Home", 8 => "End", 11 => "F1", 12 => "F2", 13 => "F3", 14 => "F4", 15 => "F5", 17 => "F6", 18 => "F7", 19 => "F8", 20 => "F9", 21 => "F10", 23 => "F11", 24 => "F12", 29 => "ContextMenu"];
+
+// After `Escape O`: the arrows, F1 to F4, and the keys of a number pad.
+const map<int, string> SS3 = [0x41 => "ArrowUp", 0x42 => "ArrowDown", 0x43 => "ArrowRight", 0x44 => "ArrowLeft", 0x48 => "Home", 0x46 => "End", 0x4D => "Enter", 0x50 => "F1", 0x51 => "F2", 0x52 => "F3", 0x53 => "F4", 0x6A => "*", 0x6B => "+", 0x6C => ",", 0x6D => "-", 0x6E => ".", 0x6F => "/", 0x70 => "0", 0x71 => "1", 0x72 => "2", 0x73 => "3", 0x74 => "4", 0x75 => "5", 0x76 => "6", 0x77 => "7", 0x78 => "8", 0x79 => "9"];
+
+// Keys that kitty's protocol gives a number for.
+const map<int, string> NAMED = [9 => "Tab", 13 => "Enter", 27 => "Escape", 127 => "Backspace", 8 => "Backspace", 57363 => "ContextMenu", 57414 => "Enter", 57417 => "ArrowLeft", 57418 => "ArrowRight", 57419 => "ArrowUp", 57420 => "ArrowDown", 57421 => "PageUp", 57422 => "PageDown", 57423 => "Home", 57424 => "End", 57425 => "Insert", 57426 => "Delete"];
+
+const string PAD = "0123456789./*-+";
+
+// Terminals count from 1, with Alt before Ctrl.
+fn mods_of(int n): int {
+    int m = n < 1 ? 0 : n - 1;
+    return ((m & 1) != 0 ? SHIFT : 0) | ((m & 2) != 0 ? ALT : 0) | ((m & 4) != 0 ? CTRL : 0) | ((m & 8) != 0 ? META : 0);
+}
+
+// A key that came as the code point of its character.
+fn coded(int used, int code, int mods): step {
+    string name = NAMED.get(code, "");
+    if (name != "") {
+        return press(used, name, mods);
+    }
+    string c = "";
+    if (code >= 57399 && code <= 57413) {
+        c = PAD.slice(code - 57399, code - 57398);
+    } elseif (code >= 32 && (code < 57344 || code > 63743)) {
+        c = one_char(code);
+    }
+    if (c == "") {
+        // Such as Shift alone.
+        return step(used: used);
+    }
+    if ((mods & ~SHIFT) == 0) {
+        return typed(used, (mods & SHIFT) != 0 ? c.upper() : c);
+    }
+    bool capital = c != c.lower();
+    return press(used, c.lower(), mods | (capital ? SHIFT : 0));
+}
+
+// One character, or a control character, which is a key with Ctrl.
+fn char_at(bytes b, int i, bool at_end): step {
+    int c = int(b.get(i) ?? byte(0));
+    if (c == 13) {
+        return press(1, "Enter", 0);
+    }
+    if (c == 9) {
+        return press(1, "Tab", 0);
+    }
+    if (c == 127) {
+        return press(1, "Backspace", 0);
+    }
+    if (c == 8) {
+        // Most terminals send this one for Ctrl+Backspace.
+        return press(1, "Backspace", CTRL);
+    }
+    if (c == 0) {
+        return press(1, " ", CTRL);
+    }
+    if (c < 27) {
+        return press(1, one_char(c + 96), CTRL);
+    }
+    if (c < 32) {
+        // Ctrl+/ comes as Ctrl+_ does.
+        return press(1, c == 28 ? "\\" : (c == 29 ? "]" : (c == 30 ? "^" : "/")), CTRL);
+    }
+    int size = c < 0x80 ? 1 : (c < 0xC0 ? 0 : (c < 0xE0 ? 2 : (c < 0xF0 ? 3 : (c < 0xF8 ? 4 : 0))));
+    if (size == 0) {
+        return step(used: 1);
+    }
+    if (i + size > b.length) {
+        return step(used: at_end ? b.length - i : 0);
+    }
+    if (s = string.from_utf8(b.slice(i, i + size)) is) {
+        error: return step(used: 1);
+        string: return typed(size, s);
+    }
+}
+
+fn one_char(int code): string {
+    if (s = string.from_code_point(code) is) {
+        string: return s;
+        error: return "";
+    }
+}
+
+// The numbers of a code; a part after `:` is left out.
+fn numbers(string s): array<int> {
+    return s.split(";").map(fn(string p): int {
+        if (n = int.parse(p.split(":").first() ?? "") is) {
+            int: return n;
+            error: return 0;
+        }
+    });
+}
+
+fn joined(array<bytes> parts): bytes {
+    bytes out = b"";
+    foreach (parts as p) {
+        out += p;
+    }
+    return out;
+}
+
+// Text with `\u{fffd}` for bytes that are none.
+fn lossy(bytes b): string {
+    if (s = string.from_utf8(b) is) {
+        string: return s;
+        error: {
+            array<string> out = [];
+            int i = 0;
+            while (i < b.length) {
+                int c = int(b[i]);
+                int size = c < 0x80 ? 1 : (c < 0xE0 ? 2 : (c < 0xF0 ? 3 : 4));
+                if (part = string.from_utf8(b.slice(i, i + size)) is) {
+                    string: {
+                        out.push(part);
+                        i += size;
+                    }
+                    error: {
+                        out.push("\u{fffd}");
+                        i++;
+                    }
+                }
+            }
+            return out.join("");
+        }
+    }
+}

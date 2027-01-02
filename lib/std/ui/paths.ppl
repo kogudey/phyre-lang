@@ -1,0 +1,913 @@
+// std.ui.paths: what shapes are made of: numbers as text, boxes with round
+// corners, the paths of SVG and the shapes of `clip-path`, and matrices.
+// ui_shapes.h says how a path is written for the painting.
+
+import std.math;
+import std.ui.css;
+import std.ui.css.{size, unit, value};
+import std.ui.between;
+import std.ui.css_math;
+import std.ui.dom.{rect};
+
+// Infinity (`calc(infinity * 1px)`) as something that can still be drawn.
+fn held(float v): float {
+    return v > 1.0e9 ? 1.0e9 : (v < -1.0e9 ? -1.0e9 : (v == v ? v : 0.0));
+}
+
+// A number as short as it can be, exact to a thousandth.
+public fn n(float given): string {
+    float v = held(given);
+    int all = int((v.abs() * 1000.0 + 0.5).floor());
+    string whole = string(all / 1000);
+    int part = all % 1000;
+    string out = part == 0 ? whole : whole + "." + (part % 100 == 0 ? string(part / 100) : (part % 10 == 0 ? (part < 100 ? "0" : "") + string(part / 10) : (part < 10 ? "00" : (part < 100 ? "0" : "")) + string(part)));
+    return v < 0.0 && all > 0 ? "-" + out : out;
+}
+
+public fn ns(array<float> all): string {
+    return all.map(fn(float v) => n(v)).join(" ");
+}
+
+// The x and y radius of each corner, from the top left one on, clockwise.
+public const array<float> SQUARE = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+
+public fn is_square(array<float> radii): bool {
+    return radii.all(fn(float r) => r <= 0.0);
+}
+
+// A box as a path.
+public fn boxed(rect r, array<float> radii): string {
+    return (is_square(radii) ? "R " : "E ") + ns([r.x, r.y, r.w, r.h]) + (is_square(radii) ? "" : " " + ns(radii));
+}
+
+// Makes radii smaller, all by the same part, until those of a side fit in it.
+public fn fitted(array<float> radii, float w, float h): array<float> {
+    float k = 1.0;
+    array<float> r = radii.map(fn(float v) => v < 0.0 ? 0.0 : v);
+    fn(int): float at = fn(int i): float => r.get(i) ?? 0.0;
+    foreach ([[at(0) + at(2), w], [at(4) + at(6), w], [at(1) + at(7), h], [at(3) + at(5), h]] as p) {
+        float sum = p.get(0) ?? 0.0;
+        float side = p.get(1) ?? 0.0;
+        if (sum > side && sum > 0.0 && side / sum < k) {
+            k = side / sum;
+        }
+    }
+    return k >= 1.0 ? r : r.map(fn(float v) => v * k);
+}
+
+// A box that is smaller by `t`, `r`, `b` and `l` at its sides, with its radii.
+public record round_rect {
+    rect box;
+    array<float> radii = SQUARE;
+
+    public fn inset(float t, float r, float b, float l): round_rect {
+        array<float> q = this.radii;
+        float w = this.box.w - l - r;
+        float h = this.box.h - t - b;
+        rect to = rect(x: this.box.x + l, y: this.box.y + t, w: w < 0.0 ? 0.0 : w, h: h < 0.0 ? 0.0 : h);
+        if (is_square(q)) {
+            return round_rect(box: to);
+        }
+        array<float> less = [l, t, r, t, r, b, l, b];
+        array<float> out = [];
+        foreach (q as i => v) {
+            float by = less.get(i) ?? 0.0;
+            // A corner that is square stays so; a small one gets round slowly.
+            float at = v - by;
+            if (by < 0.0 && v > 0.0 && v < -by) {
+                float k = 1.0 - v / -by;
+                at = v - by * (1.0 - k * k * k);
+            } elseif (by < 0.0 && v <= 0.0) {
+                at = 0.0;
+            }
+            out.push(at < 0.0 ? 0.0 : at);
+        }
+        // A corner is square when it is so one way.
+        for (int i = 0; i < 4; i++) {
+            if ((out.get(2 * i) ?? 0.0) <= 0.0 || (out.get(2 * i + 1) ?? 0.0) <= 0.0) {
+                discard out[2 * i] = 0.0;
+                discard out[2 * i + 1] = 0.0;
+            }
+        }
+        return round_rect(box: to, radii: out);
+    }
+
+    public fn path(): string {
+        return boxed(this.box, this.radii);
+    }
+
+    public fn is_empty(): bool {
+        return this.box.w <= 0.0 || this.box.h <= 0.0;
+    }
+}
+
+// ---- the path of SVG ----
+
+public record point {
+    float x = 0.0;
+    float y = 0.0;
+}
+
+// One piece of a path: M, L, C or Z with its points.
+public record step {
+    string to;
+    array<point> at = [];
+}
+
+class path_reader {
+    array<string> c;
+    int at = 0;
+
+    construct(string s) {
+        this.c = s.chars();
+    }
+
+    fn skip() {
+        while (this.at < this.c.length && [" ", ",", "\n", "\t", "\r"].contains(this.c.get(this.at) ?? "")) {
+            this.at++;
+        }
+    }
+
+    fn letter(): string {
+        this.skip();
+        string x = this.c.get(this.at) ?? "";
+        if (x.is_letter() && x != "e") {
+            this.at++;
+            return x;
+        }
+        return "";
+    }
+
+    fn has_number(): bool {
+        this.skip();
+        string x = this.c.get(this.at) ?? "";
+        return x != "" && "0123456789.+-".contains(x);
+    }
+
+    fn number(): float {
+        this.skip();
+        int from = this.at;
+        bool dot = false;
+        bool power = false;
+        while (this.at < this.c.length) {
+            string x = this.c.get(this.at) ?? "";
+            string before = this.c.get(this.at - 1) ?? "";
+            if ((x == "-" || x == "+") && this.at > from && before != "e" && before != "E") {
+                break;
+            }
+            if (x == ".") {
+                if (dot || power) {
+                    break;
+                }
+                dot = true;
+            } elseif (x == "e" || x == "E") {
+                power = true;
+            } elseif (!"0123456789+-".contains(x)) {
+                break;
+            }
+            this.at++;
+        }
+        if (this.at == from) {
+            this.at++;
+        }
+        if (v = float.parse(this.c.slice(from, this.at).join("")) is) {
+            float: return v;
+            error: return 0.0;
+        }
+    }
+
+    fn flag(): float {
+        this.skip();
+        string x = this.c.get(this.at) ?? "0";
+        this.at++;
+        return x == "1" ? 1.0 : 0.0;
+    }
+}
+
+// Reads the path of SVG's `d`.
+public fn read_path(string d): array<step> {
+    path_reader r = new path_reader(d);
+    array<step> out = [];
+    point at = point();
+    point start = point();
+    point last = point();
+    string had = "";
+    string letter = "";
+    while (r.at < r.c.length) {
+        string l = r.letter();
+        if (l != "") {
+            letter = l;
+        } elseif (letter == "" || !r.has_number()) {
+            break;
+        }
+        string big = letter.upper();
+        bool near = big != letter;
+        point from = near ? at : point();
+        if (big ==) {
+            "M": {
+                at = point(x: from.x + r.number(), y: from.y + r.number());
+                start = at;
+                out.push(step(to: "M", at: [at]));
+                letter = near ? "l" : "L";
+            }
+            "L": {
+                at = point(x: from.x + r.number(), y: from.y + r.number());
+                out.push(step(to: "L", at: [at]));
+            }
+            "H": {
+                at.x = from.x + r.number();
+                out.push(step(to: "L", at: [at]));
+            }
+            "V": {
+                at.y = from.y + r.number();
+                out.push(step(to: "L", at: [at]));
+            }
+            "C", "S": {
+                point a = big == "S" ? (had == "C" || had == "S" ? point(x: 2.0 * at.x - last.x, y: 2.0 * at.y - last.y) : at) : point(x: from.x + r.number(), y: from.y + r.number());
+                point b = point(x: from.x + r.number(), y: from.y + r.number());
+                at = point(x: from.x + r.number(), y: from.y + r.number());
+                last = b;
+                out.push(step(to: "C", at: [a, b, at]));
+            }
+            "Q", "T": {
+                point q = big == "T" ? (had == "Q" || had == "T" ? point(x: 2.0 * at.x - last.x, y: 2.0 * at.y - last.y) : at) : point(x: from.x + r.number(), y: from.y + r.number());
+                point to = point(x: from.x + r.number(), y: from.y + r.number());
+                out.push(step(to: "C", at: [toward(at, q, 2.0 / 3.0), toward(to, q, 2.0 / 3.0), to]));
+                last = q;
+                at = to;
+            }
+            "A": {
+                float rx = r.number();
+                float ry = r.number();
+                float turn = r.number();
+                bool large = r.flag() == 1.0;
+                bool sweep = r.flag() == 1.0;
+                point to = point(x: from.x + r.number(), y: from.y + r.number());
+                out.push(...arc(at, to, rx, ry, turn, large, sweep));
+                at = to;
+            }
+            "Z": {
+                out.push(step(to: "Z"));
+                at = start;
+                letter = "";
+            }
+            default: return out;
+        }
+        had = big;
+    }
+    return out;
+}
+
+// One letter of a path with its numbers.
+public record drawn {
+    string letter;
+    array<float> n = [];
+    // Whether it was a small one, from where the line was.
+    bool near = false;
+    point from = point();
+}
+
+// The path of SVG's `d` with the letters that it was written with, all as large
+// ones: places are from the corner.
+public fn letters_of(string d): array<drawn> {
+    path_reader r = new path_reader(d);
+    array<drawn> out = [];
+    point at = point();
+    point start = point();
+    string letter = "";
+    while (r.at < r.c.length) {
+        string l = r.letter();
+        if (l != "") {
+            letter = l;
+        } elseif (letter == "" || !r.has_number()) {
+            break;
+        }
+        string big = letter.upper();
+        point from = big != letter ? at : point();
+        drawn one = drawn(letter: big, near: big != letter, from: at);
+        if (big == "Z") {
+            out.push(one);
+            at = start;
+            letter = "";
+            continue;
+        }
+        if (big == "H") {
+            at.x = from.x + r.number();
+            one.n = [at.x];
+        } elseif (big == "V") {
+            at.y = from.y + r.number();
+            one.n = [at.y];
+        } else {
+            if (big == "A") {
+                one.n = [r.number(), r.number(), r.number(), r.flag(), r.flag()];
+            }
+            int places = big == "C" ? 3 : (big == "S" || big == "Q" ? 2 : (["M", "L", "T", "A"].contains(big) ? 1 : 0));
+            if (places == 0) {
+                return out;
+            }
+            for (int i = 0; i < places; i++) {
+                at = i == places - 1 ? point(x: from.x + r.number(), y: from.y + r.number()) : point(x: at.x, y: at.y);
+                if (i == places - 1) {
+                    one.n.push(at.x, at.y);
+                } else {
+                    one.n.push(from.x + r.number(), from.y + r.number());
+                }
+            }
+        }
+        if (big == "M") {
+            start = at;
+            letter = big == letter ? "L" : "l";
+        }
+        out.push(one);
+    }
+    return out;
+}
+
+public fn toward(point a, point b, float t): point {
+    return point(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t);
+}
+
+// A part of an ellipse as curves.
+public fn arc(point from, point to, float rx0, float ry0, float turn, bool large, bool sweep): array<step> {
+    float rx = rx0 < 0.0 ? -rx0 : rx0;
+    float ry = ry0 < 0.0 ? -ry0 : ry0;
+    if (rx == 0.0 || ry == 0.0 || from == to) {
+        return [step(to: "L", at: [to])];
+    }
+    float a = turn * math.pi / 180.0;
+    float cos = math.cos(a);
+    float sin = math.sin(a);
+    float dx = (from.x - to.x) / 2.0;
+    float dy = (from.y - to.y) / 2.0;
+    float x1 = cos * dx + sin * dy;
+    float y1 = -sin * dx + cos * dy;
+    float big = x1 * x1 / (rx * rx) + y1 * y1 / (ry * ry);
+    if (big > 1.0) {
+        rx *= math.sqrt(big);
+        ry *= math.sqrt(big);
+    }
+    float top = rx * rx * ry * ry - rx * rx * y1 * y1 - ry * ry * x1 * x1;
+    float k = math.sqrt((top < 0.0 ? 0.0 : top) / (rx * rx * y1 * y1 + ry * ry * x1 * x1)) * (large == sweep ? -1.0 : 1.0);
+    float cx1 = k * rx * y1 / ry;
+    float cy1 = -k * ry * x1 / rx;
+    float cx = cos * cx1 - sin * cy1 + (from.x + to.x) / 2.0;
+    float cy = sin * cx1 + cos * cy1 + (from.y + to.y) / 2.0;
+    float t0 = math.atan2((y1 - cy1) / ry, (x1 - cx1) / rx);
+    float t1 = math.atan2((-y1 - cy1) / ry, (-x1 - cx1) / rx);
+    float d = t1 - t0;
+    if (sweep && d < 0.0) {
+        d += 2.0 * math.pi;
+    } elseif (!sweep && d > 0.0) {
+        d -= 2.0 * math.pi;
+    }
+    int parts = !(d < 7.0 && d > -7.0) ? 1 : int(((d < 0.0 ? -d : d) / (math.pi / 2.0) - 0.0001).ceil());
+    parts = parts < 1 ? 1 : parts;
+    float each = d / float(parts);
+    float h = 4.0 / 3.0 * math.tan(each / 4.0);
+    array<step> out = [];
+    fn(float, float): point put = fn(float x, float y): point => point(x: cx + cos * rx * x - sin * ry * y, y: cy + sin * rx * x + cos * ry * y);
+    for (int i = 0; i < parts; i++) {
+        float u = t0 + each * float(i);
+        float v = u + each;
+        point end = i == parts - 1 ? to : put(math.cos(v), math.sin(v));
+        out.push(step(to: "C", at: [put(math.cos(u) - h * math.sin(u), math.sin(u) + h * math.cos(u)), put(math.cos(v) + h * math.sin(v), math.sin(v) - h * math.cos(v)), end]));
+    }
+    return out;
+}
+
+// The steps as a path for the painting, moved by (dx, dy).
+public fn written(array<step> all, float dx = 0.0, float dy = 0.0): string {
+    array<string> out = [];
+    foreach (all as s) {
+        out.push(s.to + (s.at.is_empty() ? "" : " ") + s.at.map(fn(point p) => n(p.x + dx) + " " + n(p.y + dy)).join(" "));
+    }
+    return out.join(" ");
+}
+
+// The steps as points that lines join, for how long a path is.
+public fn flat(array<step> all): array<point> {
+    array<point> out = [];
+    point start = point();
+    point at = point();
+    foreach (all as s) {
+        point to = s.at.last() ?? start;
+        if (s.to == "M") {
+            start = to;
+            out.push(to);
+        } elseif (s.to == "C") {
+            point a = s.at.get(0) ?? at;
+            point b = s.at.get(1) ?? to;
+            for (int i = 1; i <= 24; i++) {
+                float t = float(i) / 24.0;
+                float u = 1.0 - t;
+                out.push(point(
+                    x: u * u * u * at.x + 3.0 * u * u * t * a.x + 3.0 * u * t * t * b.x + t * t * t * to.x,
+                    y: u * u * u * at.y + 3.0 * u * u * t * a.y + 3.0 * u * t * t * b.y + t * t * t * to.y,
+                ));
+            }
+        } else {
+            out.push(to);
+        }
+        at = to;
+    }
+    return out;
+}
+
+// ---- the shapes of CSS ----
+
+// The parts of a value between commas or a word such as `round` or `at`.
+fn after_word(array<value> ps, string w): array<value> {
+    ?int i = ps.index_of(css.word(w));
+    return i is int ? ps.slice(i + 1) : [];
+}
+
+fn before_word(array<value> ps, string w): array<value> {
+    ?int i = ps.index_of(css.word(w));
+    return i is int ? ps.slice(0, i) : ps;
+}
+
+// Four values, of which the last ones may be left out.
+public fn four(array<value> ps): array<value> {
+    value a = ps.get(0) ?? css.px(0.0);
+    value b = ps.get(1) ?? a;
+    return [a, b, ps.get(2) ?? a, ps.get(3) ?? b];
+}
+
+// `border-radius` in a shape.
+public fn radii_of(array<value> ps, float w, float h): array<float> {
+    int cut = ps.index_of(css.mark("/")) ?? ps.length;
+    array<value> across = four(ps.slice(0, cut));
+    array<value> down = cut < ps.length ? four(ps.slice(cut + 1)) : across;
+    array<float> out = [];
+    for (int i = 0; i < 4; i++) {
+        out.push(css_math.at(across.get(i) ?? css.px(0.0), w), css_math.at(down.get(i) ?? css.px(0.0), h));
+    }
+    return fitted(out, w, h);
+}
+
+// Where `at left 10px top 20%` and its like is in a box.
+public fn position_in(array<value> ps, rect r): point {
+    array<value> all = ps.is_empty() ? [css.word("center")] : ps;
+    float fx = 0.5;
+    float fy = 0.5;
+    float x = 0.0;
+    float y = 0.0;
+    bool x_set = false;
+    // The side that the next length is from.
+    string side = "";
+    int k = 0;
+    foreach (all as p) {
+        if (p.kind == css.kind.word) {
+            side = p.word;
+            if (side == "left" || side == "right") {
+                fx = side == "left" ? 0.0 : 1.0;
+                x_set = true;
+            } elseif (side == "top" || side == "bottom") {
+                fy = side == "top" ? 0.0 : 1.0;
+            } elseif (k == 0 && all.length > 1) {
+                x_set = true;
+            }
+        } else {
+            size s = css.size_of(p);
+            if (all.length > 2 && side == "right") {
+                x = -s.px(r.w);
+            } elseif (all.length > 2 && side == "bottom") {
+                y = -s.px(r.h);
+            } elseif (all.length > 2 && side == "left") {
+                x = s.px(r.w);
+            } elseif (all.length > 2 && side == "top") {
+                y = s.px(r.h);
+            } elseif (k == 0 || !x_set) {
+                fx = 0.0;
+                x = s.px(r.w);
+                x_set = true;
+            } else {
+                fy = 0.0;
+                y = s.px(r.h);
+            }
+        }
+        k++;
+    }
+    return point(x: r.x + fx * r.w + x, y: r.y + fy * r.h + y);
+}
+
+// A shape of `clip-path` or `offset-path` in the box `r`: `e` or `z` for how
+// parts that overlap count, and the path. "" for one that is none.
+public fn shape_of(value v, rect r): string {
+    if (v.kind != css.kind.call) {
+        return "";
+    }
+    array<value> ps = v.parts;
+    if (v.word ==) {
+        "inset", "rect", "xywh": {
+            array<value> main = before_word(ps, "round");
+            rect b = r;
+            if (v.word == "xywh") {
+                fn(int, float): float at = fn(int i, float of): float => css_math.at(main.get(i) ?? css.px(0.0), of);
+                b = rect(x: r.x + at(0, r.w), y: r.y + at(1, r.h), w: at(2, r.w), h: at(3, r.h));
+            } else {
+                array<value> f = four(main);
+                array<float> d = [];
+                foreach (f as i => p) {
+                    float of = i % 2 == 0 ? r.h : r.w;
+                    if (v.word == "inset") {
+                        d.push(css_math.at(p, of));
+                    } else {
+                        // `rect()` counts from the top and the left.
+                        bool auto_end = p.kind == css.kind.word || p.kind == css.kind.length && p.unit == unit.auto;
+                        float at = auto_end ? (i == 1 || i == 2 ? of : 0.0) : css_math.at(p, of);
+                        d.push(i == 1 || i == 2 ? of - at : at);
+                    }
+                }
+                float t = d.get(0) ?? 0.0;
+                float l = d.get(3) ?? 0.0;
+                float w = r.w - l - (d.get(1) ?? 0.0);
+                float h = r.h - t - (d.get(2) ?? 0.0);
+                b = rect(x: r.x + l, y: r.y + t, w: w < 0.0 ? 0.0 : w, h: h < 0.0 ? 0.0 : h);
+            }
+            array<value> round = after_word(ps, "round");
+            return "z " + boxed(b, round.is_empty() ? SQUARE : radii_of(round, b.w, b.h));
+        }
+        "circle", "ellipse": {
+            point c = position_in(after_word(ps, "at"), r);
+            array<value> main = before_word(ps, "at");
+            array<float> q = radial_size(main, c, r, v.word == "circle");
+            float rx = q.get(0) ?? 0.0;
+            float ry = q.get(1) ?? rx;
+            return "z " + boxed(rect(x: c.x - rx, y: c.y - ry, w: 2.0 * rx, h: 2.0 * ry), [rx, ry, rx, ry, rx, ry, rx, ry]);
+        }
+        "polygon": {
+            string rule = "z ";
+            array<string> out = [];
+            foreach (css_math.arguments(v) as i => arg) {
+                value a = arg.get(0) ?? css.px(0.0);
+                if (a.kind == css.kind.word) {
+                    rule = a.word == "evenodd" ? "e " : "z ";
+                    continue;
+                }
+                out.push((out.is_empty() ? "M " : "L ") + n(r.x + css_math.at(a, r.w)) + " " + n(r.y + css_math.at(arg.get(1) ?? css.px(0.0), r.h)));
+            }
+            return rule + out.join(" ") + " Z";
+        }
+        "path": {
+            string rule = "z ";
+            string d = "";
+            foreach (ps as p) {
+                if (p.kind == css.kind.word) {
+                    rule = p.word == "evenodd" ? "e " : "z ";
+                } elseif (p.kind == css.kind.text) {
+                    d = p.word;
+                }
+            }
+            return rule + written(read_path(d), r.x, r.y);
+        }
+        "shape": return "z " + written(steps_of_shape(v, r));
+        default: return "";
+    }
+}
+
+// How large a circle or an ellipse around `c` is: by its words or lengths.
+public fn radial_size(array<value> ps, point c, rect r, bool circle): array<float> {
+    float l = abs(c.x - r.x);
+    float ri = abs(r.x + r.w - c.x);
+    float t = abs(c.y - r.y);
+    float b = abs(r.y + r.h - c.y);
+    fn(string, float, float): float side = fn(string w, float a, float z): float => w == "farthest-side" || w == "farthest-corner" ? (a > z ? a : z) : (a < z ? a : z);
+    if (circle) {
+        value p = ps.get(0) ?? css.word("closest-side");
+        if (p.kind == css.kind.word) {
+            if (p.word.ends_with("corner")) {
+                array<float> all = [hypot(l, t), hypot(ri, t), hypot(l, b), hypot(ri, b)];
+                float out = all.first() ?? 0.0;
+                foreach (all as v) {
+                    out = p.word == "farthest-corner" ? (v > out ? v : out) : (v < out ? v : out);
+                }
+                return [out, out];
+            }
+            float x = side(p.word, l, ri);
+            float y = side(p.word, t, b);
+            float v = p.word == "farthest-side" ? (x > y ? x : y) : (x < y ? x : y);
+            return [v, v];
+        }
+        float v = css_math.at(p, math.sqrt((r.w * r.w + r.h * r.h) / 2.0));
+        v = v < 0.0 ? 0.0 : v;
+        return [v, v];
+    }
+    value a = ps.get(0) ?? css.word("closest-side");
+    value z = ps.get(1) ?? a;
+    string w = a.kind == css.kind.word ? a.word : "";
+    if (w.ends_with("corner")) {
+        // As that of the sides, and through the corner.
+        float x = side(w == "farthest-corner" ? "farthest-side" : "closest-side", l, ri);
+        float y = side(w == "farthest-corner" ? "farthest-side" : "closest-side", t, b);
+        float k = math.sqrt(2.0);
+        return [x * k, y * k];
+    }
+    float x = a.kind == css.kind.word ? side(a.word, l, ri) : css_math.at(a, r.w);
+    float y = z.kind == css.kind.word ? side(z.word, t, b) : css_math.at(z, r.h);
+    return [x < 0.0 ? 0.0 : x, y < 0.0 ? 0.0 : y];
+}
+
+fn abs(float v): float {
+    return v < 0.0 ? -v : v;
+}
+
+fn hypot(float a, float b): float {
+    return math.sqrt(a * a + b * b);
+}
+
+// `shape(from 0 0, line to 10px 20%, …)`
+fn steps_of_shape(value v, rect r): array<step> {
+    array<step> out = [];
+    point at = point(x: r.x, y: r.y);
+    point start = at;
+    point last = at;
+    string had = "";
+    foreach (css_math.arguments(v) as i => arg) {
+        array<value> a = arg;
+        string word = (a.get(0) ?? css.word("")).word;
+        if (i == 0) {
+            int from = a.index_of(css.word("from")) ?? 0;
+            at = position_in(a.slice(from + 1), r);
+            start = at;
+            out.push(step(to: "M", at: [at]));
+            continue;
+        }
+        if (word == "close") {
+            out.push(step(to: "Z"));
+            at = start;
+            continue;
+        }
+        bool near = (a.get(1) ?? css.word("to")).word == "by";
+        array<value> rest = a.slice(2);
+        if (word == "hline" || word == "vline") {
+            value p = rest.get(0) ?? css.px(0.0);
+            bool across = word == "hline";
+            float of = across ? r.w : r.h;
+            float to = p.kind == css.kind.word ? (["right", "bottom", "x-end", "y-end"].contains(p.word) ? of : (p.word == "center" ? of / 2.0 : 0.0)) : css_math.at(p, of);
+            if (across) {
+                at.x = near ? at.x + to : r.x + to;
+            } else {
+                at.y = near ? at.y + to : r.y + to;
+            }
+            out.push(step(to: "L", at: [at]));
+            had = "";
+            continue;
+        }
+        int with_at = rest.index_of(css.word("with")) ?? rest.index_of(css.word("of")) ?? rest.length;
+        array<value> place = rest.slice(0, with_at);
+        array<value> more = with_at < rest.length ? rest.slice(with_at + 1) : [];
+        point from = at;
+        point to = near ? point(x: at.x + css_math.at(place.get(0) ?? css.px(0.0), r.w), y: at.y + css_math.at(place.get(1) ?? css.px(0.0), r.h)) : position_in(place, r);
+        if (word == "move") {
+            out.push(step(to: "M", at: [to]));
+            start = to;
+        } elseif (word == "curve" || word == "smooth") {
+            array<point> through = [];
+            array<value> now = [];
+            array<array<value>> groups = [];
+            foreach (more as p) {
+                if (p.kind == css.kind.mark && p.word == "/") {
+                    groups.push(now);
+                    now = [];
+                } else {
+                    now.push(p);
+                }
+            }
+            if (!now.is_empty()) {
+                groups.push(now);
+            }
+            foreach (groups as k => g) {
+                array<value> q = g;
+                string of = "";
+                int f = q.index_of(css.word("from")) ?? -1;
+                if (f >= 0) {
+                    of = (q.get(f + 1) ?? css.word("")).word;
+                    q = q.slice(0, f);
+                }
+                if (near || of != "") {
+                    point base = of == "end" ? to : (of == "origin" ? point(x: r.x, y: r.y) : from);
+                    through.push(point(x: base.x + css_math.at(q.get(0) ?? css.px(0.0), r.w), y: base.y + css_math.at(q.get(1) ?? css.px(0.0), r.h)));
+                } else {
+                    through.push(position_in(q, r));
+                }
+            }
+            point mirror = had != "" ? point(x: 2.0 * at.x - last.x, y: 2.0 * at.y - last.y) : at;
+            if (word == "curve" && through.length >= 2) {
+                point c = through.get(0) ?? at;
+                point d = through.get(1) ?? to;
+                out.push(step(to: "C", at: [c, d, to]));
+                last = d;
+            } elseif (word == "smooth" && through.length >= 1) {
+                point d = through.get(0) ?? to;
+                out.push(step(to: "C", at: [mirror, d, to]));
+                last = d;
+            } else {
+                point q = word == "smooth" ? mirror : through.get(0) ?? at;
+                out.push(step(to: "C", at: [toward(at, q, 2.0 / 3.0), toward(to, q, 2.0 / 3.0), to]));
+                last = q;
+            }
+            at = to;
+            had = word;
+            continue;
+        } elseif (word == "arc") {
+            array<value> lens = more.filter(fn(value p) => css_math.is_amount(p));
+            float rx = css_math.at(lens.get(0) ?? css.px(0.0), math.sqrt((r.w * r.w + r.h * r.h) / 2.0));
+            float ry = rx;
+            int turn_at = more.index_of(css.word("rotate")) ?? -1;
+            float turn = turn_at >= 0 ? css_math.at(more.get(turn_at + 1) ?? css.px(0.0), 0.0) : 0.0;
+            value second = more.get(1) ?? css.word("");
+            if (css_math.is_amount(second) && turn_at != 0) {
+                rx = css_math.at(lens.get(0) ?? css.px(0.0), r.w);
+                ry = css_math.at(second, r.h);
+            }
+            out.push(...arc(at, to, rx, ry, turn, more.contains(css.word("large")), more.contains(css.word("cw"))));
+        } else {
+            out.push(step(to: "L", at: [to]));
+        }
+        at = to;
+        had = "";
+    }
+    return out;
+}
+
+// ---- matrices ----
+
+// 16 numbers by columns, as `matrix3d()` has them.
+public const array<float> UNIT = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+
+public fn times(array<float> a, array<float> b): array<float> {
+    array<float> out = [];
+    for (int c = 0; c < 4; c++) {
+        for (int r = 0; r < 4; r++) {
+            float v = 0.0;
+            for (int k = 0; k < 4; k++) {
+                v += (a.get(k * 4 + r) ?? 0.0) * (b.get(c * 4 + k) ?? 0.0);
+            }
+            out.push(held(v));
+        }
+    }
+    return out;
+}
+
+public fn translation(float x, float y, float z): array<float> {
+    return [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, x, y, z, 1.0];
+}
+
+public fn scaling(float x, float y, float z): array<float> {
+    return [x, 0.0, 0.0, 0.0, 0.0, y, 0.0, 0.0, 0.0, 0.0, z, 0.0, 0.0, 0.0, 0.0, 1.0];
+}
+
+// Around the axis (x, y, z), in degrees.
+public fn rotation(float x, float y, float z, float degrees): array<float> {
+    float l = math.sqrt(x * x + y * y + z * z);
+    if (l == 0.0) {
+        return UNIT;
+    }
+    float a = degrees * math.pi / 180.0;
+    // Quarter turns are exact.
+    float quarter = degrees / 90.0;
+    float s = math.sin(a);
+    float c = math.cos(a);
+    if (quarter == quarter.round() && quarter.abs() < 1.0e15) {
+        int q = ((int(quarter) % 4) + 4) % 4;
+        s = q == 1 ? 1.0 : (q == 3 ? -1.0 : 0.0);
+        c = q == 0 ? 1.0 : (q == 2 ? -1.0 : 0.0);
+    }
+    float u = x / l;
+    float v = y / l;
+    float w = z / l;
+    float t = 1.0 - c;
+    return [t * u * u + c, t * u * v + s * w, t * u * w - s * v, 0.0, t * u * v - s * w, t * v * v + c, t * v * w + s * u, 0.0, t * u * w + s * v, t * v * w - s * u, t * w * w + c, 0.0, 0.0, 0.0, 0.0, 1.0];
+}
+
+public fn perspective(float d): array<float> {
+    float v = d < 1.0 ? 1.0 : d;
+    return [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, -1.0 / v, 0.0, 0.0, 0.0, 1.0];
+}
+
+fn turned(value p): float {
+    return css_math.at(p, 0.0);
+}
+
+// What `transform` says for a box `w` by `h`.
+public fn matrix_of(array<value> all, float w, float h): array<float> {
+    array<float> out = UNIT;
+    foreach (all as v) {
+        if (v.kind != css.kind.call) {
+            continue;
+        }
+        array<value> a = css_math.arguments(v).map(fn(array<value> p) => p.first() ?? css.px(0.0));
+        fn(int, float): float at = fn(int i, float of): float => css_math.at(a.get(i) ?? css.px(0.0), of);
+        array<float> m = UNIT;
+        if (v.word ==) {
+            // Between two transforms that have no functions in common.
+            "between": {
+                array<float> from = matrix_of(css.pieces(v.parts.get(0) ?? css.word("")), w, h);
+                array<float> to = matrix_of(css.pieces(v.parts.get(1) ?? css.word("")), w, h);
+                float t = (v.parts.get(2) ?? css.number(0.0)).number;
+                m = between.matrices(from, to, t) ?? (t < 0.5 ? from : to);
+            }
+            "matrix": m = [at(0, 0.0), at(1, 0.0), 0.0, 0.0, at(2, 0.0), at(3, 0.0), 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, at(4, 0.0), at(5, 0.0), 0.0, 1.0];
+            "matrix3d": {
+                m = [];
+                for (int i = 0; i < 16; i++) {
+                    m.push(at(i, 0.0));
+                }
+            }
+            "translate": m = translation(at(0, w), at(1, h), 0.0);
+            "translatex": m = translation(at(0, w), 0.0, 0.0);
+            "translatey": m = translation(0.0, at(0, h), 0.0);
+            "translatez": m = translation(0.0, 0.0, at(0, 0.0));
+            "translate3d": m = translation(at(0, w), at(1, h), at(2, 0.0));
+            "scale": m = scaling(part(a, 0), a.length > 1 ? part(a, 1) : part(a, 0), 1.0);
+            "scalex": m = scaling(part(a, 0), 1.0, 1.0);
+            "scaley": m = scaling(1.0, part(a, 0), 1.0);
+            "scalez": m = scaling(1.0, 1.0, part(a, 0));
+            "scale3d": m = scaling(part(a, 0), part(a, 1), part(a, 2));
+            "rotate", "rotatez": m = rotation(0.0, 0.0, 1.0, turned(a.get(0) ?? css.px(0.0)));
+            "rotatex": m = rotation(1.0, 0.0, 0.0, turned(a.get(0) ?? css.px(0.0)));
+            "rotatey": m = rotation(0.0, 1.0, 0.0, turned(a.get(0) ?? css.px(0.0)));
+            "rotate3d": m = rotation(at(0, 0.0), at(1, 0.0), at(2, 0.0), turned(a.get(3) ?? css.px(0.0)));
+            "skew": m = skewed(turned(a.get(0) ?? css.px(0.0)), a.length > 1 ? turned(a.get(1) ?? css.px(0.0)) : 0.0);
+            "skewx": m = skewed(turned(a.get(0) ?? css.px(0.0)), 0.0);
+            "skewy": m = skewed(0.0, turned(a.get(0) ?? css.px(0.0)));
+            "perspective": m = (a.get(0) ?? css.word("none")).kind == css.kind.word ? UNIT : perspective(at(0, 0.0));
+            default: {}
+        }
+        out = times(out, m);
+    }
+    return out;
+}
+
+// A number, or a percentage of 1.
+fn part(array<value> a, int i): float {
+    return css_math.at(a.get(i) ?? css.number(1.0), 1.0);
+}
+
+fn skewed(float x, float y): array<float> {
+    return [1.0, math.tan(y * math.pi / 180.0), 0.0, 0.0, math.tan(x * math.pi / 180.0), 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+}
+
+// Whether a matrix only moves and turns in the plane.
+public fn is_flat(array<float> m): bool {
+    foreach ([2, 3, 6, 7, 8, 9, 11, 14] as i) {
+        float v = m.get(i) ?? 0.0;
+        if (v > 1.0e-6 || v < -1.0e-6) {
+            return false;
+        }
+    }
+    float w = m.get(15) ?? 1.0;
+    return w > 0.999999 && w < 1.000001;
+}
+
+// Where a point of the plane goes.
+public fn put(array<float> m, float x, float y): point {
+    float w = (m.get(3) ?? 0.0) * x + (m.get(7) ?? 0.0) * y + (m.get(15) ?? 1.0);
+    w = w == 0.0 ? 1.0e-9 : w;
+    return point(x: held(((m.get(0) ?? 0.0) * x + (m.get(4) ?? 0.0) * y + (m.get(12) ?? 0.0)) / w), y: held(((m.get(1) ?? 0.0) * x + (m.get(5) ?? 0.0) * y + (m.get(13) ?? 0.0)) / w));
+}
+
+// The point of the plane that goes to (x, y); null when none does.
+public fn back(array<float> m, float x, float y): ?point {
+    // Of the three rows and columns that are for the plane.
+    float a = (m.get(0) ?? 0.0) - x * (m.get(3) ?? 0.0);
+    float b = (m.get(4) ?? 0.0) - x * (m.get(7) ?? 0.0);
+    float e = x * (m.get(15) ?? 1.0) - (m.get(12) ?? 0.0);
+    float c = (m.get(1) ?? 0.0) - y * (m.get(3) ?? 0.0);
+    float d = (m.get(5) ?? 0.0) - y * (m.get(7) ?? 0.0);
+    float f = y * (m.get(15) ?? 1.0) - (m.get(13) ?? 0.0);
+    float det = a * d - b * c;
+    if (det > -1.0e-12 && det < 1.0e-12) {
+        return null;
+    }
+    return point(x: held((e * d - b * f) / det), y: held((a * f - e * c) / det));
+}
+
+// The box around where `r` goes.
+public fn bounds(array<float> m, rect r): rect {
+    array<point> all = [put(m, r.x, r.y), put(m, r.x + r.w, r.y), put(m, r.x, r.y + r.h), put(m, r.x + r.w, r.y + r.h)];
+    point p = all.first() ?? point();
+    float x0 = p.x;
+    float x1 = p.x;
+    float y0 = p.y;
+    float y1 = p.y;
+    foreach (all as q) {
+        x0 = q.x < x0 ? q.x : x0;
+        x1 = q.x > x1 ? q.x : x1;
+        y0 = q.y < y0 ? q.y : y0;
+        y1 = q.y > y1 ? q.y : y1;
+    }
+    return rect(x: x0, y: y0, w: x1 - x0, h: y1 - y0);
+}
+
+// A matrix as the painting takes it.
+public fn flat_text(array<float> m): string {
+    return "T " + [0, 1, 4, 5, 12, 13].map(fn(int i) => exact(m.get(i) ?? 0.0)).join(" ");
+}
+
+public fn exact(float v): string {
+    float r = (v < 0.0 ? -(0.5 - v * 1.0e7).floor() : (v * 1.0e7 + 0.5).floor()) / 1.0e7;
+    int whole = r < 1.0e9 && r > -1.0e9 ? int(r) : 0;
+    return float(whole) == r ? string(whole) : string(r);
+}

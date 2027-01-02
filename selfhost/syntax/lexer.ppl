@@ -1,0 +1,905 @@
+// The lexer (section 2 of the specification), written in PPL. It gives
+// the same tokens, comments and messages as the Rust lexer in
+// crates/ppl_syntax/src/lexer.rs; `pplc tokens` prints both the same way.
+import syntax.token.{a_token, kind, path_name, str_part, dsl_form, dsl_block, token, token_extra, span, diag, lexed, suffix_number};
+
+const int c_tab = 9;
+const int c_nl = 10;
+const int c_cr = 13;
+const int c_space = 32;
+const int c_dquote = 34;
+const int c_dollar = 36;
+const int c_squote = 39;
+const int c_star = 42;
+const int c_plus = 43;
+const int c_minus = 45;
+const int c_dot = 46;
+const int c_slash = 47;
+const int c_0 = 48;
+const int c_9 = 57;
+const int c_colon = 58;
+const int c_lt = 60;
+const int c_gt = 62;
+const int c_upper_a = 65;
+const int c_upper_e = 69;
+const int c_upper_f = 70;
+const int c_upper_z = 90;
+const int c_lbracket = 91;
+const int c_backslash = 92;
+const int c_rbracket = 93;
+const int c_under = 95;
+const int c_a = 97;
+const int c_b = 98;
+const int c_e = 101;
+const int c_f = 102;
+const int c_n = 110;
+const int c_o = 111;
+const int c_r = 114;
+const int c_t = 116;
+const int c_u = 117;
+const int c_x = 120;
+const int c_z = 122;
+const int c_lbrace = 123;
+const int c_rbrace = 125;
+
+// Tables the lexer builds once, when the program starts.
+static readonly set<string> keywords = set(
+    "abstract", "as", "async", "auto", "await", "break", "class", "const",
+    "construct", "continue", "default", "destruct", "discard", "do", "echo", "else",
+    "elseif", "enum", "error", "export", "extend", "extends", "extern", "false",
+    "final", "fn", "for", "foreach", "if", "implements", "import", "init", "interface",
+    "is", "lock", "move", "namespace", "new", "null", "private", "protected",
+    "public", "readonly", "record", "resource", "return", "select", "shared", "spawn",
+    "static", "test", "this", "true", "try", "type", "undefined", "unsafe", "use",
+    "using", "wait", "weak", "while", "with", "yield");
+
+// Punctuation ordered longest first, so the lexer can match greedily.
+static readonly array<string> puncts = [
+    "**=", "<=>", "<<=", ">>=", "...", "..", "?.", "**", "++", "--", "==", "!=", "<=", ">=",
+    "&&", "||", "<<", ">>", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "??", "=>",
+    "+", "-", "*", "/", "%", "<", ">", "!", "&", "|", "^", "~", "=", "?", ":", ".",
+    ",", ";", "(", ")", "[", "]", "\{", "}", "@"];
+
+// The punctuation that starts with each byte, longest first.
+static readonly map<int, array<bytes>> punct_by_first = make_punct_index(puncts);
+
+// One byte, from its value.
+fn byte_of(int v): bytes {
+    return bytes.of([byte(v)]);
+}
+
+// The UTF-8 bytes of a code point the caller has checked.
+fn utf8(int cp): bytes {
+    if (s = string.from_code_point(cp) is) {
+        string: return s.bytes();
+        error: return b"";
+    }
+}
+
+// Text that is known to be UTF-8, such as a piece of the source.
+fn text_of(bytes b): string {
+    if (s = string.from_utf8(b) is) {
+        error: return "";
+        string: return s;
+    }
+}
+
+fn is_ident_start(int b): bool {
+    return (b >= c_a && b <= c_z) || (b >= c_upper_a && b <= c_upper_z) || b == c_under;
+}
+
+fn is_ident_continue(int b): bool {
+    return is_ident_start(b) || (b >= c_0 && b <= c_9);
+}
+
+fn is_digit(int b): bool {
+    return b >= c_0 && b <= c_9;
+}
+
+fn is_lower(int b): bool {
+    return b >= c_a && b <= c_z;
+}
+
+fn is_hex(int b): bool {
+    return is_digit(b) || (b >= c_a && b <= c_f) || (b >= c_upper_a && b <= c_upper_f);
+}
+
+// The value of a digit in a radix, or -1 when it is not one.
+fn digit_value(int b, int radix): int {
+    int v = 99;
+    if (is_digit(b)) {
+        v = b - c_0;
+    } elseif (b >= c_a && b <= c_z) {
+        v = b - c_a + 10;
+    } elseif (b >= c_upper_a && b <= c_upper_z) {
+        v = b - c_upper_a + 10;
+    }
+    return v < radix ? v : -1;
+}
+
+// The number of bytes of the UTF-8 character that starts with `b`.
+fn char_len(int b): int {
+    if (b < 128) {
+        return 1;
+    }
+    if (b < 224) {
+        return 2;
+    }
+    if (b < 240) {
+        return 3;
+    }
+    return 4;
+}
+
+fn make_punct_index(array<string> puncts): map<int, array<bytes>> {
+    map<int, array<bytes>> m = [];
+    foreach (puncts as p) {
+        bytes b = p.bytes();
+        int first = b[0];
+        array<bytes> list = m.get(first, []);
+        list.push(b);
+        m[first] = list;
+    }
+    return m;
+}
+
+// The largest integer literal: 2^128 - 1, as the Rust lexer allows.
+const string max_big = "340282366920938463463374607431768211455";
+
+// The decimal text of a whole number written in `radix`, for literals that
+// do not fit in 64 bits. Digits are 0 to radix-1, one per byte.
+fn big_decimal(bytes digits, int radix): string {
+    // Base 10^9 parts, lowest first.
+    array<int> parts = [0];
+    for (int i = 0; i < digits.length; i += 1) {
+        int carry = digit_value(digits[i], radix);
+        array<int> next = [];
+        foreach (parts as p) {
+            int v = p * radix + carry;
+            next.push(v % 1000000000);
+            carry = v / 1000000000;
+        }
+        if (carry > 0) {
+            next.push(carry);
+        }
+        parts = next;
+    }
+    string out = "";
+    bool first = true;
+    foreach (parts.reversed() as p) {
+        string s = string(p);
+        if (!first) {
+            s = s.pad_start(9, "0");
+        }
+        out += s;
+        first = false;
+    }
+    return out;
+}
+
+// Whether decimal text `a` is above `b`; neither has leading zeros.
+fn decimal_above(string a, string b): bool {
+    if (a.length != b.length) {
+        return a.length > b.length;
+    }
+    return (a <=> b) > 0;
+}
+
+// An escape after `\`: a character's UTF-8 bytes, one byte from `\xNN`,
+// or nothing after an error.
+class escaped {
+    construct(public bool ok, public bytes value) {}
+}
+
+class lexer {
+    int pos = 0;
+    int n;
+    ?string doc = null;
+    // What the next token has beyond its record, made when first needed.
+    ?token_extra pending = null;
+    lexed out = new lexed();
+
+    construct(public bytes src, public bool allow_ellipsis) {
+        this.n = src.length;
+    }
+
+    fn peek(): int {
+        return this.peek_at(0);
+    }
+
+    fn peek_at(int k): int {
+        int i = this.pos + k;
+        if (i < this.n) {
+            return this.src[i];
+        }
+        return 0;
+    }
+
+    fn at_end(): bool {
+        return this.pos >= this.n;
+    }
+
+    fn text(int lo, int hi): string {
+        return text_of(this.src.slice(lo, hi));
+    }
+
+    // The character at `at`, as text.
+    fn char_at(int at): string {
+        return this.text(at, at + char_len(this.src[at]));
+    }
+
+    fn error(int lo, int hi, string message) {
+        this.out.diags.push(diag(lo: lo, hi: hi, message: message));
+    }
+
+    fn extra(): token_extra {
+        ?token_extra e = this.pending;
+        if (e is token_extra) {
+            return e;
+        }
+        token_extra made = new token_extra();
+        this.pending = made;
+        return made;
+    }
+
+    fn push(token t) {
+        t.hi = int32(this.pos);
+        ?string d = this.doc;
+        if (d is string) {
+            this.extra().doc = d;
+            this.doc = null;
+        }
+        ?token_extra e = this.pending;
+        if (e is token_extra) {
+            t.extra = int32(this.out.extras.length);
+            this.out.extras.push(e);
+            this.pending = null;
+        }
+        this.out.tokens.push(t);
+    }
+
+    fn run() {
+        while (true) {
+            this.skip_trivia();
+            if (this.at_end()) {
+                this.push(a_token(kind.eof, lo: this.pos, hi: this.pos));
+                return;
+            }
+            this.token();
+        }
+    }
+
+    // Keeps the comment that ends here, for the formatter.
+    fn note_comment(int lo) {
+        ?span last = this.out.comments.last();
+        if (last is span) {
+            if (last.lo >= lo) {
+                return;
+            }
+        }
+        this.out.comments.push(span(lo: lo, hi: this.pos));
+    }
+
+    fn skip_trivia() {
+        while (true) {
+            int b = this.peek();
+            if (b == c_space || b == c_tab || b == c_nl || b == c_cr) {
+                this.pos += 1;
+            } elseif (b == c_slash && this.peek_at(1) == c_slash) {
+                int lo = this.pos;
+                while (!this.at_end() && this.peek() != c_nl) {
+                    this.pos += 1;
+                }
+                this.note_comment(lo);
+                if (this.pos - lo >= 3 && this.src[lo + 2] == c_slash
+                        && !(this.pos - lo >= 4 && this.src[lo + 3] == c_slash)) {
+                    int from = lo + 3;
+                    if (from < this.pos && this.src[from] == c_space) {
+                        from += 1;
+                    }
+                    string line = this.text(from, this.pos).trim_end();
+                    ?string d = this.doc;
+                    if (d is string && !d.is_empty()) {
+                        this.doc = d + "\n" + line;
+                    } elseif (d is string) {
+                        this.doc = line;
+                    } else {
+                        this.doc = line;
+                    }
+                }
+            } elseif (b == c_slash && this.peek_at(1) == c_star) {
+                int lo = this.pos;
+                this.pos += 2;
+                while (true) {
+                    if (this.at_end()) {
+                        this.error(lo, lo + 2, "unterminated block comment");
+                        return;
+                    }
+                    if (this.peek() == c_star && this.peek_at(1) == c_slash) {
+                        this.pos += 2;
+                        this.note_comment(lo);
+                        break;
+                    }
+                    this.pos += 1;
+                }
+            } else {
+                return;
+            }
+        }
+    }
+
+    // Whether the source has `p` at the current position.
+    fn looking_at(bytes p): bool {
+        if (this.pos + p.length > this.n) {
+            return false;
+        }
+        for (int i = 0; i < p.length; i += 1) {
+            if (this.src[this.pos + i] != p[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    fn token() {
+        int lo = this.pos;
+        int b = this.peek();
+        if (b == c_b && this.peek_at(1) == c_dquote) {
+            this.pos += 2;
+            token t = a_token(kind.bytes_lit, lo: lo, hi: lo);
+            this.extra().data = this.bytes_lit(lo);
+            this.push(t);
+        } elseif (is_ident_start(b)) {
+            while (is_ident_continue(this.peek())) {
+                this.pos += 1;
+            }
+            string word = this.text(lo, this.pos);
+            token t = a_token(keywords.has(word) ? kind.keyword : kind.ident, lo: lo, hi: lo);
+            t.text = word;
+            this.push(t);
+        } elseif (is_digit(b)) {
+            token t = this.number();
+            this.push(t);
+        } elseif (b == c_dquote) {
+            this.pos += 1;
+            token t = a_token(kind.str, lo: lo, hi: lo);
+            this.extra().parts = this.string_lit(lo);
+            this.push(t);
+        } elseif (b == c_squote) {
+            this.pos += 1;
+            token t = a_token(kind.raw_str, lo: lo, hi: lo);
+            t.text = this.raw_string(lo);
+            this.push(t);
+        } elseif (b == c_lt && this.peek_at(1) == c_colon && (is_lower(this.peek_at(2))
+                || this.peek_at(2) == c_space || this.peek_at(2) == c_tab
+                || this.peek_at(2) == c_nl || this.peek_at(2) == c_cr)) {
+            token t = this.dsl();
+            this.push(t);
+        } elseif (this.looking_at(b"\xe2\x80\xa6")) {
+            this.pos += 3;
+            if (this.allow_ellipsis) {
+                this.push(a_token(kind.elided, lo: lo, hi: lo));
+            } else {
+                this.error(lo, this.pos, "unexpected character `…`");
+            }
+        } else {
+            foreach (punct_by_first.get(b, []) as p) {
+                if (this.looking_at(p)) {
+                    this.pos += p.length;
+                    token t = a_token(kind.punct, lo: lo, hi: lo);
+                    t.text = text_of(p);
+                    this.push(t);
+                    return;
+                }
+            }
+            string ch = this.char_at(this.pos);
+            this.pos += char_len(b);
+            if (b >= 128 && ch.is_letter()) {
+                this.error(lo, this.pos, "`" + ch + "` cannot be used in a name: names use ASCII letters, digits and `_` (section 2.2)");
+            } elseif (b == c_dollar) {
+                this.error(lo, this.pos, "PPL names have no `$` sigil (section 2.2)");
+            } else {
+                this.error(lo, this.pos, "unexpected character `" + ch + "`");
+            }
+        }
+    }
+
+    // Reads digits of a radix, with `_` allowed between digits; gives the
+    // digits without `_`.
+    fn digits(int radix): string {
+        int start = this.pos;
+        int run = this.pos;
+        string out = "";
+        while (true) {
+            int b = this.peek();
+            if (b == c_under) {
+                bool prev_digit = this.pos > start && digit_value(this.src[this.pos - 1], radix) >= 0;
+                bool next_digit = digit_value(this.peek_at(1), radix) >= 0;
+                if (!prev_digit || !next_digit) {
+                    this.error(this.pos, this.pos + 1, "`_` may only stand between two digits");
+                }
+                out += this.text(run, this.pos);
+                this.pos += 1;
+                run = this.pos;
+            } elseif (digit_value(b, radix) >= 0) {
+                this.pos += 1;
+            } else {
+                break;
+            }
+        }
+        out += this.text(run, this.pos);
+        return out;
+    }
+
+    // The value of `digits` in `radix`, into `t.value`, or `t.big` when it
+    // does not fit in 64 bits.
+    fn int_value(token t, string digits, int radix, int lo): token {
+        uint64 max = 18446744073709551615u64;
+        uint64 r = uint64(radix);
+        uint64 v = 0u64;
+        bytes ds = digits.bytes();
+        for (int i = 0; i < ds.length; i += 1) {
+            uint64 d = uint64(digit_value(ds[i], radix));
+            if (v > (max - d) / r) {
+                string big = big_decimal(ds, radix);
+                if (decimal_above(big, max_big)) {
+                    this.error(lo, this.pos, "integer literal is too large");
+                } else {
+                    this.extra().big = big;
+                }
+                return t;
+            }
+            v = v * r + d;
+        }
+        t.value = v;
+        return t;
+    }
+
+    fn number(): token {
+        int lo = this.pos;
+        int radix = 10;
+        if (this.peek() == c_0) {
+            int p = this.peek_at(1);
+            if (p == c_x) {
+                radix = 16;
+            } elseif (p == c_o) {
+                radix = 8;
+            } elseif (p == c_b) {
+                radix = 2;
+            }
+        }
+        string digits = "";
+        bool is_float = false;
+        if (radix != 10) {
+            this.pos += 2;
+            digits = this.digits(radix);
+            if (digits.is_empty()) {
+                this.error(lo, this.pos, "missing digits after the number prefix");
+                digits = "0";
+            }
+        } else {
+            digits = this.digits(10);
+            if (this.peek() == c_dot && is_digit(this.peek_at(1))) {
+                is_float = true;
+                this.pos += 1;
+                digits += "." + this.digits(10);
+            }
+            int e = this.peek();
+            int e1 = this.peek_at(1);
+            if ((e == c_e || e == c_upper_e)
+                    && (is_digit(e1) || ((e1 == c_plus || e1 == c_minus) && is_digit(this.peek_at(2))))) {
+                is_float = true;
+                digits += "e";
+                this.pos += 1;
+                if (this.peek() == c_plus || this.peek() == c_minus) {
+                    digits += this.text(this.pos, this.pos + 1);
+                    this.pos += 1;
+                }
+                digits += this.digits(10);
+            }
+        }
+        int sfx_lo = this.pos;
+        while (is_ident_continue(this.peek())) {
+            this.pos += 1;
+        }
+        string suffix = this.text(sfx_lo, this.pos);
+        bool int_suffix = suffix == "i8" || suffix == "i16" || suffix == "i32" || suffix == "i64"
+            || suffix == "u8" || suffix == "u16" || suffix == "u32" || suffix == "u64"
+            || suffix == "i128" || suffix == "u128";
+        bool float_suffix = suffix == "f32" || suffix == "f64";
+        bool unit = suffix == "ns" || suffix == "us" || suffix == "ms" || suffix == "s"
+            || suffix == "m" || suffix == "h";
+        if (suffix.is_empty()) {
+            if (is_float) {
+                token t = a_token(kind.float_lit, lo: lo, hi: lo);
+                t.text = digits;
+                return t;
+            }
+            token t = a_token(kind.int_lit, lo: lo, hi: lo);
+            t = this.int_value(t, digits, radix, lo);
+            return t;
+        }
+        if (int_suffix) {
+            token t = a_token(kind.int_lit, lo: lo, hi: lo);
+            t.suffix_no = suffix_number(suffix);
+            if (is_float) {
+                this.error(sfx_lo, this.pos, "a float literal cannot take the integer suffix `" + suffix + "`");
+            } else {
+                t = this.int_value(t, digits, radix, lo);
+            }
+            return t;
+        }
+        if (float_suffix) {
+            if (radix != 10) {
+                this.error(sfx_lo, this.pos, "`" + suffix + "` needs a decimal number");
+            }
+            token t = a_token(kind.float_lit, lo: lo, hi: lo);
+            t.text = digits;
+            t.suffix_no = suffix_number(suffix);
+            return t;
+        }
+        if (suffix == "d") {
+            // A decimal (section 5.13): its digits as they are written.
+            token t = a_token(kind.float_lit, lo: lo, hi: lo);
+            t.text = digits;
+            t.suffix_no = suffix_number(suffix);
+            if (radix != 10 || digits.contains("e") || digits.contains("E")) {
+                this.error(lo, this.pos, "a decimal literal is written with digits and a point alone, as in `12.50d`");
+                t.text = "0";
+            }
+            return t;
+        }
+        if (unit) {
+            token t = a_token(kind.duration, lo: lo, hi: lo);
+            t.suffix_no = suffix_number(suffix);
+            if (is_float || radix != 10) {
+                this.error(lo, this.pos, "a duration literal takes a whole decimal number, as in `1500ms`");
+                return t;
+            }
+            t = this.int_value(t, digits, radix, lo);
+            return t;
+        }
+        this.error(sfx_lo, this.pos, "unknown number suffix `" + suffix + "`");
+        if (is_float) {
+            token t = a_token(kind.float_lit, lo: lo, hi: lo);
+            t.text = digits;
+            return t;
+        }
+        token t = a_token(kind.int_lit, lo: lo, hi: lo);
+        t = this.int_value(t, digits, radix, lo);
+        return t;
+    }
+
+    // An escape after `\` in a double-quoted string or bytes literal.
+    fn escape(bool allow_hex_byte): escaped {
+        int lo = this.pos - 1;
+        int b = this.peek();
+        this.pos += 1;
+        if (b == c_n) {
+            return new escaped(true, b"\n");
+        } elseif (b == c_t) {
+            return new escaped(true, b"\t");
+        } elseif (b == c_r) {
+            return new escaped(true, b"\r");
+        } elseif (b == c_0) {
+            return new escaped(true, b"\0");
+        } elseif (b == c_backslash) {
+            return new escaped(true, b"\\");
+        } elseif (b == c_dquote) {
+            return new escaped(true, b"\"");
+        } elseif (b == c_lbrace) {
+            return new escaped(true, b"\{");
+        } elseif (b == c_x && allow_hex_byte) {
+            int h1 = this.peek();
+            int h2 = this.peek_at(1);
+            if (this.pos + 2 <= this.n && is_hex(h1) && is_hex(h2)) {
+                this.pos += 2;
+                return new escaped(true, byte_of(digit_value(h1, 16) * 16 + digit_value(h2, 16)));
+            }
+            this.error(lo, this.pos, "`\\x` needs two hex digits, as in `\\x89`");
+            return new escaped(false, b"");
+        } elseif (b == c_u) {
+            if (this.peek() != c_lbrace) {
+                this.error(lo, this.pos, "write a Unicode escape as `\\u\{1F600}`");
+                return new escaped(false, b"");
+            }
+            this.pos += 1;
+            int start = this.pos;
+            while (is_hex(this.peek())) {
+                this.pos += 1;
+            }
+            int len = this.pos - start;
+            if (this.peek() != c_rbrace || len == 0 || len > 6) {
+                this.error(lo, this.pos, "write a Unicode escape as `\\u\{1F600}`");
+                return new escaped(false, b"");
+            }
+            string hex = this.text(start, this.pos);
+            int cp = 0;
+            for (int i = start; i < this.pos; i += 1) {
+                cp = cp * 16 + digit_value(this.src[i], 16);
+            }
+            this.pos += 1;
+            if (cp > 1114111 || (cp >= 55296 && cp <= 57343)) {
+                this.error(lo, this.pos, "`" + hex + "` is not a Unicode code point");
+                return new escaped(false, b"");
+            }
+            return new escaped(true, utf8(cp));
+        } elseif (b == 0 && this.pos > this.src.length) {
+            return new escaped(false, b"");
+        }
+        string ch = this.char_at(this.pos - 1);
+        this.pos += char_len(b) - 1;
+        this.error(lo, this.pos, "unknown escape `\\" + ch + "`");
+        return new escaped(false, b"");
+    }
+
+    fn string_lit(int lo): array<str_part> {
+        array<str_part> parts = [];
+        // The pieces of the text between two values: joined once, since
+        // adding each to one `bytes` copied what was there at every escape,
+        // and a literal of megabytes took minutes.
+        array<bytes> text = [];
+        int run = this.pos;
+        while (true) {
+            if (this.at_end() || this.peek() == c_nl) {
+                this.error(lo, lo + 1, "unterminated string; a string ends on the line it starts (use `\\n`, or a `<:txt` block for text over several lines)");
+                break;
+            }
+            int b = this.peek();
+            if (b == c_dquote) {
+                text.push(this.src.slice(run, this.pos));
+                this.pos += 1;
+                run = this.pos;
+                break;
+            } elseif (b == c_backslash) {
+                text.push(this.src.slice(run, this.pos));
+                this.pos += 1;
+                escaped e = this.escape(false);
+                if (e.ok) {
+                    text.push(e.value);
+                }
+                run = this.pos;
+            } elseif (b == c_lbrace) {
+                text.push(this.src.slice(run, this.pos));
+                ?array<path_name> path = this.interp();
+                if (path is array<path_name>) {
+                    bytes before = text.join(b"");
+                    if (!before.is_empty()) {
+                        parts.push(new str_part(true, text_of(before)));
+                    }
+                    text = [];
+                    str_part p = new str_part(false, "");
+                    p.path = path;
+                    parts.push(p);
+                }
+                run = this.pos;
+            } else {
+                this.pos += char_len(b);
+            }
+        }
+        text.push(this.src.slice(run, this.pos));
+        bytes last = text.join(b"");
+        if (!last.is_empty() || parts.is_empty()) {
+            parts.push(new str_part(true, text_of(last)));
+        }
+        return parts;
+    }
+
+    // `{name.path}` inside a string (section 3.2).
+    fn interp(): ?array<path_name> {
+        int lo = this.pos;
+        this.pos += 1;
+        array<path_name> path = [];
+        while (true) {
+            int start = this.pos;
+            if (!is_ident_start(this.peek())) {
+                break;
+            }
+            while (is_ident_continue(this.peek())) {
+                this.pos += 1;
+            }
+            path.push(path_name(name: this.text(start, this.pos), lo: start, hi: this.pos));
+            if (this.peek() == c_dot) {
+                this.pos += 1;
+                continue;
+            }
+            break;
+        }
+        if (path.is_empty() || this.peek() != c_rbrace || this.src[this.pos - 1] == c_dot) {
+            int end = this.pos;
+            while (end < this.n && this.src[end] != c_rbrace && this.src[end] != c_dquote
+                    && this.src[end] != c_nl) {
+                end += 1;
+            }
+            string inner = this.text(lo + 1, end);
+            string trimmed = inner.trim();
+            string msg = "`\{` in a string must start a name or dotted path closed by `}`, such as `\{user.name}`; calls, operators and indexing are not allowed, and `\\\{` writes a literal brace";
+            if (trimmed != inner && !trimmed.is_empty()) {
+                msg = "no spaces are allowed inside `\{…}` in a string";
+            }
+            int hi = end + 1;
+            if (hi > this.n) {
+                hi = this.n;
+            }
+            this.error(lo, hi, msg);
+            if (end < this.n && this.src[end] == c_rbrace) {
+                this.pos = end + 1;
+            } else {
+                this.pos = end;
+            }
+            return null;
+        }
+        this.pos += 1;
+        return path;
+    }
+
+    fn raw_string(int lo): string {
+        bytes s = b"";
+        int run = this.pos;
+        while (true) {
+            if (this.at_end()) {
+                this.error(lo, lo + 1, "unterminated string");
+                break;
+            }
+            int b = this.peek();
+            if (b == c_squote) {
+                s = s + this.src.slice(run, this.pos);
+                this.pos += 1;
+                run = this.pos;
+                break;
+            }
+            int b1 = this.peek_at(1);
+            if (b == c_backslash && (b1 == c_squote || b1 == c_backslash)) {
+                s = s + this.src.slice(run, this.pos) + byte_of(b1);
+                this.pos += 2;
+                run = this.pos;
+                continue;
+            }
+            this.pos += char_len(b);
+        }
+        s = s + this.src.slice(run, this.pos);
+        return text_of(s);
+    }
+
+    fn bytes_lit(int lo): bytes {
+        bytes out = b"";
+        int run = this.pos;
+        while (true) {
+            if (this.at_end() || this.peek() == c_nl) {
+                this.error(lo, lo + 2, "unterminated bytes literal");
+                break;
+            }
+            int b = this.peek();
+            if (b == c_dquote) {
+                out = out + this.src.slice(run, this.pos);
+                this.pos += 1;
+                run = this.pos;
+                break;
+            } elseif (b == c_backslash) {
+                out = out + this.src.slice(run, this.pos);
+                this.pos += 1;
+                escaped e = this.escape(true);
+                if (e.ok) {
+                    out = out + e.value;
+                }
+                run = this.pos;
+            } else {
+                this.pos += 1;
+            }
+        }
+        return out + this.src.slice(run, this.pos);
+    }
+
+    fn word(): string {
+        int s = this.pos;
+        while (is_lower(this.peek()) || is_digit(this.peek()) || this.peek() == c_under) {
+            this.pos += 1;
+        }
+        return this.text(s, this.pos);
+    }
+
+    // `<:name:mode text :>` and its other two forms (sections 2.6 and 14.1).
+    // A bare `<:` followed by whitespace is a `txt` block.
+    fn dsl(): token {
+        int lo = this.pos;
+        this.pos += 2;
+        bool bare = !is_lower(this.peek());
+        dsl_block d = new dsl_block(bare ? "txt" : this.word());
+        d.bare = bare;
+        while (this.peek() == c_colon && is_lower(this.peek_at(1))) {
+            this.pos += 1;
+            string m = this.word();
+            if (d.modes.contains(m)) {
+                this.error(lo, this.pos, "mode `" + m + "` is written twice on this block");
+            }
+            d.modes.push(m);
+        }
+        // One whitespace character separates the header from the text.
+        int sep_lo = this.pos;
+        int b = this.peek();
+        if (b == c_space || b == c_tab || b == c_nl) {
+            this.pos += 1;
+        } elseif (b == c_cr) {
+            this.pos += 1;
+            if (this.peek() == c_nl) {
+                this.pos += 1;
+            }
+        } elseif (b == c_colon && this.peek_at(1) == c_gt) {
+        } elseif (is_ident_continue(b) || b == c_colon) {
+            this.error(this.pos, this.pos + 1, "block names and modes use lowercase letters, digits and `_`");
+        } else {
+            this.error(this.pos, this.pos + 1, "expected a space after the block name");
+        }
+        d.sep = this.text(sep_lo, this.pos);
+        int open = 0;
+        bytes close = b":>";
+        if (this.looking_at(b"\{\{")) {
+            d.form = dsl_form.brace;
+            open = 2;
+            close = b"}}:>";
+        } elseif (this.peek() == c_lbracket && this.pos + 1 < this.n
+                && this.char_at(this.pos + 1).trim().is_empty()) {
+            d.form = dsl_form.bracket;
+            open = 1;
+            close = b"]:>";
+        }
+        int text_lo = this.pos + open;
+        token t = a_token(kind.dsl, lo: lo, hi: lo);
+        ?int found = this.src.find(close, text_lo);
+        if (found is int) {
+            d.text_lo = text_lo;
+            d.text_hi = found;
+            d.text = this.text(text_lo, found);
+            this.pos = found + close.length;
+        } else {
+            string head = bare ? "<:" : "<:" + d.name;
+            this.error(lo, text_lo, "this `" + head + "` block has no closing `" + text_of(close) + "`");
+            this.pos = this.n;
+            d.text_lo = text_lo;
+            d.text_hi = this.n;
+            d.text = text_lo < this.n ? this.text(text_lo, this.n) : "";
+        }
+        this.extra().block = d;
+        return t;
+    }
+}
+
+// Lexes one file's text.
+fn lex(bytes src, bool allow_ellipsis): lexed {
+    lexer lx = new lexer(src, allow_ellipsis);
+    // Some editors on Windows start a file with a byte order mark.
+    if (src.starts_with(b"\xef\xbb\xbf")) {
+        lx.pos = 3;
+    }
+    lx.run();
+    return lx.out;
+}
+
+// Lexes code that a plugin returned, whose first byte has the place
+// `base`.
+fn lex_piece(bytes src, int base, bool allow_ellipsis): lexed {
+    lexer lx = new lexer(src, allow_ellipsis);
+    lx.run();
+    lexed out = lx.out;
+    array<token> moved = [];
+    foreach (out.tokens as t) {
+        token k = t;
+        k.lo = int32(k.lo + base);
+        k.hi = int32(k.hi + base);
+        moved.push(k);
+    }
+    out.tokens = moved;
+    foreach (out.extras as x) {
+        foreach (x.parts as p) {
+            p.path = p.path.map(fn(path_name n) => path_name(name: n.name, lo: n.lo + base, hi: n.hi + base));
+        }
+        ?dsl_block d = x.block;
+        if (d is dsl_block) {
+            d.text_lo += base;
+            d.text_hi += base;
+        }
+    }
+    out.diags = out.diags.map(fn(diag d) => diag(lo: d.lo + base, hi: d.hi + base, message: d.message));
+    out.comments = [];
+    return out;
+}

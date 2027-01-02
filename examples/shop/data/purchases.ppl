@@ -1,0 +1,154 @@
+// What was bought.
+import shop_data.ddl;
+import shop_data.rows;
+import shop_data.store;
+import std.sql;
+import std.time;
+
+public enum purchase_status: string {
+    open = "open";
+    sent = "sent";
+    delivered = "delivered";
+    cancelled = "cancelled";
+}
+
+public static readonly array<purchase_status> STATES = [purchase_status.open, purchase_status.sent, purchase_status.delivered, purchase_status.cancelled];
+
+// One line of a cart.
+public record wish {
+    int product;
+    int amount;
+}
+
+public record destination {
+    string name;
+    string address;
+    string city;
+}
+
+// There are not as many of a product as somebody wants.
+public error record too_few {
+    int product;
+    int left;
+}
+
+public record purchase {
+    int id;
+    string buyer;
+    string email;
+    string name;
+    string address;
+    string city;
+    purchase_status status;
+    int total;
+    time.datetime placed;
+}
+
+public record purchase_line {
+    int product_id;
+    string name;
+    int price;
+    int amount;
+}
+
+// Buys what is in a cart: everything, or nothing when something is not there.
+// The prices are those of the database, not of the page that somebody has open.
+public fn buy(sql.connection db, int account, array<wish> cart, destination to): !int {
+    if (cart.is_empty()) {
+        return error("the cart is empty");
+    }
+    sql.transaction t = try db.begin();
+    sql.done made = try t.insert(ddl.purchase, rows.purchase(account_id: account, name: to.name, address: to.address, city: to.city, total: 0));
+    int id = try store.id_of(made);
+    foreach (cart as w) {
+        int product = w.product;
+        int amount = w.amount;
+        // The test and the change are one statement, so two buyers cannot get the last one.
+        sql.done taken = try t.run(<:sql
+            update product set stock = stock - :amount where id = :product and on_sale and stock >= :amount
+        :>);
+        if (taken.affected == 0) {
+            auto p = try t.fetch_one(<:sql select name, stock, on_sale from product where id = :product :>);
+            if (p is null) {
+                return too_few(product: product, left: 0, message: "One of the products is not there any more");
+            }
+            int left = p.on_sale ? p.stock : 0;
+            return too_few(product: product, left: left, message: left == 0 ? "{p.name} is sold out" : "{p.name}: there are only {left} left");
+        }
+        discard try t.run(<:sql
+            insert into purchase_line (purchase_id, product_id, name, price, amount)
+            select :id, id, name, price, :amount from product where id = :product
+        :>);
+    }
+    discard try t.run(<:sql
+        update purchase set total = (select sum(price * amount) from purchase_line where purchase_id = :id) where id = :id
+    :>);
+    try t.commit();
+    return id;
+}
+
+fn made_of(purchases_list_block r): purchase {
+    return purchase(id: r.id, buyer: r.buyer, email: r.email, name: r.name, address: r.address, city: r.city, status: purchase_status.from(r.status) ?? purchase_status.open, total: r.total, placed: r.placed);
+}
+
+// The purchases, the last one first: all, or those of one account, in one state or by a text.
+public fn list(sql.connection db, ?int account = null, ?purchase_status status = null, string search = "", ?int id = null): !array<purchase> {
+    string text = search.trim();
+    string state = status?.value ?? "";
+    auto got = try db.fetch_all(<:sql
+        select p.id, a.name as buyer, a.email, p.name, p.address, p.city, p.status, p.total, p.placed
+        from purchase p
+        join account a on a.id = p.account_id
+        where 1 = 1
+        %if (id is int) { and p.id = :id }
+        %if (account is int) { and p.account_id = :account }
+        %if (state != "") { and p.status = :state }
+        %if (text != "") { and (a.name like '%' || :text || '%' or a.email like '%' || :text || '%' or p.city like '%' || :text || '%') }
+        order by p.id desc
+        limit 500
+    :>);
+    return got.map(made_of);
+}
+
+// One purchase; with `account` only when it is of that account.
+public fn by_id(sql.connection db, int id, ?int account = null): !?purchase {
+    return (try list(db, account: account, id: id)).first();
+}
+
+public fn lines(sql.connection db, int id): !array<purchase_line> {
+    return (try db.fetch_all(<:sql
+        select product_id, name, price, amount from purchase_line where purchase_id = :id order by name
+    :>)).map(fn(purchases_lines_block l) => purchase_line(product_id: l.product_id, name: l.name, price: l.price, amount: l.amount));
+}
+
+// What a purchase can become: sent after open, delivered after sent, and cancelled before
+// it is sent.
+public fn next(purchase_status now): array<purchase_status> {
+    return if (now ==) {
+        purchase_status.open: [purchase_status.sent, purchase_status.cancelled];
+        purchase_status.sent: [purchase_status.delivered];
+        purchase_status.delivered, purchase_status.cancelled: [];
+    }
+}
+
+// Changes the state. What is cancelled goes back to the shelf.
+public fn set_status(sql.connection db, int id, purchase_status to): !void {
+    sql.transaction t = try db.begin();
+    ?purchase p = try by_id(t, id);
+    if (p is null) {
+        return error("there is no purchase {id}");
+    }
+    if (!next(p.status).contains(to)) {
+        return error("a purchase that is {p.status.value} cannot become {to.value}");
+    }
+    string state = to.value;
+    discard try t.run(<:sql update purchase set status = :state where id = :id :>);
+    if (to == purchase_status.cancelled) {
+        foreach (try lines(t, id) as l) {
+            int product = l.product_id;
+            int amount = l.amount;
+            discard try t.run(<:sql update product set stock = stock + :amount where id = :product :>);
+        }
+    }
+    try t.commit();
+}

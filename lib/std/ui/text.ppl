@@ -1,0 +1,1332 @@
+// std.ui.text: fonts, measuring and line breaking for std.ui.
+//
+// The built-in faces are Noto Sans Regular and Bold and Noto Sans Mono,
+// carried inside every program. `font-family` picks a face that
+// `register` or `use_family` loaded; `monospace` (or a family with "mono" in its name)
+// gets Noto Sans Mono; any other family gets Noto Sans. Of the faces of a family
+// the nearest weight, width and slant is taken, as CSS says; one with axes has
+// them all. The mono face has no bold.
+
+import std.env;
+import std.fs;
+import std.ui.boxes;
+import std.ui.boxes.{facts, facts_of, way};
+import std.ui.css;
+import std.ui.css.{property, size, unit, value};
+import std.ui.css_fonts;
+import std.ui.css_math;
+import std.ui.dom;
+import std.ui.dom.{element, rect};
+import std.ui.draw;
+import std.ui.draw.{painter, text_ink, text_shade};
+import std.ui.flow.{text_run};
+import std.ui.inks;
+import std.ui.letters;
+import std.ui.paths;
+import std.ui.platform;
+import std.ui.surface;
+
+// How thick the strokes of a font are, as CSS counts it: 400 is regular and
+// 700 bold. A type with a rule (section 3.12).
+@rule.range(1, 1000)
+public type font_weight = int;
+
+// Loads a font file as `family` at `weight` (400 regular, 700 bold), or as its
+// `italic` one; false when it cannot be read. A font whose weight can be changed
+// is there for all its weights.
+public fn register(string family, font_weight weight, string file, bool italic = false): bool {
+    ?int f = platform.load_font(file);
+    if (f is null) {
+        return false;
+    }
+    array<float> range = axis(platform.font_axes(f), "wght");
+    float w = float(weight);
+    add_face(family, font_face(least: range.get(0) ?? w, most: range.get(2) ?? w, style: italic ? "italic" : "normal"), f, "");
+    return true;
+}
+
+// Loads a font file for the characters that no font of a text has, as those of
+// Chinese or Japanese; false when it cannot be read.
+public fn fill_in(string file): bool {
+    ?int f = platform.load_font(file);
+    if (f is int) {
+        platform.last_font(f);
+        return true;
+    }
+    return false;
+}
+
+// Which text a face of a family is for.
+record font_face {
+    float least = 400.0;
+    float most = 400.0;
+    // How wide it is, in percent.
+    float narrow = 100.0;
+    float wide = 100.0;
+    // `normal`, `italic` or `oblique`, and how far that leans, in degrees.
+    string style = "normal";
+    float from = 14.0;
+    float to = 14.0;
+    // What its rule sets of the font's axes: "wght 450 ".
+    string axes = "";
+}
+
+fn number_of(?string s, float otherwise = 0.0): float {
+    if (f = float.parse(s ?? "") is) {
+        float: return f;
+        error: return otherwise;
+    }
+}
+
+fn face_text(font_face f): string {
+    return string(f.least) + " " + string(f.most) + " " + string(f.narrow) + " " + string(f.wide) + " " + f.style + " " + string(f.from) + " " + string(f.to) + " " + f.axes;
+}
+
+fn face_from(string s): font_face {
+    array<string> w = s.split(" ");
+    fn(int): float n = fn(int i): float {
+        return number_of(w.get(i), 0.0);
+    } using (w);
+    return font_face(least: n(0), most: n(1), narrow: n(2), wide: n(3), style: w.get(4) ?? "normal", from: n(5), to: n(6), axes: w.slice(7).join(" "));
+}
+
+// The least, the usual and the most of one axis of a font; [] without it.
+fn axis(string axes, string tag): array<float> {
+    array<string> w = axes.split(" ");
+    for (int i = 0; i + 3 < w.length; i += 4) {
+        if ((w.get(i) ?? "") == tag) {
+            return w.slice(i + 1, i + 4).map(fn(string s) => number_of(s));
+        }
+    }
+    return [];
+}
+
+// Loads the font of a `@font-face`: the first file of `src` that can be read.
+public fn take_face(css.at_rule r) {
+    fn(string): ?value of = fn(string name): ?value {
+        // The last one that says something.
+        ?css.declaration d = r.declarations.filter(fn(css.declaration x) => x.name == name).last();
+        return d is css.declaration ? d.value : null;
+    } using (r);
+    ?value family = of("font-family");
+    ?value src = of("src");
+    if (family is null || src is null) {
+        return;
+    }
+    string name = css.pieces(family).map(fn(value p) => p.word).join(" ");
+    font_face about = font_face();
+    ?value weight = of("font-weight");
+    bool any = weight is null || weight.word == "auto";
+    if (weight is value && !any) {
+        array<float> two = css.pieces(weight).map(fn(value v) => v.word == "bold" ? 700.0 : (v.kind == css.kind.word ? 400.0 : v.number));
+        float a = two.first() ?? 400.0;
+        float b = two.get(1) ?? a;
+        about.least = a < b ? a : b;
+        about.most = a < b ? b : a;
+    }
+    ?value wide = of("font-stretch");
+    bool all = wide is null || wide.word == "auto";
+    if (wide is value && !all) {
+        array<float> two = css.pieces(wide).map(css_fonts.width_of);
+        float a = two.first() ?? 100.0;
+        float b = two.get(1) ?? a;
+        about.narrow = a < b ? a : b;
+        about.wide = a < b ? b : a;
+    }
+    ?value style = of("font-style");
+    about.style = "auto";
+    if (style is value) {
+        array<value> ps = css.pieces(style);
+        string word = (ps.first() ?? style).word;
+        about.style = word;
+        ?value a = ps.get(1);
+        if (a is value) {
+            float b = css_math.at(ps.get(2) ?? a, 0.0);
+            float x = css_math.at(a, 0.0);
+            about.from = x < b ? x : b;
+            about.to = x < b ? b : x;
+        }
+    }
+    ?value axes = of("font-variation-settings");
+    about.axes = axes is value ? css_fonts.axes_of(axes) : "";
+    ?value range = of("unicode-range");
+    string measures = "";
+    foreach (["size-adjust" => "size", "ascent-override" => "up", "descent-override" => "down", "line-gap-override" => "gap"] as d => word) {
+        ?value v = of(d);
+        if (v is value && v.kind == css.kind.length) {
+            measures += word + " " + string(v.number / 100.0) + " ";
+        }
+    }
+    ?value features = of("font-feature-settings");
+    foreach (css.pieces(src) as p) {
+        if (p.kind == css.kind.url) {
+            ?int f = load(p.word);
+            if (f is int) {
+                string has = platform.font_axes(f);
+                array<float> heavy = any ? axis(has, "wght") : [];
+                about.least = heavy.get(0) ?? about.least;
+                about.most = heavy.get(2) ?? about.most;
+                array<float> across = all ? axis(has, "wdth") : [];
+                about.narrow = across.get(0) ?? about.narrow;
+                about.wide = across.get(2) ?? about.wide;
+                array<float> leaning = about.style == "auto" ? axis(has, "slnt") : [];
+                if (leaning.length == 3) {
+                    about.style = "oblique";
+                    about.from = -(leaning.get(2) ?? 0.0);
+                    about.to = -(leaning.get(0) ?? 0.0);
+                }
+                int made = platform.font_measured(f, measures);
+                add_face(name, about, features is value ? platform.font_with(made, css_fonts.features_of(features).join(" ") + " ") : made, range is value ? ranges_of(range.word) : "");
+                return;
+            }
+        }
+        if (p.kind == css.kind.call && p.word == "local") {
+            string known = p.parts.map(fn(value q) => q.word).join(" ");
+            css.computed c = css.computed(font_weight: css.as_int(about.least), italic: about.style != "normal");
+            ?int f = face_in(known, c);
+            if (f is int) {
+                add_face(name, about, platform.font_measured(f / 4, measures), range is value ? ranges_of(range.word) : "");
+                return;
+            }
+        }
+    }
+}
+
+// The bytes of `data:font/ttf;base64,…` or another address of a file as a face.
+fn load(string address): ?int {
+    return platform.load_font(address.starts_with("file://") ? address.slice(7) : address);
+}
+
+// One more face of a family, for the characters of `ranges`, or for all with "".
+// Of those for the same text the last one that has a character comes first.
+fn add_face(string family, font_face given, int f, string ranges) {
+    font_face about = given;
+    if (about.style == "auto") {
+        about.style = "normal";
+    }
+    string key = "face\t" + family.lower() + "\t" + face_text(about);
+    int made = platform.font_ranged(f, ranges);
+    int had = platform.named_font(key) ?? -1;
+    discard platform.name_font(key, ranges == "" || had < 0 || had == made ? made : platform.font_chain(made, [had]));
+    platform.forget_fonts("=");
+}
+
+// `U+0-7F, U+4??` as "0-7f 400-4ff ".
+fn ranges_of(string s): string {
+    string out = "";
+    foreach (s.lower().split(",") as one) {
+        string r = one.trim();
+        if (r.starts_with("u+")) {
+            array<string> ends = r.slice(2).split("-");
+            string low = ends.get(0) ?? "0";
+            string high = ends.get(1) ?? low;
+            out += low.replace("?", "0") + "-" + high.replace("?", "f") + " ";
+        }
+    }
+    return out;
+}
+
+// A family of fonts that is installed: the files of its regular and its
+// bold face, "" for one that it does not have.
+public record font_family {
+    string name;
+    string regular = "";
+    string bold = "";
+    // Whether all its characters are as wide.
+    bool mono = false;
+}
+
+// The families that are installed, by name. It reads the head of each font
+// file, which takes a moment with thousands of them.
+public fn installed(): array<font_family> {
+    font_search search = new font_search();
+    foreach (font_folders() as dir) {
+        search.look_in(dir, 0);
+    }
+    array<font_family> out = [];
+    foreach (search.found as f) {
+        if (f.regular != "") {
+            out.push(f);
+        }
+    }
+    out.sort(fn(font_family a, font_family b) => a.name.lower() <=> b.name.lower());
+    return out;
+}
+
+fn font_folders(): array<string> {
+    string home = env.get("HOME") ?? "";
+    array<string> out = ["/usr/share/fonts", "/usr/local/share/fonts", "/System/Library/Fonts", "/Library/Fonts"];
+    if (home != "") {
+        out.push((env.get("XDG_DATA_HOME") ?? home + "/.local/share") + "/fonts");
+        out.push(home + "/.fonts");
+        out.push(home + "/Library/Fonts");
+    }
+    ?string windows = env.get("WINDIR");
+    if (windows is string) {
+        out.push(windows + "/Fonts");
+    }
+    ?string local = env.get("LOCALAPPDATA");
+    if (local is string) {
+        out.push(local + "/Microsoft/Windows/Fonts");
+    }
+    return out;
+}
+
+class font_search {
+    map<string, font_family> found = [];
+    // How far the weights found are from 400 and 700.
+    map<string, int> weights = [];
+
+    fn look_in(string dir, int depth) {
+        if (names = fs.list(dir) is) {
+            error: return;
+            default: {
+                foreach (names as name) {
+                    string file = dir + "/" + name;
+                    string low = name.lower();
+                    if (!low.ends_with(".ttf") && !low.ends_with(".otf") && !low.ends_with(".ttc")) {
+                        if (depth < 6 && !name.contains(".")) {
+                            this.look_in(file, depth + 1);
+                        }
+                        continue;
+                    }
+                    ?platform.font_about a = platform.about_font(file);
+                    if (a is null) {
+                        continue;
+                    }
+                    font_family f = this.found.get(a.family, font_family(name: a.family, mono: a.mono));
+                    // The weight nearest to 400, and to 700 for the bold one.
+                    bool bold = a.weight >= 600;
+                    string key = a.family.lower() + (bold ? "/bold" : "/regular");
+                    int off = bold ? a.weight - 700 : a.weight - 400;
+                    off = off < 0 ? -off : off;
+                    if (off < this.weights.get(key, 1000)) {
+                        this.weights[key] = off;
+                        if (bold) {
+                            f.bold = file;
+                        } else {
+                            f.regular = file;
+                        }
+                    }
+                    this.found[a.family] = f;
+                }
+            }
+        }
+    }
+}
+
+// Loads an installed family, so that `font-family` can name it.
+public fn use_family(font_family f): bool {
+    if (f.bold != "") {
+        discard register(f.name, 700, f.bold);
+    }
+    return register(f.name, 400, f.regular);
+}
+
+// Whether a family asks for a monospace face, as `monospace` and
+// `Noto Sans Mono` do.
+fn is_mono(string family): bool {
+    string f = family.lower();
+    return f == "monospace" || f.contains("mono") || f == "courier" || f == "courier new";
+}
+
+// The face for a style: that of the first family of `font-family` that there
+// is.
+public fn face(css.computed c): int {
+    string all = c.font_family;
+    if (all.contains(",")) {
+        // The others are for the characters that the first one lacks.
+        int first = -1;
+        array<int> then = [];
+        foreach (all.split(", ") as one) {
+            ?int code = face_in(one, c);
+            if (code is int) {
+                int f = code / 4;
+                if (first < 0) {
+                    first = f;
+                } elseif (f != first && !then.contains(f)) {
+                    then.push(f);
+                }
+            }
+        }
+        return first < 0 ? (c.font_weight >= 600 ? platform.BOLD : platform.REGULAR) : platform.font_chain(first, then);
+    }
+    ?int code = face_in(all, c);
+    return code is int ? code / 4 : (c.font_weight >= 600 ? platform.BOLD : platform.REGULAR);
+}
+
+// No face, and one that is another for each size, among the names that keep what
+// was found.
+const int NOTHING = 0x3FFFFFFF;
+const int SIZED = 0x3FFFFFFE;
+
+// The face of one family for a style, times 4: 1 more when it is not heavy but
+// should be, and 2 more when its letters lean; null when the family is not there.
+fn face_in(string family, css.computed c): ?int {
+    string name = family.lower();
+    string key = "=" + name + "\t" + string(c.font_weight) + (c.italic ? "i" : "") + c.font_look;
+    ?int known = platform.named_font(key);
+    if (known is int && known == SIZED) {
+        key += "\t" + string(c.font_size);
+        known = platform.named_font(key);
+    }
+    if (known is int) {
+        return known == NOTHING ? null : known;
+    }
+    array<string> all = platform.font_names("face\t" + name + "\t");
+    if (all.is_empty()) {
+        int own = NOTHING;
+        if (is_mono(family)) {
+            own = platform.MONO * 4;
+        } elseif (["sans-serif", "system-ui", "noto sans"].contains(name)) {
+            own = (c.font_weight >= 600 ? platform.BOLD : platform.REGULAR) * 4;
+        }
+        discard platform.name_font(key, own);
+        return own == NOTHING ? null : own;
+    }
+    array<string> asked = c.font_look.split(";");
+    float wide = number_of(asked.get(0), 100.0);
+    float lean = number_of(asked.get(1), -1000.0);
+    float weight = float(c.font_weight);
+    // The nearest one, by its width, its style and its weight.
+    font_face best = font_face();
+    string text = "";
+    array<float> off = [];
+    foreach (all as one) {
+        font_face f = face_from(one);
+        array<float> now = [
+            apart(wide, f.narrow, f.wide, wide > 100.0),
+            style_apart(f, c.italic, lean),
+            weight >= 400.0 && weight <= 500.0 ? middling(weight, f) : apart(weight, f.least, f.most, weight > 500.0),
+            f.most - f.least,
+        ];
+        if (text == "" || before(now, off)) {
+            best = f;
+            text = one;
+            off = now;
+        }
+    }
+    int font = platform.named_font("face\t" + name + "\t" + text) ?? platform.REGULAR;
+    string axes = platform.font_axes(font);
+    if (axes != "") {
+        if (!axis(axes, "opsz").is_empty() && (asked.get(2) ?? "") != "none" && !key.ends_with("\t" + string(c.font_size))) {
+            discard platform.name_font(key, SIZED);
+            key += "\t" + string(c.font_size);
+        }
+        font = platform.font_vary(font, place_on(axes, best, c, wide, lean, asked));
+    }
+    int code = font * 4 + (c.font_weight >= 600 && best.most < 600.0 && !axes.contains("wght") && platform.font_length(font, 1.0, platform.font_part.weight) < 600.0 ? 1 : 0) + (best.style != "normal" || axes.contains("slnt") ? 2 : 0);
+    discard platform.name_font(key, code);
+    return code;
+}
+
+// Where a style is on the axes of a font; "" where the font is anyway.
+fn place_on(string axes, font_face f, css.computed c, float wide, float lean, array<string> asked): string {
+    map<string, float> at = [
+        "wght" => within(float(c.font_weight), f.least, f.most),
+        "wdth" => within(wide, f.narrow, f.wide),
+    ];
+    if ((asked.get(2) ?? "") != "none") {
+        at["opsz"] = c.font_size;
+    }
+    if (f.style == "oblique") {
+        at["slnt"] = -within(c.italic ? (lean > -1000.0 ? lean : 14.0) : 0.0, f.from, f.to);
+    } elseif (f.style == "italic") {
+        at["ital"] = 1.0;
+    }
+    foreach ([f.axes, asked.slice(3).join(";")] as set) {
+        array<string> w = set.split(" ");
+        for (int i = 0; i + 1 < w.length; i += 2) {
+            at[w.get(i) ?? ""] = number_of(w.get(i + 1), 0.0);
+        }
+    }
+    string out = "";
+    array<string> all = axes.split(" ");
+    for (int i = 0; i + 3 < all.length; i += 4) {
+        string tag = all.get(i) ?? "";
+        float usual = number_of(all.get(i + 2), 0.0);
+        float v = within(at.get(tag, usual), number_of(all.get(i + 1), 0.0), number_of(all.get(i + 3), 0.0));
+        if (v != usual) {
+            out += tag + " " + string(v) + " ";
+        }
+    }
+    return out;
+}
+
+fn within(float v, float low, float high): float {
+    return v < low ? low : (v > high ? high : v);
+}
+
+// How far a value is from a range, where one side is looked at first.
+fn apart(float v, float low, float high, bool up): float {
+    return v >= low && v <= high ? 0.0 : (v < low ? low - v + (up ? 0.0 : 10000.0) : v - high + (up ? 10000.0 : 0.0));
+}
+
+// For weights from 400 to 500, which go up to 500 first.
+fn middling(float v, font_face f): float {
+    return f.least > 500.0 ? 20000.0 + f.least - v : apart(v, f.least, f.most, true);
+}
+
+fn style_apart(font_face f, bool italic, float lean): float {
+    if (!italic) {
+        return f.style == "normal" || f.style == "oblique" && f.from <= 0.0 && f.to >= 0.0 ? 0.0 : (f.style == "oblique" ? 1.0 + f.from.abs() : 1000.0);
+    }
+    if (lean > -1000.0) {
+        return f.style == "oblique" ? apart(lean, f.from, f.to, lean >= 11.0) : (f.style == "italic" ? 30000.0 : 40000.0);
+    }
+    return f.style == "italic" ? 0.0 : (f.style == "oblique" ? 1.0 + apart(14.0, f.from, f.to, true) : 40000.0);
+}
+
+fn before(array<float> a, array<float> b): bool {
+    foreach (a as i => x) {
+        float y = b.get(i) ?? 0.0;
+        if (x != y) {
+            return x < y;
+        }
+    }
+    return true;
+}
+
+// Whether the family of a bold text has no heavy letters itself.
+public fn lacks_bold(css.computed c): bool {
+    foreach (c.font_family.split(", ") as one) {
+        ?int code = face_in(one, c);
+        if (code is int) {
+            return code % 2 == 1;
+        }
+    }
+    return false;
+}
+
+// Whether the face for a style has leaning letters itself.
+public fn has_italic(css.computed c): bool {
+    foreach (c.font_family.split(", ") as one) {
+        ?int code = c.italic ? face_in(one, c) : null;
+        if (code is int) {
+            return code / 2 % 2 == 1;
+        }
+    }
+    return false;
+}
+
+// How large some letters are in a style, for the units `ex`, `ch` and others.
+public fn letters_of(css.computed c): css_math.letters {
+    int f = face(c);
+    float size = c.font_size;
+    platform.metrics m = platform.font_metrics(f, size);
+    return css_math.letters(ex: platform.font_length(f, size, platform.font_part.x_height), ch: platform.text_width(f, size, "0"), cap: platform.font_length(f, size, platform.font_part.cap_height), ic: platform.text_width(f, size, "水"), line: m.ascent + m.descent + m.gap, tall: m.ascent + m.descent);
+}
+
+// The height of a line of text in a style.
+public fn line_height(css.computed c): float {
+    platform.metrics m = platform.font_metrics(face(c), c.font_size);
+    return css.line_px(c, m.ascent + m.descent + m.gap);
+}
+
+// Where the baseline is in a line `height` tall, from its top.
+public fn baseline(css.computed c, float height): float {
+    platform.metrics m = platform.font_metrics(face(c), c.font_size);
+    return (height - m.ascent - m.descent) / 2.0 + m.ascent;
+}
+
+public fn width(css.computed c, string s): float {
+    return platform.text_width(face(c), c.font_size, s);
+}
+
+// The lines of `s` in a style, broken to fit `max` pixels where the style
+// allows: white-space normal joins runs of spaces and newlines and breaks
+// between words; nowrap joins them and never breaks; pre keeps them and
+// breaks at newlines only. A word longer than a line stays whole.
+public fn lines(css.computed c, string s, float max): array<string> {
+    if (c.white_space == css.white_space.pre) {
+        return s.split("\n");
+    }
+    array<string> words = s.replace("\n", " ").replace("\t", " ").split(" ").filter(fn(string w) => w != "");
+    if (c.white_space == css.white_space.nowrap) {
+        return [words.join(" ")];
+    }
+    array<string> out = [];
+    string line = "";
+    int f = face(c);
+    float space = platform.text_width(f, c.font_size, " ");
+    float used = 0.0;
+    foreach (words as w) {
+        float ww = platform.text_width(f, c.font_size, w);
+        if (line == "") {
+            line = w;
+            used = ww;
+        } elseif (used + space + ww <= max + 0.01) {
+            line += " " + w;
+            used += space + ww;
+        } else {
+            out.push(line);
+            line = w;
+            used = ww;
+        }
+    }
+    if (line != "" || out.is_empty()) {
+        out.push(line);
+    }
+    return out;
+}
+
+// The width of the longest word, the narrowest the text can be.
+public fn min_width(css.computed c, string s): float {
+    if (c.white_space != css.white_space.normal) {
+        return widest(c, lines(c, s, 1.0e9));
+    }
+    float out = 0.0;
+    foreach (s.replace("\n", " ").split(" ") as w) {
+        float ww = width(c, w);
+        if (ww > out) {
+            out = ww;
+        }
+    }
+    return out;
+}
+
+public fn widest(css.computed c, array<string> ls): float {
+    float out = 0.0;
+    foreach (ls as l) {
+        float w = width(c, l);
+        if (w > out) {
+            out = w;
+        }
+    }
+    return out;
+}
+
+// ---- the text of an element on lines (std.ui.lines) ----
+
+// Whether there is nothing in a text but what CSS takes for spaces.
+public fn is_blank(string s): bool {
+    if (s == "") {
+        return true;
+    }
+    if (s.trim() != "") {
+        return false;
+    }
+    return !s.chars().any(fn(string c) => c != " " && c != "\t" && c != "\n" && c != "\r");
+}
+
+// What of the style of an element its look goes by, beside what it has from its parent.
+record look_key {
+    string family;
+    float size;
+    int weight;
+    bool italic;
+    string font;
+    int color;
+    css.text_align align;
+    float line;
+    css.white_space space;
+}
+
+fn key_of(css.computed c): look_key {
+    return look_key(family: c.font_family, size: c.font_size, weight: c.font_weight, italic: c.italic, font: c.font_look, color: c.color, align: c.text_align, line: c.line_height, space: c.white_space);
+}
+
+// How the text of an element looks, and how it goes on lines. Elements whose texts look
+// the same share one, see `look_of`; so nothing changes it once it is made.
+public class look {
+    public readonly int color;
+    public private(set) int face;
+    public private(set) float size;
+    // The look of its small capitals, and what they are made of: "" for none,
+    // "low" for small letters, "high" for capitals, "all" for both.
+    public private(set) ?look small = null;
+    public private(set) string caps = "";
+    // Lines that go down: 1 for letters that lie to the right, 2 to the left.
+    // `mid` is how far their baseline is from the middle of the line.
+    public private(set) int turn = 0;
+    public private(set) float mid = 0.0;
+    // Whether its letters stand upright there, or all in one place; and the look
+    // of those that do beside others.
+    public private(set) bool stands = false;
+    public private(set) bool one = false;
+    public private(set) ?look stand = null;
+    // How far its letters are above the baseline, as small ones up there.
+    public private(set) float rise = 0.0;
+    // How much further apart its letters are, for text with notes over it.
+    public private(set) float spread = 0.0;
+    // Between letters of East Asia and others.
+    public private(set) float apart = 0.0;
+    public private(set) bool apart_letters = false;
+    public private(set) bool apart_numbers = false;
+    // How many letters a word has at least, and before and after its hyphen.
+    public private(set) array<int> cuts = [];
+    // `text-wrap-style`, and what `hanging-punctuation` lets stick out.
+    public private(set) string even = "auto";
+    public private(set) bool hangs_first = false;
+    public private(set) bool hangs_last = false;
+    // `text-box-edge`: where its letters end for `text-box-trim`.
+    public private(set) array<string> edges = [];
+    public private(set) string hangs_end = "";
+    // Between letters, and how much wider spaces are.
+    public private(set) float letter = 0.0;
+    public private(set) float word = 0.0;
+    // How high its letters are above and below the baseline, how high a line is
+    // and how much of that is above them.
+    public private(set) float up = 0.0;
+    public private(set) float down = 0.0;
+    public private(set) float line = 0.0;
+    public private(set) float half = 0.0;
+    bool web = false;
+    // Whether some letters stand nearer to others, by the font.
+    public private(set) bool nears = false;
+    public private(set) float x_height = 0.0;
+    // Whether the baseline is in the middle of the letters, as when the lines go
+    // down.
+    public private(set) bool central = false;
+    // `white-space-collapse`: "collapse", "preserve" and the others.
+    public private(set) string keep = "collapse";
+    public private(set) bool wraps = true;
+    // Whether a word that is longer than a line is cut, and whether that counts
+    // for how narrow the text can be.
+    public private(set) bool splits = false;
+    public private(set) bool anywhere = false;
+    public private(set) string breaks = "normal";
+    public private(set) string strict = "auto";
+    public private(set) bool hyphens = true;
+    // Whether words may be cut where the language lets them.
+    public private(set) bool cuts_words = false;
+    public private(set) string hyphen = "-";
+    public private(set) size indent = size();
+    public private(set) bool indent_each = false;
+    public private(set) bool indent_hangs = false;
+    public private(set) string align = "start";
+    public private(set) string align_last = "auto";
+    // Room for the marks of `text-emphasis` above the letters, and below them.
+    public private(set) float mark_up = 0.0;
+    public private(set) float mark_down = 0.0;
+    public private(set) string justify = "auto";
+    // How many lines show, or 0 for all.
+    public private(set) int clamp = 0;
+    // What stands for text that is over the end, or "".
+    public private(set) string ellipsis = "";
+    array<string> cases = [];
+    float tab = 8.0;
+    bool tab_letters = true;
+
+    construct(element e, float part = 1.0, bool upright = false) {
+        css.computed c = e.computed;
+        this.color = c.color;
+        this.face = face(c);
+        this.size = c.font_size * part;
+        ?css.passed_style known = e.css_box.passed;
+        if (known is css.passed_style && (known.web || !known.given.is_empty()) && !platform.in_cells()) {
+            this.font_parts(known, e, part);
+        }
+        platform.metrics m = platform.font_metrics(this.face, this.size);
+        this.up = m.ascent;
+        this.down = m.descent;
+        float gap = m.gap;
+        ?css.passed_style p = e.css_box.passed;
+        if (p is css.passed_style && p.web) {
+            // On pages lines stand on whole pixels, as browsers have it.
+            this.web = true;
+            this.up = this.up.round();
+            this.down = this.down.round();
+            gap = gap.round();
+        }
+        this.line = css.line_px(c, this.up + this.down + gap);
+        this.half = this.leading();
+        this.x_height = platform.font_length(this.face, this.size, platform.font_part.x_height);
+        if (c.white_space == css.white_space.pre) {
+            this.keep = "preserve";
+            this.wraps = false;
+        } elseif (c.white_space == css.white_space.nowrap) {
+            this.wraps = false;
+        }
+        this.align = c.text_align == css.text_align.left ? "left" : (c.text_align == css.text_align.center ? "center" : "right");
+        ?css.own_style o = e.css_box.own;
+        if (o is css.own_style) {
+            this.own_parts(o, facts_of(e));
+        }
+        if (p is css.passed_style) {
+            this.passed_parts(p, e, part, upright);
+        }
+    }
+
+    // What `font-variant`, `font-feature-settings` and `font-size-adjust` do.
+    private fn font_parts(css.passed_style p, element e, float part) {
+        ?value adjust = p.value_of(property.font_size_adjust);
+        if (adjust is value && adjust.word != "none") {
+            this.size = adjusted(this.face, this.size, adjust, e);
+        }
+        ?value colors = p.value_of(property.font_palette);
+        if (colors is value && colors.word != "normal") {
+            string how = colors.word;
+            if (how.starts_with("--")) {
+                dom.tree_state t = dom.tree_of(e);
+                how = e.computed.font_family.split(", ").map(fn(string family) => t.palettes.get(family.lower() + "/" + colors.word, "")).filter(fn(string x) => x != "").first() ?? "";
+            }
+            this.face = platform.font_made("painted", this.face, how);
+        }
+        array<string> on = [];
+        array<string> last = [];
+        ?value near = p.value_of(property.font_kerning);
+        string kerning = near is value ? near.word : "auto";
+        ?value care = p.value_of(property.text_rendering);
+        if (care is value && kerning == "auto" && care.word != "auto") {
+            // For speed letters are taken as they come.
+            kerning = care.word == "optimizespeed" ? "none" : "normal";
+        }
+        // What a font does by itself, on pages as in browsers; not in windows, which look
+        // as they always did.
+        string own = "";
+        if (p.web) {
+            ?value apart = p.value_of(property.letter_spacing);
+            bool joined = apart is null || apart.word == "normal" || apart.number == 0.0;
+            ?value spread = p.value_of(property.text_justify);
+            joined = joined && !(spread is value && spread.word == "inter-character");
+            own = "ccmp 1 rlig 1 calt 1 " + (joined && !(care is value && care.word == "optimizespeed") ? "liga 1 clig 1 " : "") + (kerning == "auto" ? "kern 1 " : "");
+        }
+        this.nears = kerning == "normal" || kerning == "auto" && p.web;
+        if (own != "") {
+            this.face = platform.font_with(this.face, "?" + own);
+        }
+        if (kerning != "auto") {
+            on.push(kerning == "normal" ? "kern 1" : "kern 0");
+        }
+        foreach (FEATURED as q) {
+            ?value v = p.value_of(q);
+            if (v is null || v.word == "normal") {
+                continue;
+            }
+            foreach (css.pieces(v) as one) {
+                on.push(...FEATURES.get(one.word, []));
+                if (one.kind == css.kind.call) {
+                    on.push(...alternates(e, one));
+                }
+            }
+        }
+        ?value caps = p.value_of(property.font_variant_caps);
+        if (caps is value && caps.word != "normal" && part == 1.0) {
+            string first = (FEATURES.get(caps.word, []).last() ?? "smcp 1").slice(0, 4);
+            ?value makes = p.value_of(property.font_synthesis_small_caps);
+            if (caps.word != "titling-caps" && !platform.font_has(this.face, first) && !(makes is value && makes.word == "none")) {
+                this.caps = caps.word == "unicase" ? "high" : (caps.word.starts_with("all-") ? "all" : "low");
+            }
+        }
+        ?value where = p.value_of(property.font_variant_position);
+        if (where is value && where.word != "normal" && part == 1.0) {
+            if (!platform.font_has(this.face, where.word == "sub" ? "subs" : "sups")) {
+                this.caps = "every";
+            }
+        }
+        ?value given = p.value_of(property.font_feature_settings);
+        if (given is value && given.word != "normal") {
+            last = css_fonts.features_of(given);
+        }
+        on.push(...last);
+        if (!on.is_empty()) {
+            this.face = platform.font_with(this.face, on.join(" ") + " ");
+        }
+        if (this.caps != "") {
+            look low = new look(e, this.caps == "every" ? 0.6 : 0.8);
+            low.rise = this.caps != "every" ? 0.0 : (where is value && where.word == "sub" ? -0.15 : 0.35) * this.size;
+            this.small = low;
+        }
+    }
+
+    // How much of a line is above its letters beside their own height; on pages
+    // whole pixels, as browsers have it.
+    private fn leading(): float {
+        float half = (this.line - this.up - this.down) / 2.0;
+        return this.web ? half.floor() : half;
+    }
+
+    private fn own_parts(css.own_style o, facts f) {
+        ?value n = o.value_of(property.line_clamp);
+        if (n is value && n.word != "none") {
+            this.clamp = css.as_int(css_math.at(n, 0.0));
+        }
+        ?value v = o.value_of(property.text_overflow);
+        if (v is value && (f.over_x != "visible" || f.over_y != "visible")) {
+            value end = css.pieces(v).last() ?? v;
+            this.ellipsis = end.kind == css.kind.text ? end.word.replace("\n", " ").replace("\r", " ").replace("\t", " ").replace("\u{C}", " ") : (end.word == "ellipsis" ? "…" : "");
+        }
+    }
+
+    private fn passed_parts(css.passed_style p, element e, float scale, bool upright) {
+        fn(property, string): string word = fn(property q, string otherwise): string {
+            ?value v = p.value_of(q);
+            return v is value ? v.word : otherwise;
+        } using (p);
+        fn(property): float length = fn(property q): float {
+            ?value v = p.value_of(q);
+            return v is value ? css.size_of(v).px(0.0) : 0.0;
+        } using (p);
+        if (p.given.is_empty()) {
+            return;
+        }
+        this.keep = word(property.white_space_collapse, this.keep);
+        this.wraps = word(property.text_wrap_mode, this.wraps ? "wrap" : "nowrap") == "wrap";
+        this.align = word(property.text_align, this.align);
+        this.align_last = word(property.text_align_last, "auto");
+        ?value mark = p.value_of(property.text_emphasis_style);
+        if (mark is value && !(mark.kind == css.kind.word && mark.word == "none")) {
+            ?value side = p.value_of(property.text_emphasis_position);
+            if (side is value && inks.is_under(side, p)) {
+                this.mark_down = this.size / 2.0;
+            } else {
+                this.mark_up = this.size / 2.0;
+            }
+        }
+        this.justify = word(property.text_justify, "auto");
+        this.letter = length(property.letter_spacing);
+        ?value spaced = p.value_of(property.word_spacing);
+        if (spaced is value) {
+            this.word = css.size_of(spaced).px(platform.text_width(this.face, this.size, " "));
+        }
+        ?value l = p.value_of(property.letter_spacing);
+        if (l is value) {
+            this.letter = css.size_of(l).px(this.size);
+        }
+        this.breaks = word(property.word_break, "normal");
+        this.strict = word(property.line_break, "auto");
+        string over = word(property.overflow_wrap, "normal");
+        this.splits = over != "normal" || this.breaks == "break-word";
+        this.anywhere = over == "anywhere" || this.breaks == "break-word";
+        this.hyphens = word(property.hyphens, "manual") != "none";
+        this.cuts_words = word(property.hyphens, "manual") == "auto" && this.wraps && this.strict != "anywhere";
+        ?value h = p.value_of(property.hyphenate_character);
+        if (h is value && h.kind == css.kind.text) {
+            this.hyphen = h.word;
+        }
+        ?value i = p.value_of(property.text_indent);
+        if (i is value) {
+            foreach (css.pieces(i) as part) {
+                if (part.word == "each-line") {
+                    this.indent_each = true;
+                } elseif (part.word == "hanging") {
+                    this.indent_hangs = true;
+                } else {
+                    this.indent = css.size_of(part);
+                }
+            }
+        }
+        ?value t = p.value_of(property.text_transform);
+        if (t is value) {
+            this.cases = css.pieces(t).map(fn(value x) => x.word).filter(fn(string w) => w != "none");
+            // The width last, also of letters that come from another one.
+            this.cases.sort(fn(string a, string b) => (a.starts_with("full") ? 1 : 0) <=> (b.starts_with("full") ? 1 : 0));
+        }
+        ?value limits = p.value_of(property.hyphenate_limit_chars);
+        if (limits is value && limits.word != "auto") {
+            array<int> n = css.pieces(limits).map(fn(value x) => x.word == "auto" ? 0 : css.as_int(x.number));
+            this.cuts = [n.get(0) ?? 0, n.get(1) ?? 0, n.get(2) ?? n.get(1) ?? 0];
+        }
+        this.even = word(property.text_wrap_style, "auto");
+        ?value edge = p.value_of(property.text_box_edge);
+        if (edge is value) {
+            this.edges = css.pieces(edge).map(fn(value x) => x.word);
+        }
+        ?value hangs = p.value_of(property.hanging_punctuation);
+        if (hangs is value && hangs.word != "none") {
+            foreach (css.pieces(hangs) as x) {
+                this.hangs_first = this.hangs_first || x.word == "first";
+                this.hangs_last = this.hangs_last || x.word == "last";
+                this.hangs_end = x.word.ends_with("-end") ? x.word : this.hangs_end;
+            }
+        }
+        ?value spaces = p.value_of(property.text_autospace);
+        if (spaces is value && spaces.word != "no-autospace") {
+            array<string> says = css.pieces(spaces).map(fn(value x) => x.word);
+            bool both = says.contains("normal") || says.contains("auto");
+            this.apart = this.size / 8.0;
+            this.apart_letters = both || says.contains("ideograph-alpha");
+            this.apart_numbers = both || says.contains("ideograph-numeric");
+        }
+        ?value b = p.value_of(property.tab_size);
+        if (b is value) {
+            this.tab_letters = b.unit == unit.number;
+            this.tab = b.number;
+        }
+        string mode = platform.in_cells() ? "horizontal-tb" : word(property.writing_mode, "horizontal-tb");
+        string stands = word(property.text_orientation, "mixed");
+        this.turn = mode == "horizontal-tb" || platform.in_cells() ? 0 : (mode == "sideways-lr" ? 2 : 1);
+        this.central = mode.starts_with("vertical") && stands != "sideways";
+        if (mode == "vertical-lr") {
+            float room = this.mark_up;
+            this.mark_up = this.mark_down;
+            this.mark_down = room;
+        }
+        if (mode == "vertical-lr" && !this.central) {
+            // The letters lie with their feet to where the lines start.
+            float up = this.up;
+            this.up = this.down;
+            this.down = up;
+        }
+        if (this.central) {
+            this.one = word(property.text_combine_upright, "none") == "all";
+            this.stands = this.one || upright || stands == "upright";
+            if (!this.stands && scale == 1.0) {
+                this.stand = new look(e, 1.0, true);
+            }
+            this.mid = (this.up - this.down) / 2.0;
+            float all = this.up + this.down;
+            this.up = all / 2.0;
+            this.down = all / 2.0;
+        }
+        this.half = this.leading();
+        if (mode == "vertical-lr") {
+            // The whole pixels are taken off over the letters, where such lines end.
+            this.half = this.line - this.up - this.down - this.half;
+        }
+    }
+
+    // For text with notes over it: its letters are `by` further apart, and it stays on
+    // one line.
+    fn stretch(float by) {
+        this.spread = by;
+        this.wraps = false;
+    }
+
+    // How wide a text is, with what `letter-spacing` puts after each letter.
+    fn width(string s): float {
+        if (this.stands) {
+            if (this.one) {
+                return this.size;
+            }
+            float all = 0.0;
+            foreach (s.chars() as c) {
+                all += (letters.is_mark(c) ? 0.0 : (letters.is_ideograph(c) ? this.size : (c == " " ? platform.text_width(this.face, this.size, c) : 2.0 * this.up))) + this.letter;
+            }
+            return all;
+        }
+        float w = platform.text_width(this.face, this.size, s);
+        if (this.letter + this.spread != 0.0) {
+            w += (this.letter + this.spread) * float(letters.gaps_in(s));
+        }
+        if (this.word != 0.0) {
+            w += this.word * float(s.chars().filter(fn(string x) => x == " " || x == "\u{A0}").length);
+        }
+        return w;
+    }
+
+    // How far the next stop of a tab is.
+    fn tab_after(float used): float {
+        float each = css.in_reach(this.tab_letters ? this.tab * (platform.text_width(this.face, this.size, " ") + this.letter + this.word) : this.tab);
+        if (each <= 0.0) {
+            return 0.0;
+        }
+        float to = ((used / each).floor() + 1.0) * each;
+        return to - used < 0.5 * platform.text_width(this.face, this.size, "0") ? to + each - used : to - used;
+    }
+
+    // The text as `text-transform` has it; `before` is the letter before it, and
+    // `language` that of the text.
+    fn transformed(string s, string before, string language = ""): string {
+        string out = s;
+        foreach (this.cases as how) {
+            if (how == "uppercase") {
+                out = letters.large(out, language);
+            } elseif (how == "lowercase") {
+                out = letters.small(out, language);
+            } elseif (how == "capitalize") {
+                out = letters.capitalized(out, before != "" && before.is_letter(), language);
+            } elseif (how == "full-width") {
+                out = letters.full_width(out);
+            } elseif (how == "full-size-kana") {
+                out = letters.full_size_kana(out);
+            }
+        }
+        return out;
+    }
+}
+
+const array<property> FEATURED = [property.font_variant_ligatures, property.font_variant_caps, property.font_variant_alternates, property.font_variant_numeric, property.font_variant_east_asian, property.font_variant_position];
+
+// The features of a font that stand for the words of `font-variant`.
+const map<string, array<string>> FEATURES = [
+    "none" => ["liga 0", "clig 0", "dlig 0", "hlig 0", "calt 0"],
+    "common-ligatures" => ["liga 1", "clig 1"],
+    "no-common-ligatures" => ["liga 0", "clig 0"],
+    "discretionary-ligatures" => ["dlig 1"],
+    "no-discretionary-ligatures" => ["dlig 0"],
+    "historical-ligatures" => ["hlig 1"],
+    "no-historical-ligatures" => ["hlig 0"],
+    "contextual" => ["calt 1"],
+    "no-contextual" => ["calt 0"],
+    "small-caps" => ["smcp 1"],
+    "all-small-caps" => ["c2sc 1", "smcp 1"],
+    "petite-caps" => ["pcap 1"],
+    "all-petite-caps" => ["c2pc 1", "pcap 1"],
+    "unicase" => ["unic 1"],
+    "titling-caps" => ["titl 1"],
+    "lining-nums" => ["lnum 1"],
+    "oldstyle-nums" => ["onum 1"],
+    "proportional-nums" => ["pnum 1"],
+    "tabular-nums" => ["tnum 1"],
+    "diagonal-fractions" => ["frac 1"],
+    "stacked-fractions" => ["afrc 1"],
+    "ordinal" => ["ordn 1"],
+    "slashed-zero" => ["zero 1"],
+    "jis78" => ["jp78 1"],
+    "jis83" => ["jp83 1"],
+    "jis90" => ["jp90 1"],
+    "jis04" => ["jp04 1"],
+    "simplified" => ["smpl 1"],
+    "traditional" => ["trad 1"],
+    "full-width" => ["fwid 1"],
+    "proportional-width" => ["pwid 1"],
+    "ruby" => ["ruby 1"],
+    "sub" => ["subs 1"],
+    "super" => ["sups 1"],
+    "historical-forms" => ["hist 1"],
+];
+
+// `stylistic(…)` and the like: the features by the names that
+// `@font-feature-values` gave them.
+fn alternates(element e, value call): array<string> {
+    dom.tree_state t = dom.tree_of(e);
+    array<string> out = [];
+    foreach (e.computed.font_family.split(", ") as family) {
+        foreach (call.parts as name) {
+            array<int> n = t.features.get(family.lower() + "/" + call.word + "/" + name.word, []);
+            foreach (n as i => one) {
+                string two = (one < 10 ? "0" : "") + one;
+                if (call.word ==) {
+                    "stylistic": out.push("salt " + one);
+                    "styleset": out.push("ss" + two + " 1");
+                    "character-variant": {
+                        if (i == 0) {
+                            out.push("cv" + two + " " + (n.get(1) ?? 1));
+                        }
+                    }
+                    "swash": out.push("swsh " + one, "cswh " + one);
+                    "ornaments": out.push("ornm " + one);
+                    "annotation": out.push("nalt " + one);
+                    default: {}
+                }
+            }
+        }
+        if (!out.is_empty()) {
+            break;
+        }
+    }
+    return out;
+}
+
+// The size that makes small letters as high as `font-size-adjust` wants them.
+fn adjusted(int own, float size, value v, element e): float {
+    string by = "ex-height";
+    value to = v;
+    foreach (css.pieces(v) as x) {
+        if (x.kind == css.kind.length || x.word == "from-font") {
+            to = x;
+        } else {
+            by = x.word;
+        }
+    }
+    fn(int): float part = fn(int font): float {
+        if (by ==) {
+            "cap-height": return platform.font_length(font, 100.0, platform.font_part.cap_height) / 100.0;
+            "ch-width": return platform.text_width(font, 100.0, "0") / 100.0;
+            "ic-width", "ic-height": return platform.text_width(font, 100.0, "水") / 100.0;
+            default: return platform.font_length(font, 100.0, platform.font_part.x_height) / 100.0;
+        }
+    } using (by);
+    float want = to.number;
+    if (to.word == "from-font") {
+        // That of the element that says so.
+        element at = e;
+        while (true) {
+            ?css.own_style o = at.css_box.own;
+            ?element up = at.parent;
+            if (o is css.own_style && o.given.has(property.font_size_adjust.value) || up is null) {
+                break;
+            }
+            at = up;
+        }
+        want = part(face(at.computed));
+    }
+    float has = part(own);
+    float made = has > 0.0 ? size * want / has : size;
+    return made < css.LARGEST_FONT ? (made > 0.0 ? made : 0.0) : css.LARGEST_FONT;
+}
+
+// How far the letters of a line go up from its baseline, or down, as
+// `text-box-edge` counts it.
+public fn edge_of(look o, bool over): float {
+    string first = o.edges.first() ?? "auto";
+    string second = o.edges.get(1) ?? "text";
+    if (!over) {
+        return second == "alphabetic" ? 0.0 : o.down;
+    }
+    if (first == "cap" || first == "ex") {
+        return platform.font_length(o.face, o.size, first == "cap" ? platform.font_part.cap_height : platform.font_part.x_height).round();
+    }
+    return o.up;
+}
+
+// A look that several elements of a tree may have, and what it was made of.
+public class shared_look {
+    public readonly look look;
+    readonly look_key key;
+    readonly ?css.passed_style passed;
+
+    construct(element e, look_key key) {
+        this.look = new look(e);
+        this.key = key;
+        this.passed = e.css_box.passed;
+    }
+
+    fn fits(look_key key, ?css.passed_style passed): bool {
+        ?css.passed_style mine = this.passed;
+        return (mine is css.passed_style ? passed is css.passed_style && mine == passed : passed is null) && this.key == key;
+    }
+}
+
+// So many looks are kept to be used again: neighbors have the same few.
+const int LOOKS = 16;
+
+public fn look_of(element e): look {
+    dom.css_box b = e.css_box;
+    ?look had = b.look;
+    if (had is look) {
+        return had;
+    }
+    ?dom.tree_state tree = b.tree;
+    ?css.own_style own = b.own;
+    if (tree is null || own is css.own_style && (own.given.has(property.line_clamp.value) || own.given.has(property.text_overflow.value))) {
+        look made = new look(e);
+        b.look = made;
+        return made;
+    }
+    look_key key = key_of(e.computed);
+    for (int i = tree.looks.length - 1; i >= 0; i--) {
+        ?shared_look s = tree.looks.get(i);
+        if (s is shared_look && s.fits(key, b.passed)) {
+            b.look = s.look;
+            return s.look;
+        }
+    }
+    shared_look s = new shared_look(e, key);
+    if (tree.looks.length >= LOOKS) {
+        discard tree.looks.remove(0);
+    }
+    tree.looks.push(s);
+    b.look = s.look;
+    return s.look;
+}
+
+// The look of an element whose text has notes over it: one of its own.
+public fn stretch(element e, float by) {
+    look o = new look(e);
+    o.stretch(by);
+    e.css_box.look = o;
+}
+
+// Paints some text of a line: `at` starts at its left, on its baseline.
+public fn paint_run(painter p, look o, text_run r, rect at) {
+    ?text_ink ink = p.ink;
+    ?look other = r.how == "" ? null : (r.how == "up" ? o.stand : o.small);
+    if (other is look) {
+        paint_run(p, other, r with { how: "" }, at);
+        return;
+    }
+    if (o.turn != 0) {
+        if (o.stands) {
+            paint_upright(p, o, r, at);
+        } else {
+            turned(p, o, at, fn(painter q) {
+                paint_flat(q, o, r, rect(x: 0.0, y: o.mid));
+            } using (o, r));
+        }
+        return;
+    }
+    paint_flat(p, o, r, at);
+}
+
+// Paints in the direction of lines that go down, or up, from their start: `at`
+// is the line, its x where the middle of the letters is.
+public fn turned(painter p, look o, rect at, fn(painter): void paints) {
+    ?text_ink ink = p.ink;
+    if (ink is text_ink && !ink.shades.is_empty()) {
+        bool down = o.turn == 1;
+        p.ink = ink with { shades: ink.shades.map(fn(text_shade s) => s with { x: down ? s.y : -s.y, y: down ? -s.x : s.x }) };
+    }
+    bool had = p.turned;
+    p.turned = true;
+    p.begin_group();
+    paints(p);
+    rect r = draw.extent_of(p.list);
+    // The letters stand on whole pixels.
+    float ax = (at.x - o.mid).round() + o.mid;
+    float ay = at.y.round();
+    array<float> m = o.turn == 1 ? [0.0, 1.0, -1.0, 0.0, ax, ay] : [0.0, -1.0, 1.0, 0.0, ax, ay + at.h];
+    p.end_group("T " + paths.ns(m), o.turn == 1 ? rect(x: at.x - r.y - r.h, y: at.y + r.x, w: r.h, h: r.w) : rect(x: at.x + r.y, y: at.y + at.h - r.x - r.w, w: r.h, h: r.w));
+    p.turned = had;
+    p.ink = ink;
+}
+
+// Letters that stand upright, one below the other, or all in one place.
+fn paint_upright(painter p, look o, text_run r, rect at) {
+    platform.metrics m = platform.font_metrics(o.face, o.size);
+    float high = m.ascent + m.descent;
+    if (o.one) {
+        float w = platform.text_width(o.face, o.size, r.s);
+        float y = at.y + (at.h - high) / 2.0 + m.ascent;
+        if (w <= o.size + 0.01) {
+            ink_words(p, o, o.size, at.x - w / 2.0, y, r.s, 0.0, 0.0);
+            return;
+        }
+        // Narrower letters, as high as the others.
+        float by = o.size / w;
+        p.begin_group();
+        ink_words(p, o, o.size, 0.0, y, r.s, 0.0, 0.0);
+        rect e = draw.extent_of(p.list);
+        float left = at.x - o.size / 2.0;
+        p.end_group("T " + paths.ns([by, 0.0, 0.0, 1.0, left, 0.0]), rect(x: left + e.x * by, y: e.y, w: e.w * by, h: e.h));
+        return;
+    }
+    float y = at.y.round();
+    ?text_ink ink = p.ink;
+    fn(bool): void rules = fn(bool above) {
+        if (ink is text_ink && !ink.lines.is_empty()) {
+            turned(p, o, at, fn(painter q) {
+                inks.rules(q, ink.lines, above, 0.0, o.mid, o.width(r.s));
+            } using (ink, above, o, r));
+        }
+    } using (p, o, r, at, ink);
+    rules(false);
+    foreach (r.s.chars() as c) {
+        float step = o.width(c);
+        float mid = y + (step - o.letter) / 2.0;
+        if (ink is text_ink) {
+            p.ink = ink with { lines: [], mark: "" };
+        }
+        ink_words(p, o, o.size, at.x - platform.text_width(o.face, o.size, c) / 2.0, mid - high / 2.0 + m.ascent, c, 0.0, 0.0);
+        if (ink is text_ink) {
+            p.ink = null;
+            inks.mark_beside(p, ink, o.face, o.size, at.x, mid, c);
+        }
+        p.ink = ink;
+        y += step;
+    }
+    rules(true);
+}
+
+fn paint_flat(painter p, look o, text_run r, rect at) {
+    float apart = o.letter + o.spread;
+    if (apart != 0.0 && letters.gaps_in(r.s) != r.s.length) {
+        bool joined = letters.is_cursive(r.s);
+        ink_words(p, o, o.size, at.x, at.y, joined ? r.s : letters.without_marks(r.s), joined ? 0.0 : apart, o.word);
+        return;
+    }
+    ink_words(p, o, o.size, at.x, at.y, r.s, apart, o.word);
+}
+
+fn ink_words(painter p, look o, float size, float x, float y, string s, float letter, float word) {
+    ?text_ink ink = p.ink;
+    if (ink is text_ink || letter != 0.0 || word != 0.0) {
+        p.ink = null;
+        inks.paint(p, ink ?? text_ink(), o.face, size, x, y, s, o.color, letter, word);
+        p.ink = ink;
+        return;
+    }
+    p.text(o.face, size, x, y, s, o.color);
+}

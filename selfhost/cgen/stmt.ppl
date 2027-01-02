@@ -1,0 +1,1257 @@
+// Statements, functions and the program's entry point.
+//
+// Loops are C `for (;;)` loops with a label for `continue` and one for
+// `break`, so `break 2` and `continue 2` become a `goto` (section 6.3).
+// Every local is declared at the top of its function, so a `goto` never
+// jumps past a declaration.
+import sema.items;
+import sema.types;
+import sema.types.{ty};
+import sema.checker.{constinfo};
+import sema.hir.{P_STATIC, hx, plc, sx, armx, fnbody, fparam, X_INT, X_FLOAT, X_BOOL, X_STR, X_BYTES, X_DUR, X_NULL, X_UNDEF, X_INTERP, X_LOCAL, X_CONST, X_ENUMCASE, X_UNARY, X_BINARY, X_CONCAT, X_IS, X_TERNARY, X_COALESCE, X_FIELD, X_CALL, X_BUILTIN, X_RECORD, X_WITH, X_TRY, X_MOVE, X_MATCH, X_CHECK, X_COERCE, X_ARRAY, X_MAP, X_SET, X_INDEX, X_COLL, X_COLLMUT, X_INCDEC, X_NARROW, X_OBJFIELD, X_STATIC, X_NEW, X_VIRTUAL, X_IFACECALL, X_CLOSURE, X_FNREF, X_CALLVALUE, X_PLACEADDR, X_SPAWN, X_LOCKTRY, X_SYNC, X_DEREF, S_LOCK, S_SELECT, P_LOCAL, P_FIELD, P_INDEX, P_OBJFIELD, S_LET, S_ASSIGN, S_ASSIGNOP, S_EXPR, S_BLOCK, S_IF, S_LOOP, S_FORRANGE, S_FORSTRING, S_FORCOLL, S_BREAK, S_CONTINUE, S_RETURN, S_CLOSE, S_ECHO, S_MATCH, S_CHECK};
+import sema.walk.{kept_locals, place_parts};
+import cgen.gen.{gen, two, opnds, named, cleanup, text, ct, ident, c_bytes, c_text, conv, conv_b, eq, is_cond, read_member, CL_HELD, CL_CODE};
+import cgen.plan;
+import cgen.mem.{managed, rt_val, rl_code, pool_var, take, take_temps, cond, pool_decl_text};
+import cgen.expr.{expr, owned, owned_to, expr_to, text_of, text_b, text_parts, place, place_ty, binop, fused_rep, concat_parts, core};
+import cgen.prim.{rep};
+import cgen.coll.{has_index, has_discard, elem_ty, seq_view, map_desc, place_temps, place_ptr, steps, lend_to};
+import cgen.resource.{boxed, close_code, forget_code, own_local, cleanup_from, exit_cleanup, statics_cleanup};
+import cgen.objects.{obj_field, obj_slot, shares, shared_fn, used, static_c, group_end};
+import cgen.func.{lends, by_ref, fn_b_name};
+import cgen.thread.{box_code, let_boxed, lock_stmt, select_code};
+import cgen.part.{is_long, part_len, part, run_of};
+
+static readonly array<string> margins = ["", "    ", "        ", "            ", "                ", "                    ", "                        "];
+
+fn emit(gen g, text out, string line) {
+    out.s += margins.get(g.indent) ?? "    ".repeat(g.indent);
+    out.s += line;
+    out.s += "\n";
+}
+
+fn block(gen g, int b, text out) {
+    g.open_scope();
+    foreach (g.plan.ends.get(b, []) as i) {
+        // It ends after everything else of the block.
+        g.until_end(cleanup(k: CL_CODE, s: group_end(g, i)));
+    }
+    array<int> stmts = g.b.blk(b);
+    bool long = is_long(g, stmts);
+    int i = 0;
+    while (i < stmts.length) {
+        if (long) {
+            run_of r = part_len(g, stmts, i);
+            if (r.n > 0) {
+                emit(g, out, part(g, stmts.slice(i, i + r.n), r.reads));
+                i += r.n;
+                continue;
+            }
+        }
+        stmt(g, stmts.get(i) ?? -1, out);
+        i++;
+    }
+    close_scope(g, out);
+}
+
+// Lets go of what the innermost block still holds, and ends it.
+fn close_scope(gen g, text out) {
+    string c = cleanup_from(g, g.scopes.length - 1);
+    if (c != "") {
+        emit(g, out, c.trim_end());
+    }
+    discard g.scopes.pop();
+}
+
+// A block as one line, for an arm inside an expression.
+fn block_inline(gen g, int b): string {
+    int saved = g.indent;
+    g.indent = 0;
+    text out = new text();
+    block(g, b, out);
+    g.indent = saved;
+    return out.s.replace("\n", " ");
+}
+
+// A block inside braces that are already open.
+fn block_in(gen g, int b, text out) {
+    g.indent += 1;
+    block(g, b, out);
+    g.indent -= 1;
+}
+
+// A statement, then the release of the pool temporaries it made.
+fn stmt(gen g, int s, text out) {
+    int m = g.mark();
+    sx x = g.b.st(s);
+    if (g.plan.mode == plan.M_CHECK) {
+        g.at_line = g.line(x.f, x.lo);
+    }
+    stmt_kind(g, x, out);
+    string rl = take_temps(g, m);
+    if (rl != "") {
+        emit(g, out, rl.trim_end());
+    }
+}
+
+// `place op= value` (section 5: operands run left to right): the place's
+// indexes run, its current value is read, then the value runs, and the
+// result is stored. `ty` is the type the operator works on: the place's
+// type, or the member a union local is narrowed to.
+//
+// A value that cannot change the place (a number, a local, a call when the
+// place is a local) needs no copy of the current value.
+fn assign_op(gen g, sx s, text out) {
+    int p = s.a;
+    int value = s.b;
+    int t = s.c;
+    string op = s.s;
+    int line = g.line(s.f, s.lo);
+    int pt = place_ty(g, p);
+    bool indexed = has_index(g, p);
+    bool concat = op == "+" && (t == types.STRING || t == types.BYTES);
+    // Whether the value may change the place, or move its elements.
+    bool keep = false;
+    if (!quiet(g, value)) {
+        int l = root_local(g, p);
+        keep = l < 0 || changes_local(g, value, l);
+    }
+    if (concat && !indexed && !keep) {
+        // `s += c ? a : b` adds a or b to s as it is, without making the
+        // chosen text first.
+        hx v = g.h(value);
+        if (v.k == X_TERNARY && g.h(v.b).ty == t && g.h(v.c).ty == t) {
+            array<int> sides = [];
+            foreach ([v.b, v.c] as x) {
+                sx add = s;
+                add.b = x;
+                sides.push(g.b.add_block([g.b.add_stmt(add)]));
+            }
+            stmt(g, g.b.add_stmt(sx(k: S_IF, f: s.f, lo: s.lo, hi: s.hi, a: v.a, b: sides.get(0) ?? -1, c: sides.get(1) ?? -1)), out);
+            return;
+        }
+    }
+    int skip = indexed ? skip_label(g, p) : 0;
+    steps st = new steps(line, skip);
+    if (indexed) {
+        place_temps(g, p, st);
+    }
+    string pc = op_place(g, p, pt, t, st);
+    array<int> ps = [];
+    if (concat) {
+        // `s += a + b …` adds every part to s, in place when it can;
+        // the parts are all worked out first.
+        ps = concat_parts(g, value, []);
+        if (!indexed && !keep) {
+            array<rep> reps = ps.map(fn(int x) => fused_rep(g, x));
+            if (reps.any(fn(rep r) => r.base >= 0)) {
+                foreach (reps as i => r) {
+                    if (r.base >= 0) {
+                        discard ps[i] = r.base;
+                    }
+                }
+                string code = add_rep(g, pc, ps, reps);
+                emit(g, out, "\{ " + st.pre + code + " }");
+                return;
+            }
+        }
+    }
+    string code = "";
+    if (keep) {
+        // The current value, held until the value has run. An element is
+        // looked up again then, since its array or map may have a new
+        // buffer, or be shared, by now.
+        two old = pool_var(g, rt_val(g, pc, t), t);
+        st.pre += "{old.a}; ";
+        string v = g.tmp();
+        if (concat) {
+            opnds o = text_parts(g, ps);
+            st.pre += "{o.pre}ppl_str {v}[" + ps.length + "] = \{" + o.v.join(", ") + "}; ";
+        } else {
+            string c = ct(g, g.h(value).ty);
+            string vc = expr(g, value);
+            st.pre += "{c} {v} = {vc}; ";
+        }
+        if (holds_index(g, p)) {
+            pc = op_place(g, p, pt, t, st);
+        }
+        if (concat) {
+            code = "ppl_str_addn_to(&{pc}, &{old.b}, " + ps.length + ", {v});";
+        } else {
+            code = "{pc} = " + op_code(g, op, t, old.b, v, g.h(value).ty, line) + ";";
+        }
+    } elseif (concat) {
+        opnds o = text_parts(g, ps);
+        st.pre += o.pre;
+        string list = o.v.join(", ");
+        code = ps.length == 1 ? "ppl_str_add(&{pc}, {list});" : "ppl_str_addn(&{pc}, " + ps.length + ", (ppl_str[])\{{list}});";
+    } else {
+        string vc = expr(g, value);
+        code = "{pc} = " + op_code(g, op, t, pc, vc, g.h(value).ty, line) + ";";
+    }
+    emit(g, out, "\{ " + st.pre + code + " }");
+    if (skip > 0) {
+        emit(g, out, "skip_{skip}: ;");
+    }
+}
+
+// The place of `place op= …` as a C lvalue of type `t`, which is the
+// place's type `pt` or one member of it.
+fn op_place(gen g, int p, int pt, int t, steps st): string {
+    string pc = "";
+    if (has_index(g, p)) {
+        st.pos = 0;
+        pc = "(*" + place_ptr(g, p, st) + ")";
+    } else {
+        pc = place(g, p);
+    }
+    return pt == t ? pc : read_member(g, pc, t, pt);
+}
+
+// `cur op v` for `place op= v`, where `v` has type `vt`.
+fn op_code(gen g, string op, int t, string cur, string v, int vt, int line): string {
+    if (op == "<<" || op == ">>" || t == types.DURATION) {
+        return binop(g, op, t, cur, v, line);
+    }
+    return binop(g, op, t, cur, conv(g, v, vt, t), line);
+}
+
+static readonly set<int> quiet_kinds = set(X_INT, X_FLOAT, X_BOOL, X_STR, X_BYTES, X_DUR, X_NULL, X_UNDEF, X_CONST, X_ENUMCASE, X_FNREF, X_LOCAL, X_STATIC, X_DEREF, X_OBJFIELD, X_FIELD, X_INDEX, X_INTERP, X_UNARY, X_CONCAT, X_COALESCE, X_TERNARY, X_IS, X_TRY, X_COERCE, X_NARROW, X_ARRAY);
+static readonly set<string> quiet_colls = set("len", "is_empty", "first", "last", "get", "get_or", "has", "slice", "join");
+static readonly set<string> quiet_builtins = set("dec_lit", "wide_lit", "str_len", "str_index", "convert", "parse", "enum_value", "byte_at", "byte_len", "bytes_of", "from_utf8", "from_code_point");
+
+// Whether running an expression changes no place and runs no code of the
+// program, so a place read before it has the same value after it.
+fn quiet(gen g, int x): bool {
+    hx e = g.h(x);
+    int k = e.k;
+    bool here = quiet_kinds.has(k);
+    if (k == X_BINARY) {
+        int o = g.kind(e.c);
+        here = o == types.K_INT || o == types.K_FLOAT || o == types.K_BOOL || o == types.K_STRING || o == types.K_BYTES || o == types.K_DURATION || o == types.K_ENUM || o == types.K_DECIMAL || o == types.K_COMPLEX;
+    } elseif (k == X_COLL) {
+        here = quiet_colls.has(e.s);
+    } elseif (k == X_BUILTIN) {
+        here = e.s.starts_with("prim.") || quiet_builtins.has(e.s);
+    } elseif (k == X_CALL) {
+        // `escape(x)` that is only a `replace` chain over x.
+        here = fused_rep(g, x).base >= 0;
+    } elseif (k == X_MATCH) {
+        here = e.xs.all(fn(int a) => g.b.ar(a).b < 0);
+    }
+    return here && children(g, e).all(fn(int y) => quiet(g, y));
+}
+
+fn stmt_kind(gen g, sx s, text out) {
+    int k = s.k;
+    if (k == S_LET) {
+        if (boxed(g, g.local(s.a).ty) && !g.lent.has(s.a)) {
+            let_boxed(g, s.a, s.b, out);
+            return;
+        }
+        if (only_looks(g, s.a)) {
+            if (s.b >= 0) {
+                named l = g.local(s.a);
+                string c = expr_to(g, s.b, l.ty);
+                emit(g, out, "{l.name} = {c};");
+            }
+            return;
+        }
+        if (g.lent.has(s.a)) {
+            named l = g.local(s.a);
+            string c = expr_to(g, s.b, l.ty);
+            emit(g, out, "{l.name} = {c};");
+            if (items.is_items(g.c, l.ty)) {
+                // The list stays as it is until the loop over it ends.
+                string count = obj_field(g, l.name, g.t.get(l.ty).a, 1);
+                emit(g, out, "{count}++;");
+                g.until_end(cleanup(k: CL_CODE, s: "{count}--; "));
+            }
+            return;
+        }
+        if (s.b >= 0) {
+            named l = g.local(s.a);
+            lend_to(g, s.a, s.b);
+            string c = owned_to(g, s.b, l.ty);
+            g.lend_args = -1;
+            emit(g, out, "{l.name} = {c};");
+        }
+        own_local(g, s.a);
+    } elseif (k == S_ASSIGN) {
+        assign(g, s, out);
+    } elseif (k == S_ASSIGNOP) {
+        assign_op(g, s, out);
+    } elseif (k == S_EXPR) {
+        string c = expr(g, s.a);
+        emit(g, out, "{c};");
+    } elseif (k == S_BLOCK) {
+        emit(g, out, "\{");
+        block_in(g, s.a, out);
+        emit(g, out, "}");
+    } elseif (k == S_IF) {
+        string c = cond(g, s.a);
+        emit(g, out, "if ({c}) \{");
+        block_in(g, s.b, out);
+        if (s.c >= 0) {
+            emit(g, out, "} else \{");
+            block_in(g, s.c, out);
+        }
+        emit(g, out, "}");
+    } elseif (k == S_LOOP) {
+        int n = new_loop(g);
+        emit(g, out, "for (;;) \{");
+        g.indent += 1;
+        poll(g, out);
+        if (s.d == 1 && s.a >= 0) {
+            string c = cond(g, s.a);
+            emit(g, out, "if (!({c})) break;");
+        }
+        emit(g, out, "\{");
+        block_in(g, s.b, out);
+        emit(g, out, "}");
+        emit(g, out, "cont_{n}: ;");
+        if (s.c >= 0) {
+            block(g, s.c, out);
+        }
+        if (s.d != 1 && s.a >= 0) {
+            string c = cond(g, s.a);
+            emit(g, out, "if (!({c})) break;");
+        }
+        g.indent -= 1;
+        emit(g, out, "}");
+        end_loop(g, n, out);
+    } elseif (k == S_FORRANGE) {
+        for_range(g, s, out);
+    } elseif (k == S_FORSTRING) {
+        if (g.h(s.c).ty == types.BYTES) {
+            for_bytes(g, s, out);
+        } else {
+            for_string(g, s, out);
+        }
+    } elseif (k == S_FORCOLL) {
+        for_coll(g, s, out);
+    } elseif (k == S_BREAK || k == S_CONTINUE) {
+        int i = g.loops.length - s.a;
+        int n = g.loops.get(i) ?? 0;
+        string c = cleanup_from(g, g.loop_scopes.get(i) ?? 0);
+        emit(g, out, c + (k == S_BREAK ? "goto brk_{n};" : "goto cont_{n};"));
+    } elseif (k == S_CLOSE) {
+        named l = g.local(s.a);
+        emit(g, out, (close_code(g, l.name, l.ty) + forget_code(g, l.name, l.ty)).trim_end());
+    } elseif (k == S_RETURN) {
+        return_(g, s.a, out);
+    } elseif (k == S_ECHO) {
+        foreach (s.xs as x) {
+            int e = text_of(g, x);
+            string c = expr(g, e);
+            string t = text_b(g, c, g.h(e).ty);
+            emit(g, out, "ppl_echo({t});");
+        }
+    } elseif (k == S_MATCH) {
+        string c = match_code(g, g.h(s.a), "", 0);
+        emit(g, out, "\{ {c} }");
+    } elseif (k == S_CHECK) {
+        string c = check_code(g, g.h(s.a), "", 0);
+        emit(g, out, "\{ {c} }");
+    } elseif (k == S_LOCK) {
+        lock_stmt(g, s, g.line(s.f, s.lo), out);
+    } elseif (k == S_SELECT) {
+        select_code(g, s.xs, g.line(s.f, s.lo), out);
+    }
+}
+
+// Whether local `l` only looks at objects that something else owns, and so
+// does not count them (section 12.2).
+fn only_looks(gen g, int l): bool {
+    return g.plan.looking.has((g.fn_no << 24) | l);
+}
+
+fn assign(gen g, sx s, text out) {
+    int pt = place_ty(g, s.a);
+    plc p = g.b.pl(s.a);
+    if (p.k == P_STATIC && boxed(g, pt)) {
+        emit(g, out, box_code(g, static_c(g, p.a, p.b), pt, s.b));
+        return;
+    }
+    if (p.k == P_OBJFIELD && g.cls_field(p.cls, p.b).lent) {
+        // Set once, in `construct`: the object refers to it.
+        string lv = obj_field(g, expr(g, p.a), p.cls, p.b);
+        string c = expr_to(g, s.b, pt);
+        emit(g, out, "{lv} = ppl_res_ref({c});");
+        return;
+    }
+    if (p.k == P_OBJFIELD && shares(g, pt)) {
+        assign_shared(g, s, p, pt, out);
+        return;
+    }
+    if (has_index(g, s.a)) {
+        // The indexes run first, then the value; then each index is
+        // checked and its buffer made this place's own.
+        steps st = new steps(g.line(s.f, s.lo), skip_label(g, s.a));
+        place_temps(g, s.a, st);
+        // The value is held by the pool until it is stored, so a miss that
+        // leaves lets go of it.
+        two held = pool_var(g, owned_to(g, s.b, pt), pt);
+        st.pre += "{held.a}; ";
+        string ptr = place_ptr(g, s.a, st);
+        string v = take(g, held.b, pt);
+        string n = g.tmp();
+        string vc = ct(g, pt);
+        // A resource place closes its old resource first; the old value is
+        // let go of.
+        string close = close_code(g, "(*{ptr})", pt);
+        string rl = rl_code(g, "(*{ptr})", pt);
+        emit(g, out, "\{ {st.pre}{vc} {n} = {v}; {close}{rl}*{ptr} = {n}; }");
+        if (st.skip > 0) {
+            emit(g, out, "skip_{st.skip}: ;");
+        }
+        return;
+    }
+    string pc = place(g, s.a);
+    if (p.k == P_LOCAL && only_looks(g, p.a)) {
+        string c = expr_to(g, s.b, pt);
+        emit(g, out, "{pc} = {c};");
+        return;
+    }
+    if (p.k == P_LOCAL) {
+        lend_to(g, p.a, s.b);
+    }
+    string c = owned_to(g, s.b, pt);
+    g.lend_args = -1;
+    if (g.t.holds_resource(pt) || managed(g, pt)) {
+        // The place's old resource closes first (section 9.6), and its old
+        // value is let go of.
+        string t = g.tmp();
+        string tc = ct(g, pt);
+        string close = close_code(g, pc, pt);
+        string rl = rl_code(g, pc, pt);
+        emit(g, out, "\{ {tc} {t} = {c}; {close}{rl}{pc} = {t}; }");
+    } else {
+        emit(g, out, "{pc} = {c};");
+    }
+}
+
+// Gives a field that is kept as a pointer to a shared record (`shares`) its value: the
+// record of the field that it is read from, or a new one.
+fn assign_shared(gen g, sx s, plc p, int pt, text out) {
+    steps st = new steps(g.line(s.f, s.lo), 0);
+    place_temps(g, s.a, st);
+    string tc = ct(g, pt);
+    hx e = g.h(s.b);
+    if (e.k == X_OBJFIELD && e.ty == pt && g.cls_field(e.b, e.iv).ty == pt) {
+        string from = obj_slot(g, used(g, expr(g, e.a), g.h(e.a).ty), e.b, e.iv);
+        string slot = obj_slot(g, used(g, st.next(), g.h(p.a).ty), p.cls, p.b);
+        string n = g.tmp();
+        emit(g, out, "\{ {st.pre}{tc} *{n} = " + shared_fn(g, pt, "rt") + "({from}); " + shared_fn(g, pt, "rl") + "(&{slot}); {slot} = {n}; }");
+        return;
+    }
+    two held = pool_var(g, owned_to(g, s.b, pt), pt);
+    string v = take(g, held.b, pt);
+    string slot = obj_slot(g, used(g, st.next(), g.h(p.a).ty), p.cls, p.b);
+    string n = g.tmp();
+    emit(g, out, "\{ {st.pre}{held.a}; {tc} {n} = {v}; " + shared_fn(g, pt, "set") + "(&{slot}, &{n}); }");
+}
+
+// Inclusive and counting up; empty when start > end.
+fn for_range(gen g, sx s, text out) {
+    int k = new_loop(g);
+    named l = g.local(s.a);
+    string vc = ct(g, l.ty);
+    string sc = expr(g, s.b);
+    string ec = expr(g, s.c);
+    sc = conv(g, sc, g.h(s.b).ty, l.ty);
+    ec = conv(g, ec, g.h(s.c).ty, l.ty);
+    string a = g.tmp();
+    string b = g.tmp();
+    emit(g, out, "\{");
+    g.indent += 1;
+    emit(g, out, "{vc} {a} = {sc};");
+    emit(g, out, "{vc} {b} = {ec};");
+    emit(g, out, "if ({a} <= {b}) for (;;) \{");
+    g.indent += 1;
+    poll(g, out);
+    emit(g, out, "{l.name} = {a};");
+    emit(g, out, "\{");
+    block_in(g, s.d, out);
+    emit(g, out, "}");
+    emit(g, out, "cont_{k}: ;");
+    emit(g, out, "if ({a} == {b}) break;");
+    emit(g, out, "{a}++;");
+    g.indent -= 1;
+    emit(g, out, "}");
+    g.indent -= 1;
+    emit(g, out, "}");
+    end_loop(g, k, out);
+}
+
+// Character by character, a character being one code point. The loop holds
+// the string and the variable a view of it.
+fn for_string(gen g, sx s, text out) {
+    emit(g, out, "\{");
+    g.indent += 1;
+    g.open_scope();
+    string name = g.local(s.a).name;
+    two held = pool_var(g, owned(g, s.c), types.STRING);
+    string str = held.b;
+    emit(g, out, "{held.a};");
+    bool looks = only_looks(g, s.a);
+    if (!looks) {
+        own_local(g, s.a);
+    }
+    int k = new_loop(g);
+    string pos = g.tmp();
+    string n = g.tmp();
+    string len = g.tmp();
+    emit(g, out, "int64_t {pos} = 0, {n} = 0;");
+    emit(g, out, "while ({pos} < {str}.len) \{");
+    g.indent += 1;
+    poll(g, out);
+    emit(g, out, "int64_t {len} = ppl_utf8_size((unsigned char){str}.p[{pos}]);");
+    emit(g, out, "if ({pos} + {len} > {str}.len) {len} = {str}.len - {pos};");
+    string ch = "(ppl_str)\{ {str}.p + {pos}, {len}, {str}.h }";
+    emit(g, out, looks ? "{name} = {ch};" : "ppl_rl_str(&{name}); {name} = ppl_str_rt({ch});");
+    emit(g, out, "{pos} += {len};");
+    if (s.b >= 0) {
+        string iname = g.local(s.b).name;
+        emit(g, out, "{iname} = {n};");
+    }
+    emit(g, out, "\{");
+    block_in(g, s.d, out);
+    emit(g, out, "}");
+    emit(g, out, "cont_{k}: ;");
+    emit(g, out, "{n}++;");
+    g.indent -= 1;
+    emit(g, out, "}");
+    end_loop(g, k, out);
+    close_scope(g, out);
+    g.indent -= 1;
+    emit(g, out, "}");
+}
+
+// Byte by byte. The loop holds the bytes, so they stay as they were when it
+// began.
+fn for_bytes(gen g, sx s, text out) {
+    emit(g, out, "\{");
+    g.indent += 1;
+    g.open_scope();
+    two held = pool_var(g, owned(g, s.c), types.BYTES);
+    emit(g, out, "{held.a};");
+    int k = new_loop(g);
+    string n = g.tmp();
+    emit(g, out, "for (int64_t {n} = 0; {n} < {held.b}.len; {n}++) \{");
+    g.indent += 1;
+    poll(g, out);
+    emit(g, out, g.local(s.a).name + " = (uint8_t){held.b}.p[{n}];");
+    if (s.b >= 0) {
+        emit(g, out, g.local(s.b).name + " = {n};");
+    }
+    emit(g, out, "\{");
+    block_in(g, s.d, out);
+    emit(g, out, "}");
+    emit(g, out, "cont_{k}: ;");
+    g.indent -= 1;
+    emit(g, out, "}");
+    end_loop(g, k, out);
+    close_scope(g, out);
+    g.indent -= 1;
+    emit(g, out, "}");
+}
+
+fn return_(gen g, int e, text out) {
+    // The value is worked out before the locals close and are let go of,
+    // so the cleanup comes after it (it includes the pool temporaries the
+    // value made). A local that is returned moves its resource to the
+    // caller (section 9.6).
+    if (g.is_main) {
+        if (e >= 0) {
+            string c = expr(g, e);
+            string cl = exit_cleanup(g);
+            string t = g.tmp();
+            emit(g, out, g.lib_mode ? "\{ (void)({c}); {cl}return 0; }" : "\{ int64_t {t} = {c}; {cl}ppl_globals_end(); ppl_leak_check(); return ppl_finish({t}); }");
+        } else {
+            string cl = exit_cleanup(g);
+            emit(g, out, g.lib_mode ? "{cl}return 0;" : "{cl}ppl_globals_end(); ppl_leak_check(); return ppl_finish(0);");
+        }
+        return;
+    }
+    if (e < 0) {
+        string cl = exit_cleanup(g);
+        emit(g, out, cl + void_return(g));
+    } elseif (g.voidish(g.ret)) {
+        string c = expr(g, e);
+        string cl = exit_cleanup(g);
+        emit(g, out, "\{ {c}; {cl}return; }");
+    } else {
+        string c = owned_to(g, e, g.ret);
+        string cl = exit_cleanup(g);
+        hx x = core(g, e);
+        if (x.k == X_LOCAL) {
+            named l = g.local(x.iv);
+            if (g.t.holds_resource(l.ty)) {
+                cl = forget_code(g, l.name, l.ty) + cl;
+            }
+        }
+        string t = g.tmp();
+        string rc = ct(g, g.ret);
+        emit(g, out, "\{ {rc} {t} = {c}; {cl}return {t}; }");
+    }
+}
+
+// A label to jump to when `discard` skips the write, or 0 when none is
+// needed.
+fn skip_label(gen g, int p): int {
+    if (!has_discard(g, p)) {
+        return 0;
+    }
+    g.label += 1;
+    return g.label;
+}
+
+// Gives loop variable `l` a value that the loop holds.
+fn set_var(gen g, text out, int l, string v, int t) {
+    named n = g.local(l);
+    if (only_looks(g, l)) {
+        emit(g, out, "{n.name} = {v};");
+        return;
+    }
+    string c = rt_val(g, conv_b(g, v, t, n.ty), n.ty);
+    string rl = rl_code(g, n.name, n.ty);
+    emit(g, out, "{rl}{n.name} = {c};");
+}
+
+// `foreach` over an array, fixed-size array, map or set. It walks the
+// collection as it was when the loop began (section 19.2): the loop holds
+// the buffer, so a change made in the body copies it. The loop variables
+// hold their values, each let go of when the next comes.
+fn for_coll(gen g, sx s, text out) {
+    int t = g.h(s.c).ty;
+    named key = g.local(s.b);
+    emit(g, out, "\{");
+    g.indent += 1;
+    g.open_scope();
+    two held = pool_var(g, owned(g, s.c), t);
+    string c = held.b;
+    emit(g, out, "{held.a};");
+    foreach ([s.a, s.b] as l) {
+        if (l >= 0 && !only_looks(g, l)) {
+            own_local(g, l);
+        }
+    }
+    int k = new_loop(g);
+    string i = g.tmp();
+    ty x = g.t.get(t);
+    if (x.k == types.K_MAP || x.k == types.K_SET) {
+        // The entry struct comes with the map's description.
+        discard map_desc(g, t);
+        string en = "ppl_me_" + g.tid(t) + "";
+        string e = g.tmp();
+        emit(g, out, "for (int64_t {i} = 0; {c}.h && {i} < {c}.h->used; {i}++) \{");
+        g.indent += 1;
+        poll(g, out);
+        emit(g, out, "{en} *{e} = &(({en} *)ppl_mdata({c}))[{i}];");
+        emit(g, out, "if (!{e}->e.alive) continue;");
+        if (x.k == types.K_MAP) {
+            if (s.b >= 0) {
+                set_var(g, out, s.b, "{e}->k", x.a);
+            }
+            set_var(g, out, s.a, "{e}->v", x.b);
+        } else {
+            set_var(g, out, s.a, "{e}->k", x.a);
+        }
+    } else {
+        int e = elem_ty(g, t);
+        string ec = ct(g, e);
+        two view = seq_view(g, c, t);
+        emit(g, out, "for (int64_t {i} = 0; {i} < {view.b}; {i}++) \{");
+        g.indent += 1;
+        poll(g, out);
+        if (s.b >= 0) {
+            string kc = conv(g, i, types.INT, key.ty);
+            emit(g, out, "{key.name} = {kc};");
+        }
+        set_var(g, out, s.a, "(({ec} *){view.a})[{i}]", e);
+    }
+    emit(g, out, "\{");
+    block_in(g, s.d, out);
+    emit(g, out, "}");
+    emit(g, out, "cont_{k}: ;");
+    g.indent -= 1;
+    emit(g, out, "}");
+    end_loop(g, k, out);
+    // Let go of the buffer the loop held and the last values.
+    close_scope(g, out);
+    g.indent -= 1;
+    emit(g, out, "}");
+}
+
+fn new_loop(gen g): int {
+    g.label += 1;
+    g.loops.push(g.label);
+    g.loop_scopes.push(g.scopes.length);
+    return g.label;
+}
+
+fn end_loop(gen g, int k, text out) {
+    discard g.loops.pop();
+    discard g.loop_scopes.pop();
+    emit(g, out, "brk_{k}: ;");
+}
+
+// `return;` in the current function: plain, or the `void` member of
+// `!void`.
+fn void_return(gen g): string {
+    if (g.t.is_union(g.ret)) {
+        return "return (" + ct(g, g.ret) + ")\{ .tag = " + types.VOID + " };";
+    }
+    return "return;";
+}
+
+// An arm's code; one that gives a value stores it in `r`, unless that is
+// "".
+fn arm_body(gen g, armx a, string r, int rty): string {
+    if (a.b >= 0) {
+        return block_inline(g, a.b);
+    } elseif (r == "") {
+        return expr(g, a.x) + ";";
+    }
+    string c = owned_to(g, a.x, rty);
+    return "{r} = {c};";
+}
+
+// An `if (x ==)` as C statements; arms that give a value store it in `r`
+// (section 6.6).
+fn match_code(gen g, hx m, string r, int rty): string {
+    string s = "";
+    string subject = "";
+    bool guards = m.iv == 1;
+    int st = g.h(m.a).ty;
+    if (!guards) {
+        bool all_quiet = m.xs.all(fn(int a) => g.b.ar(a).values.all(fn(int v) => quiet(g, v)));
+        if (managed(g, st) && !all_quiet) {
+            // Held, so code an arm's value runs cannot let go of it.
+            two held = pool_var(g, owned(g, m.a), st);
+            s = "{held.a}; ";
+            subject = held.b;
+        } else {
+            subject = g.tmp();
+            string c = expr(g, m.a);
+            string sc = ct(g, st);
+            s = "{sc} {subject} = {c}; ";
+        }
+    }
+    bool first = true;
+    int def = -1;
+    foreach (m.xs as i) {
+        armx arm = g.b.ar(i);
+        if (arm.values.is_empty()) {
+            def = i;
+            continue;
+        }
+        array<string> conds = [];
+        foreach (arm.values as v) {
+            string vc = expr(g, v);
+            if (!guards) {
+                vc = eq(g, subject, conv_b(g, vc, g.h(v).ty, st), st);
+            }
+            conds.push(vc);
+        }
+        string body = arm_body(g, arm, r, rty);
+        s += (first ? "" : "else ") + "if (" + conds.join(" || ") + ") \{ {body} } ";
+        first = false;
+    }
+    string tail = "";
+    if (def >= 0) {
+        tail = arm_body(g, g.b.ar(def), r, rty);
+    } elseif (r != "") {
+        tail = "ppl_unreachable();";
+    } else {
+        return s;
+    }
+    return s + (first ? tail : "else \{ {tail} }");
+}
+
+// An `if (x is)` as C statements (section 7.4). In an expression the last
+// arm takes whatever is left, since the checker proved the arms cover
+// every member.
+fn check_code(gen g, hx c, string r, int rty): string {
+    string s = "";
+    named l = g.local(c.b);
+    // A resource made for the `if` closes when it ends.
+    g.open_scope();
+    if (c.a >= 0) {
+        string v = owned_to(g, c.a, l.ty);
+        s = "{l.name} = {v}; ";
+        own_local(g, c.b);
+    }
+    int n = c.xs.length;
+    foreach (c.xs as k => i) {
+        armx arm = g.b.ar(i);
+        string body = arm_body(g, arm, r, rty);
+        if (k == n - 1 && r != "") {
+            s += k == 0 ? body : "else \{ {body} }";
+        } else {
+            string test_ = is_cond(g, l.name, l.ty, arm.ty);
+            s += (k == 0 ? "" : "else ") + "if ({test_}) \{ {body} } ";
+        }
+    }
+    string cl = cleanup_from(g, g.scopes.length - 1);
+    if (cl != "") {
+        s += "; {cl}";
+    }
+    discard g.scopes.pop();
+    return s;
+}
+
+// -------------------------------------------------------------- functions
+
+fn start_body(gen g, fnbody f, string name, int ret, bool is_main, int no) {
+    g.fn_no = no;
+    set<int> refs = set();
+    foreach (f.params as p) {
+        if (p.refers) {
+            discard refs.add(p.local);
+        }
+    }
+    g.refs = refs;
+    g.lent = set();
+    g.iters = set();
+    bool closes = g.c.iters_close();
+    array<named> ls = [];
+    foreach (f.locals as i => l) {
+        if (l.lent) {
+            discard g.lent.add(i);
+        } elseif (l.iter && closes) {
+            discard g.iters.add(i);
+        }
+        ls.push(named(name: "v{i}_" + ident(l.name), ty: l.ty));
+    }
+    g.locals = ls;
+    g.kept = (new kept_locals(g.b, f.block)).found();
+    g.fn_name = name;
+    g.ret = ret;
+    g.is_main = is_main;
+    g.loops = [];
+    g.loop_scopes = [];
+    g.scopes = [];
+    g.indent = 1;
+}
+
+// Whether the C of a function's body may call a function of the program:
+// a name before `(` that is not the runtime's, or a call through a
+// pointer, which is `)` before `(`. A cast written `(type)(value)` counts
+// as one too; that only keeps a safe point that could have gone.
+fn calls_program(string c): bool {
+    bytes b = c.bytes();
+    int n = b.length;
+    int start = -1;
+    for (int i = 0; i < n; i++) {
+        int ch = int(b.get(i) ?? 0);
+        bool word = (ch >= 97 && ch <= 122) || (ch >= 65 && ch <= 90) || (ch >= 48 && ch <= 57) || ch == 95;
+        if (word) {
+            if (start < 0) {
+                start = i;
+            }
+            continue;
+        }
+        if (ch == 40) {
+            if (start >= 0) {
+                if (name = string.from_utf8(b.slice(start, i)) is) {
+                    error: return true;
+                    default: {
+                        if (!runtime_name(name)) {
+                            return true;
+                        }
+                    }
+                }
+            } elseif (i > 0 && int(b.get(i - 1) ?? 0) == 41) {
+                return true;
+            }
+        }
+        start = -1;
+    }
+    return false;
+}
+
+fn runtime_name(string name): bool {
+    if (name.starts_with("ppl_")) {
+        return !name.starts_with("ppl_cl") && !name.starts_with("ppl_call");
+    }
+    return ["if", "for", "while", "switch", "return", "sizeof", "offsetof", "memset", "memcpy", "memcmp", "INT64_C", "UINT64_C", "INT32_C", "UINT32_C", "PPL_LIT", "PPL_POLL", "PPL_INC", "PPL_DEC", "PPL_GET"].contains(name);
+}
+
+// The start of a function or of a turn of a loop: the thread stops here
+// while another one checks for cycles (section 12.3).
+fn poll(gen g, text out) {
+    if (g.polls()) {
+        emit(g, out, "PPL_POLL();");
+    }
+}
+
+fn declare_locals(gen g, set<int> skip, text out) {
+    foreach (g.locals as i => l) {
+        if (!skip.has(i) && !g.voidish(l.ty)) {
+            string c = ct(g, l.ty);
+            emit(g, out, "{c} {l.name} = \{0};");
+        }
+    }
+}
+
+// The prototype (a) and the definition (b) of a function.
+fn function(gen g, int id, fnbody f): two {
+    start_body(g, f, f.name, f.ret, false, id);
+    array<string> ps = [];
+    foreach (f.params as p) {
+        string c = ct(g, p.ty);
+        ps.push("{c} " + g.local(p.local).name);
+    }
+    string rc = ct(g, f.ret);
+    string link = g.linkage();
+    if (f.name == "__reflect_types" || f.name == "__reflect_fns") {
+        // One long function that runs once (sema/reflect.ppl).
+        link = "PPL_ONCE " + link;
+    }
+    string proto = "{link}{rc} " + g.fn_c_name(id) + "(" + (ps.is_empty() ? "void" : ps.join(", ")) + ")";
+    // A function that lends some parameters: its code goes in
+    // `…_b`, which the calls the compiler sees use, and the usual entry,
+    // which holds its arguments, calls it and lets go of them.
+    array<bool> lent = [];
+    array<bool> refs = [];
+    foreach (f.params as j => p) {
+        lent.push(lends(g, id, j));
+        refs.push(by_ref(g, id, j));
+    }
+    string head = proto;
+    string entry = "";
+    if (lent.contains(true) || refs.contains(true)) {
+        string body_name = fn_b_name(g, id);
+        array<string> given = [];
+        string rl = "";
+        foreach (f.params as j => p) {
+            string n = g.local(p.local).name;
+            given.push((refs.get(j) ?? false) ? "&{n}" : n);
+            if (lent.get(j) ?? false) {
+                rl += rl_code(g, n, p.ty);
+            }
+        }
+        rl = rl.trim_end();
+        string call = "{body_name}(" + given.join(", ") + ")";
+        string body = rc == "void" ? "    {call};\n    {rl}\n" : "    {rc} r = {call};\n    {rl}\n    return r;\n";
+        entry = "{proto} \{\n{body}}\n";
+        foreach (f.params as j => p) {
+            if (refs.get(j) ?? false) {
+                named l = g.local(p.local);
+                discard ps[j] = ct(g, p.ty) + " *{l.name}";
+                discard g.locals[p.local] = named(name: "(*{l.name})", ty: l.ty);
+            }
+        }
+        head = "{link}{rc} {body_name}(" + ps.join(", ") + ")";
+        proto = "{head};\n{proto}";
+    }
+    text top = new text();
+    top.add("/* fn {f.name} */\n{head} \{\n");
+    set<int> skip = set();
+    foreach (f.params as p) {
+        discard skip.add(p.local);
+        string name = g.local(p.local).name;
+        emit(g, top, "(void){name};");
+    }
+    declare_locals(g, skip, top);
+    text out = new text();
+    // `move` parameters own their resource until the function ends; every
+    // parameter holds what it was given that is counted.
+    g.open_scope();
+    foreach (f.params as j => p) {
+        if (p.moved) {
+            own_local(g, p.local);
+        } elseif (p.refers) {
+            g.until_end(cleanup(k: CL_CODE, s: "ppl_res_let(" + g.local(p.local).name + "); "));
+        } elseif (!(lent.get(j) ?? false) && managed(g, p.ty)) {
+            // A lent one the caller keeps alive and lets go of.
+            g.until_end(cleanup(k: CL_HELD, l: p.local));
+        }
+    }
+    bool locks = g.b.locking.has(id);
+    if (locks) {
+        // A method of a shared class (section 11.11).
+        string self = g.local((f.params.find(fn(fparam p) => p.name == "this") ?? fparam(name: "", ty: 0, local: 0)).local).name;
+        emit(g, out, "ppl_shared *ppl_mine = ppl_obj_enter({self}, INT64_C(" + g.line(f.f, f.lo) + "));");
+        g.open_scope();
+        g.until_end(cleanup(k: CL_CODE, s: "ppl_obj_leave(ppl_mine); "));
+    }
+    block(g, f.block, out);
+    if (locks) {
+        close_scope(g, out);
+    }
+    close_scope(g, out);
+    // The safe point at the start (section 11.10), unless the function
+    // calls no function of the program: what it does is then bounded by its
+    // own loops, which have theirs, and by the loops of its callers. A
+    // closure keeps it, since the runtime may call it in a loop of its own.
+    if (g.polls() && (head.contains("closure") || calls_program(out.s))) {
+        text first = new text();
+        emit(g, first, "PPL_POLL();");
+        out.s = first.s + out.s;
+    }
+    // `--profile`: the function is on its thread's list while it runs.
+    if (g.profile) {
+        text first = new text();
+        emit(g, first, "PPL_PROF(" + c_text(g.fn_shown(id)) + ", INT64_C(" + g.line(f.f, f.lo) + "));");
+        out.s = first.s + out.s;
+    }
+    // Falling off the end: `!void` returns its `void` member; any other
+    // non-void function was proved to return before this.
+    if (g.t.is_union(f.ret) && g.t.contains(f.ret, types.VOID)) {
+        emit(g, out, void_return(g));
+    } elseif (!g.voidish(f.ret)) {
+        emit(g, out, "ppl_unreachable();");
+    }
+    out.add("}\n");
+    return two(a: proto, b: top.s + pool_decl_text(g) + out.s + entry);
+}
+
+fn main_fn(gen g): string {
+    bool lib = g.lib_mode;
+    start_body(g, g.b.main, "main", types.INT, true, g.c.sigs.length);
+    text top = new text();
+    if (lib) {
+        // A C library (section 15.6): the start file's statements run
+        // once, before the first exported function runs.
+        top.add("static int ppl_lib_main(void) \{\n");
+    } else {
+        top.add("int main(int argc, char **argv) \{\n");
+        emit(g, top, "ppl_stack_start();");
+        emit(g, top, "ppl_argc = argc;");
+        emit(g, top, "ppl_argv = ppl_os_args(argv);");
+        emit(g, top, "ppl_take_screen();");
+        if (g.profile) {
+            emit(g, top, "ppl_prof_start(argv[0]);");
+        }
+    }
+    emit(g, top, "ppl_files = ppl_file_table;");
+    emit(g, top, "ppl_plain_error_type = " + types.ERROR + ";");
+    declare_locals(g, set(), top);
+    text out = new text();
+    g.open_scope();
+    if (g.profile && !lib) {
+        emit(g, out, "PPL_PROF(\"(start)\", 0);");
+    }
+    consts_init(g, out);
+    block(g, g.b.main.block, out);
+    close_scope(g, out);
+    // A library's static resources close when the C program ends it.
+    string c = statics_cleanup(g);
+    if (c != "" && !lib) {
+        emit(g, out, c.trim_end());
+    }
+    if (lib) {
+        emit(g, out, "return 0;");
+    } else {
+        emit(g, out, "ppl_globals_end();");
+        emit(g, out, "ppl_leak_check();");
+        emit(g, out, "return ppl_finish(0);");
+    }
+    out.add("}\n");
+    string s = top.s + pool_decl_text(g) + out.s;
+    if (lib) {
+        string once = "\nstatic pthread_once_t ppl_lib_once = PTHREAD_ONCE_INIT;\n\nstatic void ppl_lib_start(void) \{\n    ppl_lib_starts();\n    PPL_INSIDE;\n    (void)ppl_lib_main();\n}\n\n/* Runs the start file's statements the first time C calls into the\n * library, whichever thread calls. */\nstatic void ppl_lib_init(void) \{\n    ppl_lib_check();\n    pthread_once(&ppl_lib_once, ppl_lib_start);\n}\n";
+        string end = "\n/* Ends the library: closes its static resources and frees what it\n * still holds. Does nothing when no function of it has run. */\nstatic void ppl_lib_finish(void) \{\n    if (!ppl_lib_ends()) return;\n    PPL_INSIDE;\n    " + (c == "" ? "" : c.trim_end() + "\n    ") + "ppl_globals_end();\n    ppl_leak_check();\n}\n";
+        return leak_check_fn(g) + s + once + end;
+    }
+    return leak_check_fn(g) + s;
+}
+
+// Sets the constants, in the order they depend on each other, then runs
+// the static initializers.
+fn consts_init(gen g, text out) {
+    foreach (const_order(g) as c) {
+        int t = (g.c.consts.get(c) ?? new constinfo("", -1, -1)).ty;
+        int m = g.mark();
+        string v = owned_to(g, g.b.const_value(c), t);
+        string name = g.const_name(c);
+        emit(g, out, "{name} = {v};");
+        string rl = take_temps(g, m);
+        if (rl != "") {
+            emit(g, out, rl.trim_end());
+        }
+    }
+    foreach (g.c.static_inits as f) {
+        emit(g, out, g.fn_c_name(f) + "();");
+    }
+}
+
+// `ppl_globals_end`: lets go of the constants and static properties and
+// frees the runtime's own tables, so a memory checker finds nothing left
+// when main returns. Skipped while threads still run, since they may be
+// reading them.
+fn globals_end_fn(gen g): string {
+    string b = "static void ppl_globals_end(void) \{\n#ifdef PPL_THREADS\n    if (PPL_GET(ppl_threads_live) > 0) return;\n#endif\n";
+    foreach (g.c.consts as i => c) {
+        string r = rl_code(g, g.const_name(i), c.ty);
+        if (r != "") {
+            b += "    " + r.trim_end() + "\n";
+        }
+    }
+    foreach (g.c.classes as ci => c) {
+        foreach (c.statics as i => f) {
+            string r = g.voidish(f.ty) ? "" : rl_code(g, static_c(g, ci, i), f.ty);
+            if (r != "") {
+                b += "    " + r.trim_end() + "\n";
+            }
+        }
+    }
+    return b + "    ppl_rt_end();\n}\n\n";
+}
+
+// `ppl_leak_check`: when `PPL_LEAKCHECK` is set, reports on stderr how
+// many blocks are still live after `ppl_globals_end`.
+fn leak_check_fn(gen g): string {
+    return globals_end_fn(g) + "static void ppl_leak_check(void) \{\n    if (!getenv(\"PPL_LEAKCHECK\")) return;\n    ppl_cc_collect();\n    fflush(stdout);\n    fprintf(stderr, \"ppl leak check: %\" PRId64 \" live\\n\", ppl_live);\n}\n\n";
+}
+
+// Constants ordered so each comes after those it reads.
+class const_walk {
+    array<int> order = [];
+    set<int> seen = set();
+    construct(public gen g) {}
+
+    fn visit(int c) {
+        if (this.seen.add(c)) {
+            this.deps(this.g.b.const_value(c));
+            this.order.push(c);
+        }
+    }
+
+    fn deps(int x) {
+        hx e = this.g.h(x);
+        if (e.k == X_CONST) {
+            this.visit(e.iv);
+        }
+        foreach (children(this.g, e) as y) {
+            this.deps(y);
+        }
+    }
+}
+
+fn const_order(gen g): array<int> {
+    const_walk w = new const_walk(g);
+    for (int i = 0; i < g.c.consts.length; i++) {
+        w.visit(i);
+    }
+    return w.order;
+}
+
+// The local a place is, or is a record field of; -1 for any other place.
+fn root_local(gen g, int p): int {
+    plc x = g.b.pl(p);
+    if (x.k == P_FIELD) {
+        return root_local(g, x.a);
+    }
+    return x.k == P_LOCAL ? x.a : -1;
+}
+
+// Whether a place lies in an element of an array or map, whose buffer may
+// move, or in a record that objects share, which may be another one then.
+fn holds_index(gen g, int p): bool {
+    plc x = g.b.pl(p);
+    return x.k == P_INDEX || (x.k == P_OBJFIELD && shares(g, g.cls_field(x.cls, x.b).ty)) || (x.k == P_FIELD && holds_index(g, x.a));
+}
+
+// Whether running `x` may change local `l`. Only a place written inside
+// `x` itself can: a function or closure called there has no way to reach
+// the caller's locals.
+fn changes_local(gen g, int x, int l): bool {
+    hx e = g.h(x);
+    int k = e.k;
+    bool here = false;
+    if (k == X_INCDEC || k == X_COLLMUT || k == X_PLACEADDR) {
+        plc p = g.b.pl(e.a);
+        while (p.k == P_FIELD || p.k == P_INDEX) {
+            p = g.b.pl(p.a);
+        }
+        here = p.k == P_LOCAL && p.a == l;
+    } elseif (k == X_BUILTIN) {
+        here = e.s == "c_addr";
+    } elseif (k == X_LOCKTRY) {
+        here = true;
+    } elseif (k == X_MATCH || k == X_CHECK) {
+        here = e.xs.any(fn(int a) => g.b.ar(a).b >= 0);
+    }
+    return here || children(g, e).any(fn(int y) => changes_local(g, y, l));
+}
+
+// The expressions directly inside `e`.
+fn children(gen g, hx e): array<int> {
+    int k = e.k;
+    if (k == X_UNARY || k == X_IS || k == X_FIELD || k == X_TRY || k == X_MOVE || k == X_COERCE || k == X_NARROW || k == X_OBJFIELD) {
+        return [e.a];
+    } elseif (k == X_BINARY || k == X_CONCAT || k == X_COALESCE || k == X_INDEX) {
+        return [e.a, e.b];
+    } elseif (k == X_TERNARY) {
+        return [e.a, e.b, e.c];
+    } elseif (k == X_INTERP || k == X_CALL || k == X_BUILTIN || k == X_RECORD || k == X_ARRAY || k == X_SET || k == X_MAP || k == X_COLL || k == X_NEW || k == X_VIRTUAL || k == X_IFACECALL || k == X_CLOSURE || k == X_SPAWN || k == X_SYNC) {
+        return e.xs;
+    }
+    array<int> out = [];
+    if (k == X_LOCKTRY && e.a >= 0) {
+        return [e.a];
+    } elseif (k == X_CALLVALUE) {
+        out = [e.a];
+        foreach (e.xs as x) {
+            out.push(x);
+        }
+    } elseif (k == X_COLLMUT || k == X_INCDEC || k == X_PLACEADDR) {
+        out = place_parts(g.b, e.a);
+        foreach (e.xs as x) {
+            out.push(x);
+        }
+    } elseif (k == X_WITH) {
+        out = [e.a];
+        foreach (e.xs as i => x) {
+            if (i % 2 == 1) {
+                out.push(x);
+            }
+        }
+    } elseif (k == X_MATCH || k == X_CHECK) {
+        if (e.a >= 0) {
+            out.push(e.a);
+        }
+        foreach (e.xs as i) {
+            armx a = g.b.ar(i);
+            foreach (a.values as v) {
+                out.push(v);
+            }
+            if (a.x >= 0) {
+                out.push(a.x);
+            }
+        }
+    }
+    return out;
+}
+
+// `s += …` where some parts replace bytes in a text: the length
+// of every part is worked out first, s gets room once, and each part is
+// written straight into it, so the replaced text is never a string of its
+// own. The parts are borrowed; one may lie in s's own block, which s lets
+// go of only after they are copied.
+fn add_rep(gen g, string pc, array<int> ps, array<rep> reps): string {
+    opnds o = text_parts(g, ps);
+    int n = ps.length;
+    string v = g.tmp();
+    string c = "{o.pre}ppl_str {v}[{n}] = \{" + o.v.join(", ") + "}; int64_t {v}_a = 0; ";
+    foreach (reps as i => r) {
+        if (r.base >= 0) {
+            c += "ppl_str {v}_t{i}[] = \{" + r.into.join(", ") + "}; bool {v}_h{i}; {v}_a += ppl_rep_len({v}[{i}], " + c_bytes(r.what) + ", " + r.what.length + ", {v}_t{i}, &{v}_h{i}); ";
+        } else {
+            c += "{v}_a += {v}[{i}].len; ";
+        }
+    }
+    c += "if ({v}_a) \{ ppl_str {v}_o; char *{v}_w = ppl_str_room(&{pc}, {n}, {v}, {v}_a, 16, &{v}_o); ";
+    foreach (reps as i => r) {
+        if (r.base >= 0) {
+            c += "{v}_w = ppl_rep_put({v}_w, {v}[{i}], " + c_bytes(r.what) + ", " + r.what.length + ", {v}_t{i}, {v}_h{i}); ";
+        } else {
+            c += "{v}_w = ppl_str_put({v}_w, {v}[{i}]); ";
+        }
+    }
+    return c + "(void){v}_w; ppl_str_done(&{pc}, {v}_a, {v}_o); }";
+}

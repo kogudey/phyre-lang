@@ -1,0 +1,250 @@
+// `std.sql`: the code that reads a query's rows as records of the
+// program's own (section 19.9).
+//
+// `std.sql` calls `__sql_in(names, values, target)`, where `values` holds
+// every row's values one row after another, `names.length` to a row. For
+// each record type that reaches it, the checker writes one PPL function
+// (see `made.ppl`), which finds each field's column once and then reads
+// every row.
+import sema.types;
+import sema.types.{ty};
+import sema.checker.{checker, fld, recinfo};
+import sema.body.{bodyck, bcx};
+import sema.hir.{hx, X_CALL};
+import sema.made.{maker, lit, module_of, site, nothing, named_type, make, place};
+import syntax.ast.{node};
+
+// `__sql_in(names, values, target)`, in `std.sql` only.
+fn call(bodyck b, bcx cx, int args, int f, int lo, int hi): int {
+    checker c = b.c;
+    if (b.count(cx, args) != 3) {
+        b.err_span(f, lo, hi, "`__sql_in` takes 3 arguments");
+        return nothing(b, f, lo, hi);
+    }
+    int names_ty = c.t.array_t(types.STRING);
+    int names = b.coerce(b.expr(cx, b.nd(cx, b.item(cx, args, 0)).b, names_ty), names_ty);
+    // `array<value>`, as `std.sql` declares `value`.
+    int rows = b.expr(cx, b.nd(cx, b.item(cx, args, 1)).b, -1);
+    int rows_ty = b.ty_of(rows);
+    if (c.t.kind(rows_ty) != types.K_ARRAY) {
+        b.err_span(f, lo, hi, "`__sql_in` takes the values of the rows as an array");
+        return nothing(b, f, lo, hi);
+    }
+    node a = b.nd(cx, b.item(cx, args, 2));
+    int t = named_type(b, b.expr(cx, a.b, -1), "product", f, a.lo, a.hi);
+    if (t == types.UNKNOWN) {
+        return nothing(b, f, lo, hi);
+    }
+    int ret = c.t.union([c.t.array_t(t), types.ERROR]);
+    int fi = reader(b, t, names_ty, rows_ty, ret, f, lo, hi);
+    if (fi < 0) {
+        return nothing(b, f, lo, hi);
+    }
+    return b.put(hx(k: X_CALL, ty: ret, f: f, lo: lo, hi: hi, iv: fi, xs: [names, rows]));
+}
+
+// The generated function for `t`, written and checked on first use; -1
+// after an error.
+fn reader(bodyck b, int t, int names_ty, int rows_ty, int ret, int f, int lo, int hi): int {
+    checker c = b.c;
+    string id = "sql_in {t}";
+    int have = c.made.get(id, -1);
+    if (have >= 0) {
+        return have;
+    }
+    place at = site(c, f, lo, hi);
+    string shown = c.t.show(t);
+    maker g = new maker(module_of(c, "std.sql"), id, "__sql_in<{shown}>", "SQL", shown);
+    !string text = in_body(b, t, g);
+    if (text is error) {
+        c.error(at.f, at.lo, at.hi, "`{shown}` cannot be read from SQL rows: " + text.message);
+        return -1;
+    }
+    string me = g.ty(t);
+    g.src = "fn __sql_in_fn(array<string> names, array<value> values): !array<{me}> \{\n{text}}\n";
+    g.param("names", names_ty);
+    g.param("values", rows_ty);
+    g.ret = ret;
+    return make(b, g, at);
+}
+
+// The type of a row's value that a field of type `t` reads: `t` itself, or
+// the other member when it may be `null`; -1 when it cannot be read.
+fn plain_type(checker c, int t): int {
+    ty x = c.t.raw(t);
+    int one = t;
+    if (x.k == types.K_UNION) {
+        if (x.list.length != 2 || !x.list.contains(types.NULL)) {
+            return -1;
+        }
+        one = x.list.filter(fn(int m) => m != types.NULL).first() ?? -1;
+    }
+    if (c.t.rule_kind(one) == types.R_HANDLE) {
+        return -1;
+    }
+    // One with a rule is read as its base, and then tested.
+    one = c.t.base_of(one);
+    return [types.INT, types.FLOAT, types.STRING, types.BYTES, types.BOOL].contains(one) || reader_of(c, one) != "" || enum_of(c, one) >= 0 ? one : -1;
+}
+
+// The enum of a field that holds one, or a set of them, whose cases have
+// the texts or the numbers of the column; -1 for any other type.
+fn enum_of(checker c, int t): int {
+    ty x = c.t.get(t);
+    int e = x.k == types.K_SET ? x.a : t;
+    ty y = c.t.get(e);
+    if (y.k != types.K_ENUM) {
+        return -1;
+    }
+    int backing = c.rec_enum(y.a).backing;
+    return backing == types.STRING || backing == types.INT && x.k != types.K_SET ? e : -1;
+}
+
+// Reads `x{i}` into `f{i}` for such a field.
+fn enum_code(checker c, maker g, int one, int i, string ind, string wrong): string {
+    int e = enum_of(c, one);
+    if (e < 0) {
+        return "{ind}?uint64 c{i} = as_uint64(x{i});\n{ind}if (c{i} is uint64) \{\n{ind}    f{i} = c{i};\n{ind}} else \{\n{ind}    {wrong}{ind}}\n";
+    }
+    string et = g.ty(e);
+    string raw = c.t.show(c.rec_enum(c.t.get(e).a).backing);
+    if (c.t.get(one).k != types.K_SET) {
+        return "{ind}?{et} c{i} = x{i} is {raw} ? {et}.from(x{i}) : null;\n{ind}if (c{i} is {et}) \{\n{ind}    f{i} = c{i};\n{ind}} else \{\n{ind}    {wrong}{ind}}\n";
+    }
+    // `a,b`, as MySQL has it.
+    string st = g.ty(one);
+    return "{ind}if (!(x{i} is string)) \{\n{ind}    {wrong}{ind}}\n{ind}{st} s{i} = set();\n{ind}foreach (x{i}.split(\",\") as p{i}) \{\n{ind}    ?{et} c{i} = {et}.from(p{i});\n{ind}    if (c{i} is {et}) \{\n{ind}        s{i}.add(c{i});\n{ind}    } elseif (p{i} != \"\") \{\n{ind}        {wrong}{ind}    }\n{ind}}\n{ind}f{i} = s{i};\n";
+}
+
+// For a field that is a `decimal` or one of `std.time`'s dates and times:
+// what names its two helpers in `std.sql`, `as_…` and `no_…`; "" for any
+// other type.
+fn reader_of(checker c, int t): string {
+    ty x = c.t.get(t);
+    if (x.k == types.K_DECIMAL) {
+        return "decimal";
+    }
+    if (c.t.show(t) == "uint64") {
+        return "uint64";
+    }
+    if (x.k != types.K_RECORD) {
+        return "";
+    }
+    recinfo rec = c.rec(x.a);
+    if (rec.file < 0 || c.md(rec.file).name != "std.time") {
+        return "";
+    }
+    return rec.name == "date" ? "date" : rec.name == "clock_time" ? "clock" : rec.name == "datetime" ? "datetime" : rec.name == "instant" ? "instant" : "";
+}
+
+// The body of the generated function for record type `t`.
+fn in_body(bodyck b, int t, maker g): !string {
+    checker c = b.c;
+    ty x = c.t.get(t);
+    string me = g.ty(t);
+    if (x.k == types.K_CLASS && c.t.show(t) == "row" && c.md(c.cls(x.a).file).name == "std.data") {
+        // `any_row`, whose columns are looked up while the program runs.
+        return "    array<{me}> out = [];\n    int width = names.length;\n    if (width == 0) \{\n        return out;\n    }\n    for (int at = 0; at + width <= values.length; at += width) \{\n        out.push(row_of(names, values.slice(at, at + width)));\n    }\n    return out;\n";
+    }
+    // One simple value for each row, of a query with one column.
+    bool alone = plain_type(c, t) >= 0;
+    if (!alone && x.k != types.K_RECORD) {
+        return error("rows are read as a record with one field for each column, as one simple value such as `int`, or as `sql.any_row`");
+    }
+    recinfo rec = alone ? new recinfo("", false) : c.rec(x.a);
+    if (alone) {
+        rec.fields = [fld(name: "", ty: t)];
+    }
+    if (rec.is_error) {
+        return error("it is an error record");
+    }
+    array<int> defs = alone ? [] : b.field_defaults.get(x.a, []);
+    string head = "";
+    string each = "";
+    array<string> made = [];
+    foreach (rec.fields as i => fl) {
+        int one = plain_type(c, fl.ty);
+        string want = c.t.show(fl.ty);
+        if (one < 0) {
+            return error("its field `{fl.name}` is `{want}`; a field read from a row is `int`, `float`, `string`, `bytes`, `bool`, `decimal`, `time.date`, `time.clock_time`, `time.datetime`, `time.instant`, `uint64`, an enum with texts or numbers, or one of these with `null`");
+        }
+        bool has_default = (defs.get(i) ?? -1) >= 0;
+        bool nullable = c.t.is_union(fl.ty);
+        int ruled = nullable ? c.t.members(fl.ty).filter(fn(int m) => m != types.NULL).first() ?? -1 : fl.ty;
+        bool has_rule = c.t.rule_of(ruled) >= 0;
+        string name = alone ? "column" : lit(fl.name);
+        string rn = lit(rec.name);
+        string shown = lit(want);
+        head += alone ? "    if (names.length > 1) \{\n        return many_columns(names, {shown});\n    }\n    int k0 = 0;\n    string column = names.get(0) ?? \"\";\n" : "    int k{i} = column_index(names, {name});\n";
+        if (!has_default && !alone) {
+            head += "    if (k{i} < 0) \{\n        return missing_column({name}, {rn}, names);\n    }\n";
+        }
+        string ft = g.ty(has_rule ? (nullable ? c.t.union([one, types.NULL]) : one) : fl.ty);
+        string first = has_default ? "__fdefault_{x.a}_{i}" : nullable ? "null" : one == types.INT ? "0" : one == types.FLOAT ? "0.0" : one == types.STRING ? "\"\"" : one == types.BYTES ? "\"\".bytes()" : one == types.BOOL ? "false" : c.t.kind(one) == types.K_DECIMAL ? "0d" : enum_of(c, one) >= 0 ? (c.t.get(one).k == types.K_SET ? "set()" : g.ty(one) + "." + (c.rec_enum(c.t.get(one).a).cases.first() ?? "")) : "no_" + reader_of(c, one) + "()";
+        string ind = has_default ? "            " : "        ";
+        // The tests, each with the code of the value it gives.
+        array<string> tests = [];
+        array<string> values = [];
+        if (nullable) {
+            tests.push("x{i} is null");
+            values.push("null");
+        }
+        // MySQL gives the sum of whole numbers as a decimal.
+        string via = one == types.INT ? "whole" : reader_of(c, one);
+        // One that no value of a row has as its own type.
+        bool listed = enum_of(c, one) >= 0 || via == "uint64";
+        tests.push("x{i} is " + (via == "" ? c.t.show(one) : g.ty(one)));
+        values.push("x{i}");
+        if (one == types.FLOAT) {
+            tests.push("x{i} is int");
+            values.push("float(x{i})");
+        } elseif (one == types.BYTES) {
+            tests.push("x{i} is string");
+            values.push("x{i}.bytes()");
+        } elseif (one == types.BOOL) {
+            tests.push("x{i} is int");
+            values.push("x{i} != 0");
+        }
+        string code = "";
+        if (listed) {
+            string body = enum_code(c, g, one, i, nullable ? ind + "    " : ind, "return wrong_value({name}, {rn}, {shown}, x{i});\n");
+            code = nullable ? "{ind}if (x{i} is null) \{\n{ind}    f{i} = null;\n{ind}} else \{\n{body}{ind}}\n" : body;
+            tests = [];
+        }
+        foreach (tests as j => test_) {
+            string v = values.get(j) ?? "";
+            code += (j == 0 ? "{ind}if " : " elseif ") + "({test_}) \{\n{ind}    f{i} = {v};\n{ind}}";
+        }
+        if (listed) {
+            code += "";
+        } elseif (via != "") {
+            // Another kind of value that says the same: text, or a number.
+            string one_t = g.ty(one);
+            code += " else \{\n{ind}    ?{one_t} c{i} = as_{via}(x{i});\n{ind}    if (c{i} is {one_t}) \{\n{ind}        f{i} = c{i};\n{ind}    } else \{\n{ind}        return wrong_value({name}, {rn}, {shown}, x{i});\n{ind}    }\n{ind}}\n";
+        } else {
+            code += " else \{\n{ind}    return wrong_value({name}, {rn}, {shown}, x{i});\n{ind}}\n";
+        }
+        each += "        {ft} f{i} = {first};\n";
+        if (has_default) {
+            each += "        if (k{i} >= 0) \{\n            value x{i} = values.get(at + k{i});\n{code}        }\n";
+        } else {
+            each += "        value x{i} = values.get(at + k{i});\n{code}";
+        }
+        if (has_rule) {
+            string full = g.ty(fl.ty);
+            string rt = g.ty(ruled);
+            string bt = g.ty(one);
+            string test_ = "auto q{i} = {rt}.checked(f{i});\n";
+            string kept = "if (q{i} is {rt}) \{\n";
+            string bad = "return broken_rule({name}, {rn}, " + lit(c.t.show(ruled)) + ", f{i}, q{i}.message);\n";
+            if (nullable) {
+                each += "        {full} r{i} = null;\n        if (f{i} is {bt}) \{\n            {test_}            {kept}                r{i} = q{i};\n            } else \{\n                {bad}            }\n        }\n";
+            } else {
+                each += "        {test_}        if (!(q{i} is {rt})) \{\n            {bad}        }\n";
+            }
+        }
+        made.push((alone ? "" : "{fl.name}: ") + (has_rule ? (nullable ? "r{i}" : "q{i}") : "f{i}"));
+    }
+    string fields = made.join(", ");
+    return "{head}    array<{me}> out = [];\n    int width = names.length;\n    if (width == 0) \{\n        return out;\n    }\n    for (int at = 0; at + width <= values.length; at += width) \{\n{each}        out.push(" + (alone ? fields : "{me}({fields})") + ");\n    }\n    return out;\n";
+}

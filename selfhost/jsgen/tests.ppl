@@ -1,0 +1,122 @@
+// `ppljs test`: `pplc test` with the program in JavaScript, run by node.
+import std.fs;
+import std.io;
+import std.process;
+import sema.body;
+import sema.load;
+import sema.restricted.{rules};
+import cli.build;
+import cli.build.{front};
+import cli.dsl;
+import cli.host;
+import cli.messages;
+import cli.messages.{say};
+import cli.paths;
+import cli.project;
+import cli.tests;
+import jsgen.gen.{gen};
+import jsgen.program;
+import jsgen.runtime;
+
+const string USAGE = "usage: ppljs test [<project dir, project.ini or file.ppl>] [--filter <text>] [-j <n>] [--test-timeout <s>] [-dsl:<name> <path>]";
+
+// The script for a program; nothing after its messages were printed.
+// `texts` is as for `build.build`.
+fn script(string root, string start, bool whole, dsl.config plugins, string texts = ""): ?string {
+    front f = new front(root, start, whole, plugins, limits: rules(modules: runtime.modules()), po: root);
+    ?body.bodyck b = f.program;
+    if (b is body.bodyck && texts != "") {
+        discard build.write_texts(f.marks, root, texts, "ppljs");
+    }
+    return b is null ? null : written(b);
+}
+
+fn written(body.bodyck b): ?string {
+    program.runtime rt = new program.runtime(runtime.source());
+    gen g = new gen(b, rt.natives, rt.waiting);
+    string code = program.generate(g, rt);
+    if (g.diags.is_empty()) {
+        return code;
+    }
+    foreach (g.diags as d) {
+        ?load.file at = b.c.files.get(d.file);
+        if (at is load.file) {
+            discard io.stderr.write(messages.render(at, d));
+        }
+    }
+    return null;
+}
+
+fn command(array<string> args, dsl.config plugins): int {
+    if (r = tests.parse_args(args) is) {
+        error: {
+            say("ppljs test: " + r.message);
+            say(USAGE);
+            return 2;
+        }
+        tests.request: return run(r, plugins);
+    }
+}
+
+fn run(tests.request r, dsl.config plugins): int {
+    project.place place = project.place(root: "");
+    if (p = tests.find_tests(r.place) is) {
+        error: {
+            say("ppljs test: " + p.message);
+            return 2;
+        }
+        default: place = p;
+    }
+    front f = new front(place.root, place.start, paths.extension(r.place) != "ppl", dsl.over(plugins, place.plugins), tests: true, limits: rules(modules: runtime.modules()));
+    ?body.bodyck b = f.program;
+    if (b is null) {
+        return f.failed;
+    }
+    map<int, array<int>> by_file = [];
+    foreach (b.c.tests as i => t) {
+        if (t.name.contains(r.filter ?? "")) {
+            array<int> ids = by_file.get(t.file, []);
+            ids.push(i);
+            by_file[t.file] = ids;
+        }
+    }
+    if (by_file.is_empty()) {
+        echo r.filter is string ? "no tests match the filter\n" : "no tests found\n";
+        return 0;
+    }
+    ?string code = written(b);
+    if (code is null) {
+        return 1;
+    }
+    string dir = "";
+    if (d = build.temp_dir() is) {
+        error: {
+            say("ppljs test: " + d.message);
+            return 1;
+        }
+        string: dir = d;
+    }
+    host.watch_signals();
+    // The runner of `cli/tests.ppl` starts one program, so node is named in
+    // the script's first line.
+    string exe = paths.joined(dir, "tests.js");
+    if (e = fs.write_text(exe, "#!/usr/bin/env -S node --stack-size=3900\n" + code) is) {
+        error: {
+            say("ppljs test: cannot write {exe}: {e.message}");
+            return 1;
+        }
+        default: {}
+    }
+    discard process.run(["chmod", "700", exe]);
+    array<tests.group> groups = [];
+    foreach (by_file.values() as ids) {
+        groups.push(new tests.group(ids, exe, place.root, dir, groups.length, r.seconds, false));
+    }
+    tests.run_groups(groups, r.jobs);
+    discard fs.remove_all(dir);
+    if (host.caught() != 0) {
+        say("ppljs test: stopped by signal " + host.caught());
+        return 128 + host.caught();
+    }
+    return tests.show(b, groups);
+}

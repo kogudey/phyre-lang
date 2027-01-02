@@ -1,0 +1,1898 @@
+// The controllers of a program (section 19.12): the resources that
+// implement `http.controller`, and those that implement
+// `http.wscontroller` for WebSockets. They are found in the syntax trees, before anything
+// is checked, and written into the module `std.http.table` as PPL text,
+// which is then compiled like any other module:
+//
+//   fn routes(): array<http.route>     each controller's route and verbs
+//   fn call(controller, verb, req, values): !http.response
+//                                      makes the controller and calls the
+//                                      method for the verb
+//   fn ws_call(controller, event, ws, req, values, message, code): !void
+//                                      the same for `on_open`,
+//                                      `on_message` and `on_close`
+//
+// So a server matches a request against a table that was made when the
+// program was built, and no controller is found or called by name while
+// the program runs.
+import std.random;
+import std.time;
+import cli.version;
+import sema.load.{file, program, said};
+import sema.restricted.{rules};
+import sema.schedule;
+import syntax.ast.{tree, node, nk};
+import syntax.token.{token, token_extra, diag};
+
+// The methods a controller may have, which are the verbs it answers.
+fn is_verb(string name): bool {
+    return ["get", "query", "head", "post", "put", "patch", "delete", "options"].contains(name);
+}
+
+// The methods a WebSocket controller may have.
+fn is_event(string name): bool {
+    return ["on_open", "on_message", "on_close"].contains(name);
+}
+
+// One parameter of a verb's method: a value of the path, by its place in
+// the route; the request; or something the request sent, by its name.
+record taken {
+    // "int" or "string" for a value of the path, "request", "input" for
+    // a value that is read as the parameter's type, and "file",
+    // "file_or_none" or "files" for uploads; for a WebSocket controller
+    // also "ws", "message" and "code".
+    string kind;
+    int place = 0;
+    string name = "";
+    // The type and the default of an "input", as they are written.
+    string ty = "";
+    string preset = "";
+}
+
+record rated {
+    string verb;
+    rate_of rate;
+}
+
+record verb {
+    string name;
+    array<taken> params;
+    // Whether the method may give an error.
+    bool fails = false;
+    // The class that declares it: this one, or one that it extends.
+    int owner = 0;
+    // The attributes with `before` or `after` at it.
+    array<around> attrs = [];
+    // Whether `@http.from_anywhere` is at it, and what its `@http.rate` says.
+    bool open = false;
+    ?rate_of rate = null;
+    // What its `@http.cached` says.
+    ?cached_as cached = null;
+}
+
+// An `@http.cached`: milliseconds, and the cookies of visitors who are known.
+record cached_as {
+    int life = 0;
+    array<string> cookies = ["sid"];
+}
+
+// An `@http.rate`; 0 for what it does not say.
+record rate_of {
+    int per_minute = 0;
+    int per_hour = 0;
+    int burst = 0;
+}
+
+// An attribute that runs around a method, as it is written: `needs(role:
+// "editor")`.
+record around {
+    string code;
+    bool before = false;
+    bool after = false;
+}
+
+// A class of the program, by its file and its node.
+record decl_at {
+    int file;
+    int node;
+}
+
+// A controller, or an abstract resource that one extends, whose code stands in
+// one file.
+class level {
+    public string name = "";
+    public array<around> attrs = [];
+    // Whether `@http.from_anywhere` is at it, and what its `@http.rate` says.
+    public bool open = false;
+    public ?rate_of rate = null;
+    construct(public decl_at at) {}
+}
+
+class found {
+    string route = "";
+    // Whether it implements `http.wscontroller`.
+    bool websocket = false;
+    // Whether it is a page of a site of pages, whose controller the
+    // compiler writes (spec/ocak.md, Page mode).
+    bool page = false;
+    // The names in the route's `{name}` parts, in their order.
+    array<string> names = [];
+    array<verb> verbs = [];
+    // Its `early_hints`: values of `Link` fields, sent in a 103 before the
+    // answer to GET and QUERY; where they are written, for mistakes.
+    array<string> hints = [];
+    int hints_lo = 0;
+    int hints_hi = 0;
+    // Its `ignore_abort`: a client that ends its side while the request
+    // runs still gets the answer, and a stream runs to its end.
+    bool ignore_abort = false;
+    // The controller itself, and then what it extends, the nearest first.
+    array<level> levels = [];
+    // Whether its constructor takes the request, and whether it may fail.
+    bool wants_request = false;
+    bool may_fail = false;
+    construct(public int file, public int lo, public int hi, public string module, public string name) {}
+}
+
+// The class of a program that implements `http.site`: what it has of the
+// static methods `deploy`, `init` and `shutdown`.
+class site_class {
+    bool has_init = false;
+    // Whether `init` gives `!void`, so its call needs `try`.
+    bool init_fails = false;
+    bool has_deploy = false;
+    bool deploy_fails = false;
+    bool has_shutdown = false;
+    construct(public int file, public int lo, public int hi, public string module, public string name) {}
+}
+
+// A class that implements `http.task`: work at set times.
+class task_class {
+    schedule.plan plan = schedule.plan();
+    string zone = "";
+    bool catch_up = true;
+    // Whether `run` gives `!void`.
+    bool fails = false;
+    construct(public int file, public string module, public string name) {}
+}
+
+// A class that implements `http.error_handler`, and the status it is for, 0
+// for those that no other has.
+class error_page {
+    construct(public int file, public int lo, public int hi, public string module, public string name, public int status) {}
+}
+
+class finder {
+    array<found> all = [];
+    array<error_page> pages = [];
+    // The names that the file being read has for `http.invalid`.
+    array<string> invalids = [];
+    array<site_class> sites = [];
+    array<task_class> tasks = [];
+    construct(public program p) {}
+
+    fn problem(int f, int lo, int hi, string message) {
+        this.p.dsl.push(said(file: f, d: diag(lo: lo, hi: hi, message: message), warning: false));
+    }
+
+    fn src(file f, int n): string {
+        node x = f.t.get(n);
+        if (n < 0) {
+            return "";
+        }
+        if (s = string.from_utf8(f.src.slice(x.lo, x.hi)) is) {
+            error: return "";
+            default: return s.trim();
+        }
+    }
+
+    // The names a file can write for `http.controller` and `http.request`:
+    // "http." after `import std.http;`, the alias after `as`, or the bare
+    // name after `import std.http.{controller}`.
+    fn spelled(file f, string what): array<string> {
+        array<string> out = [];
+        tree t = f.t;
+        node root = t.get(t.root);
+        for (int i = 0; i < t.count(root.c); i++) {
+            node im = t.get(t.item(root.c, i));
+            if (qual(t, im.a) != "std.http") {
+                continue;
+            }
+            if (im.b < 0) {
+                out.push((im.c >= 0 ? t.get(im.c).text : "http") + "." + what);
+                continue;
+            }
+            for (int j = 0; j < t.count(im.b); j++) {
+                node one = t.get(t.item(im.b, j));
+                if (t.get(one.a).text == what) {
+                    out.push(one.b >= 0 ? t.get(one.b).text : what);
+                }
+            }
+        }
+        return out;
+    }
+
+    // A type without its member `http.invalid`; the type itself when it has
+    // none.
+    fn without_invalid(string ty): string {
+        array<string> parts = [];
+        string part = "";
+        int deep = 0;
+        foreach (ty as c) {
+            deep += c == "<" || c == "(" ? 1 : (c == ">" || c == ")" ? -1 : 0);
+            if (c == "|" && deep == 0) {
+                parts.push(part.trim());
+                part = "";
+            } else {
+                part += c;
+            }
+        }
+        parts.push(part.trim());
+        array<string> rest = parts.filter(fn(string p) => !this.invalids.contains(p));
+        return rest.length == parts.length || rest.is_empty() ? ty : rest.join("|");
+    }
+
+    // The value of a string literal without `{name}` parts, or `null`.
+    fn literal(file f, int n): ?string {
+        node x = f.t.get(n);
+        ?token tk = f.lx.tokens.get(x.a);
+        if (n < 0 || tk is null) {
+            return null;
+        }
+        if (x.k == nk.raw) {
+            return tk.text;
+        }
+        if (x.k != nk.str_e) {
+            return null;
+        }
+        ?token_extra more = f.lx.extras.get(tk.extra);
+        if (more is null) {
+            return null;
+        }
+        string out = "";
+        foreach (more.parts as part) {
+            if (!part.is_text) {
+                return null;
+            }
+            out += part.text;
+        }
+        return out;
+    }
+
+    // The class or record that file `number` means by `name`: one of its own,
+    // or one that it imports; file -1 when there is none.
+    fn declared(int number, string name): decl_at {
+        decl_at none = decl_at(file: -1, node: -1);
+        ?file f = this.p.files.get(number);
+        if (f is null) {
+            return none;
+        }
+        tree t = f.t;
+        node root = t.get(t.root);
+        int dot = -1;
+        foreach (name as i => c) {
+            dot = c == "." ? i : dot;
+        }
+        if (dot < 0) {
+            int own = this.own_decl(f, name);
+            if (own >= 0) {
+                return decl_at(file: number, node: own);
+            }
+        }
+        string first = dot < 0 ? "" : name.slice(0, dot);
+        string last = name.slice(dot + 1);
+        for (int i = 0; i < t.count(root.c); i++) {
+            node im = t.get(t.item(root.c, i));
+            string module = qual(t, im.a);
+            string found_name = "";
+            if (im.b >= 0) {
+                for (int j = 0; dot < 0 && j < t.count(im.b); j++) {
+                    node one = t.get(t.item(im.b, j));
+                    if ((one.b >= 0 ? t.get(one.b).text : t.get(one.a).text) == name) {
+                        found_name = t.get(one.a).text;
+                    }
+                }
+            } elseif (dot >= 0 && first == (im.c >= 0 ? t.get(im.c).text : module.split(".").last() ?? "")) {
+                found_name = last;
+            }
+            if (found_name == "") {
+                continue;
+            }
+            foreach (this.p.files as k => other) {
+                if (other.module == module) {
+                    int at = this.own_decl(other, found_name);
+                    if (at >= 0) {
+                        return decl_at(file: k, node: at);
+                    }
+                }
+            }
+        }
+        return none;
+    }
+
+    // The class or record `name` that a file declares; -1 for none.
+    fn own_decl(file f, string name): int {
+        tree t = f.t;
+        node root = t.get(t.root);
+        for (int i = 0; i < t.count(root.d); i++) {
+            int c = t.get(t.item(root.d, i)).c;
+            if (c < 0) {
+                continue;
+            }
+            node d = t.get(c);
+            if ((d.k == nk.class_decl || d.k == nk.record_decl) && d.a >= 0 && t.get(d.a).text == name) {
+                return c;
+            }
+        }
+        return -1;
+    }
+
+    // The class at `at` and those that it extends, the nearest first.
+    fn levels_of(decl_at at): array<level> {
+        array<level> out = [];
+        decl_at now = at;
+        while (now.file >= 0 && out.length < 32) {
+            ?file f = this.p.files.get(now.file);
+            if (f is null) {
+                break;
+            }
+            level l = new level(now);
+            node d = f.t.get(now.node);
+            l.name = f.t.get(d.a).text;
+            out.push(l);
+            if (d.k != nk.class_decl || d.c < 0) {
+                break;
+            }
+            now = this.declared(now.file, this.src(f, d.c));
+        }
+        return out;
+    }
+
+    // Whether a class says itself that it implements one of std.http's
+    // interfaces `what`.
+    fn says(decl_at at, string what): bool {
+        ?file f = this.p.files.get(at.file);
+        if (f is null) {
+            return false;
+        }
+        node d = f.t.get(at.node);
+        array<string> marks = this.spelled(f, what);
+        for (int j = 0; d.d >= 0 && j < f.t.count(d.d); j++) {
+            if (marks.contains(this.src(f, f.t.item(d.d, j)))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Whether the list `l` of file `number` has std.http's attribute `what`.
+    fn has_mark(int number, int l, string what): bool {
+        return this.mark_at(number, l, what) >= 0;
+    }
+
+    // The node of that attribute, or -1.
+    fn mark_at(int number, int l, string what): int {
+        ?file f = this.p.files.get(number);
+        if (l < 0 || f is null) {
+            return -1;
+        }
+        array<string> names = this.spelled(f, what);
+        for (int i = 0; i < f.t.count(l); i++) {
+            if (names.contains(qual(f.t, f.t.get(f.t.item(l, i)).a))) {
+                return f.t.item(l, i);
+            }
+        }
+        return -1;
+    }
+
+    // The `@http.cached` in the list `l`, for the host as well.
+    fn cached_at(int number, int l, string verb): cached_as|bool {
+        int at = this.mark_at(number, l, "cached");
+        ?file f = this.p.files.get(number);
+        if (at < 0 || f is null) {
+            return true;
+        }
+        node a = f.t.get(at);
+        if (verb != "get") {
+            this.problem(number, a.lo, a.hi, "`@http.cached` stands at a `get`: only what is read can be kept and given to others (section 19.12)");
+            return false;
+        }
+        string code = this.src(f, at);
+        int open = code.find("(") ?? code.length;
+        string rest = code.slice((open + 1).min(code.length)).replace(")", "");
+        cached_as out = cached_as();
+        bool right = true;
+        // The list first, since it has commas of its own.
+        ?int from = rest.find("[");
+        ?int to = rest.find("]");
+        if (from is int && to is int && from < to) {
+            string before = rest.slice(0, from).replace(" ", "");
+            right = before.ends_with("cookies:");
+            out.cookies = [];
+            foreach (rest.slice(from + 1, to).split(",") as part) {
+                string c = part.trim();
+                if (c.length > 2 && (c.starts_with("\"") && c.ends_with("\"") || c.starts_with("'") && c.ends_with("'")) && !c.contains("\\")) {
+                    out.cookies.push(c.slice(1, c.length - 1));
+                } elseif (c != "") {
+                    right = false;
+                }
+            }
+            rest = rest.slice(0, rest.find("cookies") ?? from) + rest.slice(to + 1);
+        }
+        foreach (rest.split(",") as part) {
+            string p = part.replace(" ", "").replace("_", "");
+            if (p == "") {
+                continue;
+            }
+            int life = p.starts_with("life:") ? millis(p.slice(5)) : -1;
+            right = right && life > 0;
+            out.life = life;
+        }
+        if (right && out.life == 0) {
+            // That `life` is missing is told where attributes are checked.
+            return false;
+        }
+        if (!right) {
+            this.problem(number, a.lo, a.hi, "`@http.cached` says with a duration how long an answer is kept, as `@http.cached(life: 10m)`, and with `cookies: [\"sid\"]` which cookies make a visitor known (section 19.12)");
+            return false;
+        }
+        return out;
+    }
+
+    // The `@http.rate` in the list `l`: a host reads its numbers in the table
+    // of routes, so they are written out. False when a mistake was told.
+    fn rate_at(int number, int l): rate_of|bool {
+        int at = this.mark_at(number, l, "rate");
+        ?file f = this.p.files.get(number);
+        if (at < 0 || f is null) {
+            return true;
+        }
+        string code = this.src(f, at);
+        int open = code.find("(") ?? code.length;
+        rate_of out = rate_of();
+        bool right = code.trim_end().ends_with(")");
+        foreach (code.slice((open + 1).min(code.length)).replace(")", "").split(",") as part) {
+            array<string> two = part.split(":");
+            int n = 0;
+            if (k = int.parse((two.get(1) ?? "").trim().replace("_", "")) is) {
+                int: n = k;
+                error: {}
+            }
+            string name = (two.first() ?? "").trim();
+            if (name == "" && two.length == 1) {
+                continue;
+            }
+            right = right && n > 0 && two.length == 2;
+            if (name == "per_minute") {
+                out.per_minute = n;
+            } elseif (name == "per_hour") {
+                out.per_hour = n;
+            } elseif (name == "burst") {
+                out.burst = n;
+            } else {
+                right = false;
+            }
+        }
+        if (!right || out.per_minute == 0 && out.per_hour == 0) {
+            node a = f.t.get(at);
+            this.problem(number, a.lo, a.hi, "`@http.rate` says with whole numbers above 0 how often one address may ask, as `@http.rate(per_minute: 60, burst: 20)`, with `per_minute`, `per_hour` or both (section 19.12)");
+            return false;
+        }
+        return out;
+    }
+
+    // Reads the attributes in the list `l` of file `number` that have a
+    // `before` or an `after`. `on` is the class that the methods they run
+    // around belong to; null after a mistake was told.
+    fn around_of(int number, int l, array<level> on, bool websocket): ?array<around> {
+        array<around> out = [];
+        ?file f = this.p.files.get(number);
+        if (l < 0 || f is null) {
+            return out;
+        }
+        for (int i = 0; i < f.t.count(l); i++) {
+            node a = f.t.get(f.t.item(l, i));
+            string name = qual(f.t, a.a);
+            decl_at at = this.declared(number, name);
+            ?file g = this.p.files.get(at.file);
+            if (at.file < 0 || g is null || g.t.get(at.node).k != nk.record_decl || g.t.get(at.node).f != 2) {
+                continue;
+            }
+            around one = around(code: this.src(f, f.t.item(l, i)).trim());
+            one.code = one.code.starts_with("@") ? one.code.slice(1) : one.code;
+            if (a.b < 0) {
+                one.code = name + "()";
+            }
+            node d = g.t.get(at.node);
+            for (int j = 0; j < g.t.count(d.c); j++) {
+                node m = g.t.get(g.t.get(g.t.item(d.c, j)).c);
+                if (m.k != nk.fn_decl) {
+                    continue;
+                }
+                node id = g.t.get(m.a);
+                if (id.text != "before" && id.text != "after") {
+                    continue;
+                }
+                bool before = id.text == "before";
+                if (!this.around_ok(at.file, g, m, before, websocket)) {
+                    return null;
+                }
+                if (!before && websocket) {
+                    this.problem(number, a.lo, a.hi, "`@{name}` has an `after`, and a WebSocket has no answer that it could give (section 19.12)");
+                    return null;
+                }
+                string wants = this.src(g, g.t.get(g.t.item(m.c, 0)).b);
+                if (!this.spelled(g, websocket ? "wscontroller" : "controller").contains(wants)) {
+                    decl_at to = this.declared(at.file, wants);
+                    if (!on.any(fn(level x) => x.at == to)) {
+                        this.problem(number, a.lo, a.hi, "`@{name}` is for controllers that are or extend `{wants}`, and `" + (on.first()?.name ?? "") + "` does not (section 19.12)");
+                        return null;
+                    }
+                }
+                one.before = one.before || before;
+                one.after = one.after || !before;
+            }
+            if (one.before || one.after) {
+                out.push(one);
+            }
+        }
+        return out;
+    }
+
+    // Whether `before` or `after` of an attribute record has the form that the
+    // server calls.
+    fn around_ok(int number, file f, node m, bool before, bool websocket): bool {
+        tree t = f.t;
+        string returns = m.d >= 0 ? this.src(f, m.d).replace(" ", "") : "";
+        array<string> requests = this.spelled(f, "request");
+        array<string> responses = this.spelled(f, "response");
+        bool ok = t.count(m.c) == (before ? 2 : 3) && requests.contains(this.src(f, t.get(t.item(m.c, 1)).b));
+        if (before) {
+            ok = ok && returns == "!void";
+        } else {
+            node last = t.get(t.item(m.c, 2));
+            bool moved = last.a >= 0 && t.count(last.a) > 0 && t.get(t.item(last.a, 0)).text == "move";
+            ok = ok && moved && responses.contains(this.src(f, last.b)) && responses.contains(returns.starts_with("!") ? returns.slice(1) : "");
+        }
+        if (!ok) {
+            node id = t.get(m.a);
+            this.problem(number, id.lo, id.hi, before ? "`before` of an attribute is `fn before(http.controller c, http.request req): !void`, where a controller of the program may stand for `http.controller` (section 19.12)" : "`after` of an attribute is `fn after(http.controller c, http.request req, move http.response res): !http.response`, where a controller of the program may stand for `http.controller` (section 19.12)");
+        }
+        return ok;
+    }
+
+    // What the constructor of a controller takes, its own or the nearest one
+    // that it inherits; false when a mistake was told.
+    fn take_ctor(found out): bool {
+        foreach (out.levels as l) {
+            ?file f = this.p.files.get(l.at.file);
+            if (f is null) {
+                continue;
+            }
+            tree t = f.t;
+            node d = t.get(l.at.node);
+            for (int i = 0; i < t.count(d.e); i++) {
+                node k = t.get(t.get(t.item(d.e, i)).c);
+                if (k.k != nk.construct_m) {
+                    continue;
+                }
+                int n = t.count(k.a);
+                bool request = n == 1 && this.spelled(f, "request").contains(this.src(f, t.get(t.item(k.a, 0)).b));
+                if (n > 0 && !request) {
+                    this.problem(out.file, out.lo, out.hi, "the constructor of controller `{out.name}` takes nothing or the request, `construct(http.request req)`: the server makes one for each request (section 19.12)");
+                    return false;
+                }
+                out.wants_request = request;
+                out.may_fail = k.c >= 0 && this.src(f, k.c).starts_with("!");
+                return true;
+            }
+        }
+        return true;
+    }
+
+    fn look(int number, file f) {
+        array<string> marks = this.spelled(f, "controller");
+        array<string> ws_marks = this.spelled(f, "wscontroller");
+        array<string> site_marks = this.spelled(f, "site");
+        array<string> error_marks = this.spelled(f, "error_handler");
+        array<string> task_marks = this.spelled(f, "task");
+        array<string> requests = this.spelled(f, "request");
+        array<string> uploads = this.spelled(f, "upload");
+        this.invalids = this.spelled(f, "invalid");
+        array<string> sockets = this.spelled(f, "ws");
+        array<string> messages = this.spelled(f, "ws_message");
+        tree t = f.t;
+        node root = t.get(t.root);
+        for (int i = 0; i < t.count(root.d); i++) {
+            node it = t.get(t.item(root.d, i));
+            node c = t.get(it.c);
+            if (it.c < 0 || c.k != nk.class_decl || (c.d < 0 && c.c < 0)) {
+                continue;
+            }
+            bool is_one = false;
+            bool is_ws = false;
+            array<level> levels = [];
+            if ((c.f & 1) != 0 && c.c >= 0) {
+                levels = this.levels_of(decl_at(file: number, node: it.c));
+                foreach (levels.slice(1) as l) {
+                    is_one = is_one || this.says(l.at, "controller");
+                    is_ws = is_ws || this.says(l.at, "wscontroller");
+                }
+            }
+            for (int j = 0; c.d >= 0 && j < t.count(c.d); j++) {
+                string named = this.src(f, t.item(c.d, j));
+                if (marks.contains(named)) {
+                    is_one = true;
+                }
+                if (ws_marks.contains(named)) {
+                    is_ws = true;
+                }
+                if (site_marks.contains(named)) {
+                    this.site(number, f, c);
+                }
+                if (task_marks.contains(named)) {
+                    this.task(number, f, c);
+                }
+                if (error_marks.contains(named)) {
+                    this.page_for_errors(number, f, c);
+                }
+            }
+            if (is_one && is_ws) {
+                node id = t.get(c.a);
+                this.problem(number, id.lo, id.hi, "`" + id.text + "` implements both `http.controller` and `http.wscontroller`; a resource is one kind of controller or the other (section 19.12)");
+            } elseif (is_one || is_ws) {
+                this.controller(number, f, c, requests, uploads, is_ws, sockets, messages, levels.is_empty() ? this.levels_of(decl_at(file: number, node: it.c)) : levels, it.a);
+            }
+        }
+    }
+
+    // A class that implements `http.error_handler`: the status it is for.
+    fn page_for_errors(int number, file f, node c) {
+        tree t = f.t;
+        node id = t.get(c.a);
+        int status = -1;
+        for (int i = 0; i < t.count(c.e); i++) {
+            node what = t.get(t.get(t.item(c.e, i)).c);
+            if (what.k == nk.const_decl && t.get(what.b).text == "status" && what.c >= 0) {
+                if (n = int.parse(this.src(f, what.c)) is) {
+                    int: status = n;
+                    default: {}
+                }
+            }
+        }
+        if (status != 0 && (status < 400 || status > 599)) {
+            this.problem(number, id.lo, id.hi, "`{id.text}` says which errors it is for: `const int status = 404;`, a number from 400 to 599, or 0 for every status that no other handler has (section 19.12)");
+            return;
+        }
+        foreach (this.pages as p) {
+            if (p.status == status) {
+                this.problem(number, id.lo, id.hi, "`{id.text}` and `{p.name}` are both for the status {status}; one of them can be (section 19.12)");
+                return;
+            }
+        }
+        this.pages.push(new error_page(number, id.lo, id.hi, f.module, id.text, status));
+    }
+
+    // A class that implements `http.task`: its schedule and its static `run`.
+    fn task(int number, file f, node c) {
+        tree t = f.t;
+        node id = t.get(c.a);
+        task_class out = new task_class(number, f.module, id.text);
+        if ((c.f & 1) != 0) {
+            this.problem(number, id.lo, id.hi, "`http.task` is implemented by a class, not a resource: its work is static (section 19.12)");
+            return;
+        }
+        bool planned = false;
+        bool runs = false;
+        for (int i = 0; i < t.count(c.e); i++) {
+            node m = t.get(t.item(c.e, i));
+            node what = t.get(m.c);
+            if (what.k == nk.const_decl && (t.get(what.b).text == "schedule" || t.get(what.b).text == "zone")) {
+                bool is_zone = t.get(what.b).text == "zone";
+                node at = t.get(what.c < 0 ? what.b : what.c);
+                ?string text = what.c < 0 ? null : this.literal(f, what.c);
+                if (text is null) {
+                    this.problem(number, at.lo, at.hi, is_zone ? "`zone` is one string, a name such as \"Europe/Istanbul\" (section 19.12)" : schedule.FORMS);
+                    return;
+                }
+                if (is_zone) {
+                    if (time.load_zone(text) is error) {
+                        this.problem(number, at.lo, at.hi, "there is no time zone `" + text + "`; a zone has a name such as \"Europe/Istanbul\" (section 19.12)");
+                        return;
+                    }
+                    out.zone = text;
+                    continue;
+                }
+                schedule.plan|string read = schedule.read(text);
+                if (read is string) {
+                    this.problem(number, at.lo, at.hi, read);
+                    return;
+                }
+                out.plan = read;
+                planned = true;
+            } elseif (what.k == nk.const_decl && t.get(what.b).text == "catch_up") {
+                node at = t.get(what.c < 0 ? what.b : what.c);
+                if (at.k != nk.bool_e) {
+                    this.problem(number, at.lo, at.hi, "`catch_up` is `true` or `false`, written out: `const bool catch_up = false;` (section 19.12)");
+                    return;
+                }
+                out.catch_up = at.f == 1;
+            } elseif (what.k == nk.fn_decl && t.get(what.a).text == "run") {
+                bool is_static = false;
+                for (int j = 0; m.b >= 0 && j < t.count(m.b); j++) {
+                    is_static = is_static || t.get(t.item(m.b, j)).text == "static";
+                }
+                string gives = what.d >= 0 ? this.src(f, what.d).replace(" ", "") : "";
+                if (!is_static || t.count(what.c) > 0 || gives != "" && gives != "void" && gives != "!void") {
+                    this.problem(number, t.get(what.a).lo, t.get(what.a).hi, "`run` of an `http.task` is `static fn run(): !void`, without parameters (section 19.12)");
+                    return;
+                }
+                out.fails = gives == "!void";
+                runs = true;
+            }
+        }
+        if (!planned) {
+            this.problem(number, id.lo, id.hi, "`" + id.text + "` needs `const string schedule`: " + schedule.FORMS);
+            return;
+        }
+        if (!runs) {
+            this.problem(number, id.lo, id.hi, "`" + id.text + "` needs `static fn run(): !void`, the work itself (section 19.12)");
+            return;
+        }
+        this.tasks.push(out);
+    }
+
+    // A class that implements `http.site`: its static `deploy`, `init` and
+    // `shutdown`, which the site library's entry points call.
+    fn site(int number, file f, node c) {
+        tree t = f.t;
+        node id = t.get(c.a);
+        site_class out = new site_class(number, id.lo, id.hi, f.module, id.text);
+        if ((c.f & 1) != 0) {
+            this.problem(number, id.lo, id.hi, "`http.site` is implemented by a class, not a resource: its work is static (spec/ocak.md, Site as a shared library)");
+            return;
+        }
+        for (int i = 0; i < t.count(c.e); i++) {
+            node m = t.get(t.item(c.e, i));
+            node what = t.get(m.c);
+            if (what.k != nk.fn_decl) {
+                continue;
+            }
+            bool is_static = false;
+            for (int j = 0; m.b >= 0 && j < t.count(m.b); j++) {
+                if (t.get(t.item(m.b, j)).text == "static") {
+                    is_static = true;
+                }
+            }
+            string name = t.get(what.a).text;
+            bool called = name == "init" || name == "shutdown" || name == "deploy";
+            if (called && !is_static) {
+                this.problem(number, t.get(what.a).lo, t.get(what.a).hi, "`" + name + "` of an `http.site` class is static: it runs once for the library, not for an object");
+                continue;
+            }
+            if (called && t.count(what.c) > 0) {
+                this.problem(number, t.get(what.a).lo, t.get(what.a).hi, "`" + name + "` of an `http.site` class takes no parameters");
+                continue;
+            }
+            if (name == "init") {
+                out.has_init = true;
+                out.init_fails = what.d >= 0 && this.src(f, what.d).starts_with("!");
+            } elseif (name == "deploy") {
+                out.has_deploy = true;
+                out.deploy_fails = what.d >= 0 && this.src(f, what.d).starts_with("!");
+            } elseif (name == "shutdown") {
+                out.has_shutdown = true;
+            }
+        }
+        this.sites.push(out);
+    }
+
+    fn controller(int number, file f, node c, array<string> requests, array<string> uploads, bool is_ws, array<string> sockets, array<string> messages, array<level> levels, int anns) {
+        tree t = f.t;
+        node id = t.get(c.a);
+        found out = new found(number, id.lo, id.hi, f.module, id.text);
+        out.websocket = is_ws;
+        out.levels = levels;
+        if ((c.f & 1) == 0) {
+            this.problem(number, id.lo, id.hi, "a controller is a resource: write `resource " + id.text + " implements " + (is_ws ? "http.wscontroller" : "http.controller") + "`, with a `destruct \{}` (section 19.12)");
+            return;
+        }
+        if ((c.f & 2) != 0) {
+            // An abstract resource is not made; those that extend it are.
+            return;
+        }
+        if (c.b >= 0 && t.count(c.b) > 0) {
+            this.problem(number, id.lo, id.hi, "a controller cannot have type parameters: the server makes one for each request and has no types to give (section 19.12)");
+            return;
+        }
+        bool has_route = false;
+        // Whether a mistake was told already; the controller is then left
+        // out of the table.
+        bool broken = !this.take_ctor(out);
+        array<int> methods = [];
+        array<int> marked = [];
+        for (int i = 0; i < t.count(c.e); i++) {
+            node m = t.get(t.item(c.e, i));
+            node what = t.get(m.c);
+            bool hidden = false;
+            for (int j = 0; m.b >= 0 && j < t.count(m.b); j++) {
+                string word = t.get(t.item(m.b, j)).text;
+                if (word == "private" || word == "protected") {
+                    hidden = true;
+                }
+            }
+            if (what.k == nk.const_decl && t.get(what.b).text == "route") {
+                has_route = true;
+                if (what.c < 0 || t.get(what.c).k == nk.null_e) {
+                    out.route = this.from_path(f.module, id.text);
+                    continue;
+                }
+                ?string text = this.literal(f, what.c);
+                if (text is null) {
+                    this.problem(number, t.get(what.c).lo, t.get(what.c).hi, "a route is one string, or `null` for the route from the class's name; write it in single quotes when it has a `\{name}` part, as in '/products/\{id}' (section 19.12)");
+                    return;
+                }
+                ?string wrong = this.take_route(out, text);
+                if (wrong is string) {
+                    this.problem(number, t.get(what.c).lo, t.get(what.c).hi, wrong);
+                    return;
+                }
+            } elseif (what.k == nk.const_decl && t.get(what.b).text == "early_hints") {
+                ?string wrong = this.take_hints(f, out, what.c);
+                if (wrong is string) {
+                    node at = t.get(what.c < 0 ? what.b : what.c);
+                    this.problem(number, at.lo, at.hi, wrong);
+                    broken = true;
+                }
+            } elseif (what.k == nk.const_decl && t.get(what.b).text == "ignore_abort") {
+                if (what.c < 0 || t.get(what.c).k != nk.bool_e) {
+                    node at = t.get(what.c < 0 ? what.b : what.c);
+                    this.problem(number, at.lo, at.hi, "`ignore_abort` is `true` or `false`, written out: `const bool ignore_abort = true;` (section 19.12)");
+                    broken = true;
+                } elseif (out.websocket) {
+                    node at = t.get(what.c);
+                    this.problem(number, at.lo, at.hi, "a WebSocket controller has no `ignore_abort`: its socket's end is told to `on_close` (section 19.12)");
+                    broken = true;
+                } else {
+                    out.ignore_abort = t.get(what.c).f == 1;
+                }
+            } elseif (what.k == nk.fn_decl && !hidden) {
+                methods.push(m.c);
+                marked.push(m.a);
+            }
+        }
+        if (!has_route) {
+            out.route = this.from_path(f.module, id.text);
+        }
+        foreach (methods as i => m) {
+            bool ok = is_ws ? this.event(number, f, out, t.get(m), requests, uploads, sockets, messages) : this.method(number, f, out, t.get(m), requests, uploads);
+            if (!ok) {
+                broken = true;
+                continue;
+            }
+            ?array<around> attrs = this.around_of(number, marked.get(i) ?? -1, levels, is_ws);
+            if (attrs is null) {
+                broken = true;
+            } elseif (!attrs.is_empty() && is_ws && t.get(t.get(m).a).text != "on_open") {
+                node at = t.get(t.get(m).a);
+                this.problem(number, at.lo, at.hi, "an attribute with a `before` stands at `on_open` or at the controller: that is where a WebSocket is refused (section 19.12)");
+                broken = true;
+            } else {
+                verb v = out.verbs.pop() ?? verb(name: "", params: []);
+                v.attrs = attrs;
+                v.open = this.has_mark(number, marked.get(i) ?? -1, "from_anywhere");
+                rate_of|bool said = this.rate_at(number, marked.get(i) ?? -1);
+                v.rate = said is rate_of ? said : null;
+                cached_as|bool kept = this.cached_at(number, marked.get(i) ?? -1, v.name);
+                v.cached = kept is cached_as ? kept : null;
+                broken = broken || said is bool && !said || kept is bool && !kept;
+                out.verbs.push(v);
+            }
+        }
+        if (!this.inherited(out, is_ws)) {
+            broken = true;
+        }
+        foreach (levels as k => l) {
+            ?file g = this.p.files.get(l.at.file);
+            ?array<around> attrs = g is null ? [] : this.around_of(l.at.file, this.anns_at(g, l.at.node), levels.slice(k), is_ws);
+            if (attrs is null) {
+                broken = true;
+            } else {
+                l.attrs = attrs;
+                l.open = g is file && this.has_mark(l.at.file, this.anns_at(g, l.at.node), "from_anywhere");
+                rate_of|bool said = g is file ? this.rate_at(l.at.file, this.anns_at(g, l.at.node)) : true;
+                l.rate = said is rate_of ? said : null;
+                broken = broken || said is bool && !said;
+            }
+        }
+        if (broken) {
+            return;
+        }
+        if (is_ws) {
+            if (!out.verbs.any(fn(verb v) => v.name == "on_message")) {
+                this.problem(number, id.lo, id.hi, "WebSocket controller `" + id.text + "` needs a method `on_message(http.ws ws, http.ws_message m)` (section 19.12)");
+                return;
+            }
+            this.all.push(out);
+            return;
+        }
+        if (out.verbs.is_empty()) {
+            this.problem(number, id.lo, id.hi, "controller `" + id.text + "` answers nothing: it needs a method named after a verb, such as `get` (section 19.12)");
+            return;
+        }
+        if (!out.hints.is_empty() && !out.verbs.any(fn(verb v) => v.name == "get" || v.name == "query")) {
+            this.problem(number, out.hints_lo, out.hints_hi, "early hints go before the answer to GET and QUERY, and controller `" + id.text + "` has neither `get` nor `query` (section 19.12)");
+            return;
+        }
+        this.all.push(out);
+    }
+
+    // The attributes before the declaration `n` of a file.
+    fn anns_at(file f, int n): int {
+        node root = f.t.get(f.t.root);
+        for (int i = 0; i < f.t.count(root.d); i++) {
+            node it = f.t.get(f.t.item(root.d, i));
+            if (it.c == n) {
+                return it.a;
+            }
+        }
+        return -1;
+    }
+
+    // The verbs that a controller has from what it extends; false when a
+    // mistake was told.
+    fn inherited(found out, bool is_ws): bool {
+        bool ok = true;
+        foreach (out.levels.slice(1) as up => l) {
+            ?file f = this.p.files.get(l.at.file);
+            if (f is null) {
+                continue;
+            }
+            tree t = f.t;
+            node d = t.get(l.at.node);
+            for (int i = 0; i < t.count(d.e); i++) {
+                node m = t.get(t.item(d.e, i));
+                node what = t.get(m.c);
+                if (what.k != nk.fn_decl || what.e < 0) {
+                    continue;
+                }
+                string name = t.get(what.a).text;
+                bool hidden = false;
+                for (int j = 0; m.b >= 0 && j < t.count(m.b); j++) {
+                    string word = t.get(t.item(m.b, j)).text;
+                    hidden = hidden || word == "private" || word == "protected" || word == "static";
+                }
+                if (hidden || !(is_ws ? is_event(name) : is_verb(name)) || out.verbs.any(fn(verb v) => v.name == name)) {
+                    continue;
+                }
+                array<string> requests = this.spelled(f, "request");
+                array<string> uploads = this.spelled(f, "upload");
+                array<string> invalids = this.invalids;
+                this.invalids = this.spelled(f, "invalid");
+                bool fine = is_ws ? this.event(l.at.file, f, out, what, requests, uploads, this.spelled(f, "ws"), this.spelled(f, "ws_message")) : this.method(l.at.file, f, out, what, requests, uploads);
+                this.invalids = invalids;
+                ?array<around> attrs = this.around_of(l.at.file, m.a, out.levels.slice(up + 1), is_ws);
+                if (!fine || attrs is null) {
+                    ok = false;
+                    continue;
+                }
+                verb v = out.verbs.pop() ?? verb(name: name, params: []);
+                v.owner = up + 1;
+                v.attrs = attrs;
+                v.open = this.has_mark(l.at.file, m.a, "from_anywhere");
+                rate_of|bool said = this.rate_at(l.at.file, m.a);
+                v.rate = said is rate_of ? said : null;
+                cached_as|bool kept = this.cached_at(l.at.file, m.a, v.name);
+                v.cached = kept is cached_as ? kept : null;
+                ok = ok && !(said is bool && !said) && !(kept is bool && !kept);
+                out.verbs.push(v);
+            }
+        }
+        return ok;
+    }
+
+    // Reads `early_hints` into `out`: an array of plain strings, each the
+    // value of a `Link` field, as `</style.css>; rel=preload; as=style`.
+    // What is wrong with it, or `null`.
+    fn take_hints(file f, found out, int n): ?string {
+        tree t = f.t;
+        string shape = "`early_hints` is an array of strings, each the value of a `Link` field, as '</style.css>; rel=preload; as=style' (section 19.12)";
+        if (out.websocket) {
+            return "a WebSocket controller has no early hints: they go before the answer to GET and QUERY (section 19.12)";
+        }
+        if (n < 0 || t.get(n).k != nk.array_e) {
+            return shape;
+        }
+        node list = t.get(n);
+        out.hints_lo = list.lo;
+        out.hints_hi = list.hi;
+        for (int i = 0; i < t.count(list.a); i++) {
+            int item = t.item(list.a, i);
+            ?string text = this.literal(f, item);
+            if (text is null) {
+                return shape;
+            }
+            string h = text.trim();
+            if (h.contains("\r") || h.contains("\n") || h.contains("\u{0}")) {
+                return "an early hint is one line: it goes into a `Link` field as it is (section 19.12)";
+            }
+            if (!h.starts_with("<") || !h.contains(">")) {
+                return "an early hint starts with the address in `<…>`, as '</style.css>; rel=preload; as=style' (section 19.12)";
+            }
+            out.hints.push(h);
+        }
+        return null;
+    }
+
+    // The route of a class without one: its namespace and its name.
+    fn from_path(string module, string name): string {
+        array<string> parts = module.split(".");
+        discard parts.pop();
+        parts.push(name);
+        return "/" + parts.join("/");
+    }
+
+    // Reads a route into `out`; what is wrong with it, or `null`.
+    fn take_route(found out, string text): ?string {
+        out.route = text;
+        if (text == "*") {
+            return null;
+        }
+        if (!text.starts_with("/")) {
+            return "a route starts with `/`, or is `*` for every address no other route takes (section 19.12)";
+        }
+        if (text == "/") {
+            return null;
+        }
+        array<string> parts = text.slice(1).split("/");
+        foreach (parts as i => part) {
+            if (part == "*") {
+                if (i != parts.length - 1) {
+                    return "`*` can only be the end of a route (section 19.12)";
+                }
+                continue;
+            }
+            if (part == "") {
+                return "a route has no empty part: `//`, or `/` at its end (section 19.12)";
+            }
+            if (part.starts_with("\{") && part.ends_with("}")) {
+                string name = part.slice(1, part.length - 1);
+                if (!plain(name, false) || out.names.contains(name)) {
+                    return "`" + part + "` in a route needs a name of its own, of letters, digits and `_` (section 19.12)";
+                }
+                out.names.push(name);
+                continue;
+            }
+            if (!plain(part, true)) {
+                return "the part `" + part + "` of a route can hold letters, digits, `-`, `.`, `_` and `~`; a value is a whole part, as in `/products/\{id}` (section 19.12)";
+            }
+        }
+        return null;
+    }
+
+    // Reads a public method into `out`; false when a mistake was told.
+    fn method(int number, file f, found out, node m, array<string> requests, array<string> uploads): bool {
+        tree t = f.t;
+        node id = t.get(m.a);
+        if (!is_verb(id.text)) {
+            this.problem(number, id.lo, id.hi, "a public method of a controller is named after a verb: get, query, head, post, put, patch, delete or options; make `" + id.text + "` private if it is a helper (section 19.12)");
+            return false;
+        }
+        string returns = this.src(f, m.d).replace(" ", "");
+        if (returns.starts_with("!")) {
+            returns = returns.slice(1);
+        }
+        if (returns != "response" && !returns.ends_with(".response")) {
+            this.problem(number, id.lo, id.hi, "`" + id.text + "` of a controller returns `http.response` or `!http.response` (section 19.12)");
+            return false;
+        }
+        verb v = verb(name: id.text, params: [], fails: this.src(f, m.d).starts_with("!"));
+        for (int i = 0; i < t.count(m.c); i++) {
+            node p = t.get(t.item(m.c, i));
+            string name = t.get(p.c).text;
+            string ty = this.src(f, p.b);
+            int place = -1;
+            foreach (out.names as k => known) {
+                if (known == name) {
+                    place = k;
+                }
+            }
+            if (place >= 0) {
+                if (ty != "int" && ty != "string") {
+                    this.problem(number, p.lo, p.hi, "`" + name + "` takes a part of the path, so its type is `int` or `string` (section 19.12)");
+                    return false;
+                }
+                v.params.push(taken(kind: ty, place: place));
+            } elseif (requests.contains(ty)) {
+                v.params.push(taken(kind: "request"));
+            } elseif ((p.f & 1) != 0) {
+                this.problem(number, p.lo, p.hi, "a method of a controller cannot take `...`: a list is an `array<T>` parameter (section 19.12)");
+                return false;
+            } else {
+                // Anything else is sent by the request under this name.
+                string plain = ty.replace(" ", "");
+                string kind = "input";
+                foreach (uploads as u) {
+                    if (plain == u) {
+                        kind = "file";
+                    } elseif (plain == "?" + u || plain == "??" + u) {
+                        kind = "file_or_none";
+                    } elseif (plain == "array<" + u + ">") {
+                        kind = "files";
+                    }
+                }
+                if (plain.contains("fn(")) {
+                    this.problem(number, p.lo, p.hi, "`" + name + "` would be filled by what a request sends, and a request cannot send a function (section 19.12)");
+                    return false;
+                }
+                if (p.d >= 0 && kind != "input") {
+                    this.problem(number, p.lo, p.hi, "a file that a form sends has no default: write `?http.upload " + name + "` for one that may be missing (section 19.12)");
+                    return false;
+                }
+                string bare = this.without_invalid(ty);
+                if (bare != ty) {
+                    if (p.d >= 0) {
+                        this.problem(number, p.lo, p.hi, "a parameter that also takes `http.invalid` has no default (section 19.12)");
+                        return false;
+                    }
+                    v.params.push(taken(kind: "checked", name: name, ty: bare));
+                    continue;
+                }
+                v.params.push(taken(kind: kind, name: name, ty: ty, preset: p.d >= 0 ? this.src(f, p.d) : ""));
+            }
+        }
+        out.verbs.push(v);
+        return true;
+    }
+
+    // Reads a public method of a WebSocket controller into `out`; false
+    // when a mistake was told.
+    fn event(int number, file f, found out, node m, array<string> requests, array<string> uploads, array<string> sockets, array<string> messages): bool {
+        tree t = f.t;
+        node id = t.get(m.a);
+        string name = id.text;
+        if (!is_event(name)) {
+            this.problem(number, id.lo, id.hi, "a public method of a WebSocket controller is `on_open`, `on_message` or `on_close`; make `" + name + "` private if it is a helper (section 19.12)");
+            return false;
+        }
+        string returns = m.d >= 0 ? this.src(f, m.d).replace(" ", "") : "void";
+        if (returns != "void" && returns != "!void") {
+            this.problem(number, id.lo, id.hi, "`" + name + "` of a WebSocket controller returns nothing, or `!void` (section 19.12)");
+            return false;
+        }
+        verb v = verb(name: name, params: [], fails: returns == "!void");
+        for (int i = 0; i < t.count(m.c); i++) {
+            node p = t.get(t.item(m.c, i));
+            string pname = t.get(p.c).text;
+            string ty = this.src(f, p.b);
+            string plain = ty.replace(" ", "");
+            int place = -1;
+            foreach (out.names as k => known) {
+                if (known == pname) {
+                    place = k;
+                }
+            }
+            if (i == 0) {
+                if (!sockets.contains(plain)) {
+                    this.problem(number, p.lo, p.hi, "`" + name + "` takes `http.ws` first: the socket it runs for (section 19.12)");
+                    return false;
+                }
+                v.params.push(taken(kind: "ws"));
+            } elseif (place >= 0) {
+                if (ty != "int" && ty != "string") {
+                    this.problem(number, p.lo, p.hi, "`" + pname + "` takes a part of the path, so its type is `int` or `string` (section 19.12)");
+                    return false;
+                }
+                v.params.push(taken(kind: ty, place: place));
+            } elseif (name == "on_message" && messages.contains(plain)) {
+                v.params.push(taken(kind: "message"));
+            } elseif (name == "on_close" && plain == "int") {
+                v.params.push(taken(kind: "code"));
+            } elseif (name == "on_open" && requests.contains(ty)) {
+                v.params.push(taken(kind: "request"));
+            } elseif (name == "on_open" && (p.f & 1) == 0 && !plain.contains("fn(") && !names_upload(plain, uploads)) {
+                // A value of the handshake's query string, by its name.
+                v.params.push(taken(kind: "input", name: pname, ty: ty, preset: p.d >= 0 ? this.src(f, p.d) : ""));
+            } else {
+                string allowed = name == "on_message" ? "`http.ws_message`" : name == "on_close" ? "the close code as an `int`" : "`http.request` and values of the query string";
+                this.problem(number, p.lo, p.hi, "`" + name + "` takes `http.ws`, parts of the route by name, and " + allowed + " (section 19.12)");
+                return false;
+            }
+        }
+        if (v.params.is_empty()) {
+            this.problem(number, id.lo, id.hi, "`" + name + "` takes `http.ws` first: the socket it runs for (section 19.12)");
+            return false;
+        }
+        out.verbs.push(v);
+        return true;
+    }
+
+    // Two routes that every address fits alike are a mistake.
+    fn twice() {
+        map<string, int> seen = [];
+        foreach (this.all as i => c) {
+            array<string> parts = c.route.split("/").map(fn(string part) => part.starts_with("\{") ? "\{}" : part);
+            string shape = parts.join("/");
+            if (seen.has(shape)) {
+                ?found other = this.all.get(seen.get(shape, 0));
+                this.problem(c.file, c.lo, c.hi, "controllers `" + (other is found ? other.name : "") + "` and `" + c.name + "` have the same route `" + c.route + "` (section 19.12)");
+            } else {
+                seen[shape] = i;
+            }
+        }
+    }
+
+    // The module `std.http.table` as PPL text: the routes, and a call
+    // that goes on to the module written for the controller's file.
+    fn text(): string {
+        array<string> out = ["// Written by the compiler: the controllers of this program (section 19.12).", "import std.http;"];
+        array<int> files = [];
+        foreach (this.all as c) {
+            if (!files.contains(c.file)) {
+                files.push(c.file);
+                out.push("import std.http.calls" + c.file + " as k" + c.file + ";");
+            }
+        }
+        foreach (this.pages as i => p) {
+            out.push("import {p.module} as page_{i};");
+        }
+        if (!this.tasks.is_empty()) {
+            out.push("import std.http.schedule as schedule_of_tasks;");
+        }
+        foreach (this.tasks as i => t) {
+            out.push("import {t.module} as task_{i};");
+        }
+        out.push("");
+        out.push("fn error_answer(int status, http.request req, error e): ?http.response \{");
+        foreach (this.pages as i => p) {
+            if (p.status != 0) {
+                out.push("    if (status == {p.status}) \{");
+                out.push("        return (new page_{i}.{p.name}()).handle(req, e);");
+                out.push("    }");
+            }
+        }
+        foreach (this.pages as i => p) {
+            if (p.status == 0) {
+                out.push("    return (new page_{i}.{p.name}()).handle(req, e);");
+            }
+        }
+        if (!this.pages.any(fn(error_page p) => p.status == 0)) {
+            out.push("    return null;");
+        }
+        out.push("}");
+        out.push("");
+        // The tasks: a name for people, and when.
+        out.push("fn tasks(): array<http.task_rule> \{");
+        out.push("    array<http.task_rule> out = [];");
+        foreach (this.tasks as t) {
+            out.push("    out.push(http.task_rule(name: " + quoted(t.module + "." + t.name) + ", rule: schedule_of_tasks.rule(every: {t.plan.every}, minute: {t.plan.minute}, days: {t.plan.days}, month_day: {t.plan.month_day}, at: {t.plan.at}, zone: " + quoted(t.zone) + ", catch_up: {t.catch_up})));");
+        }
+        out.push("    return out;");
+        out.push("}");
+        out.push("");
+        out.push("fn run_task(int i): !void \{");
+        foreach (this.tasks as i => t) {
+            out.push("    if (i == {i}) \{");
+            out.push("        " + (t.fails ? "try " : "") + "task_{i}.{t.name}.run();");
+            out.push("    }");
+        }
+        out.push("}");
+        out.push("");
+        out.push("fn routes(): array<http.route> \{");
+        out.push("    array<http.route> out = [];");
+        foreach (this.all as i => c) {
+            string verbs = c.verbs.map(fn(verb v) => "\"" + v.name + "\"").join(", ");
+            string rates = this.rates_of(c).map(fn(rated r) => "http.rate_rule(verb: \"{r.verb}\", per_minute: {r.rate.per_minute}, per_hour: {r.rate.per_hour}, burst: {r.rate.burst})").join(", ");
+            bool all_open = c.levels.any(fn(level l) => l.open);
+            string open = c.verbs.filter(fn(verb v) => (v.open || all_open) && ["post", "put", "patch", "delete"].contains(v.name)).map(fn(verb v) => "\"" + v.name + "\"").join(", ");
+            string hints = c.hints.is_empty() ? "" : ", hints: [" + c.hints.map(fn(string h) => quoted(h)).join(", ") + "]";
+            out.push("    out.push(http.route(pattern: '" + c.route + "', controller: " + i + ", verbs: [" + verbs + "]" + (c.websocket ? ", websocket: true" : "") + hints + (open == "" ? "" : ", open: [{open}]") + (rates == "" ? "" : ", rates: [{rates}]") + "));");
+        }
+        out.push("    return out;");
+        out.push("}");
+        out.push("");
+        out.push("fn call(int controller, string verb, http.request req, array<string> values): !http.response \{");
+        foreach (this.all as i => c) {
+            if (c.websocket) {
+                continue;
+            }
+            out.push("    if (controller == " + i + ") \{");
+            out.push("        return k" + c.file + ".call" + i + "(verb, req, values);");
+            out.push("    }");
+        }
+        out.push("    return http.response.not_found();");
+        out.push("}");
+        out.push("");
+        out.push("fn ws_call(int controller, string event, http.ws ws, http.request req, array<string> values, http.ws_message message, int code): !void \{");
+        foreach (this.all as i => c) {
+            if (!c.websocket) {
+                continue;
+            }
+            out.push("    if (controller == " + i + ") \{");
+            out.push("        return k" + c.file + ".ws_call" + i + "(event, ws, req, values, message, code);");
+            out.push("    }");
+        }
+        out.push("}");
+        return out.join("\n") + "\n";
+    }
+
+    // Whether a page has `const bool from_anywhere = true;`.
+    fn says_open(file f): bool {
+        tree t = f.t;
+        node root = t.get(t.root);
+        for (int i = 0; i < t.count(root.d); i++) {
+            node what = t.get(t.get(t.item(root.d, i)).c);
+            if (what.k == nk.const_decl && t.get(what.b).text == "from_anywhere") {
+                return what.c >= 0 && t.get(what.c).k == nk.bool_e && t.get(what.c).f == 1;
+            }
+        }
+        return false;
+    }
+
+    // A page of a site of pages (spec/ocak.md, Page mode): the file
+    // `pages/order.ppl` answers every verb at `/order.ppl`, and
+    // `pages/index.ppl` also at `/`. The compiler has put its statements
+    // into `page__main` (`load.page_text`).
+    fn page(int number, file f) {
+        array<string> parts = f.module.split(".").slice(1);
+        array<string> routes = ["/" + parts.join("/") + ".ppl"];
+        if (parts.length == 1 && (parts.first() ?? "") == "index") {
+            routes.push("/");
+        }
+        foreach (routes as r) {
+            found out = new found(number, 0, 0, f.module, "page");
+            out.page = true;
+            out.route = r;
+            foreach (["get", "query", "post", "put", "patch", "delete", "options"] as v) {
+                out.verbs.push(verb(name: v, params: [], open: this.says_open(f)));
+            }
+            this.all.push(out);
+        }
+    }
+
+    // The module `std.http.calls<N>` for page `number`.
+    fn page_calls(int number, file f): string {
+        array<string> out = ["// Written by the compiler: the page " + f.shown + " (spec/ocak.md, Page mode).", "import std.http as http_of_calls;", "import " + f.module + " as page_of_calls;"];
+        foreach (this.all as i => c) {
+            if (c.file != number || !c.page) {
+                continue;
+            }
+            out.push("");
+            out.push("fn call" + i + "(string verb, http_of_calls.request req, array<string> values): !http_of_calls.response \{");
+            out.push("    return http_of_calls.run_page(req, fn(): !void \{");
+            out.push("        return page_of_calls.page__main();");
+            out.push("    });");
+            out.push("}");
+        }
+        return out.join("\n") + "\n";
+    }
+
+    // The module `std.http.entry` of a site library: the five functions of
+    // lib/runtime/ppl_site.h, which call std.http with the addresses that
+    // the host gives.
+    fn entry(rules site): string {
+        array<string> out = ["// Written by the compiler: the entry points of a site library (spec/ocak.md, The entry point).", "unsafe;", "import std.http;"];
+        ?site_class one = this.sites.first();
+        if (one is site_class) {
+            out.push("import " + one.module + " as site_of_entry;");
+        }
+        out.push("");
+        out.push("export c fn ppl_site_abi(): uint32 \{");
+        out.push("    return uint32(1);");
+        out.push("}");
+        out.push("");
+        out.push("export c fn ppl_site_info(): cstring \{");
+        out.push("    return keep_info(" + quoted(this.info(site)) + ");");
+        out.push("}");
+        out.push("");
+        out.push("export c fn ppl_site_init(cpointer host): int32 \{");
+        out.push("    return int32(http.site_init(int64(host), fn(): !void \{");
+        if (one is site_class && one.has_init) {
+            out.push("        " + (one.init_fails ? "try " : "") + "site_of_entry." + one.name + ".init();");
+        }
+        out.push("        return;");
+        out.push("    }));");
+        out.push("}");
+        out.push("");
+        if (one is site_class && one.has_deploy) {
+            out.push("export c fn ppl_site_deploy(cpointer host): int32 \{");
+            out.push("    return int32(http.site_deploy(int64(host), fn(): !void \{");
+            out.push("        " + (one.deploy_fails ? "try " : "") + "site_of_entry." + one.name + ".deploy();");
+            out.push("        return;");
+            out.push("    }));");
+            out.push("}");
+            out.push("");
+        }
+        if (!this.tasks.is_empty()) {
+            out.push("export c fn ppl_site_task(int32 i, int64 deadline, cpointer said, int64 room): int32 \{");
+            out.push("    string why = http.site_task(int(i), int(deadline));");
+            out.push("    if (why == \"\") \{");
+            out.push("        return int32(0);");
+            out.push("    }");
+            out.push("    bytes b = why.bytes().slice(0, (int(room) - 1).max(0));");
+            out.push("    said.write_bytes(b);");
+            out.push("    said.write_uint8(b.length, uint8(0));");
+            out.push("    return int32(1);");
+            out.push("}");
+            out.push("");
+        }
+        out.push("export c fn ppl_site_handle(cpointer req, cpointer resp) \{");
+        out.push("    http.site_handle(int64(req), int64(resp));");
+        out.push("}");
+        out.push("");
+        out.push("export c fn ppl_site_light(cpointer api): int32 \{");
+        out.push("    return int32(http.site_light(int64(api)));");
+        out.push("}");
+        out.push("");
+        out.push("export c fn ppl_site_shutdown() \{");
+        if (one is site_class && one.has_shutdown) {
+            out.push("    site_of_entry." + one.name + ".shutdown();");
+        }
+        out.push("}");
+        out.push("");
+        out.push("extern c \{");
+        out.push("    fn keep_info(string json): cstring;");
+        out.push("}");
+        return out.join("\n") + "\n";
+    }
+
+    // The rates of a controller: those of its methods, and with "" that of the
+    // controller itself, or else of the nearest class above it that has one.
+    fn rates_of(found c): array<rated> {
+        array<rated> out = [];
+        foreach (c.verbs as v) {
+            ?rate_of r = v.rate;
+            if (r is rate_of) {
+                out.push(rated(verb: v.name, rate: r));
+            }
+        }
+        foreach (c.levels as l) {
+            ?rate_of r = l.rate;
+            if (r is rate_of) {
+                out.push(rated(verb: "", rate: r));
+                break;
+            }
+        }
+        return out;
+    }
+
+    // What `ppl_site_info` gives: JSON that the host reads once.
+    fn info(rules site): string {
+        array<string> routes = [];
+        foreach (this.all as c) {
+            string verbs = c.verbs.map(fn(verb v) => json_text(v.name)).join(",");
+            string hints = c.hints.map(fn(string h) => json_text(h)).join(",");
+            string kept = "";
+            foreach (c.verbs as v) {
+                ?cached_as k = v.cached;
+                if (k is cached_as) {
+                    // A method that has the whole request may read all that was asked.
+                    bool whole = v.params.any(fn(taken p) => p.kind == "request");
+                    string names = v.params.filter(fn(taken p) => p.kind == "input").map(fn(taken p) => json_text(p.name)).join(",");
+                    kept = ",\"cached\":\{\"life\":{k.life},\"cookies\":[" + k.cookies.map(fn(string s) => json_text(s)).join(",") + "],\"params\":" + (whole ? "null" : "[" + names + "]") + "}";
+                }
+            }
+            string rates = this.rates_of(c).map(fn(rated r) => "\{\"verb\":\"{r.verb}\",\"per_minute\":{r.rate.per_minute},\"per_hour\":{r.rate.per_hour},\"burst\":{r.rate.burst}}").join(",");
+            routes.push("\{\"pattern\":" + json_text(c.route) + ",\"verbs\":[" + verbs + "],\"websocket\":" + (c.websocket ? "true" : "false") + ",\"page\":" + (c.page ? "true" : "false") + (hints == "" ? "" : ",\"early_hints\":[" + hints + "]") + (c.ignore_abort ? ",\"ignore_abort\":true" : "") + (rates == "" ? "" : ",\"rates\":[" + rates + "]") + kept + "}");
+        }
+        array<string> modules = [];
+        foreach (this.p.files as f) {
+            if (f.module.starts_with("std.") && !f.module.starts_with("std.http.calls") && f.module != "std.http.table" && f.module != "std.http.entry") {
+                modules.push(json_text(f.module));
+            }
+        }
+        modules.sort();
+        ?site_class one = this.sites.first();
+        string named = one is site_class ? json_text(one.module + "." + one.name) : "null";
+        // A build's own id, random, so two builds differ.
+        string id = "";
+        string digits = "0123456789abcdef";
+        for (int i = 0; i < 16; i++) {
+            int d = random.between(0, 15);
+            id += digits.slice(d, d + 1);
+        }
+        return "\{\"abi\":1,\"kind\":" + json_text(site.site) + ",\"compiler\":" + json_text("pplc " + version.VERSION) + ",\"runtime\":" + json_text("ppl " + version.VERSION) + ",\"build\":" + json_text(id) + ",\"memory\":" + json_text(site.memory_name) + ",\"restricted\":" + (site.restricted ? "true" : "false") + ",\"threads\":" + (site.no_threads ? "false" : "true") + ",\"site_class\":" + named + ",\"routes\":[" + routes.join(",") + "],\"tasks\":[" + this.tasks.map(fn(task_class t) => "\{\"name\":" + json_text(t.module + "." + t.name) + ",\"rule\":\{\"every\":{t.plan.every},\"minute\":{t.plan.minute},\"days\":{t.plan.days},\"month_day\":{t.plan.month_day},\"at\":{t.plan.at},\"zone\":" + json_text(t.zone) + ",\"catch_up\":{t.catch_up}}}").join(",") + "],\"error_handlers\":[" + this.pages.map(fn(error_page p) => string(p.status)).join(",") + "],\"modules\":[" + modules.join(",") + "]}";
+    }
+
+    // The module `std.http.calls<N>` for the controllers of file `number`,
+    // as PPL text. It imports what that file imports and the types the
+    // file declares, so that the type of a parameter means here what it
+    // means there.
+    fn calls(int number, file f): string {
+        tree t = f.t;
+        node root = t.get(t.root);
+        array<string> out = ["// Written by the compiler: the calls of the controllers in " + f.shown + " (section 19.12)."];
+        // The name this file has for std.http, or one of our own.
+        string h = "";
+        foreach (this.spelled(f, "controller") as name) {
+            ?int dot = name.find(".");
+            if (dot is int && h == "") {
+                h = name.slice(0, dot);
+            }
+        }
+        for (int i = 0; i < t.count(root.c); i++) {
+            node im = t.get(t.item(root.c, i));
+            string line = "import " + qual(t, im.a);
+            if (im.b >= 0) {
+                array<string> names = [];
+                for (int j = 0; j < t.count(im.b); j++) {
+                    node one = t.get(t.item(im.b, j));
+                    names.push(t.get(one.a).text + (one.b >= 0 ? " as " + t.get(one.b).text : ""));
+                }
+                line += ".\{" + names.join(", ") + "}";
+            }
+            if (im.c >= 0) {
+                line += " as " + t.get(im.c).text;
+            }
+            out.push(line + ";");
+        }
+        if (h == "") {
+            h = "http_of_calls";
+            out.push("import std.http as " + h + ";");
+        }
+        array<string> own = [];
+        for (int i = 0; i < t.count(root.d); i++) {
+            node it = t.get(t.item(root.d, i));
+            node d = t.get(it.c);
+            bool is_type = d.k == nk.class_decl || d.k == nk.record_decl || d.k == nk.interface_decl || d.k == nk.fninterface || d.k == nk.enum_decl || d.k == nk.alias;
+            // A type with type parameters cannot be a parameter's type.
+            bool plain = d.k == nk.enum_decl || d.k == nk.alias || d.b < 0 || t.count(d.b) == 0;
+            if (it.c >= 0 && is_type && plain && d.a >= 0) {
+                own.push(t.get(d.a).text);
+            } elseif (it.c >= 0 && d.k == nk.const_decl) {
+                // For the attributes, which may name one.
+                own.push(t.get(d.b).text);
+            }
+        }
+        out.push("import " + f.module + ".\{" + own.join(", ") + "};");
+        // The modules with the code of the classes that a controller extends.
+        foreach (this.all as c) {
+            foreach (c.levels as l) {
+                string line = "import std.http.calls{l.at.file} as calls_of_{l.at.file};";
+                if (c.file == number && l.at.file != number && !out.contains(line)) {
+                    out.push(line);
+                }
+            }
+        }
+        foreach (this.all as i => c) {
+            if (c.page) {
+                continue;
+            }
+            foreach (c.levels as k => l) {
+                if (l.at.file == number) {
+                    out = both(out, this.around_code("{i}_{k}", l.name, l.attrs, h));
+                }
+            }
+            foreach (c.verbs as v) {
+                ?level owner = c.levels.get(v.owner);
+                if (owner is level && owner.at.file == number) {
+                    out = both(out, this.around_code("{i}_{v.name}", owner.name, v.attrs, h));
+                    out = both(out, (c.websocket ? this.event_code("run{i}_{v.name}", owner.name, v, h) : this.verb_code("run{i}_{v.name}", owner.name, v, h)));
+                }
+            }
+            if (c.file == number) {
+                out = both(out, this.call_code(i, c, h));
+            }
+        }
+        return out.join("\n") + "\n";
+    }
+
+    // The functions that run the attributes `attrs` around the methods of a
+    // class: `before…` in the order in which they stand, `after…` the last one
+    // first.
+    fn around_code(string id, string name, array<around> attrs, string h): array<string> {
+        array<string> out = [];
+        if (attrs.any(fn(around x) => x.before)) {
+            out.push("");
+            out.push("fn before{id}({name} c, {h}.request req): !void \{");
+            foreach (attrs as x) {
+                if (x.before) {
+                    out.push("    try " + x.code + ".before(c, req);");
+                }
+            }
+            out.push("}");
+        }
+        if (attrs.any(fn(around x) => x.after)) {
+            out.push("");
+            out.push("fn after{id}({name} c, {h}.request req, move {h}.response given): !{h}.response \{");
+            out.push("    {h}.response r = move given;");
+            foreach (attrs.reversed() as x) {
+                if (x.after) {
+                    out.push("    r = try " + x.code + ".after(c, req, move r);");
+                }
+            }
+            out.push("    return r;");
+            out.push("}");
+        }
+        return out;
+    }
+
+    // Reads the parameters of a verb and calls its method, with the method's
+    // attributes around it.
+    fn verb_code(string id, string name, verb v, string h): array<string> {
+        array<string> out = ["", "fn {id}({name} c, {h}.request req, array<string> values): !{h}.response \{"];
+        string of = id.slice(3);
+        if (v.attrs.any(fn(around x) => x.before)) {
+            out.push("    try before{of}(c, req);");
+        }
+        if (v.params.any(fn(taken p) => p.name != "")) {
+            out.push("    " + h + ".inputs given = try " + h + ".given(req);");
+        }
+        array<string> args = [];
+        foreach (v.params as j => p) {
+            string q = "\"" + p.name + "\"";
+            if (p.kind == "request") {
+                args.push("req");
+            } elseif (p.kind == "string") {
+                args.push("values.get(" + p.place + ") ?? \"\"");
+            } elseif (p.kind == "int") {
+                out.push("    ?int a" + j + " = " + h + ".path_int(values.get(" + p.place + ") ?? \"\");");
+                out.push("    if (a" + j + " is null) \{");
+                out.push("        return " + h + ".refusal(status: 404, message: \"the path does not fit the route\");");
+                out.push("    }");
+                args.push("a" + j);
+            } elseif (p.kind == "input" && p.preset != "") {
+                out.push("    " + p.ty + " a" + j + " = " + p.preset + ";");
+                out.push("    if (" + h + ".has(given, " + q + ")) \{");
+                out.push("        a" + j + " = try " + h + ".input<" + p.ty + ">(given, " + q + ");");
+                out.push("    }");
+                args.push("a" + j);
+            } elseif (p.kind == "input") {
+                out.push("    " + p.ty + " a" + j + " = try " + h + ".input<" + p.ty + ">(given, " + q + ");");
+                args.push("a" + j);
+            } elseif (p.kind == "checked") {
+                args.push(h + ".checked_input<" + p.ty + ">(given, " + q + ")");
+            } elseif (p.kind == "file") {
+                out.push("    " + h + ".upload a" + j + " = try " + h + ".file(given, " + q + ");");
+                args.push("a" + j);
+            } else {
+                args.push(h + "." + p.kind + "(given, " + q + ")");
+            }
+        }
+        string call = "c." + v.name + "(" + args.join(", ") + ")";
+        if (v.attrs.any(fn(around x) => x.after)) {
+            out.push("    return after{of}(c, req, " + (v.fails ? "try " : "") + "{call});");
+        } else {
+            out.push("    return {call};");
+        }
+        out.push("}");
+        return out;
+    }
+
+    // The same for an event of a WebSocket.
+    fn event_code(string id, string name, verb v, string h): array<string> {
+        array<string> out = ["", "fn {id}({name} c, {h}.ws ws, {h}.request req, array<string> values, {h}.ws_message message, int code): !void \{"];
+        if (v.attrs.any(fn(around x) => x.before)) {
+            out.push("    try before" + id.slice(3) + "(c, req);");
+        }
+        if (v.params.any(fn(taken p) => p.kind == "input")) {
+            out.push("    " + h + ".inputs given = try " + h + ".given(req);");
+        }
+        array<string> args = [];
+        foreach (v.params as j => p) {
+            string q = "\"" + p.name + "\"";
+            if (p.kind == "ws") {
+                args.push("ws");
+            } elseif (p.kind == "message") {
+                args.push("message");
+            } elseif (p.kind == "code") {
+                args.push("code");
+            } elseif (p.kind == "request") {
+                args.push("req");
+            } elseif (p.kind == "string") {
+                args.push("values.get(" + p.place + ") ?? \"\"");
+            } elseif (p.kind == "int") {
+                out.push("    ?int a" + j + " = " + h + ".path_int(values.get(" + p.place + ") ?? \"\");");
+                out.push("    if (a" + j + " is null) \{");
+                out.push("        return " + h + ".refusal(status: 404, message: \"the path does not fit the route\");");
+                out.push("    }");
+                args.push("a" + j);
+            } elseif (p.preset != "") {
+                out.push("    " + p.ty + " a" + j + " = " + p.preset + ";");
+                out.push("    if (" + h + ".has(given, " + q + ")) \{");
+                out.push("        a" + j + " = try " + h + ".input<" + p.ty + ">(given, " + q + ");");
+                out.push("    }");
+                args.push("a" + j);
+            } else {
+                out.push("    " + p.ty + " a" + j + " = try " + h + ".input<" + p.ty + ">(given, " + q + ");");
+                args.push("a" + j);
+            }
+        }
+        out.push("    " + (v.fails ? "try " : "") + "c." + v.name + "(" + args.join(", ") + ");");
+        out.push("    return;");
+        out.push("}");
+        return out;
+    }
+
+    // What the table calls for controller `i`: it makes one, and runs the
+    // attributes at its classes around the method, those of the base outside.
+    fn call_code(int i, found c, string h): array<string> {
+        array<string> out = [""];
+        if (c.websocket) {
+            out.push("fn ws_call{i}(string event, {h}.ws ws, {h}.request req, array<string> values, {h}.ws_message message, int code): !void \{");
+        } else {
+            out.push("fn call{i}(string verb, {h}.request req, array<string> values): !{h}.response \{");
+        }
+        out.push("    " + c.name + " c = " + (c.may_fail ? "try " : "") + "new " + c.name + "(" + (c.wants_request ? "req" : "") + ");");
+        array<string> before = [];
+        array<string> after = [];
+        foreach (c.levels as k => l) {
+            if (l.attrs.any(fn(around x) => x.before)) {
+                before.push("        try " + this.home(c, k) + "before{i}_{k}(c, req);");
+            }
+            if (l.attrs.any(fn(around x) => x.after)) {
+                after.push("        r = try " + this.home(c, k) + "after{i}_{k}(c, req, move r);");
+            }
+        }
+        foreach (c.verbs as v) {
+            out.push("    if (" + (c.websocket ? "event" : "verb") + " == \"" + v.name + "\") \{");
+            if (!c.websocket || v.name == "on_open") {
+                out = both(out, before.reversed());
+            }
+            string run = this.home(c, v.owner) + "run{i}_{v.name}(c, " + (c.websocket ? "ws, req, values, message, code)" : "req, values)");
+            if (after.is_empty()) {
+                out.push("        return {run};");
+            } else {
+                out.push("        {h}.response r = try {run};");
+                out = both(out, after);
+                out.push("        return r;");
+            }
+            out.push("    }");
+        }
+        if (!c.websocket) {
+            out.push("    return " + h + ".response.not_found();");
+        }
+        out.push("}");
+        return out;
+    }
+
+    // Where a function for class level `k` of controller `c` stands.
+    fn home(found c, int k): string {
+        int f = c.levels.get(k)?.at.file ?? c.file;
+        return f == c.file ? "" : "calls_of_{f}.";
+    }
+}
+
+fn both(array<string> a, array<string> b): array<string> {
+    array<string> out = a;
+    foreach (b as x) {
+        out.push(x);
+    }
+    return out;
+}
+
+// Whether a type, as written, names `http.upload` by one of its names.
+fn names_upload(string ty, array<string> uploads): bool {
+    foreach (uploads as u) {
+        if (ty.contains(u)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The dotted name a qualified-name node spells.
+fn qual(tree t, int q): string {
+    node n = t.get(q);
+    array<string> out = [];
+    for (int i = 0; q >= 0 && i < t.count(n.a); i++) {
+        out.push(t.get(t.item(n.a, i)).text);
+    }
+    return out.join(".");
+}
+
+// Whether `s` is made of letters, digits and `_`, and with `marks` also of
+// `-`, `.` and `~`.
+fn plain(string s, bool marks): bool {
+    bytes b = s.bytes();
+    if (b.is_empty()) {
+        return false;
+    }
+    for (int i = 0; i < b.length; i++) {
+        int c = b[i];
+        bool ok = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95;
+        if (!ok && !(marks && (c == 45 || c == 46 || c == 126))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The text of the module `std.http.table` for the program's files.
+// Mistakes in controllers are added to the program's messages, at their
+// places.
+// A module that the compiler writes.
+record written {
+    string shown;
+    string module;
+    string text;
+}
+
+// The modules for the controllers of `p`: `std.http.table`, and one with
+// the calls for each file that has controllers.
+fn tables(program p, rules site = rules()): array<written> {
+    finder all = new finder(p);
+    foreach (p.files as i => f) {
+        if (f.module.starts_with("std.")) {
+            continue;
+        }
+        if (f.module.starts_with("pages.") && site.site == "pages") {
+            all.page(i, f);
+            continue;
+        }
+        if (f.module.starts_with("pages.") && site.site == "site") {
+            all.problem(i, 0, 0, "a site of controllers has no `pages/` folder: a project is of controllers (`kind = site`) or of pages (`kind = pages`), never both (spec/ocak.md)");
+        }
+        int before = all.all.length;
+        all.look(i, f);
+        if (site.site == "pages") {
+            foreach (all.all.slice(before) as c) {
+                all.problem(c.file, c.lo, c.hi, "a site of pages has no controllers: `" + c.name + "` would answer requests beside the pages (spec/ocak.md, Page mode); put it in a project of `kind = site`");
+            }
+            all.all.truncate(before);
+        }
+    }
+    foreach (all.sites.slice(1) as extra) {
+        ?site_class first = all.sites.first();
+        string other = first is site_class ? first.module + "." + first.name : "";
+        all.problem(extra.file, extra.lo, extra.hi, "a program has at most one class that implements `http.site`, and `" + other + "` does already");
+    }
+    all.twice();
+    array<written> out = [written(shown: "std/http/table.ppl", module: "std.http.table", text: all.text())];
+    array<int> done = [];
+    foreach (all.all as c) {
+        // Also where the classes stand that it extends.
+        array<int> files = [c.file];
+        foreach (c.levels as l) {
+            files.push(l.at.file);
+        }
+        foreach (files as n) {
+            ?file f = p.files.get(n);
+            if (f is file && !done.contains(n)) {
+                done.push(n);
+                out.push(written(shown: "std/http/calls" + n + ".ppl", module: "std.http.calls" + n, text: c.page ? all.page_calls(n, f) : all.calls(n, f)));
+            }
+        }
+    }
+    if (site.site != "") {
+        out.push(written(shown: "std/http/entry.ppl", module: "std.http.entry", text: all.entry(site)));
+    }
+    return out;
+}
+
+// A duration literal such as `10m`, in milliseconds, or -1.
+fn millis(string s): int {
+    foreach (["ms", "s", "m", "h", "d"] as i => unit) {
+        string n = s.slice(0, (s.length - unit.length).max(0));
+        if (!s.ends_with(unit) || n == "" || !n.chars().all(fn(string c) => "0123456789".contains(c)) || n.length > 9) {
+            continue;
+        }
+        if (k = int.parse(n) is) {
+            error: return -1;
+            int: return k * ([1, 1000, 60000, 3600000, 86400000].get(i) ?? 0);
+        }
+    }
+    return -1;
+}
+
+// `s` as a PPL string literal, which puts nothing into it.
+fn quoted(string s): string {
+    return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\{", "\\\{").replace("\n", "\\n") + "\"";
+}
+
+// `s` as a JSON string.
+fn json_text(string s): string {
+    string out = "\"";
+    foreach (s.chars() as ch) {
+        if (ch == "\"" || ch == "\\") {
+            out += "\\" + ch;
+        } elseif (ch == "\n") {
+            out += "\\n";
+        } elseif ((ch.bytes().get(0) ?? 32) < 32) {
+            out += " ";
+        } else {
+            out += ch;
+        }
+    }
+    return out + "\"";
+}

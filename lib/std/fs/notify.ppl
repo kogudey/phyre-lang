@@ -1,0 +1,557 @@
+// std.fs.notify (section 19.4): tells which files below a folder changed.
+//
+//   notify.watcher w = try notify.watch("src", skip: [".git", "node_modules"]);
+//   while (true) {
+//       foreach (try w.next() as e) {
+//           echo e.kind.value, " ", e.path, "\n";
+//       }
+//   }
+//
+// The watcher keeps what it knows of each file: its size, time and number.
+// What the system reports is only a hint to look at a path again, and an
+// event is the difference that was found there. So a file that is saved
+// through a temporary one is one `changed`, and nothing is missed when the
+// system drops reports: the watcher then compares everything. Where the
+// system reports nothing it compares from time to time. C only.
+
+import std.fs;
+import std.io;
+import std.path;
+import std.time;
+
+// What happened to a file.
+public enum change: string {
+    created = "created";
+    changed = "changed";
+    removed = "removed";
+}
+
+// `path` begins as the path given to `add` does.
+public record event {
+    change kind;
+    string path;
+    bool is_dir;
+}
+
+// What is known of a file.
+record stamp {
+    int size;
+    int modified;
+    int device;
+    int inode;
+    bool is_dir;
+}
+
+// inotify's bits, as `read_c` gives them.
+const int MODIFY = 2;
+const int MOVED_TO = 128;
+const int CREATE = 256;
+const int UNMOUNT = 8192;
+const int OVERFLOW = 16384;
+const int IGNORED = 32768;
+
+// Changes that never settle are given after this long all the same.
+const duration LONGEST = 1s;
+
+// One path given to `add`.
+class root {
+    // Every path below is from the root of the file system.
+    public string full;
+    public map<string, stamp> known = [];
+    // Compared from time to time, as nothing reports its changes.
+    public bool polled = false;
+
+    construct(public string given, public bool recursive) {
+        this.full = path.absolute(given);
+    }
+
+    // The path as the program gave it.
+    fn shown(string p): string {
+        return p == this.full ? this.given : path.join(this.given, p.slice(this.full.ends_with("/") ? this.full.length : this.full.length + 1));
+    }
+
+    // Whether `p` is this path, or one below it that is watched.
+    fn has(string p, set<string> skip): bool {
+        if (p == this.full) {
+            return true;
+        }
+        string start = this.full.ends_with("/") ? this.full : this.full + "/";
+        if (!p.starts_with(start)) {
+            return false;
+        }
+        array<string> parts = p.slice(start.length).split("/");
+        return (this.recursive || parts.length == 1) && !parts.any(fn(string s) => skip.has(s));
+    }
+
+    // What `p` is now, or null when nothing is there. Only the path that
+    // was given is followed when it is a link.
+    fn look(string p): ?stamp {
+        if (i = fs.info(p, follow: p == this.full) is) {
+            error: return null;
+            default: return stamp(size: i.size, modified: i.modified, device: i.device, inode: i.inode, is_dir: i.is_dir);
+        }
+    }
+}
+
+// What a look at the files found.
+class findings {
+    public array<event> gone = [];
+    public array<event> here = [];
+    // What is there now, a folder before what is in it.
+    public map<string, stamp> after = [];
+}
+
+// Watches `place`: a folder with all below it, or without `recursive` only
+// what is in it, or one file. The other parameters are those of a watcher.
+public fn watch(string place, bool recursive = true, array<string> skip = [], duration settle = 50ms, duration poll = 1s, bool always_poll = false): !watcher {
+    watcher w = new watcher(skip: skip, settle: settle, poll: poll, always_poll: always_poll);
+    try w.add(place, recursive);
+    return w;
+}
+
+// Watches the paths given to `add`.
+//
+// - `skip`: names of files and folders to leave out, wherever they are.
+// - `settle`: how long it must be quiet before changes are given, so those
+//   that belong together come together.
+// - `poll`: how often to compare what the system does not report on.
+// - `always_poll`: compare also where it does.
+public resource watcher {
+    int handle = -1;
+    set<string> skip = set();
+    duration settle;
+    duration poll;
+    array<root> roots = [];
+    // The folders that are watched, by path and by the system's number: one
+    // folder can have two paths, by a link.
+    map<string, int> numbers = [];
+    map<int, array<string>> places = [];
+    // The paths to look at again, with the bits that came for them.
+    map<string, int> hints = [];
+    // Reports were dropped, so everything is compared.
+    bool lost = false;
+    duration first_hint = 0s;
+    duration last_hint = 0s;
+    duration next_look = 0s;
+
+    construct(array<string> skip = [], duration settle = 50ms, duration poll = 1s, bool always_poll = false) {
+        foreach (skip as s) {
+            this.skip.add(s);
+        }
+        this.settle = settle < 0s ? 0s : settle;
+        this.poll = poll < 1ms ? 1ms : poll;
+        this.handle = always_poll ? -1 : open_c();
+        this.next_look = time.monotonic() + this.poll;
+    }
+
+    // Watches `place` too; what is there now gives no events. A link given
+    // here is followed; links in a folder are not, and count as files. A
+    // path that was added before is started anew.
+    fn add(string place, bool recursive = true): !void {
+        discard try fs.info(place);
+        this.remove(place);
+        root r = new root(path.normalize(place), recursive);
+        r.polled = this.handle < 0 || remote_c(r.full);
+        this.roots.push(r);
+        this.watch_top(r);
+        findings f = new findings();
+        this.walk(r, r.full, f);
+        r.known = f.after;
+        this.next_look = time.monotonic() + this.poll;
+    }
+
+    // Ends the watch of a path that `add` got; nothing when it has none.
+    fn remove(string place) {
+        string full = path.absolute(place);
+        this.roots = this.roots.filter(fn(root r) => r.full != full);
+        this.unwatch_rest();
+    }
+
+    // Waits for changes and gives them: what is gone first, a folder after
+    // what was in it, then what is new or changed, a folder before what is
+    // in it. Every path has one event at most. An empty list when `timeout`
+    // ran out first; it never waits past the thread's deadline
+    // (`time.within`), and then gives `time.cancelled`.
+    fn next(?duration timeout = null): !array<event> {
+        ?duration end = timeout is duration ? time.monotonic() + timeout : null;
+        while (true) {
+            this.read_hints();
+            ?duration due = this.due();
+            if (due is duration && due <= 0s) {
+                array<event> out = this.take();
+                if (!out.is_empty()) {
+                    return out;
+                }
+                due = this.due();
+            }
+            ?duration left = due;
+            if (end is duration) {
+                duration rest = end - time.monotonic();
+                if (rest <= 0s) {
+                    return [];
+                }
+                left = left is duration && left < rest ? left : rest;
+            }
+            if (this.handle >= 0 && !is_fd_c()) {
+                // In pieces, since this wait does not see the thread's deadline.
+                duration most = left is duration && left < 100ms ? left : 100ms;
+                wait_c(this.handle, most.to_millis() + 1);
+                discard try io.wait_any([], timeout: 0s);
+                continue;
+            }
+            array<int> fds = [];
+            if (this.handle >= 0) {
+                fds.push(this.handle);
+            }
+            discard try io.wait_any(fds, timeout: left);
+        }
+    }
+
+    // How long until `next(0s)` can have something to give, 0s for now;
+    // null when only the system can say, by `fd()`. For a loop that waits
+    // for other things too.
+    fn due(): ?duration {
+        duration now = time.monotonic();
+        ?duration out = null;
+        if (this.lost || !this.hints.is_empty()) {
+            duration quiet = this.last_hint + this.settle;
+            duration longest = this.first_hint + LONGEST;
+            out = (quiet < longest ? quiet : longest) - now;
+        }
+        if (this.roots.any(fn(root r) => r.polled)) {
+            duration look = this.next_look - now;
+            out = out is duration && out < look ? out : look;
+        }
+        if (out is null && !is_fd_c()) {
+            // No descriptor tells of it, so it has to be asked for.
+            return 100ms;
+        }
+        return out is duration && out < 0s ? 0s : out;
+    }
+
+    // The descriptor that can be read when the system has reported
+    // something, for `io.wait_any`; -1 where there is none, as on Windows.
+    fn fd(): int {
+        return is_fd_c() ? this.handle : -1;
+    }
+
+    // Whether the system reports the changes of every path; without, those
+    // of some are found by comparing.
+    fn is_native(): bool {
+        return !this.roots.any(fn(root r) => r.polled);
+    }
+
+    // ---- the system's reports ----
+
+    private fn read_hints() {
+        if (this.handle < 0) {
+            return;
+        }
+        // Not for ever, when something writes without a pause.
+        for (int i = 0; i < 64; i++) {
+            bytes b = read_c(this.handle);
+            if (b.is_empty()) {
+                return;
+            }
+            duration now = time.monotonic();
+            if (!this.lost && this.hints.is_empty()) {
+                this.first_hint = now;
+            }
+            this.last_hint = now;
+            int at = 0;
+            while (at + 16 <= b.length) {
+                int size = number(b, at + 12);
+                this.hint(number(b, at), number(b, at + 4), b.slice(at + 16, at + 16 + size));
+                at += 16 + size;
+            }
+        }
+    }
+
+    private fn hint(int wd, int bits, bytes padded) {
+        if ((bits & (OVERFLOW | UNMOUNT)) != 0) {
+            this.lost = true;
+        }
+        array<string> places = this.places.get(wd, []);
+        if (places.is_empty()) {
+            return;
+        }
+        if ((bits & IGNORED) != 0) {
+            foreach (places as p) {
+                this.numbers.remove(p);
+                this.add_hint(p, bits);
+            }
+            this.places.remove(wd);
+            return;
+        }
+        int end = padded.find(b"\0") ?? padded.length;
+        string|error name = string.from_utf8(padded.slice(0, end));
+        if (name is string) {
+            foreach (places as p) {
+                this.add_hint(name == "" ? p : path.join(p, name), bits);
+            }
+        }
+    }
+
+    private fn add_hint(string p, int bits) {
+        set<string> skip = this.skip;
+        if (this.roots.any(fn(root r) => !r.polled && r.has(p, skip))) {
+            this.hints[p] = this.hints.get(p, 0) | bits;
+        }
+    }
+
+    // Asks for reports on the folder or file `p`. False when the system has
+    // no room for more.
+    private fn watch_one(string p, bool follow, bool names = false): bool {
+        int wd = add_c(this.handle, p, follow, names);
+        if (wd < 0) {
+            // It may be gone again, or not be ours to read.
+            return wd != -2;
+        }
+        int before = this.numbers.get(p, wd);
+        if (before != wd) {
+            this.forget(p, before);
+        }
+        this.numbers[p] = wd;
+        array<string> all = this.places.get(wd, []);
+        if (!all.contains(p)) {
+            all.push(p);
+        }
+        this.places[wd] = all;
+        return true;
+    }
+
+    private fn forget(string p, int wd) {
+        array<string> left = this.places.get(wd, []).filter(fn(string x) => x != p);
+        if (left.is_empty()) {
+            this.places.remove(wd);
+            remove_c(this.handle, wd);
+        } else {
+            this.places[wd] = left;
+        }
+    }
+
+    private fn unwatch(string p) {
+        int wd = this.numbers.get(p, -1);
+        if (wd >= 0) {
+            this.numbers.remove(p);
+            this.forget(p, wd);
+        }
+    }
+
+    // Takes back what no path that is left needs.
+    private fn unwatch_rest() {
+        foreach (this.numbers.keys() as p) {
+            if (!this.roots.any(fn(root r) => !r.polled && (r.known.has(p) || path.dir_name(r.full) == p))) {
+                this.unwatch(p);
+            }
+        }
+    }
+
+    // The folder that holds the path that was given tells when that itself
+    // is replaced, removed or made again.
+    private fn watch_top(root r) {
+        if (!r.polled && !r.full.ends_with("/") && !this.watch_one(path.dir_name(r.full), true, names: true)) {
+            r.polled = true;
+        }
+    }
+
+    // ---- comparing ----
+
+    // Puts what is at `p` and below it into `f.after`, and has it watched.
+    private fn walk(root r, string p, findings f) {
+        array<string> todo = [p];
+        while (!todo.is_empty()) {
+            string at = todo.pop() ?? r.full;
+            ?stamp now = r.look(at);
+            if (now is null) {
+                continue;
+            }
+            bool top = at == r.full;
+            // First the watch and then the list, so nothing that is made
+            // between the two is missed.
+            if (!r.polled && (top || now.is_dir && r.recursive) && !this.watch_one(at, top)) {
+                r.polled = true;
+            }
+            f.after[at] = now;
+            if (now.is_dir && (top || r.recursive)) {
+                if (names = fs.list(at) is) {
+                    error: continue;
+                    default: {
+                        foreach (names as name) {
+                            if (!this.skip.has(name)) {
+                                todo.push(path.join(at, name));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Everything that is due.
+    private fn take(): array<event> {
+        map<string, int> hints = this.hints;
+        bool lost = this.lost;
+        this.hints = [];
+        this.lost = false;
+        duration now = time.monotonic();
+        bool look = now >= this.next_look;
+        findings f = new findings();
+        foreach (this.roots as r) {
+            array<string> places = [];
+            if (r.polled) {
+                if (look) {
+                    places.push(r.full);
+                }
+            } elseif (lost) {
+                this.watch_top(r);
+                places.push(r.full);
+            } else {
+                places = this.look_at(r, hints, f);
+            }
+            this.compare(r, places, f);
+        }
+        if (this.handle >= 0 && !this.is_native()) {
+            this.unwatch_rest();
+        }
+        if (look) {
+            this.next_look = time.monotonic() + this.poll;
+        }
+        array<event> gone = f.gone;
+        array<event> here = f.here;
+        gone.sort(fn(event a, event b) => b.path <=> a.path);
+        here.sort(fn(event a, event b) => a.path <=> b.path);
+        gone.push(...here);
+        return gone;
+    }
+
+    // Looks at the paths of the hints. A file that changed is told at once;
+    // the paths that need a comparison with all below them come back.
+    private fn look_at(root r, map<string, int> hints, findings f): array<string> {
+        array<string> places = [];
+        foreach (hints as p => bits) {
+            if (!r.has(p, this.skip)) {
+                continue;
+            }
+            ?stamp was = known_of(r.known, p);
+            ?stamp now = r.look(p);
+            if (was is null && now is null) {
+                continue;
+            }
+            if (was is null || now is null || was.is_dir != now.is_dir) {
+                places.push(p);
+            } elseif (now.is_dir) {
+                // Another folder of that name, or this one came back.
+                if (was != now && (was.inode != now.inode || was.device != now.device) || (bits & (CREATE | MOVED_TO | IGNORED)) != 0) {
+                    places.push(p);
+                }
+            } elseif (was != now || (bits & MODIFY) != 0) {
+                f.here.push(event(kind: change.changed, path: r.shown(p), is_dir: false));
+                r.known[p] = now;
+                if (p == r.full && !this.watch_one(p, true)) {
+                    r.polled = true;
+                }
+            }
+        }
+        // One comparison does for all below it.
+        set<string> all = set();
+        foreach (places as p) {
+            all.add(p);
+        }
+        return places.filter(fn(string p) => !below(p, all));
+    }
+
+    // Finds what is different at the paths `places` and below them.
+    private fn compare(root r, array<string> places, findings f) {
+        if (places.is_empty()) {
+            return;
+        }
+        set<string> tops = set();
+        map<string, stamp> before = [];
+        foreach (places as p) {
+            tops.add(p);
+        }
+        foreach (r.known as p => was) {
+            if (tops.has(p) || below(p, tops)) {
+                before[p] = was;
+            }
+        }
+        // What moved away is let go before its new place is watched: the
+        // system has one number for a folder, whatever its path.
+        foreach (before as p => was) {
+            ?stamp now = was.is_dir ? r.look(p) : null;
+            if (was.is_dir && (now is null || now.inode != was.inode || now.device != was.device)) {
+                this.unwatch(p);
+            }
+        }
+        f.after = [];
+        foreach (places as p) {
+            this.walk(r, p, f);
+        }
+        foreach (f.after as p => now) {
+            ?stamp was = known_of(before, p);
+            r.known[p] = now;
+            if (was is stamp && was.is_dir == now.is_dir) {
+                if (!now.is_dir && was != now) {
+                    f.here.push(event(kind: change.changed, path: r.shown(p), is_dir: false));
+                }
+                continue;
+            }
+            if (was is stamp) {
+                f.gone.push(event(kind: change.removed, path: r.shown(p), is_dir: was.is_dir));
+            }
+            f.here.push(event(kind: change.created, path: r.shown(p), is_dir: now.is_dir));
+        }
+        foreach (before as p => was) {
+            if (!f.after.has(p)) {
+                r.known.remove(p);
+                this.unwatch(p);
+                f.gone.push(event(kind: change.removed, path: r.shown(p), is_dir: was.is_dir));
+            }
+        }
+    }
+
+    destruct {
+        close_c(this.handle);
+    }
+}
+
+fn known_of(map<string, stamp> m, string p): ?stamp {
+    stamp|key_error s = m[p];
+    return s is stamp ? s : null;
+}
+
+// Whether `p` is in one of the folders `tops`, at any depth.
+fn below(string p, set<string> tops): bool {
+    string at = p;
+    while (!at.ends_with("/")) {
+        at = path.dir_name(at);
+        if (tops.has(at)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The 32-bit number at `at`, as the processor has it: low byte first.
+fn number(bytes b, int at): int {
+    return int(b.get(at) ?? 0) | int(b.get(at + 1) ?? 0) << 8 | int(b.get(at + 2) ?? 0) << 16 | int(b.get(at + 3) ?? 0) << 24;
+}
+
+extern c {
+    // The descriptor, or -1 where the system has nothing of the kind.
+    fn open_c(): int;
+    fn is_fd_c(): bool;
+    fn wait_c(int fd, int ms);
+    // The number of the watch; -1 when `place` cannot be watched, -2 when
+    // the system has no room for more. With `names`, only what comes into
+    // the folder and goes is told, not what changes in its files.
+    fn add_c(int fd, string place, bool follow, bool names): int;
+    fn remove_c(int fd, int wd);
+    // What came, without waiting.
+    fn read_c(int fd): bytes;
+    fn close_c(int fd);
+    // Whether the path is on another computer or a file system that a
+    // program serves, whose changes are not all reported.
+    fn remote_c(string place): bool;
+}

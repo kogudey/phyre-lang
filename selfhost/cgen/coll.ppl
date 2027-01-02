@@ -1,0 +1,1093 @@
+// Arrays, maps, sets and fixed-size arrays (sections 3.7, 7.8, 9.1 and
+// 19.2).
+//
+// In C an array is `ppl_vec` and a map or a set is `ppl_map`, each a
+// pointer to a counted buffer in the runtime. A fixed-size array is a
+// struct holding a C array, so it is copied like any other value.
+//
+// The buffers are counted (see `mem.ppl`): storing a collection in a place
+// (a variable, an element, a map value) counts one more holder, and a
+// change made through a place first makes that place's buffer its own. So
+// every change goes through a pointer to the place, made by `place_ptr`.
+import sema.types;
+import sema.types.{ty};
+import sema.checker.{fld};
+import sema.hir.{hx, plc, X_INT, X_BOOL, X_STR, X_LOCAL, X_SET, X_COLL, P_LOCAL, P_FIELD, OPENED, P_INDEX, P_OBJFIELD, P_STATIC, P_DEREF, M_PROVEN, M_TRY, M_DISCARD};
+import cgen.gen.{gen, two, opnds, ct, const_value, lit_s, conv, conv_b, conv_o, eq, nil_object, with_pre};
+import cgen.mem.{managed, rt_fn, rl_fn, rt_val, rl_code, pool_var, take};
+import cgen.expr.{expr, looks, owned, owned_to, operands, operands_in, operands_first, in_order, place_ty, text_b, rule_fail, rule_text};
+import cgen.gen.{i64_lit, int_s};
+import cgen.resource.{exit_cleanup};
+import cgen.objects.{obj_field, obj_slot, shares, shared_fn, static_c, used};
+import cgen.matrix;
+import cgen.func.{call_known, hoist_caps, by_cmp, sort_fn};
+import cgen.part.{fill_parts};
+import cgen.prim.{from_end};
+import cgen.gen.{code};
+import cgen.expr.{pure};
+import cgen.stmt.{quiet};
+import cgen.thread.{deref};
+
+// Whether a write through this place goes through an index.
+fn has_index(gen g, int p): bool {
+    plc x = g.b.pl(p);
+    return x.k == P_INDEX || x.k == P_OBJFIELD || (x.k == P_FIELD && has_index(g, x.a));
+}
+
+static readonly set<string> fresh_colls = set("keys", "to_array", "values", "union", "intersect", "difference", "filter", "slice", "sorted", "reversed", "join", "map_fn", "reduce", "find");
+
+// Whether a method that reads a collection makes a new value, rather than
+// giving one the collection holds.
+fn coll_fresh(string op): bool {
+    return fresh_colls.has(op);
+}
+
+// Whether some index in the place is skipped with `discard` on a miss.
+fn has_discard(gen g, int p): bool {
+    plc x = g.b.pl(p);
+    if (x.k == P_FIELD) {
+        return has_discard(g, x.a);
+    }
+    return x.k == P_INDEX && (x.miss == M_DISCARD || has_discard(g, x.a));
+}
+
+// The steps of a write through a place with an index: the code made so
+// far, the temporaries that hold the indexes and objects, how many of them
+// are used, the line for panics and the label to skip to on a miss with
+// `discard` (0 for none).
+class steps {
+    string pre = "";
+    array<string> temps = [];
+    int pos = 0;
+    construct(public int line, public int skip) {}
+
+    fn next(): string {
+        this.pos += 1;
+        return this.temps.get(this.pos - 1) ?? "";
+    }
+}
+
+// ------------------------------------------------------------------ types
+
+fn ensure_fixed(gen g, int t, int e, int n): string {
+    string name = "x" + g.tid(t) + "";
+    if (g.first(name)) {
+        string ec = ct(g, e);
+        g.types_out += "/* " + g.t.show(t).replace("*/", "*_/") + " */\ntypedef struct \{ {ec} a[" + n.max(1) + "]; } {name};\n\n";
+    }
+    return name;
+}
+
+// The element type of an array, fixed-size array or set, or the value type
+// of a map.
+fn elem_ty(gen g, int t): int {
+    ty x = g.t.get(t);
+    return x.k == types.K_MAP ? x.b : x.a;
+}
+
+// The elements of an array or fixed-size array held in the C variable
+// `name`, as a `char *` (a) and a length (b).
+fn seq_view(gen g, string name, int t): two {
+    ty x = g.t.get(t);
+    if (x.k == types.K_FIXED) {
+        return two(a: "((char *){name}.a)", b: "INT64_C({x.n})");
+    }
+    return two(a: "ppl_vdata({name})", b: "ppl_vec_len({name})");
+}
+
+// An index as `int64_t`.
+fn idx64(gen g, string c, int t): string {
+    ty x = g.t.get(t);
+    if (x.k == types.K_INT && types.int_bits(x.a) == 128) {
+        return "ppl_idx_" + int_s(x.a) + "({c})";
+    }
+    return x.k == types.K_INT && x.a == types.U64 ? "ppl_idx_u64({c})" : "((int64_t)({c}))";
+}
+
+// ----------------------------------------------- hashing, equality, order
+
+// `uint64_t f(const void *)`: the hash of a value of type `t`.
+fn hash_fn(gen g, int t): string {
+    string name = "ppl_hash_" + g.tid(t) + "";
+    if (!g.first(name)) {
+        g.called(name, "PPL_UNUSED static uint64_t {name}(const void *p);\n");
+        return name;
+    }
+    g.making.add(name);
+    string c = ct(g, t);
+    string b = "PPL_UNUSED static uint64_t {name}(const void *p) \{\n    const {c} *x = p;\n";
+    ty x = g.t.get(t);
+    int k = x.k;
+    if (k == types.K_INT && types.int_bits(x.a) == 128) {
+        b += "    return ppl_mix((uint64_t)*x ^ ppl_mix((uint64_t)((ppl_u128)*x >> 64)));\n";
+    } elseif (k == types.K_BOOL || k == types.K_INT || k == types.K_ENUM || k == types.K_DURATION) {
+        b += "    return ppl_mix((uint64_t)*x);\n";
+    } elseif (k == types.K_FLOAT) {
+        b += "    return ppl_hash_f64((double)*x);\n";
+    } elseif (k == types.K_DECIMAL) {
+        b += "    return ppl_dec_hash(*x);\n";
+    } elseif (k == types.K_STRING || k == types.K_BYTES) {
+        b += "    return ppl_hash_bytes(x->p, x->len);\n";
+    } elseif (k == types.K_ERROR) {
+        b += "    return ppl_mix((uint64_t)(uintptr_t)*x);\n";
+    } elseif (k == types.K_RECORD) {
+        b += "    uint64_t h = " + g.tid(t) + ";\n";
+        foreach (g.rec(x.a).fields as i => f) {
+            string fh = hash_fn(g, f.ty);
+            b += "    h = ppl_hash_comb(h, {fh}(&x->" + g.field_c(x.a, i) + "));\n";
+        }
+        b += "    return h;\n";
+    } elseif (k == types.K_UNION) {
+        b += "    uint64_t h = x->tag;\n";
+        if (x.list.any(fn(int m) => g.t.is_error_member(m))) {
+            b += "    if (ppl_is_error_tag(x->tag)) return ppl_hash_comb(h, (uint64_t)(uintptr_t)x->u.err);\n";
+        }
+        b += "    switch (x->tag) \{\n";
+        foreach (x.list as m) {
+            if (g.t.is_error_member(m) || g.is_unit(m)) {
+                continue;
+            }
+            string mh = hash_fn(g, m);
+            b += "    case " + g.tid(m) + ": return ppl_hash_comb(h, {mh}(&x->u.m" + g.tid(m) + "));\n";
+        }
+        b += "    default: return h;\n    }\n";
+    } elseif (k == types.K_FIXED) {
+        string eh = hash_fn(g, x.a);
+        b += "    uint64_t h = {x.n};\n    for (int64_t i = 0; i < {x.n}; i++) h = ppl_hash_comb(h, {eh}(&x->a[i]));\n    return h;\n";
+    } elseif (k == types.K_ARRAY) {
+        // A record that holds a collection may be a key.
+        string ec = ct(g, x.a);
+        string eh = hash_fn(g, x.a);
+        b += "    int64_t n = ppl_vec_len(*x);\n    uint64_t h = (uint64_t)n;\n    for (int64_t i = 0; i < n; i++) h = ppl_hash_comb(h, {eh}(&((const {ec} *)ppl_vdata(*x))[i]));\n    return h;\n";
+    } elseif (k == types.K_MAP || k == types.K_SET) {
+        // Maps and sets compare without regard to order, so the hash adds
+        // up the entries' hashes.
+        string d = map_desc(g, t);
+        string kh = hash_fn(g, x.a);
+        string vh = k == types.K_MAP ? hash_fn(g, x.b) : "";
+        b += "    uint64_t n = (uint64_t)ppl_map_len(*x), s = 0;\n    if (n == 0) return 0;\n    for (int64_t j = 0; j < x->h->used; j++) \{\n        const char *e = ppl_mdata(*x) + j * {d}.es;\n        if (!((const ppl_eh *)e)->alive) continue;\n        uint64_t eh = {kh}(e + {d}.ko);\n";
+        if (vh != "") {
+            b += "        eh = ppl_hash_comb(eh, {vh}(e + {d}.vo));\n";
+        }
+        b += "        s += ppl_mix(eh);\n    }\n    return ppl_hash_comb(n, s);\n";
+    } else {
+        // Objects compare by identity and are never in a key.
+        b += "    (void)x;\n    return 0;\n";
+    }
+    discard g.making.remove(name);
+    g.helper(b + "}\n\n");
+    return name;
+}
+
+// `bool f(const void *, const void *)`: `==` on two values at pointers.
+fn eqp_fn(gen g, int t): string {
+    string name = "ppl_eqp_" + g.tid(t) + "";
+    if (g.first(name)) {
+        g.making.add(name);
+        string c = ct(g, t);
+        string e = eq(g, "(*(const {c} *)a)", "(*(const {c} *)b)", t);
+        discard g.making.remove(name);
+        g.helper("PPL_UNUSED static bool {name}(const void *a, const void *b) \{\n    return {e};\n}\n\n");
+    } else {
+        g.called(name, "PPL_UNUSED static bool {name}(const void *a, const void *b);\n");
+    }
+    return name;
+}
+
+// `int f(const void *, const void *)`: `<=>` on two values at pointers.
+fn cmp_fn(gen g, int t): string {
+    string name = "ppl_cmp_" + g.tid(t);
+    if (!g.first(name)) {
+        return name;
+    }
+    string c = ct(g, t);
+    ty x = g.t.get(t);
+    // Written as a choice, so the sort's `< 0` reduces to `x < y`.
+    string body = "return x < y ? -1 : x > y;";
+    if (x.k == types.K_STRING || x.k == types.K_BYTES) {
+        body = "return ppl_str_cmp(x, y);";
+    } elseif (x.k == types.K_DECIMAL) {
+        body = "return ppl_dec_cmp(x, y);";
+    } elseif (x.k == types.K_RECORD) {
+        // A record's own `compare`, which holds its arguments.
+        string xa = rt_val(g, "x", t);
+        string ya = rt_val(g, "y", t);
+        body = "int64_t r = " + g.fn_c_name(g.rec(x.a).compare) + "({xa}, {ya});\n    return r < 0 ? -1 : r > 0;";
+    }
+    g.helper("PPL_UNUSED static int {name}(const void *a, const void *b) \{\n    {c} x = *(const {c} *)a, y = *(const {c} *)b;\n    {body}\n}\n\n");
+    return name;
+}
+
+// The runtime's description of a map or set type, defining its entry
+// struct first.
+fn map_desc(gen g, int t): string {
+    string name = "ppl_mt_" + g.tid(t) + "";
+    if (!g.first(name)) {
+        return name;
+    }
+    ty x = g.t.get(t);
+    bool is_map = x.k == types.K_MAP;
+    string kc = ct(g, x.a);
+    string vc = is_map ? ct(g, x.b) : "";
+    string en = "ppl_me_" + g.tid(t) + "";
+    g.types_out += "/* entry of " + g.t.show(t).replace("*/", "*_/") + " */\ntypedef struct \{\n    ppl_eh e;\n    {kc} k;\n" + (is_map ? "    {vc} v;\n" : "") + "} {en};\n\n";
+    // Declared first, so the counting functions of a type that holds this
+    // map can name it before it is defined.
+    g.protos_out += "PPL_UNUSED static const ppl_map_ty {name};\n";
+    string hash = hash_fn(g, x.a);
+    string eqp = eqp_fn(g, x.a);
+    string share = is_map ? rt_fn(g, x.b) : "NULL";
+    string vrl = is_map ? rl_fn(g, x.b) : "NULL";
+    string krt = rt_fn(g, x.a);
+    string krl = rl_fn(g, x.a);
+    string vo = is_map ? "offsetof({en}, v)" : "0";
+    string vs = is_map ? "sizeof({vc})" : "0";
+    g.helper("PPL_UNUSED static const ppl_map_ty {name} = \{ sizeof({en}), offsetof({en}, k), {vo}, sizeof({kc}), {vs}, {hash}, {eqp}, {share}, {vrl}, {krt}, {krl} };\n\n");
+    return name;
+}
+
+// ----------------------------------------------------------------- errors
+
+// The built-in error records `index_error` and `key_error` (section 7.8)
+// are the first two.
+const int INDEX_ERROR = 0;
+const int KEY_ERROR = 1;
+
+// An `index_error` for index `i` of a collection of length `n`, as a
+// `ppl_err_head *`.
+fn index_err(gen g, string i, string n, int line): string {
+    int rt = g.rec_ty(INDEX_ERROR);
+    string rc = ct(g, rt);
+    if (g.first("ppl_index_err")) {
+        g.helper("PPL_UNUSED static ppl_err_head *ppl_index_err(int64_t i, int64_t n, int64_t line, ppl_str function) \{\n    {rc} e = \{ .h = \{ " + g.tid(rt) + ", sizeof({rc}), ppl_index_msg(i, n), ppl_cstr(PPL_POS_FILE(line)), PPL_POS_LINE(line), function }, .cause = PPL_LIT(\"\", 0), ." + g.field_c(INDEX_ERROR, 5) + " = i, ." + g.field_c(INDEX_ERROR, 6) + " = n };\n    return ppl_box(&e, sizeof e);\n}\n\n");
+    }
+    return "ppl_index_err({i}, {n}, {line}, " + lit_s(g.fn_name) + ")";
+}
+
+// A `key_error` for the key in the C variable `key`.
+fn key_err(gen g, string key, int t, int line): string {
+    int rt = g.rec_ty(KEY_ERROR);
+    string rc = ct(g, rt);
+    if (g.first("ppl_key_err")) {
+        g.helper("PPL_UNUSED static ppl_err_head *ppl_key_err(ppl_str message, int64_t line, ppl_str function) \{\n    {rc} e = \{ .h = \{ " + g.tid(rt) + ", sizeof({rc}), message, ppl_cstr(PPL_POS_FILE(line)), PPL_POS_LINE(line), function }, .cause = PPL_LIT(\"\", 0) };\n    return ppl_box(&e, sizeof e);\n}\n\n");
+    }
+    int k = g.kind(t);
+    string msg = "PPL_LIT(\"key not found\", 13)";
+    if (k == types.K_STRING) {
+        msg = "ppl_key_msg({key}, true)";
+    } elseif (k == types.K_BOOL || k == types.K_INT || k == types.K_FLOAT || k == types.K_DURATION || k == types.K_DECIMAL) {
+        msg = "ppl_key_msg(" + text_b(g, key, t) + ", false)";
+    }
+    return "ppl_key_err({msg}, {line}, " + lit_s(g.fn_name) + ")";
+}
+
+// What a write does when an index misses; `err` makes the error.
+fn on_miss(gen g, int miss, string err, steps st): string {
+    if (miss == M_DISCARD && st.skip > 0) {
+        return "goto skip_{st.skip};";
+    } elseif (miss != M_TRY) {
+        return "ppl_index_bug({st.line});";
+    }
+    string e = g.tmp();
+    string c = exit_cleanup(g);
+    if (g.is_main) {
+        return "\{ ppl_err_head *{e} = {err}; {c}ppl_top_error({e}); }";
+    }
+    string r = conv(g, e, types.ERROR, g.ret);
+    return "\{ ppl_err_head *{e} = {err}; {c}return {r}; }";
+}
+
+// ----------------------------------------------------------------- places
+
+// Runs the index expressions of a place, base first, into temporaries.
+fn place_temps(gen g, int p, steps st) {
+    plc x = g.b.pl(p);
+    if (x.k == P_OBJFIELD) {
+        // Held, unless it is a local, so the value written cannot let go
+        // of the object first.
+        hx o = g.h(x.a);
+        if (o.k == X_LOCAL || !managed(g, o.ty) || looks(g, x.a)) {
+            string c = expr(g, x.a);
+            string t = g.tmp();
+            st.pre += "ppl_obj *{t} = {c}; ";
+            st.temps.push(t);
+        } else {
+            two held = pool_var(g, owned(g, x.a), o.ty);
+            st.pre += "{held.a}; ";
+            st.temps.push(held.b);
+        }
+    } elseif (x.k == P_FIELD) {
+        place_temps(g, x.a, st);
+    } elseif (x.k == P_INDEX && matrix.is_at(g, x.b)) {
+        place_temps(g, x.a, st);
+        foreach (g.h(x.b).xs as y) {
+            string c = expr(g, y);
+            string t = g.tmp();
+            st.pre += "int64_t {t} = {c}; ";
+            st.temps.push(t);
+        }
+    } elseif (x.k == P_INDEX) {
+        place_temps(g, x.a, st);
+        ty bt = g.t.get(place_ty(g, x.a));
+        if (bt.k == types.K_MAP) {
+            // The key is held until the statement ends.
+            two held = pool_var(g, owned_to(g, x.b, bt.a), bt.a);
+            st.pre += "{held.a}; ";
+            st.temps.push(held.b);
+        } else {
+            string c = expr(g, x.b);
+            string t = g.tmp();
+            c = idx64(g, c, g.h(x.b).ty);
+            st.pre += "int64_t {t} = {c}; ";
+            st.temps.push(t);
+        }
+    }
+}
+
+// A pointer to the place, made the place's own all the way down, so a
+// write through it changes this place alone. The index temporaries come
+// from `place_temps`; the checks and copies go into `st.pre`.
+fn place_ptr(gen g, int p, steps st): string {
+    plc x = g.b.pl(p);
+    if (x.k == P_LOCAL) {
+        return "(&" + g.local(x.a).name + ")";
+    } elseif (x.k == P_STATIC) {
+        return "(&" + static_c(g, x.a, x.b) + ")";
+    } elseif (x.k == P_DEREF) {
+        return "(&" + deref(g, x.a) + ")";
+    } elseif (x.k == P_OBJFIELD) {
+        string o = used(g, st.next(), g.h(x.a).ty);
+        int t = g.cls_field(x.cls, x.b).ty;
+        if (shares(g, t)) {
+            string own = g.tmp();
+            st.pre += ct(g, t) + " *{own} = " + shared_fn(g, t, "own") + "(&" + obj_slot(g, o, x.cls, x.b) + "); ";
+            return own;
+        }
+        return "(&" + obj_field(g, o, x.cls, x.b) + ")";
+    } elseif (x.k == P_FIELD && x.cls == OPENED) {
+        string b = place_ptr(g, x.a, st);
+        return nil_object(g, place_ty(g, x.a)) >= 0 ? b : "(&({b})->u.m" + g.tid(x.elem) + ")";
+    } elseif (x.k == P_FIELD) {
+        int r = g.t.get(place_ty(g, x.a)).a;
+        string b = place_ptr(g, x.a, st);
+        return "(&({b})->" + g.field_c(r, x.b) + ")";
+    }
+    if (matrix.is_at(g, x.b)) {
+        return matrix.spot(g, x, st);
+    }
+    int bt = place_ty(g, x.a);
+    string b = place_ptr(g, x.a, st);
+    string i = st.next();
+    string bp = g.tmp();
+    string ep = g.tmp();
+    string bc = ct(g, bt);
+    ty y = g.t.get(bt);
+    if (y.k == types.K_ARRAY) {
+        string ec = ct(g, y.a);
+        string sh = rt_fn(g, y.a);
+        string rl = rl_fn(g, y.a);
+        string err = index_err(g, i, "ppl_vec_len(*{bp})", st.line);
+        string m = on_miss(g, x.miss, err, st);
+        st.pre += "{bc} *{bp} = {b}; ppl_vec_own({bp}, sizeof({ec}), 0, {sh}, {rl}); {ec} *{ep} = ({ec} *)ppl_vec_at(*{bp}, {i}, sizeof({ec})); if (!{ep}) {m} ";
+    } elseif (y.k == types.K_FIXED) {
+        string ec = ct(g, y.a);
+        string err = index_err(g, i, "INT64_C({y.n})", st.line);
+        string m = on_miss(g, x.miss, err, st);
+        st.pre += "{bc} *{bp} = {b}; {ec} *{ep} = ({i} >= 0 && {i} < {y.n}) ? &{bp}->a[{i}] : NULL; if (!{ep}) {m} ";
+    } else {
+        string d = map_desc(g, bt);
+        string vc = ct(g, y.b);
+        string en = "ppl_me_" + g.tid(bt) + "";
+        if (x.miss == M_PROVEN) {
+            string f = g.tmp();
+            st.pre += "{bc} *{bp} = {b}; bool {f}; {vc} *{ep} = &(({en} *)ppl_map_slot({bp}, &{d}, &{i}, &{f}))->v; ";
+        } else {
+            string j = g.tmp();
+            string err = key_err(g, i, y.a, st.line);
+            string m = on_miss(g, x.miss, err, st);
+            st.pre += "{bc} *{bp} = {b}; ppl_map_own({bp}, &{d}, 0); int64_t {j} = ppl_map_find(*{bp}, &{d}, &{i}); if ({j} < 0) {m} {vc} *{ep} = &(({en} *)ppl_mdata(*{bp}))[{j}].v; ";
+        }
+    }
+    return ep;
+}
+
+// Everything needed before writing through a place with an index: the
+// setup code (a) and a pointer variable to write through (b).
+fn index_place(gen g, int p, int line, int skip): two {
+    steps st = new steps(line, skip);
+    place_temps(g, p, st);
+    string ptr = place_ptr(g, p, st);
+    return two(a: st.pre, b: ptr);
+}
+
+// ------------------------------------------------------------ expressions
+
+// From how many items on an array of constants is copied from a table.
+const int TABLE = 16;
+
+// Whether item `x` of an array of `e` is a constant that C can put in a
+// table, without anything to count.
+fn is_plain(gen g, int x, int e): bool {
+    hx y = g.h(x);
+    return y.ty == e && (y.k == X_STR || y.k == X_INT || y.k == X_BOOL);
+}
+
+// `[a, b]` as an array or a fixed-size array; a value the code holds.
+fn array_lit(gen g, array<int> items, int t): string {
+    int e = elem_ty(g, t);
+    string ec = ct(g, e);
+    string r = g.tmp();
+    bool fixed = g.kind(t) == types.K_FIXED;
+    if (items.is_empty() && !fixed) {
+        return "((ppl_vec)\{0})";
+    }
+    string d = g.tmp();
+    if (!fixed && items.length >= TABLE && items.all(fn(int x) => is_plain(g, x, e))) {
+        // Copied from a table: a C compiler takes minutes for a function
+        // with thousands of assignments. Each item has its own line, since
+        // very long lines take GCC long too.
+        array<string> vs = items.map(fn(int x) => const_value(g, x, e));
+        return "(\{ static const {ec} {d}[] = \{\n" + vs.join(",\n") + " }; ppl_vec {r} = ppl_vec_new(sizeof({ec}), " + items.length + "); memcpy({r}.h + 1, {d}, sizeof {d}); {r}; })";
+    }
+    string filled = fixed ? "" : fill_parts(g, items, e, d);
+    if (filled != "") {
+        return "(\{ ppl_vec {r} = ppl_vec_new(sizeof({ec}), " + items.length + "); {ec} *{d} = ({ec} *)({r}.h + 1); {filled} {r}; })";
+    }
+    opnds o = operands_first(g, items, in_order(items.length));
+    string s = "";
+    if (fixed) {
+        string xc = ct(g, t);
+        s = "(\{ {o.pre}{xc} {r} = \{0}; ";
+    } else {
+        s = "(\{ {o.pre}ppl_vec {r} = ppl_vec_new(sizeof({ec}), " + items.length + "); {ec} *{d} = ({ec} *)({r}.h + 1); ";
+    }
+    foreach (items as i => x) {
+        string c = conv_o(g, o.v.get(i) ?? "", g.h(x).ty, e);
+        s += fixed ? "{r}.a[{i}] = {c}; " : "{d}[{i}] = {c}; ";
+    }
+    return s + "{r}; })";
+}
+
+// `[k => v]`, or `set(a, b)`; a value the code holds.
+fn map_lit(gen g, hx e): string {
+    if (e.xs.is_empty()) {
+        return "((ppl_map)\{0})";
+    }
+    ty x = g.t.get(e.ty);
+    bool is_set = e.k == X_SET;
+    string d = map_desc(g, e.ty);
+    string en = "ppl_me_" + g.tid(e.ty) + "";
+    string kc = ct(g, x.a);
+    // Keys are borrowed (the map counts its own hold on a new key); values
+    // are held, and the map takes them.
+    array<bool> own = [];
+    for (int i = 0; i < e.xs.length; i++) {
+        own.push(!is_set && i % 2 == 1);
+    }
+    opnds o = operands_in(g, e.xs, in_order(e.xs.length), own);
+    string r = g.tmp();
+    string f = g.tmp();
+    string s = "(\{ {o.pre}ppl_map {r} = \{0}; bool {f}; ";
+    for (int n = 0; n < e.xs.length; n += is_set ? 1 : 2) {
+        string kt = g.tmp();
+        string c = conv_b(g, o.v.get(n) ?? "", g.h(e.xs.get(n) ?? -1).ty, x.a);
+        s += "\{ {kc} {kt} = {c}; ";
+        if (is_set) {
+            s += "ppl_map_slot(&{r}, &{d}, &{kt}, &{f}); ";
+        } else {
+            string v = conv_o(g, o.v.get(n + 1) ?? "", g.h(e.xs.get(n + 1) ?? -1).ty, x.b);
+            string y = g.tmp();
+            string rl = rl_code(g, "{y}->v", x.b);
+            if (rl != "") {
+                rl = "if (!{f}) {rl}";
+            }
+            s += "{en} *{y} = ppl_map_slot(&{r}, &{d}, &{kt}, &{f}); {rl}{y}->v = {v}; ";
+        }
+        s += "} ";
+    }
+    return s + "{r}; })";
+}
+
+// `a[i]` read as a value.
+fn index_read(gen g, hx x, int line): string {
+    if (matrix.is_at(g, x.b)) {
+        return matrix.read(g, x, line);
+    }
+    bool proven = x.iv == 1;
+    opnds o = operands(g, [x.a, x.b]);
+    string v0 = o.v.get(0) ?? "";
+    string v1 = o.v.get(1) ?? "";
+    int ot = g.h(x.a).ty;
+    int it = g.h(x.b).ty;
+    string oc = ct(g, ot);
+    string c = g.tmp();
+    string ep = g.tmp();
+    string s = "(\{ {o.pre}{oc} {c} = {v0}; ";
+    ty y = g.t.get(ot);
+    int elem = elem_ty(g, ot);
+    string err = "";
+    if (y.k == types.K_MAP) {
+        string d = map_desc(g, ot);
+        string en = "ppl_me_" + g.tid(ot) + "";
+        string kc = ct(g, y.a);
+        string vc = ct(g, y.b);
+        string kt = g.tmp();
+        string j = g.tmp();
+        string kv = conv_b(g, v1, it, y.a);
+        s += "{kc} {kt} = {kv}; int64_t {j} = ppl_map_find({c}, &{d}, &{kt}); {vc} *{ep} = {j} >= 0 ? &(({en} *)ppl_mdata({c}))[{j}].v : NULL; ";
+        if (!proven) {
+            err = key_err(g, kt, y.a, line);
+        }
+    } else {
+        string ec = ct(g, y.a);
+        string i = g.tmp();
+        string ic = idx64(g, v1, it);
+        s += "int64_t {i} = {ic}; ";
+        string n = "ppl_vec_len({c})";
+        if (y.k == types.K_FIXED) {
+            s += "{ec} *{ep} = ({i} >= 0 && {i} < {y.n}) ? &{c}.a[{i}] : NULL; ";
+            n = "INT64_C({y.n})";
+        } else {
+            s += "{ec} *{ep} = ({ec} *)ppl_vec_at({c}, {i}, sizeof({ec})); ";
+        }
+        if (!proven) {
+            err = index_err(g, i, n, line);
+        }
+    }
+    if (proven) {
+        // Borrowed from the collection.
+        string value = conv_b(g, "(*{ep})", elem, x.ty);
+        return s + "if (!{ep}) ppl_index_bug({line}); {value}; })";
+    }
+    // A value the code holds: the element retained, or a new error.
+    string value = conv(g, rt_val(g, "(*{ep})", elem), elem, x.ty);
+    string e = conv(g, err, types.ERROR, x.ty);
+    return s + "{ep} ? {value} : {e}; })";
+}
+
+// The null member of `?T` as a value of type `t`.
+fn null_of(gen g, int t): string {
+    return conv(g, "((uint8_t)0)", types.NULL, t);
+}
+
+// Notes that local `l` takes the value of `x` next: when `x` is a `filter`
+// or `slice` of an array and `l` keeps its value, the result may share its
+// source's items rather than hold them.
+fn lend_to(gen g, int l, int x) {
+    g.lend_args = -1;
+    hx e = g.h(x);
+    if (e.k != X_COLL || (e.s != "filter" && e.s != "slice") || !g.kept.has(l) || g.local(l).ty != e.ty) {
+        return;
+    }
+    int at = g.h(e.xs.first() ?? -1).ty;
+    ty a = g.t.get(at);
+    if (a.k == types.K_ARRAY && at == e.ty && managed(g, a.a) && lendable(g, a.a, new seen_types())) {
+        g.lend_args = x;
+    }
+}
+
+class seen_types {
+    set<int> ts = set();
+    construct() {}
+}
+
+// Whether items of type `t` can be shared without being held: they hold
+// only text, bytes and collections and records of those, never an object,
+// a function, a resource or a thread, which have one holder or are traced
+// by the cycle collector.
+fn lendable(gen g, int t, seen_types seen): bool {
+    if (!seen.ts.add(t)) {
+        return true;
+    }
+    ty x = g.t.get(t);
+    int k = x.k;
+    if (k == types.K_BOOL || k == types.K_INT || k == types.K_FLOAT || k == types.K_STRING || k == types.K_BYTES || k == types.K_DURATION || k == types.K_DECIMAL || k == types.K_COMPLEX || k == types.K_NULL || k == types.K_UNDEFINED || k == types.K_ENUM) {
+        return true;
+    } elseif (k == types.K_RECORD) {
+        return g.rec(x.a).fields.all(fn(fld f) => lendable(g, f.ty, seen));
+    } elseif (k == types.K_ARRAY || k == types.K_SET || k == types.K_FIXED) {
+        return lendable(g, x.a, seen);
+    } elseif (k == types.K_MAP) {
+        return lendable(g, x.a, seen) && lendable(g, x.b, seen);
+    } elseif (k == types.K_UNION) {
+        return x.list.all(fn(int m) => lendable(g, m, seen));
+    }
+    return false;
+}
+
+// The methods that only read the collection and run no code of the program.
+static readonly set<string> peeks = set("len", "is_empty", "first", "last", "get", "get_or", "has", "slice", "join", "contains", "index_of", "keys", "values", "to_array", "union", "intersect", "difference");
+
+// The operands of a method when none of them changes anything and the first
+// is not a local, as in `this.items.get(i)`: they are read as they are,
+// since the method is done before anything else runs. Holding the first one
+// until the statement ends would give it a second holder, and then a write
+// to `this.items` in the same statement would copy all of it.
+fn still_operands(gen g, array<int> es): ?opnds {
+    ?opnds none = null;
+    if (es.length < 2 || pure(g, es.first() ?? -1) || !es.all(fn(int y) => quiet(g, y))) {
+        return none;
+    }
+    string pre = "";
+    array<string> v = [];
+    foreach (es as y) {
+        string c = expr(g, y);
+        if (!pure(g, y) && !g.voidish(g.h(y).ty)) {
+            string t = g.tmp();
+            string tc = ct(g, g.h(y).ty);
+            pre += "{tc} {t} = {c}; ";
+            c = t;
+        }
+        v.push(c);
+    }
+    return opnds(pre: pre, v: v);
+}
+
+// A method that reads a collection: expression `x`.
+fn coll(gen g, int x): code {
+    hx e = g.h(x);
+    bool lend = g.lend_args == x;
+    if (lend) {
+        g.lend_args = -1;
+    }
+    int o = e.xs.first() ?? -1;
+    int ot = g.h(o).ty;
+    ty y = g.t.get(ot);
+    if (e.s == "len" && y.k == types.K_FIXED) {
+        return code(c: "((void)(" + expr(g, o) + "), INT64_C({y.n}))");
+    }
+    bool own = managed(g, e.ty) && coll_fresh(e.s);
+    ?opnds still = peeks.has(e.s) && !g.t.joins(e.ty) ? still_operands(g, e.xs) : null;
+    opnds a = still is opnds ? still : operands(g, e.xs);
+    string oc = ct(g, ot);
+    string c = g.tmp();
+    string s = "(\{ {a.pre}{oc} {c} = " + (a.v.first() ?? "") + "; ";
+    two r = y.k == types.K_MAP || y.k == types.K_SET ? map_read(g, e, a.v, c, ot) : seq_read(g, e, a.v, c, ot, lend);
+    string got = "{s}{r.a}{r.b}; })";
+    if (still is opnds && !own && managed(g, e.ty)) {
+        // What the collection holds is held by itself.
+        return code(c: rt_val(g, got, e.ty), own: true);
+    }
+    return code(c: got, own: own);
+}
+
+// A method that reads the map or set in `c`: the code that comes first (a)
+// and the value (b).
+fn map_read(gen g, hx e, array<string> v, string c, int ot): two {
+    string op = e.s;
+    ty y = g.t.get(ot);
+    string d = map_desc(g, ot);
+    string en = "ppl_me_" + g.tid(ot) + "";
+    string v1 = v.get(1) ?? "";
+    if (op == "len") {
+        return two(a: "", b: "ppl_map_len({c})");
+    } elseif (op == "is_empty") {
+        return two(a: "", b: "(ppl_map_len({c}) == 0)");
+    } elseif (op == "has" || op == "contains" || op == "get_or") {
+        string kt = g.tmp();
+        string kc = ct(g, y.a);
+        string kv = conv_b(g, v1, g.h(e.xs.get(1) ?? -1).ty, y.a);
+        string s = "{kc} {kt} = {kv}; ";
+        if (op != "get_or") {
+            return two(a: s, b: "(ppl_map_find({c}, &{d}, &{kt}) >= 0)");
+        }
+        string dv = conv_b(g, v.get(2) ?? "", g.h(e.xs.get(2) ?? -1).ty, y.b);
+        string j = g.tmp();
+        s += "int64_t {j} = ppl_map_find({c}, &{d}, &{kt}); ";
+        string got = conv_b(g, "(({en} *)ppl_mdata({c}))[{j}].v", y.b, e.ty);
+        dv = conv_b(g, dv, y.b, e.ty);
+        return two(a: s, b: "{j} >= 0 ? {got} : {dv}");
+    } elseif (op == "keys" || op == "to_array") {
+        return two(a: "", b: "ppl_map_list({c}, &{d}, false)");
+    } elseif (op == "values") {
+        return two(a: "", b: "ppl_map_list({c}, &{d}, true)");
+    } elseif (op == "union" || op == "intersect" || op == "difference") {
+        int n = op == "union" ? 0 : (op == "intersect" ? 1 : 2);
+        return two(a: "", b: "ppl_set_op({c}, {v1}, &{d}, {n})");
+    }
+    // `filter`. The function borrows the entry; the map is held while the
+    // loop runs, so a change made by the function copies the map rather
+    // than moving entries.
+    string f = g.tmp();
+    string r = g.tmp();
+    string j = g.tmp();
+    string x = g.tmp();
+    string w = g.tmp();
+    string fr = g.tmp();
+    string pin = g.tmp();
+    string call = call_known(g, e.xs.get(1) ?? -1, f, ["{x}->k", "{x}->v"]);
+    string sv = rt_val(g, "{x}->v", y.b);
+    return two(a: "ppl_fn {f} = {v1}; ppl_map {r} = \{NULL}; bool {fr}; ppl_map {pin} = ppl_map_shared({c}); if ({pin}.h) \{ for (int64_t {j} = 0; {j} < {pin}.h->used; {j}++) \{ {en} *{x} = &(({en} *)ppl_mdata({pin}))[{j}]; if (!((ppl_eh *){x})->alive || !{call}) continue; {en} *{w} = ppl_map_slot(&{r}, &{d}, &{x}->k, &{fr}); {w}->v = {sv}; } } ppl_map_rl(&{pin}, &{d}); ", b: r);
+}
+
+static readonly set<string> fn_colls = set("map_fn", "filter", "reduce", "find", "any", "all");
+
+// As `map_read`, for the array or fixed-size array in `c`.
+fn seq_read(gen g, hx x, array<string> v, string c, int ot, bool lend): two {
+    string op = x.s;
+    int e = elem_ty(g, ot);
+    string ec = ct(g, e);
+    two view = seq_view(g, c, ot);
+    string data = view.a;
+    string n = view.b;
+    string v1 = v.get(1) ?? "";
+    int a1 = g.h(x.xs.get(1) ?? -1).ty;
+    if (op == "len") {
+        return two(a: "", b: n);
+    } elseif (op == "is_empty") {
+        return two(a: "", b: "({n} == 0)");
+    } elseif (op == "first" || op == "last" || op == "get") {
+        string i = "0";
+        if (op == "last") {
+            i = "{n} - 1";
+        } elseif (op == "get") {
+            i = idx64(g, v1, a1);
+        }
+        string it = g.tmp();
+        string ep = g.tmp();
+        string got = conv_b(g, "(*{ep})", e, x.ty);
+        string none = null_of(g, x.ty);
+        return two(a: "int64_t {it} = {i}; {ec} *{ep} = ({it} >= 0 && {it} < {n}) ? &(({ec} *){data})[{it}] : NULL; ", b: "{ep} ? {got} : {none}");
+    } elseif (op == "contains" || op == "index_of") {
+        string y = g.tmp();
+        string xv = conv_b(g, v1, a1, e);
+        string eqp = eqp_fn(g, e);
+        string j = g.tmp();
+        string s = "{ec} {y} = {xv}; int64_t {j} = ppl_seq_find({data}, {n}, sizeof({ec}), &{y}, {eqp}); ";
+        if (op == "contains") {
+            return two(a: s, b: "({j} >= 0)");
+        }
+        string got = conv(g, j, types.INT, x.ty);
+        string none = null_of(g, x.ty);
+        return two(a: s, b: "{j} >= 0 ? {got} : {none}");
+    } elseif (op == "slice") {
+        string start = idx64(g, v1, a1);
+        if (from_end(g, x.xs.get(1) ?? -1)) {
+            start = "(({n}) - ({start}))";
+        }
+        int et = g.h(x.xs.get(2) ?? -1).ty;
+        string end = g.tmp();
+        string endc = ct(g, et);
+        string s = "{endc} {end} = " + (v.get(2) ?? "") + "; ";
+        string has = "true";
+        string at = "";
+        if (g.t.is_union(et)) {
+            has = "{end}.tag != " + types.NULL;
+            at = "({end}.tag != " + types.NULL + " ? {end}.u.m" + types.INT + " : 0)";
+        } elseif (et == types.NULL) {
+            has = "false";
+            at = "0";
+        } elseif (from_end(g, x.xs.get(2) ?? -1)) {
+            at = "(({n}) - ({end}))";
+        } else {
+            at = idx64(g, end, et);
+        }
+        string sh = rt_fn(g, e);
+        return two(a: s, b: lend ? "ppl_vec_slice_lend({c}, sizeof({ec}), {start}, {has}, {at}, {sh})" : "ppl_seq_slice({data}, {n}, sizeof({ec}), {start}, {has}, {at}, {sh})");
+    } elseif (op == "sorted" || op == "reversed") {
+        string sh = rt_fn(g, e);
+        string r = g.tmp();
+        string s = "ppl_vec {r} = ppl_seq_slice({data}, {n}, sizeof({ec}), 0, false, 0, {sh}); ";
+        if (op == "sorted" && x.xs.length == 2) {
+            int by = x.xs.get(1) ?? -1;
+            string cmp = by_cmp(g, e, by);
+            string f = g.tmp();
+            string sf = sort_fn(g, by);
+            s += "ppl_fn {f} = {v1}; {sf}(ppl_vdata({r}), ppl_vec_len({r}), sizeof({ec}), {cmp}, &{f}); ";
+        } elseif (op == "sorted") {
+            string cmp = cmp_fn(g, e);
+            s += "ppl_sort_in(ppl_vdata({r}), ppl_vec_len({r}), sizeof({ec}), {cmp}); ";
+        } else {
+            s += "ppl_reverse(ppl_vdata({r}), ppl_vec_len({r}), sizeof({ec})); ";
+        }
+        return two(a: s, b: r);
+    } elseif (op == "join") {
+        return two(a: "", b: "ppl_seq_join({data}, {n}, {v1})");
+    } elseif (fn_colls.has(op)) {
+        return seq_fn_op(g, x, v, c, lend);
+    }
+    panic("no C for `{op}` on an array");
+}
+
+// `map`, `filter`, `reduce`, `find`, `any` and `all` on an array: a loop
+// that calls the function value on each item. The array is held while the
+// loop runs, so a change made through another path copies it rather than
+// moving the items under the loop.
+fn seq_fn_op(gen g, hx x, array<string> v, string c, bool lend): two {
+    string op = x.s;
+    int ot = g.h(x.xs.first() ?? -1).ty;
+    int e = elem_ty(g, ot);
+    string ec = ct(g, e);
+    bool is_vec = g.kind(ot) == types.K_ARRAY;
+    string pin = g.tmp();
+    two view = seq_view(g, is_vec ? pin : c, ot);
+    int fx = x.xs.last() ?? -1;
+    string f = g.tmp();
+    string xp = g.tmp();
+    string end = g.tmp();
+    // Each item is read where it is, through a pointer, rather than copied
+    // out first.
+    string item = "(*{xp})";
+    // The function borrows each element. An array is held while
+    // the loop runs, so a change the function makes copies it; a
+    // fixed-size array is not, so each element is held for the call.
+    bool lend_fixed = !is_vec && managed(g, e);
+    string caps = hoist_caps(g, fx, f);
+    string call = "";
+    if (lend_fixed) {
+        string h = g.tmp();
+        string held = rt_val(g, item, e);
+        string inner = call_known(g, fx, f, [h]);
+        string rl = rl_code(g, h, e);
+        string rt = ct(g, g.t.get(g.h(fx).ty).b);
+        string r = g.tmp();
+        call = rt == "void" ? "(\{ {ec} {h} = {held}; {inner}; {rl}})" : "(\{ {ec} {h} = {held}; {rt} {r} = {inner}; {rl}{r}; })";
+    } else {
+        call = call_known(g, fx, f, [item]);
+    }
+    string s = "ppl_fn {f} = " + (v.last() ?? "") + "; {caps}";
+    if (is_vec) {
+        s += "ppl_vec {pin} = ppl_vec_shared({c}); ";
+    }
+    string r = g.tmp();
+    string head = "{ec} *{xp} = ({ec} *){view.a}; {ec} *{end} = {xp} + {view.b}; for (; {xp} < {end}; {xp}++) \{ ";
+    if (op == "map_fn") {
+        int u = elem_ty(g, x.ty);
+        string uc = ct(g, u);
+        string sh = rt_fn(g, u);
+        string rl = rl_fn(g, u);
+        string y = g.tmp();
+        s += "ppl_vec {r} = \{NULL}; {head}{uc} {y} = {call}; *({uc} *)ppl_vec_push(&{r}, sizeof({uc}), {sh}, {rl}) = {y}; } ";
+    } elseif (op == "filter") {
+        string sh = rt_fn(g, e);
+        string rl = rl_fn(g, e);
+        // For a local that keeps the result, the items are copied without
+        // being held, and the result may go on sharing them with the
+        // array's block.
+        bool share = lend && is_vec;
+        string sx = share ? item : rt_val(g, item, e);
+        s += "ppl_vec {r} = \{NULL}; {head}if ({call}) *({ec} *)ppl_vec_push(&{r}, sizeof({ec}), {sh}, {rl}) = {sx}; } ";
+        if (share) {
+            return two(a: s + "{r} = ppl_vec_lend({r}, &{pin}, sizeof({ec}), {sh}, {rl}); ", b: r);
+        }
+    } elseif (op == "reduce") {
+        string ac = ct(g, x.ty);
+        int st = g.h(x.xs.get(1) ?? -1).ty;
+        string start = conv(g, rt_val(g, v.get(1) ?? "", st), st, x.ty);
+        // The function borrows the total so far and the element; its
+        // result replaces the total, which is let go of.
+        if (lend_fixed) {
+            string h = g.tmp();
+            string held = rt_val(g, item, e);
+            string inner = call_known(g, fx, f, [r, h]);
+            string rl = rl_code(g, h, e);
+            string t = g.tmp();
+            call = "(\{ {ec} {h} = {held}; {ac} {t} = {inner}; {rl}{t}; })";
+        } else {
+            call = call_known(g, fx, f, [r, item]);
+        }
+        string n2 = g.tmp();
+        string rl = rl_code(g, r, x.ty);
+        s += "{ac} {r} = {start}; {head}{ac} {n2} = {call}; {rl}{r} = {n2}; } ";
+    } elseif (op == "find") {
+        string rc = ct(g, x.ty);
+        string none = null_of(g, x.ty);
+        string got = conv(g, rt_val(g, item, e), e, x.ty);
+        s += "{rc} {r} = {none}; {head}if ({call}) \{ {r} = {got}; break; } } ";
+    } elseif (op == "any") {
+        s += "bool {r} = false; {head}if ({call}) \{ {r} = true; break; } } ";
+    } else {
+        s += "bool {r} = true; {head}if (!{call}) \{ {r} = false; break; } } ";
+    }
+    if (is_vec) {
+        string rl = rl_fn(g, e);
+        s += "ppl_vec_rl(&{pin}, sizeof({ec}), {rl}); ";
+    }
+    return two(a: s, b: r);
+}
+
+// A method that changes the collection in a place.
+fn coll_mut(gen g, hx x, int line): string {
+    string op = x.s;
+    int pt = place_ty(g, x.a);
+    steps st = new steps(line, 0);
+    place_temps(g, x.a, st);
+    // The arguments run before the collection is changed, and are held
+    // until the statement ends; a value stored is taken out.
+    array<string> av = [];
+    foreach (x.xs as a) {
+        two held = pool_var(g, owned(g, a), g.h(a).ty);
+        st.pre += "{held.a}; ";
+        av.push(held.b);
+    }
+    if (op == "mat_set_row" || op == "mat_set_column") {
+        string done = matrix.set(g, x, av, st);
+        return with_pre(st.pre, done);
+    }
+    string ptr = place_ptr(g, x.a, st);
+    string pc = ct(g, pt);
+    string p = g.tmp();
+    st.pre += "{pc} *{p} = {ptr}; ";
+    ty y = g.t.get(pt);
+    int rr = g.t.rule_of(pt);
+    if (rr >= 0 && g.t.rule(rr).kind == types.R_LENGTH && y.k == types.K_ARRAY) {
+        // An array of a type with `@rule.length`: the length it would get is
+        // tested before anything changes (section 3.12).
+        types.rule r = g.t.rule(rr);
+        string len = "ppl_vec_len(*{p})";
+        string a0 = av.first() ?? "0";
+        string next = "";
+        if (op == "push") {
+            next = "{len} + " + av.length;
+        } elseif (op == "push_all") {
+            next = "{len} + ppl_vec_len({a0})";
+        } elseif (op == "insert") {
+            next = "{len} + 1";
+        } elseif (op == "pop" || op == "remove") {
+            next = "({len} > 0 ? {len} - 1 : 0)";
+        } elseif (op == "clear") {
+            next = "0";
+        } elseif (op == "truncate") {
+            next = "((int64_t)({a0}) < {len} ? ((int64_t)({a0}) < 0 ? 0 : (int64_t)({a0})) : {len})";
+        }
+        if (next != "") {
+            string n = g.tmp();
+            string fail = rule_fail(g, "n");
+            st.pre += "\{ int64_t {n} = {next}; if ({n} < " + i64_lit(r.lo) + " || {n} > " + i64_lit(r.hi) + ") {fail}({line}, {n}, \"" + rule_text(g, pt) + "\"); } ";
+        }
+    }
+    string code = "";
+    if (y.k == types.K_ARRAY || y.k == types.K_FIXED) {
+        code = seq_change(g, x, av, p, pt, st);
+    } else {
+        string d = map_desc(g, pt);
+        if (op == "clear") {
+            code = "ppl_map_clear({p}, &{d})";
+        } else {
+            string kt = g.tmp();
+            string kc = ct(g, y.a);
+            string kv = conv_b(g, av.first() ?? "", g.h(x.xs.first() ?? -1).ty, y.a);
+            if (y.k == types.K_MAP) {
+                string vc = ct(g, y.b);
+                string out = g.tmp();
+                st.pre += "{kc} {kt} = {kv}; {vc} {out}; ";
+                string got = conv(g, out, y.b, x.ty);
+                string none = null_of(g, x.ty);
+                code = "ppl_map_del({p}, &{d}, &{kt}, &{out}) ? {got} : {none}";
+            } else {
+                st.pre += "{kc} {kt} = {kv}; ";
+                if (op == "remove") {
+                    code = "ppl_map_del({p}, &{d}, &{kt}, NULL)";
+                } else {
+                    code = g.tmp();
+                    st.pre += "bool {code}; ppl_map_slot({p}, &{d}, &{kt}, &{code}); ";
+                }
+            }
+        }
+    }
+    return "(\{ " + st.pre + "{code}; })";
+}
+
+// `coll_mut` for the array or fixed-size array at `p`.
+fn seq_change(gen g, hx x, array<string> av, string p, int pt, steps st): string {
+    string op = x.s;
+    ty y = g.t.get(pt);
+    int e = y.a;
+    bool fixed = y.k == types.K_FIXED;
+    string ec = ct(g, e);
+    string rt = rt_fn(g, e);
+    string rl = rl_fn(g, e);
+    string sh = "{rt}, {rl}";
+    int a0 = g.h(x.xs.first() ?? -1).ty;
+    string v0 = av.first() ?? "";
+    if (op == "push") {
+        foreach (x.xs as i => a) {
+            int at = g.h(a).ty;
+            string c = conv_o(g, take(g, av.get(i) ?? "", at), at, e);
+            st.pre += "*({ec} *)ppl_vec_push({p}, sizeof({ec}), {sh}) = {c}; ";
+        }
+        return "(void)0";
+    } elseif (op == "push_all") {
+        // `push(...b)`: the array is held while its items are added, so it
+        // may be the one that grows.
+        string i = g.tmp();
+        string c = rt_val(g, "(({ec} *)ppl_vdata({v0}))[{i}]", e);
+        st.pre += "for (int64_t {i} = 0; {i} < ppl_vec_len({v0}); {i}++) *({ec} *)ppl_vec_push({p}, sizeof({ec}), {sh}) = {c}; ";
+        return "(void)0";
+    } elseif (op == "insert") {
+        string i = idx64(g, v0, a0);
+        int at = g.h(x.xs.get(1) ?? -1).ty;
+        string c = conv_o(g, take(g, av.get(1) ?? "", at), at, e);
+        return "(void)(*({ec} *)ppl_vec_insert({p}, sizeof({ec}), {i}, {sh}, {st.line}) = {c})";
+    } elseif (op == "remove") {
+        string i = idx64(g, v0, a0);
+        string r = g.tmp();
+        st.pre += "{ec} {r}; ppl_vec_remove({p}, sizeof({ec}), {i}, &{r}, {sh}, {st.line}); ";
+        return conv(g, r, e, x.ty);
+    } elseif (op == "pop") {
+        string r = g.tmp();
+        st.pre += "{ec} *{r} = ({ec} *)ppl_vec_pop({p}, sizeof({ec}), {sh}); ";
+        string got = conv(g, "(*{r})", e, x.ty);
+        string none = null_of(g, x.ty);
+        return "{r} ? {got} : {none}";
+    } elseif (op == "clear") {
+        return "ppl_vec_clear({p}, sizeof({ec}), {rl})";
+    } elseif (op == "truncate") {
+        string n = idx64(g, v0, a0);
+        return "ppl_vec_truncate({p}, sizeof({ec}), {n}, {sh}, {st.line})";
+    }
+    // `sort` and `reverse`. A sort runs code of the program for each
+    // comparison, so it holds the array it sorts: if that code changes the
+    // array, the change goes to a copy.
+    string pin = op == "sort" && !fixed ? g.tmp() : "";
+    string data = "ppl_vdata(*{p})";
+    string n = "ppl_vec_len(*{p})";
+    if (fixed) {
+        data = "((char *){p}->a)";
+        n = "INT64_C({y.n})";
+    } else {
+        st.pre += "ppl_vec_own_order({p}, sizeof({ec}), {sh}); ";
+        if (pin != "") {
+            st.pre += "ppl_vec {pin} = ppl_vec_shared(*{p}); ";
+            data = "ppl_vdata({pin})";
+            n = "ppl_vec_len({pin})";
+        }
+    }
+    string run = "";
+    if (op == "sort" && !x.xs.is_empty()) {
+        int fx = x.xs.first() ?? -1;
+        string by = by_cmp(g, e, fx);
+        string sf = sort_fn(g, fx);
+        run = "{sf}({data}, {n}, sizeof({ec}), {by}, &{v0})";
+    } elseif (op == "sort") {
+        string cmp = cmp_fn(g, e);
+        run = "ppl_sort_in({data}, {n}, sizeof({ec}), {cmp})";
+    } else {
+        run = "ppl_reverse({data}, {n}, sizeof({ec}))";
+    }
+    if (pin == "") {
+        return run;
+    }
+    string let_go = rl_code(g, pin, pt);
+    return "(\{ {run}; {let_go}})";
+}
+
+// The zero value of a fixed-size array.
+fn zero(gen g, int t): string {
+    return "((" + ct(g, t) + ")\{0})";
+}
+
+// A fixed-size array with every element set to `x`; a value the code
+// holds.
+fn fill(gen g, int x, int t): string {
+    ty y = g.t.get(t);
+    string c = ct(g, t);
+    string ec = ct(g, y.a);
+    string r = g.tmp();
+    string v = g.tmp();
+    string i = g.tmp();
+    string first = owned_to(g, x, y.a);
+    string each = rt_val(g, v, y.a);
+    string rl = rl_code(g, v, y.a);
+    return "(\{ {c} {r}; {ec} {v} = {first}; for (int64_t {i} = 0; {i} < {y.n}; {i}++) {r}.a[{i}] = {each}; {rl}{r}; })";
+}

@@ -1,0 +1,519 @@
+// ppl-tester: runs those tests of a project whose result can be another one
+// than the last time (section 15.7 of the specification).
+//
+//     ppl-tester [<project>] [--all] [--why] [--filter <text>] [options of `pplc test`]
+//
+// `pplc test --choose` starts it with the C of the test program. A test whose C is the
+// same as when it passed, with all that it reaches, passes again; so do the
+// files and the variables of the environment that it looked at count.
+import c_code.{c_code, reach};
+import std.encoding;
+import std.env;
+import std.fs;
+import std.hash;
+import std.io;
+import std.json;
+import std.path;
+import std.process;
+import std.random;
+
+const string USAGE = "usage: ppl-tester [<project dir, project.ini or file.ppl>] [--all] [--why] [--filter <text>]\n                  [--programs=<run|file>] [--pplc <path>] [options of `pplc test`]\n\n  --all             run every test, and remember the results\n  --why             say for each test why it runs\n  --programs=file   a test that starts another program counts as unchanged while\n                    the file of that program is the same; without it, it always runs\n";
+
+// Something outside of the program that a test looked at, and how it was.
+record seen_thing {
+    string sort;
+    string what;
+    string how;
+}
+
+// A run that passed.
+record passed_run {
+    string code;
+    array<seen_thing> seen = [];
+}
+
+record kept_test {
+    string file;
+    string name;
+    // The last one first; those before it are for going back, as to another
+    // branch.
+    array<passed_run> runs = [];
+    // Why it runs each time, though it passes; "" when it need not.
+    string always = "";
+}
+
+record kept_results {
+    int version = 1;
+    array<kept_test> tests = [];
+    // The hashes of all functions as they were in the last run, to say which
+    // changed.
+    array<string> functions = [];
+}
+
+const int RUNS = 8;
+
+record listed {
+    int id;
+    string file;
+    string name;
+    string code;
+    // Why it runs; "" when it need not.
+    string why = "";
+}
+
+class plan {
+    string place = ".";
+    bool all = false;
+    bool why = false;
+    bool by_file = false;
+    string filter = "";
+    string pplc = "";
+    // What goes to `pplc test` as it is.
+    array<string> rest = [];
+    construct() {}
+}
+
+process.exit(run(process.args().slice(1)));
+
+fn run(array<string> args): int {
+    ?string folder = env.get(FOLDER);
+    if (folder is string && args.length == 1) {
+        if (e = choose(folder, args.first() ?? "") is) {
+            error: {
+                discard io.stderr.write("ppl-tester: " + e.message + "\n");
+                return 1;
+            }
+            default: return 0;
+        }
+    }
+    if (args.contains("--help") || args.contains("-h")) {
+        echo USAGE;
+        return 0;
+    }
+    if (p = plan_of(args) is) {
+        error: {
+            discard io.stderr.write("ppl-tester: " + p.message + "\n" + USAGE);
+            return 2;
+        }
+        plan: {
+            string temp = path.join(fs.temp_dir(), "ppl-tester-" + process.id() + "-" + random.token(8).replace("-", "_"));
+            !int code = work(p, temp);
+            discard fs.remove_all(temp);
+            if (code is error) {
+                discard io.stderr.write("ppl-tester: " + code.message + "\n");
+                return 1;
+            }
+            return code;
+        }
+    }
+}
+
+fn plan_of(array<string> args): !plan {
+    plan p = new plan();
+    bool placed = false;
+    int i = 0;
+    while (i < args.length) {
+        string a = args.get(i) ?? "";
+        ?string v = args.get(i + 1);
+        i++;
+        bool takes = a == "--filter" || a == "--pplc" || a == "-j" || a == "--test-timeout" || a == "--cc" || a == "--dsl-set" || a.starts_with("-dsl:");
+        if (takes) {
+            if (v is null) {
+                return error("`{a}` needs a value");
+            }
+            i++;
+            if (a == "--filter") {
+                p.filter = v;
+            } elseif (a == "--pplc") {
+                p.pplc = v;
+            } else {
+                p.rest.push(a);
+                p.rest.push(v);
+            }
+        } elseif (a == "--all") {
+            p.all = true;
+        } elseif (a == "--why") {
+            p.why = true;
+        } elseif (a == "--programs=file" || a == "--programs=run") {
+            p.by_file = a == "--programs=file";
+        } elseif (a.starts_with("--memory=")) {
+            p.rest.push(a);
+        } elseif (a.starts_with("-")) {
+            return error("unknown option `{a}`");
+        } elseif (placed) {
+            return error("unexpected argument `{a}`");
+        } else {
+            p.place = a;
+            placed = true;
+        }
+    }
+    return p;
+}
+
+// The pplc beside this program, or else the one that PATH finds.
+fn compiler(plan p): string {
+    if (p.pplc != "") {
+        return p.pplc;
+    }
+    string own = process.args().first() ?? "";
+    string beside = path.join(path.dir_name(own), env.os() == env.os_kind.windows ? "pplc.exe" : "pplc");
+    return own.contains("/") && fs.exists(beside) ? beside : "pplc";
+}
+
+// What the part of this program that chooses has to know, and what it gives
+// back: both are files in the folder that $PPL_TESTER names.
+record task {
+    string store;
+    string filter;
+    bool all;
+    bool why;
+    bool by_file;
+}
+
+record choice {
+    array<listed> tests;
+    array<string> functions;
+}
+
+const string FOLDER = "PPL_TESTER";
+
+fn work(plan p, string temp): !int {
+    try fs.make_dir(temp);
+    string store = path.join(folder(), key_of(path.absolute(p.place) + "\n" + p.rest.join("\n")) + ".json");
+    try fs.write_text(path.join(temp, "task.json"), try json.encode(task(store: store, filter: p.filter, all: p.all, why: p.why, by_file: p.by_file)));
+    string results = path.join(temp, "results");
+    array<string> command = [compiler(p), "test", p.place];
+    command.push(...p.rest);
+    // pplc starts this program again when it has the C: `choose`.
+    command.push(...["--choose", path.absolute(program_file(process.args().first() ?? "ppl-tester")), "--results", results]);
+    process.result done = try process.run(command, env: [FOLDER => temp]);
+    discard io.stdout.write(try done.out_text());
+    discard io.stderr.write(try done.err_text());
+    string said = "";
+    if (t = fs.read_text(path.join(temp, "choice.json")) is) {
+        // It did not come so far.
+        error: return done.exit_code;
+        string: said = t;
+    }
+    choice c = try json.decode(said, choice);
+    int same = c.tests.filter(fn(listed t) => t.why == "").length;
+    kept_results kept = kept_in(store);
+    map<string, kept_test> by_name = names_of(kept);
+    kept.functions = c.functions;
+    if (text = fs.read_text(results) is) {
+        error: {}
+        string: by_name = read_results(text, c.tests.filter(fn(listed t) => t.why != ""), by_name, new outside(p.by_file));
+    }
+    try save(store, kept, by_name);
+    if (c.tests.is_empty()) {
+        echo "no tests found\n";
+    } elseif (same == c.tests.length) {
+        echo "{same} unchanged, none run\n";
+    } elseif (same > 0) {
+        echo "{same} unchanged, not run\n";
+    }
+    return done.exit_code;
+}
+
+fn kept_in(string store): kept_results {
+    if (text = fs.read_text(store) is) {
+        error: return kept_results();
+        string: {
+            if (k = json.decode(text, kept_results) is) {
+                // Of another version of this program: all run.
+                error: return kept_results();
+                default: return k;
+            }
+        }
+    }
+}
+
+fn names_of(kept_results kept): map<string, kept_test> {
+    map<string, kept_test> out = [];
+    foreach (kept.tests as t) {
+        out[t.file + "\t" + t.name] = t;
+    }
+    return out;
+}
+
+// Chooses the tests: `c_dir` has the C of the program and the list of them.
+fn choose(string temp, string c_dir): !void {
+    task p = try json.decode(try fs.read_text(path.join(temp, "task.json")), task);
+    array<string> own = [];
+    array<listed> tests = [];
+    foreach ((try fs.read_text(path.join(c_dir, "tests.txt"))).lines() as l) {
+        array<string> parts = l.split("\t");
+        if ((parts.first() ?? "") == "c") {
+            own.push(parts.get(1) ?? "");
+        } elseif (parts.length == 4 && (parts.get(3) ?? "").contains(p.filter)) {
+            tests.push(listed(id: whole(parts.get(1) ?? ""), file: parts.get(2) ?? "", name: parts.get(3) ?? "", code: ""));
+        }
+    }
+    c_code code = try c_code.read(c_dir, own);
+    kept_results kept = kept_in(p.store);
+    map<string, kept_test> by_name = names_of(kept);
+    set<string> before = set();
+    foreach (kept.functions as f) {
+        before.add(f);
+    }
+    outside now = new outside(p.by_file);
+    set<string> changed = set();
+    foreach (tests as i => t) {
+        reach r = code.reached("ppl_tw_" + t.id);
+        listed next = t with { code: hex(r.code) };
+        kept_test k = by_name.get(t.file + "\t" + t.name, kept_test(file: t.file, name: t.name));
+        next.why = p.all ? "all were asked for" : why_run(k, next.code, now);
+        if (next.why == CODE) {
+            array<string> names = changed_in(code, r, before);
+            foreach (names as n) {
+                changed.add(n);
+            }
+            next.why = names.is_empty() ? "something that it uses changed" : "changed: " + few(names);
+        }
+        tests[i] = next;
+    }
+    array<listed> todo = tests.filter(fn(listed t) => t.why != "");
+    if (!changed.is_empty()) {
+        echo "changed: ", few(changed.to_array().sorted()), "\n";
+    }
+    if (p.why) {
+        foreach (todo as t) {
+            echo "runs  ", t.file, ": ", t.name, "\n      ", t.why, "\n";
+        }
+    }
+    try fs.write_text(path.join(temp, "choice.json"), try json.encode(choice(tests: tests, functions: all_functions(code))));
+    try fs.write_text(path.join(c_dir, "run.txt"), todo.map(fn(listed t) => t.id + "\n").join(""));
+}
+
+// `why_run` for a test whose C is another one.
+const string CODE = "code";
+
+// Why a test has to run, or "".
+fn why_run(kept_test k, string code, outside now): string {
+    if (k.runs.is_empty()) {
+        return k.always == "" ? "it has not passed yet" : k.always;
+    }
+    string why = CODE;
+    foreach (k.runs as r) {
+        if (r.code != code) {
+            continue;
+        }
+        why = "";
+        foreach (r.seen as s) {
+            if (now.how(s.sort, s.what) != s.how) {
+                why = s.sort == "e" ? "another value of ${s.what}" : "changed: " + s.what;
+                break;
+            }
+        }
+        if (why == "") {
+            return "";
+        }
+    }
+    return why;
+}
+
+// How things outside of the program are now, each asked for once.
+class outside {
+    map<string, string> known = [];
+    bool by_file;
+
+    construct(bool by_file) {
+        this.by_file = by_file;
+    }
+
+    fn how(string sort, string what): string {
+        string key = sort + what;
+        if (!this.known.has(key)) {
+            this.known[key] = this.look(sort, what);
+        }
+        return this.known.get(key, "");
+    }
+
+    fn look(string sort, string what): string {
+        if (sort == "e") {
+            // Not the value itself, which may be a secret.
+            ?string v = env.get(what);
+            return v is string ? key_of(v) : "none";
+        }
+        string file = sort == "p" ? program_file(what) : what;
+        if (i = fs.info(file) is) {
+            error: return "none";
+            default: {
+                if (i.is_dir && file == fs.temp_dir()) {
+                    // Tests make folders of their own there.
+                    return "folder";
+                }
+                if (i.is_dir) {
+                    if (names = fs.list(file) is) {
+                        error: return "closed";
+                        default: return "folder " + key_of(names.sorted().join("\n"));
+                    }
+                }
+                if (!i.is_file || file.starts_with("/proc/")) {
+                    return "special";
+                }
+                if (b = fs.read_bytes(file) is) {
+                    error: return "closed";
+                    bytes: return encoding.hex(hash.sha256(b));
+                }
+            }
+        }
+    }
+}
+
+fn program_file(string name): string {
+    if (name.contains("/")) {
+        return name;
+    }
+    foreach ((env.get("PATH") ?? "").split(env.os() == env.os_kind.windows ? ";" : ":") as d) {
+        string at = path.join(d, name);
+        if (d != "" && fs.exists(at)) {
+            return at;
+        }
+    }
+    return name;
+}
+
+// Takes the results of a run: what passed is remembered with what it looked
+// at, unless that cannot be told to be the same the next time.
+fn read_results(string text, array<listed> todo, map<string, kept_test> before, outside after): map<string, kept_test> {
+    map<string, kept_test> by_name = before;
+    set<int> passed = set();
+    // By the number of the test; -1 is what the program looked at before the
+    // first one, which counts for all.
+    map<int, array<seen_thing>> looks = [];
+    map<int, set<string>> listens = [];
+    map<int, array<string>> connects = [];
+    foreach (text.lines() as l) {
+        array<string> w = l.split(" ");
+        if ((w.first() ?? "") == "pass") {
+            passed.add(whole(w.get(1) ?? ""));
+        }
+        if ((w.first() ?? "") != "note" || w.length < 4) {
+            continue;
+        }
+        int id = whole(w.get(1) ?? "");
+        string sort = w.get(2) ?? "";
+        string what = w.slice(3).join(" ");
+        if (sort == "l") {
+            set<string> all = listens.get(id, set());
+            all.add(what);
+            listens[id] = all;
+        } elseif (sort == "n") {
+            connects[id] = both(connects.get(id, []), [what]);
+        } else {
+            looks[id] = both(looks.get(id, []), [seen_thing(sort: sort, what: what, how: "")]);
+        }
+    }
+    foreach (todo as t) {
+        string key = t.file + "\t" + t.name;
+        kept_test k = by_name.get(key, kept_test(file: t.file, name: t.name));
+        array<passed_run> others = k.runs.filter(fn(passed_run r) => r.code != t.code);
+        array<seen_thing> all = both(looks.get(-1, []), looks.get(t.id, []));
+        string always = "";
+        ?seen_thing starts = after.by_file ? null : all.find(fn(seen_thing s) => s.sort == "p");
+        if (starts is seen_thing) {
+            always = "it starts `" + starts.what + "`";
+        }
+        // Another computer or program may answer something else, but not the
+        // test itself.
+        set<string> own = listens.get(t.id, set());
+        foreach (both(connects.get(-1, []), connects.get(t.id, [])) as c) {
+            array<string> at = c.split(" ");
+            if (!own.has(c) && !(own.has(at.last() ?? "") && (c.starts_with("127.") || c.starts_with("::1 ")))) {
+                always = "it connects to " + c;
+            }
+        }
+        k.always = passed.has(t.id) ? always : "";
+        if (!passed.has(t.id) || always != "") {
+            k.runs = others;
+            by_name[key] = k;
+            continue;
+        }
+        map<string, seen_thing> each = [];
+        foreach (all as s) {
+            if (!each.has(s.sort + s.what)) {
+                each[s.sort + s.what] = s with { how: after.how(s.sort, s.what) };
+            }
+        }
+        k.runs = both([passed_run(code: t.code, seen: each.values())], others).slice(0, RUNS);
+        by_name[key] = k;
+    }
+    return by_name;
+}
+
+fn whole(string s): int {
+    if (n = int.parse(s) is) {
+        error: return -2;
+        int: return n;
+    }
+}
+
+fn both<T>(array<T> a, array<T> b): array<T> {
+    array<T> out = a;
+    out.push(...b);
+    return out;
+}
+
+fn save(string file, kept_results old, map<string, kept_test> by_name): !void {
+    kept_results out = old;
+    out.tests = by_name.values().filter(fn(kept_test t) => !t.runs.is_empty() || t.always != "");
+    try fs.make_dir(path.dir_name(file));
+    try fs.write_text(file, try json.encode(out));
+}
+
+// The functions of the source that `r` reaches and that are not as before.
+fn changed_in(c_code code, reach r, set<string> before): array<string> {
+    array<string> out = [];
+    foreach (r.pieces as at) {
+        string name = code.pieces.get(at)?.shown ?? "";
+        if (name != "" && !out.contains(name) && !before.has(own_key(code, at))) {
+            out.push(name);
+        }
+    }
+    out.sort();
+    return out;
+}
+
+fn own_key(c_code code, int at): string {
+    return (code.pieces.get(at)?.shown ?? "") + " " + hex(code.pieces.get(at)?.own ?? 0);
+}
+
+fn all_functions(c_code code): array<string> {
+    set<string> out = set();
+    foreach (code.pieces as at => p) {
+        if (p.shown != "") {
+            out.add(own_key(code, at));
+        }
+    }
+    return out.to_array().sorted();
+}
+
+fn few(array<string> names): string {
+    int more = names.length - 6;
+    return names.slice(0, 6).join(", ") + (more > 0 ? " and {more} more" : "");
+}
+
+fn hex(int n): string {
+    string digits = "0123456789abcdef";
+    string out = "";
+    for (int at = 60; at >= 0; at -= 4) {
+        int d = (n >> at) & 15;
+        out += digits.slice(d, d + 1);
+    }
+    return out;
+}
+
+fn key_of(string s): string {
+    return encoding.hex(hash.sha256(s.bytes())).slice(0, 32);
+}
+
+// Where the results are, beside what pplc keeps.
+fn folder(): string {
+    string base = env.get("XDG_CACHE_HOME") ?? "";
+    if (base == "" && env.os() == env.os_kind.windows) {
+        base = env.get("LOCALAPPDATA") ?? "";
+        return path.join(base == "" ? env.home_dir() : base, "pplc/tests");
+    }
+    return path.join(base == "" ? env.home_dir() + "/.cache" : base, "pplc/tests");
+}

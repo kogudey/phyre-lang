@@ -1,0 +1,602 @@
+@hosting_safe;
+
+// std.url (section 19.29): addresses, as the URL standard has them (url.spec.whatwg.org),
+// so what is read here means the same as in a browser.
+//
+//   ?url.address a = url.parse("../b?c", base);
+//   a.href()          // "https://example.org/b?c"
+//
+// The machine of the standard goes over an address one character at a time. Here each
+// of its states that reads a part up to its end is a method that takes it whole.
+
+import std.url.host;
+import std.url.punycode.{lower};
+
+public record address {
+    // Without its colon.
+    string scheme = "";
+    string username = "";
+    string password = "";
+    // null when it has none, as in `mailto:`; "" as in `file:///`.
+    ?string host = null;
+    // null for the usual one of the scheme.
+    ?int port = null;
+    // The parts between the slashes; or one, that is no path but any text, when `opaque`.
+    array<string> path = [];
+    bool opaque = false;
+    ?string query = null;
+    ?string fragment = null;
+
+    fn is_special(): bool {
+        return is_special_scheme(this.scheme);
+    }
+
+    // `pathname`
+    fn path_text(): string {
+        if (this.opaque) {
+            return this.path.first() ?? "";
+        }
+        return this.path.map(fn(string p) => "/" + p).join("");
+    }
+
+    // The host with the port, as scripts have it in `host`.
+    fn host_text(): string {
+        ?int p = this.port;
+        return (this.host ?? "") + (p is int ? ":" + string(p) : "");
+    }
+
+    fn href(bool fragment = true): string {
+        string out = this.scheme + ":";
+        if (this.host is string) {
+            out += "//";
+            if (this.username != "" || this.password != "") {
+                out += this.username + (this.password == "" ? "" : ":" + this.password) + "@";
+            }
+            out += this.host_text();
+        } elseif (!this.opaque && this.path.length > 1 && (this.path.first() ?? "") == "") {
+            out += "/.";
+        }
+        out += this.path_text();
+        ?string q = this.query;
+        out += q is string ? "?" + q : "";
+        ?string f = this.fragment;
+        out += fragment && f is string ? "#" + f : "";
+        return out;
+    }
+
+    // The fields of the query, decoded.
+    fn params(): array<field> {
+        return read_query(this.query ?? "");
+    }
+
+    // The first field of the query with this name; null when there is none.
+    fn param(string name): ?string {
+        return this.params().find(fn(field f) => f.name == name)?.value;
+    }
+
+    // The address with this one field of the query: in the place of the first that has the
+    // name, or at the end. Without a value, the field is gone.
+    fn with_param(string name, ?string value): address {
+        array<field> out = [];
+        bool done = value is null;
+        foreach (this.params() as f) {
+            if (f.name != name) {
+                out.push(f);
+            } elseif (!done) {
+                out.push(field(name: name, value: value ?? ""));
+                done = true;
+            }
+        }
+        if (!done) {
+            out.push(field(name: name, value: value ?? ""));
+        }
+        address a = this;
+        a.query = out.is_empty() ? null : write_query(out);
+        return a;
+    }
+
+    // Who a page is from: "https://example.org"; "null" for what is from nobody else.
+    fn origin(): string {
+        if (this.scheme ==) {
+            "http", "https", "ws", "wss", "ftp": return this.scheme + "://" + this.host_text();
+            "blob": {
+                ?address inner = parse(this.path_text());
+                return inner is address && (inner.scheme == "http" || inner.scheme == "https") ? inner.origin() : "null";
+            }
+            default: return "null";
+        }
+    }
+}
+
+public fn is_special_scheme(string s): bool {
+    return s == "http" || s == "https" || s == "file" || s == "ftp" || s == "ws" || s == "wss";
+}
+
+public fn usual_port(string scheme): ?int {
+    if (scheme ==) {
+        "http", "ws": return 80;
+        "https", "wss": return 443;
+        "ftp": return 21;
+        default: return null;
+    }
+}
+
+// ---- what is written as `%41` ----
+
+const string HEX = "0123456789ABCDEF";
+// The sets of the standard, each with what it has beside the controls and all over `~`.
+public const string FRAGMENT_SET = " \"<>`";
+public const string QUERY_SET = " \"#<>";
+public const string SPECIAL_QUERY_SET = " \"#<>'";
+public const string PATH_SET = " \"#<>?^`\{}";
+public const string USERINFO_SET = " \"#<>?^`\{}/:;=@[\\]|";
+public const string COMPONENT_SET = " \"#<>?^`\{}/:;=@[\\]|$%&+,";
+
+// `s` with what is in one of the sets written as `%41`. The usual one is for a part of a
+// path or a value in a query, where no sign may mean anything.
+public fn encode(string s, string which = COMPONENT_SET): string {
+    return encode_bytes(s.bytes(), which);
+}
+
+public fn encode_bytes(bytes b, string which = COMPONENT_SET): string {
+    // The set as a bit for each of the first 128 characters.
+    int low = 0;
+    int high = 0;
+    foreach (which.bytes() as c) {
+        if (c < 64) {
+            low |= 1 << int(c);
+        } else {
+            high |= 1 << int(c) - 64;
+        }
+    }
+    bool any = false;
+    foreach (b as c) {
+        any = any || c < 32 || c > 126 || (c < 64 ? low >> int(c) : high >> int(c) - 64) & 1 == 1;
+    }
+    if (!any) {
+        return text_of(b);
+    }
+    array<byte> out = [];
+    bytes hex = HEX.bytes();
+    foreach (b as c) {
+        if (c < 32 || c > 126 || (c < 64 ? low >> int(c) : high >> int(c) - 64) & 1 == 1) {
+            out.push(37, hex[int(c >> 4)], hex[int(c & 15)]);
+        } else {
+            out.push(c);
+        }
+    }
+    return text_of(bytes.of(out));
+}
+
+// The text that one with `%41` in it stands for, with U+FFFD for what is not UTF-8.
+public fn decode(string s): string {
+    return text_of(decode_bytes(s));
+}
+
+// The same as bytes.
+public fn decode_bytes(string s): bytes {
+    bytes b = s.bytes();
+    if (!s.contains("%")) {
+        return b;
+    }
+    array<byte> out = [];
+    int i = 0;
+    while (i < b.length) {
+        int h = i + 2 < b.length ? host.hex_digit(int(b[i + 1])) : -1;
+        int l = i + 2 < b.length ? host.hex_digit(int(b[i + 2])) : -1;
+        if (b[i] == 37 && h >= 0 && l >= 0) {
+            out.push(byte(h * 16 + l));
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i++;
+        }
+    }
+    return bytes.of(out);
+}
+
+// Bytes as text, with U+FFFD for what is not UTF-8.
+public fn text_of(bytes b): string {
+    if (s = string.from_utf8(b) is) {
+        string: return s;
+        error: return host.lossy(b);
+    }
+}
+
+// ---- the fields of a query or a form ----
+
+// One `name=value`.
+public record field {
+    string name;
+    string value = "";
+}
+
+const string FORM_SET = " \"#<>?^`\{}/:;=@[\\]|$%&+,!'()~";
+
+// The fields of `a=1&b=x+y`, decoded, in their order. A name may be there more than once.
+public fn read_query(string query): array<field> {
+    array<field> out = [];
+    foreach (query.split("&") as part) {
+        if (part != "") {
+            string p = part.replace("+", " ");
+            int cut = p.find("=") ?? p.length;
+            out.push(field(name: decode(p.slice(0, cut)), value: decode(p.slice(cut + 1))));
+        }
+    }
+    return out;
+}
+
+// The text for a query or for the body of a form, `application/x-www-form-urlencoded`.
+public fn write_query(array<field> fields): string {
+    return fields.map(fn(field f) => encode(f.name, FORM_SET).replace("%20", "+") + "=" + encode(f.value, FORM_SET).replace("%20", "+")).join("&");
+}
+
+// ---- reading one ----
+
+const int SLASH = 47;
+const int BACK = 92;
+const int ASK = 63;
+const int HASH = 35;
+const int COLON = 58;
+
+fn is_letter(int c): bool {
+    return c >= 97 && c <= 122 || c >= 65 && c <= 90;
+}
+
+fn is_digit(int c): bool {
+    return c >= 48 && c <= 57;
+}
+
+// Reads an address; null when it is none. One that is not whole, as `../a`, is taken
+// from `base`. `coded` makes the bytes of a query, for a page that is not in UTF-8.
+public fn parse(string input, ?address base = null, ?fn(string): bytes coded = null): ?address {
+    reader r = new reader(cleaned(input), base);
+    r.coded = coded;
+    return r.read() ? r.out : null;
+}
+
+// Without the blanks around it, and the ends of lines and tabs in it.
+fn cleaned(string s): string {
+    bytes b = s.bytes();
+    int from = 0;
+    int to = b.length;
+    while (from < to && b[from] <= 32) {
+        from++;
+    }
+    while (to > from && b[to - 1] <= 32) {
+        to--;
+    }
+    string out = text_of(b.slice(from, to));
+    return out.contains("\n") || out.contains("\r") || out.contains("\t") ? out.replace("\n", "").replace("\r", "").replace("\t", "") : out;
+}
+
+class reader {
+    bytes b;
+    int n;
+    int i = 0;
+    ?address base;
+    public address out = address();
+    public ?fn(string): bytes coded = null;
+
+    construct(string s, ?address base) {
+        this.b = s.bytes();
+        this.n = this.b.length;
+        this.base = base;
+    }
+
+    fn at(int k): int {
+        return k >= 0 && k < this.n ? int(this.b[k]) : -1;
+    }
+
+    fn text(int from, int to): string {
+        return text_of(this.b.slice(from, to));
+    }
+
+    fn is_slash(int c): bool {
+        return c == SLASH || c == BACK && this.out.is_special();
+    }
+
+    fn read(): bool {
+        int k = 0;
+        if (is_letter(this.at(0))) {
+            while (is_letter(this.at(k)) || is_digit(this.at(k)) || this.at(k) == 43 || this.at(k) == 45 || this.at(k) == 46) {
+                k++;
+            }
+        }
+        ?address from = this.base;
+        if (k > 0 && this.at(k) == COLON) {
+            this.out.scheme = lower(this.text(0, k));
+            this.i = k + 1;
+            if (this.out.scheme == "file") {
+                return this.file();
+            }
+            bool two = this.at(this.i) == SLASH && this.at(this.i + 1) == SLASH;
+            if (this.out.is_special()) {
+                if (from is address && from.scheme == this.out.scheme && !two) {
+                    return this.relative(from);
+                }
+                return this.after_slashes();
+            }
+            if (two) {
+                this.i += 2;
+                return this.authority();
+            }
+            if (this.at(this.i) == SLASH) {
+                return this.path();
+            }
+            return this.opaque();
+        }
+        if (from is null) {
+            return false;
+        }
+        if (from.opaque) {
+            if (this.at(0) != HASH) {
+                return false;
+            }
+            this.out = from;
+            return this.rest(0);
+        }
+        this.out.scheme = from.scheme;
+        return from.scheme == "file" ? this.file() : this.relative(from);
+    }
+
+    fn after_slashes(): bool {
+        while (this.at(this.i) == SLASH || this.at(this.i) == BACK) {
+            this.i++;
+        }
+        return this.authority();
+    }
+
+    fn relative(address from): bool {
+        int c = this.at(this.i);
+        if (this.is_slash(c)) {
+            int d = this.at(this.i + 1);
+            if (this.is_slash(d)) {
+                this.i += 2;
+                return this.out.is_special() ? this.after_slashes() : this.authority();
+            }
+            this.take_host(from);
+            return this.path();
+        }
+        this.take_host(from);
+        this.out.path = from.path;
+        if (c == ASK) {
+            return this.rest(this.i);
+        }
+        this.out.query = from.query;
+        if (c == HASH || c < 0) {
+            return this.rest(this.i);
+        }
+        this.out.query = null;
+        this.shorten();
+        return this.path_from();
+    }
+
+    fn take_host(address from) {
+        this.out.username = from.username;
+        this.out.password = from.password;
+        this.out.host = from.host;
+        this.out.port = from.port;
+    }
+
+    // Name, password, host and port, up to the path.
+    fn authority(): bool {
+        int end = this.i;
+        int sign = -1;
+        while (end < this.n && !this.is_slash(this.at(end)) && this.at(end) != ASK && this.at(end) != HASH) {
+            if (this.at(end) == 64) {
+                sign = end;
+            }
+            end++;
+        }
+        int from = this.i;
+        if (sign >= 0) {
+            int colon = from;
+            while (colon < sign && this.at(colon) != COLON) {
+                colon++;
+            }
+            this.out.username = encode(this.text(from, colon), USERINFO_SET);
+            this.out.password = colon < sign ? encode(this.text(colon + 1, sign), USERINFO_SET) : "";
+            from = sign + 1;
+            if (from == end) {
+                return false;
+            }
+        }
+        // The port is after the last colon that is not in `[…]`.
+        int colon = from;
+        bool inside = false;
+        while (colon < end && (inside || this.at(colon) != COLON)) {
+            int c = this.at(colon);
+            inside = c == 91 || inside && c != 93;
+            colon++;
+        }
+        string name = this.text(from, colon);
+        if (name == "" && (colon < end || this.out.is_special())) {
+            return false;
+        }
+        ?string h = host.read(name, !this.out.is_special());
+        if (h is null) {
+            return false;
+        }
+        this.out.host = h;
+        if (colon < end) {
+            int port = 0;
+            for (int k = colon + 1; k < end; k++) {
+                int c = this.at(k);
+                if (!is_digit(c)) {
+                    return false;
+                }
+                port = port * 10 + c - 48;
+                if (port > 65535) {
+                    return false;
+                }
+            }
+            if (colon + 1 < end) {
+                this.out.port = port == (usual_port(this.out.scheme) ?? -1) ? null : port;
+            }
+        }
+        this.i = end;
+        return this.path();
+    }
+
+    // ---- files ----
+
+    // Whether `c:` or `c|` stands at `k`, and nothing of a name after it.
+    fn is_drive(int k): bool {
+        int c = this.at(k + 1);
+        int d = this.at(k + 2);
+        return is_letter(this.at(k)) && (c == COLON || c == 124) && (d < 0 || d == SLASH || d == BACK || d == ASK || d == HASH);
+    }
+
+    fn file(): bool {
+        this.out.host = "";
+        ?address from = this.base;
+        ?address old = from is address && from.scheme == "file" ? from : null;
+        int c = this.at(this.i);
+        if (this.is_slash(c)) {
+            this.i++;
+            if (this.is_slash(this.at(this.i))) {
+                this.i++;
+                return this.file_host();
+            }
+            if (old is address) {
+                this.out.host = old.host;
+                string first = old.path.first() ?? "";
+                if (!this.is_drive(this.i) && is_drive_name(first)) {
+                    this.out.path.push(first);
+                }
+            }
+            return this.path_from();
+        }
+        if (old is null) {
+            return this.path_from();
+        }
+        this.out.host = old.host;
+        this.out.path = old.path;
+        if (c == ASK) {
+            return this.rest(this.i);
+        }
+        this.out.query = old.query;
+        if (c == HASH || c < 0) {
+            return this.rest(this.i);
+        }
+        this.out.query = null;
+        if (this.is_drive(this.i)) {
+            this.out.path = [];
+        } else {
+            this.shorten();
+        }
+        return this.path_from();
+    }
+
+    fn file_host(): bool {
+        int end = this.i;
+        while (end < this.n && !this.is_slash(this.at(end)) && this.at(end) != ASK && this.at(end) != HASH) {
+            end++;
+        }
+        if (end - this.i == 2 && this.is_drive(this.i)) {
+            return this.path_from();
+        }
+        if (end > this.i) {
+            ?string h = host.read(this.text(this.i, end), false);
+            if (h is null) {
+                return false;
+            }
+            this.out.host = h == "localhost" ? "" : h;
+        }
+        this.i = end;
+        return this.path();
+    }
+
+    // ---- what comes after the host ----
+
+    // "Path start": passes over one slash.
+    fn path(): bool {
+        int c = this.at(this.i);
+        if (this.is_slash(c)) {
+            this.i++;
+            return this.path_from();
+        }
+        if (this.out.is_special()) {
+            return this.path_from();
+        }
+        return this.rest(this.i);
+    }
+
+    fn path_from(): bool {
+        while (true) {
+            int end = this.i;
+            while (end < this.n && !this.is_slash(this.at(end)) && this.at(end) != ASK && this.at(end) != HASH) {
+                end++;
+            }
+            bool more = end < this.n && this.is_slash(this.at(end));
+            string part = this.text(this.i, end);
+            string dots = lower(part).replace("%2e", ".");
+            if (dots == "..") {
+                this.shorten();
+                if (!more) {
+                    this.out.path.push("");
+                }
+            } elseif (dots == ".") {
+                if (!more) {
+                    this.out.path.push("");
+                }
+            } else {
+                if (this.out.scheme == "file" && this.out.path.is_empty() && end - this.i == 2 && this.is_drive(this.i)) {
+                    part = part.slice(0, 1) + ":";
+                }
+                this.out.path.push(encode(part, PATH_SET));
+            }
+            if (!more) {
+                return this.rest(end);
+            }
+            this.i = end + 1;
+        }
+    }
+
+    fn shorten() {
+        if (this.out.scheme == "file" && this.out.path.length == 1 && is_drive_name(this.out.path.first() ?? "")) {
+            return;
+        }
+        discard this.out.path.pop();
+    }
+
+    fn opaque(): bool {
+        int end = this.i;
+        while (end < this.n && this.at(end) != ASK && this.at(end) != HASH) {
+            end++;
+        }
+        string s = encode(this.text(this.i, end), "");
+        if (end < this.n && s.ends_with(" ")) {
+            s = s.slice(0, s.length - 1) + "%20";
+        }
+        this.out.opaque = true;
+        this.out.path = [s];
+        return this.rest(end);
+    }
+
+    // The query and the fragment, at `k`.
+    fn rest(int k): bool {
+        int from = k;
+        if (this.at(from) == ASK) {
+            int end = from;
+            while (end < this.n && this.at(end) != HASH) {
+                end++;
+            }
+            string q = this.text(from + 1, end);
+            ?fn(string): bytes how = this.coded;
+            string set = this.out.is_special() ? SPECIAL_QUERY_SET : QUERY_SET;
+            this.out.query = encode_bytes(how is null || !this.out.is_special() || this.out.scheme.starts_with("ws") ? q.bytes() : how(q), set);
+            from = end;
+        }
+        if (this.at(from) == HASH) {
+            this.out.fragment = encode(this.text(from + 1, this.n), FRAGMENT_SET);
+        }
+        return true;
+    }
+}
+
+fn is_drive_name(string s): bool {
+    bytes b = s.bytes();
+    return b.length == 2 && is_letter(int(b[0])) && b[1] == 58;
+}

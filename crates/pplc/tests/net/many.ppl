@@ -1,0 +1,98 @@
+// 1,000 connections to one echo server, each opened by a thread of its
+// own, and all of them open at the same time: the server answers the
+// second line of a connection only when all 1,000 have been accepted.
+import std.net;
+import std.time;
+
+const int CONNECTIONS = 1000;
+
+// The server: answers each connection on a thread of its own.
+fn serve(move net.listener l, atomic<int> accepted): int {
+    array<thread<bool>> busy = [];
+    for (int i = 0; i < CONNECTIONS; i += 1) {
+        if (c = l.accept(timeout: 30s) is) {
+            error: break;
+            default: {
+                busy.push(spawn echo_back(move c, accepted));
+                discard accepted.add(1);
+            }
+        }
+    }
+    int good = 0;
+    foreach (wait busy as ok) {
+        if (ok) {
+            good += 1;
+        }
+    }
+    return good;
+}
+
+fn echo_back(move net.connection c, atomic<int> accepted): bool {
+    c.set_timeout(30s);
+    if (r = echo_lines(c, accepted) is) {
+        error: return false;
+        default: return r;
+    }
+}
+
+fn echo_lines(net.connection c, atomic<int> accepted): !bool {
+    ?string first = try c.read_line();
+    try c.write("echo " + (first ?? "nothing") + "\n");
+    duration started = time.monotonic();
+    while (accepted.load() < CONNECTIONS) {
+        if (time.monotonic() - started > 30s) {
+            return false;
+        }
+        time.sleep(5ms);
+    }
+    ?string second = try c.read_line();
+    try c.write("echo " + (second ?? "nothing") + "\n");
+    return (try c.read_line()) is null;
+}
+
+// One client: two lines out and back, then the end from both sides.
+fn client(net.port port, int id): !bool {
+    net.connection c = try net.connect_tcp("127.0.0.1", port, timeout: 30s);
+    c.set_timeout(30s);
+    string said = "connection " + id;
+    try c.write(said + "\n");
+    string first = (try c.read_line()) ?? "";
+    try c.write("again\n");
+    string second = (try c.read_line()) ?? "";
+    try c.close_write();
+    ?string last = try c.read_line();
+    return first == "echo " + said && second == "echo again" && last is null;
+}
+
+fn run(): !void {
+    net.listener l = try net.listen_tcp("127.0.0.1", 0, backlog: 1024);
+    net.port port = l.port();
+    atomic<int> accepted;
+    thread<int> server = spawn serve(move l, accepted);
+    array<thread<!bool>> clients = [];
+    for (int i = 0; i < CONNECTIONS; i += 1) {
+        clients.push(spawn client(port, i));
+    }
+    int good = 0;
+    array<string> problems = [];
+    foreach (wait clients as r) {
+        if (r is) {
+            error: problems.push(r.message);
+            default: {
+                if (r) {
+                    good += 1;
+                }
+            }
+        }
+    }
+    echo "clients: ", good, " of ", CONNECTIONS, " got their lines back\n";
+    echo "server: ", wait server, " of ", CONNECTIONS, " connections ended well\n";
+    foreach (problems.slice(0, 3) as p) {
+        echo "problem: ", p, "\n";
+    }
+}
+
+if (r = run() is) {
+    error: echo "error: ", r.message, "\n";
+    default: {}
+}

@@ -1,0 +1,186 @@
+// The section `[sql]` of project.ini, for the plugin and for `ppl-sqlite`
+// and `ppl-mysql` (section 14.15 of the specification):
+//
+//     [sql]                          [sql]
+//     dialect = mysql                dialect = mysql
+//     db = sql                       db.main = sql/main
+//                                    db.log = sql/log
+//                                    default = main
+//                                    dialect.log = sqlite
+import std.fs;
+import std.sql.tokens.{dialect};
+
+public class database {
+    // Which tables `.sql` files give it: paths from the project's folder,
+    // with `*` in the last part.
+    public array<string> patterns = [];
+    public string dialect_ = "";
+    // How `ppl-sqlite` or `ppl-mysql` reaches one; "" when it is not said.
+    public string connect = "";
+
+    // `name` is "" for the only database of a project.
+    construct(public readonly string name) {}
+
+    fn of(): ?dialect {
+        return dialect.from(this.dialect_);
+    }
+
+    // The files that there are, in order.
+    public fn files(string folder): array<string> {
+        array<string> out = [];
+        foreach (this.patterns as p) {
+            int cut = (p.find_last("/") ?? -1) + 1;
+            string dir = p.slice(0, cut);
+            string last = p.slice(cut);
+            if (!last.contains("*")) {
+                out.push(p);
+                continue;
+            }
+            if (names = fs.list(folder + "/" + dir) is) {
+                error: {}
+                default: {
+                    foreach (names as n) {
+                        if (!n.starts_with(".") && fits(last, n)) {
+                            out.push(dir + n);
+                        }
+                    }
+                }
+            }
+        }
+        array<string> once = [];
+        foreach (out.sorted() as p) {
+            if (!once.contains(p)) {
+                once.push(p);
+            }
+        }
+        return once;
+    }
+}
+
+public class sql_settings {
+    private(set) array<database> databases = [];
+    // The database of a block that names none; null when it has to.
+    private(set) ?database usual = null;
+    // What is wrong, "" for nothing.
+    private(set) string trouble = "";
+
+    construct(map<string, string> all) {
+        array<string> names = [];
+        foreach (all.keys() as k) {
+            if (k.starts_with("db.")) {
+                names.push(k.slice(3));
+            }
+        }
+        if (all.has("db")) {
+            if (!names.is_empty()) {
+                this.wrong("`db` is for a project with one database; with several each has a name, as `db.main`");
+            }
+            names = [""];
+        } elseif (names.is_empty()) {
+            this.wrong("project.ini has to say where the tables are: in the section [sql], `db = sql` for the folder with the `.sql` files, or `db.main = sql/main` for one of several databases");
+        }
+        foreach (names as n) {
+            if (n != "" && !is_name(n)) {
+                this.wrong("`{n}` cannot be the name of a database: it is a mode of the blocks and a part of a module's name, so it has lowercase letters, digits and `_`, begins with a letter and is no keyword");
+            }
+            database d = new database(n);
+            string end = n == "" ? "" : "." + n;
+            foreach (all.get("db" + end, "").replace(",", " ").split(" ") as p) {
+                if (p != "") {
+                    d.patterns.push(p.contains("*") || p.ends_with(".sql") ? p : (p == "." ? "" : (p.ends_with("/") ? p : p + "/")) + "*.sql");
+                }
+            }
+            if (d.patterns.is_empty()) {
+                this.wrong("`db{end}` needs the folder with the `.sql` files");
+            }
+            d.dialect_ = all.get("dialect" + end, all.get("dialect", ""));
+            d.connect = all.get("connect" + end, "");
+            if (d.of() is null) {
+                this.wrong("the section [sql] of project.ini has to say which database this is: `dialect{end} = sqlite`, `mysql` or `postgres`" + (d.dialect_ == "" ? "" : ", and not `" + d.dialect_ + "`"));
+            }
+            this.databases.push(d);
+        }
+        if (all.has("connect") && this.databases.any(fn(database d) => d.name != "")) {
+            this.wrong("`connect` is for a project with one database; with several each has its own, as `connect." + (names.first() ?? "") + "`");
+        }
+        string usual = all.get("default", "");
+        if (usual != "") {
+            this.usual = this.databases.find(fn(database d) => d.name == usual);
+            if (this.usual is null) {
+                this.wrong("`default = {usual}`: there is no `db.{usual}`" + this.named());
+            }
+        } elseif (this.databases.length == 1) {
+            this.usual = this.databases.first();
+        }
+        foreach (all.keys() as k) {
+            array<string> parts = k.split(".");
+            string what = parts.first() ?? "";
+            string of = k.slice((what.length + 1).min(k.length));
+            if (parts.length > 1 && ["dialect", "connect"].contains(what)) {
+                if (!names.contains(of) || of == "") {
+                    this.wrong("`{k}`: there is no `db.{of}`" + this.named());
+                }
+            } elseif (parts.length == 1 && !["db", "default", "dialect", "connect", "paths", "namespace", "generate"].contains(k) || parts.length > 1 && what != "db") {
+                this.wrong("the section [sql] of project.ini has a setting `{k}`, which is not known");
+            }
+        }
+    }
+
+    // The first thing that is wrong is told.
+    private fn wrong(string message) {
+        this.trouble = this.trouble == "" ? message : this.trouble;
+    }
+
+    // "; there are `main` and `log`".
+    public fn named(): string {
+        array<string> all = this.databases.filter(fn(database d) => d.name != "").map(fn(database d) => "`" + d.name + "`");
+        return all.is_empty() ? "" : "; there " + (all.length == 1 ? "is " : "are ") + all.join(", ");
+    }
+
+    public fn database(string name): ?database {
+        return this.databases.find(fn(database d) => d.name == name);
+    }
+
+    // The database of a block with these modes, or what is wrong with them.
+    public fn of_block(string modes): database|string {
+        if (this.trouble != "") {
+            return this.trouble;
+        }
+        array<string> names = modes.split(":").filter(fn(string m) => m != "" && m != "prep");
+        if (names.length > 1) {
+            return "a block is for one database, and this one names `" + names.join("` and `") + "`";
+        }
+        ?database d = names.is_empty() ? this.usual : this.database(names.first() ?? "");
+        if (d is database) {
+            return d;
+        }
+        return "this block has to say which database it is for, as `<:sql:" + (this.databases.first()?.name ?? "main") + " …:>`, or project.ini which one is usual, as `default = " + (this.databases.first()?.name ?? "main") + "`" + this.named();
+    }
+}
+
+// Whether a file's name fits a pattern whose `*` stand for any text.
+fn fits(string pattern, string name): bool {
+    array<string> parts = pattern.split("*");
+    string first = parts.first() ?? "";
+    string last = parts.last() ?? "";
+    if (!name.starts_with(first) || !name.ends_with(last) || name.length < first.length + last.length) {
+        return false;
+    }
+    string rest = name.slice(first.length, name.length - last.length);
+    foreach (parts.slice(1, parts.length - 1) as p) {
+        ?int at = rest.find(p);
+        if (at is null) {
+            return false;
+        }
+        rest = rest.slice(at + p.length);
+    }
+    return true;
+}
+
+fn is_name(string s): bool {
+    return s != "prep" && s != "src" && !RESERVED.has(s) && s.slice(0, 1) >= "a" && s.slice(0, 1) <= "z" && s.chars().all(fn(string c) => c >= "a" && c <= "z" || c >= "0" && c <= "9" || c == "_");
+}
+
+// Words that PPL keeps for itself: a table, a column or a value of an enum
+// of that name gets a `_`.
+public static readonly set<string> RESERVED = set("abstract", "as", "async", "auto", "await", "break", "class", "const", "construct", "continue", "default", "destruct", "discard", "do", "echo", "else", "elseif", "enum", "error", "export", "extend", "extends", "extern", "false", "final", "fn", "for", "foreach", "if", "implements", "import", "init", "interface", "is", "lock", "move", "namespace", "new", "null", "private", "protected", "public", "readonly", "record", "resource", "return", "select", "shared", "spawn", "static", "test", "this", "true", "try", "type", "undefined", "unsafe", "use", "using", "wait", "weak", "while", "with", "yield");

@@ -1,0 +1,182 @@
+// std.net: Unix and TCP sockets between two programs. The
+// program starts a second copy of itself, which connects back, receives
+// a shared block and a client's connection over a link, and answers it.
+
+import std.net;
+import std.os.unix;
+import std.shm;
+import std.process;
+import std.env;
+import std.fs;
+
+fn sock_path(string name): string {
+    return env.temp_dir() + "/ppl-net-" + process.id() + "-" + name + ".sock";
+}
+
+// The second program.
+fn worker(string path): !void {
+    net.connection c = try net.connect_unix(path, timeout: 5s);
+    unix.link l = try unix.link_over(move c);
+    shm.block stats = try l.receive();
+    net.connection client = try l.receive_connection();
+    bytes body = try client.read_exactly(9);
+    ?string more = try client.read_line();
+    try client.write("worker got " + try string.from_utf8(body) + " and " + (more ?? "nothing") + "\n");
+    discard stats.add(0, 1);
+    net.listener taken = try l.receive_listener();
+    net.connection second = try taken.accept(timeout: 5s);
+    ?string hello = try second.read_line();
+    try second.write("listener handed over works: " + (hello ?? "") + "\n");
+    discard stats.add(0, 1);
+}
+
+fn tcp_basics(): !void {
+    net.listener l = try net.listen_tcp("127.0.0.1", 0);
+    echo "port picked: ", l.port() > 0, "\n";
+    net.connection out = try net.connect_tcp("127.0.0.1", l.port(), timeout: 5s);
+    net.connection inc = try l.accept(timeout: 5s);
+    try out.write("first line\r\nsecond\npartial");
+    try out.close_write();
+    echo "line: ", try inc.read_line() ?? "none", "\n";
+    echo "line: ", try inc.read_line() ?? "none", "\n";
+    echo "line: ", try inc.read_line() ?? "none", "\n";
+    echo "end: ", (try inc.read_line()) is null, "\n";
+    echo "read at end: ", (try inc.read(10)).length, "\n";
+    try inc.write("reply");
+    echo "reply: ", try string.from_utf8(try out.read_exactly(5)), "\n";
+    echo "peer looks like an address: ", inc.peer().starts_with("127.0.0.1:"), "\n";
+
+    // time limits
+    if (a = l.accept(timeout: 30ms) is) {
+        net.timed_out: echo "accept timed out\n";
+        error: echo "accept: ", a.message, "\n";
+        net.connection: echo "accept: unexpected\n";
+    }
+    out.set_timeout(30ms);
+    if (r = out.read(10) is) {
+        net.timed_out: echo "read timed out\n";
+        error: echo "read: ", r.message, "\n";
+        bytes: echo "read: ", r.length, "\n";
+    }
+    // a line longer than the limit
+    net.connection out2 = try net.connect_tcp("localhost", l.port());
+    net.connection inc2 = try l.accept();
+    try out2.write("0123456789abcdef\n");
+    if (r = inc2.read_line(limit: 8) is) {
+        error: echo "long line: ", r.message.contains("longer than 8 bytes"), "\n";
+        default: echo "long line: read\n";
+    }
+    echo "then exactly: ", try string.from_utf8(try inc2.read_exactly(4)), "\n";
+    close out2;
+    if (r = inc2.read_exactly(100) is) {
+        net.closed: echo "ended early\n";
+        error: echo "read_exactly: ", r.message, "\n";
+        bytes: echo "read_exactly: ", r.length, "\n";
+    }
+}
+
+fn errors(): !void {
+    if (c = net.connect_unix(sock_path("missing")) is) {
+        net.refused: echo "no socket file: refused\n";
+        error: echo "missing: ", c.message, "\n";
+        net.connection: echo "missing: connected\n";
+    }
+    net.port port = 0;
+    {
+        net.listener l = try net.listen_tcp("127.0.0.1", 0);
+        port = l.port();
+    }
+    if (c = net.connect_tcp("127.0.0.1", port) is) {
+        net.refused: echo "closed port: refused\n";
+        error: echo "closed port: ", c.message, "\n";
+        net.connection: echo "closed port: connected\n";
+    }
+    if (c = net.connect_tcp("no-such-host.invalid", 80, timeout: 5s) is) {
+        net.unknown_host: echo "bad host: unknown_host\n";
+        error: echo "bad host: ", c.message, "\n";
+        net.connection: echo "bad host: connected\n";
+    }
+    string path = sock_path("busy");
+    {
+        net.listener a = try net.listen_unix(path);
+        echo "socket file there: ", fs.exists(path), "\n";
+        if (b = net.listen_unix(path) is) {
+            net.address_in_use: echo "second listener: address_in_use\n";
+            error: echo "second listener: ", b.message, "\n";
+            net.listener: echo "second listener: made\n";
+        }
+    }
+    echo "socket file removed on close: ", !fs.exists(path), "\n";
+    try fs.write_text(path, "not a socket");
+    if (b = net.listen_unix(path, replace: true) is) {
+        net.address_in_use: echo "a plain file is never replaced\n";
+        error: echo "plain file: ", b.message, "\n";
+        net.listener: echo "plain file: replaced\n";
+    }
+    try fs.remove(path);
+    unix.pair p = try unix.link_pair();
+    unix.link one = p.take_first();
+    unix.link two = p.take_second();
+    shm.block b = try shm.create(8);
+    try one.send(b);
+    if (c = two.receive_connection() is) {
+        error: echo "wrong kind: ", c.message, "\n";
+        net.connection: echo "wrong kind: accepted\n";
+    }
+}
+
+fn hand_over(): !void {
+    string path = sock_path("worker");
+    net.listener control = try net.listen_unix(path);
+    array<string> self = process.args();
+    process.child w = try process.start([self.get(0) ?? "", "worker", path]);
+    net.connection from_worker = try control.accept(timeout: 10s);
+    unix.link l = try unix.link_over(move from_worker);
+
+    shm.block stats = try shm.create(64);
+    try l.send(stats);
+
+    // A client connects; this program reads the first line, then hands
+    // the connection and its unread bytes to the worker.
+    net.listener front = try net.listen_tcp("127.0.0.1", 0);
+    net.connection client = try net.connect_tcp("127.0.0.1", front.port());
+    try client.write("GET /page\nbody-partand more\n");
+    net.connection accepted = try front.accept(timeout: 5s);
+    echo "router read: ", try accepted.read_line() ?? "", "\n";
+    try l.send_connection(move accepted);
+    echo "client got: ", try client.read_line() ?? "nothing", "\n";
+
+    net.listener second = try net.listen_tcp("127.0.0.1", 0);
+    try l.send_listener(second);
+    net.connection c2 = try net.connect_tcp("127.0.0.1", second.port());
+    try c2.write("hi\n");
+    echo "second client got: ", try c2.read_line() ?? "nothing", "\n";
+
+    int code = try w.wait();
+    echo "worker exit: ", code, ", counted ", stats.load(0), "\n";
+    echo try w.stderr.read_all();
+}
+
+array<string> args = process.args();
+if ((args.get(1) ?? "") == "worker") {
+    if (r = worker(args.get(2) ?? "") is) {
+        error: {
+            echo "worker error: ", r.message, "\n";
+            process.exit(1);
+        }
+        void: {}
+    }
+} else {
+    if (r = tcp_basics() is) {
+        error: echo "error: ", r.message, "\n";
+        void: {}
+    }
+    if (r = errors() is) {
+        error: echo "error: ", r.message, "\n";
+        void: {}
+    }
+    if (r = hand_over() is) {
+        error: echo "error: ", r.message, "\n";
+        void: {}
+    }
+}

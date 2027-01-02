@@ -1,0 +1,240 @@
+// Objects that refer to a resource, and threads (section 9.2), as the Rust
+// checker's `keeps.rs`.
+//
+// An object may refer to a resource that it does not own. Two threads
+// could then use one resource at the same time, each through its own way
+// to it, and no pass could see that both ways lead to the same resource.
+// So a resource that some class refers to, and everything that can lead to
+// one, stays in the thread that made it.
+import sema.items;
+import sema.types;
+import sema.types.{ty};
+import sema.checker.{checker, clsinfo, fld};
+import sema.body.{bodyck};
+import sema.hir.{hx};
+import sema.notes.{notes, note};
+import sema.effects.{effects};
+import sema.loans.{key_class, key_index};
+import sema.setup.{span_at};
+
+// The classes that implement interface `i`.
+fn implementers(checker c, int i): array<int> {
+    array<int> out = [];
+    foreach (c.classes as k => x) {
+        if (x.itab_i.contains(i)) {
+            out.push(k);
+        }
+    }
+    return out;
+}
+
+// The types directly inside `x`, for a type that holds others.
+fn inner_types(checker c, ty x): array<int> {
+    int k = x.k;
+    if (k == types.K_ARRAY || k == types.K_SET || k == types.K_FIXED) {
+        return [x.a];
+    } elseif (k == types.K_HANDLE) {
+        return [x.b];
+    } elseif (k == types.K_MAP) {
+        return [x.a, x.b];
+    } elseif (k == types.K_UNION) {
+        return x.list;
+    } elseif (k == types.K_RECORD) {
+        return c.rec(x.a).fields.map(fn(fld f) => f.ty);
+    }
+    return [];
+}
+
+class keeper {
+    checker c;
+    // The classes that refer to a resource, and the resources referred to.
+    set<int> bound = set();
+    // The types of what the closures captured, as `note.captured` has them: a
+    // function value may hold any of it.
+    array<int> captured = [];
+    map<int, int> known = [];
+    set<string> seen = set();
+
+    construct(public bodyck b, public effects eff, public notes all) {
+        this.c = b.c;
+        set<int> runs = this.may_run();
+        foreach (b.c.classes as k => x) {
+            // A class of the library that nothing makes an object of binds
+            // nothing.
+            if (this.in_library(x.file) && !runs.has(x.ctor)) {
+                continue;
+            }
+            foreach (x.fields as f) {
+                if (!f.lent) {
+                    continue;
+                }
+                discard this.bound.add(k);
+                ty t = b.c.t.get(f.ty);
+                if (t.k == types.K_CLASS || t.k == types.K_IFACE) {
+                    this.bind(t);
+                }
+            }
+        }
+        if (b.refers) {
+            for (int i = 0; i < b.c.sigs.length; i++) {
+                foreach (b.fun(i).params as p) {
+                    if (p.refers && (!this.in_library(b.c.sig(i).file) || runs.has(i))) {
+                        this.bind(b.c.t.get(p.ty));
+                    }
+                }
+            }
+        }
+    }
+
+    fn in_library(int f): bool {
+        return f >= 0 && this.c.md(f).name.starts_with("std.");
+    }
+
+    // The functions that the program may run: its own, and what these call.
+    fn may_run(): set<int> {
+        set<int> found = set();
+        int n = this.c.sigs.length;
+        array<int> todo = [n];
+        for (int i = 0; i < n; i++) {
+            if (!this.in_library(this.c.sig(i).owner >= 0 && this.c.sig(i).owner_k == 0 ? this.c.cls(this.c.sig(i).owner).file : this.c.sig(i).file)) {
+                todo.push(i);
+            }
+        }
+        foreach (this.c.static_inits as f) {
+            todo.push(f);
+        }
+        while (!todo.is_empty()) {
+            int f = todo.pop() ?? 0;
+            if (!found.add(f)) {
+                continue;
+            }
+            note x = this.all.get(f);
+            foreach (x.calls as g) {
+                todo.push(g);
+            }
+            foreach (x.value_uses.keys() as g) {
+                todo.push(g);
+            }
+            foreach (x.gives_c as g) {
+                todo.push(g);
+            }
+            foreach (x.spawns as at) {
+                todo.push(this.b.h(at).iv);
+            }
+        }
+        return found;
+    }
+
+    // The resources of type `t` stay in their thread.
+    fn bind(ty t) {
+        foreach (this.b.c.classes as i => y) {
+            if (t.k == types.K_CLASS ? this.b.c.t.is_subclass(i, t.a) : y.itab_i.contains(t.a)) {
+                discard this.bound.add(i);
+            }
+        }
+    }
+
+    fn run() {
+        if (this.bound.is_empty()) {
+            return;
+        }
+        array<int> spawns = [];
+        for (int i = 0; i <= this.c.sigs.length; i++) {
+            note n = this.all.get(i);
+            foreach (n.captured as t) {
+                this.captured.push(t);
+            }
+            foreach (n.spawns as x) {
+                spawns.push(x);
+            }
+        }
+        foreach (spawns as x) {
+            hx e = this.b.h(x);
+            foreach (e.xs as a) {
+                hx y = this.b.h(a);
+                this.given(y.ty, y.f, y.lo, y.hi);
+            }
+            foreach (this.eff.static_reads(e.iv) as s) {
+                int t = (this.c.cls(key_class(s)).statics.get(key_index(s)) ?? fld(name: "", ty: 0)).ty;
+                this.given(t, e.f, e.lo, e.hi);
+            }
+        }
+    }
+
+    // A thread gets a value of type `t`.
+    fn given(int t, int f, int lo, int hi) {
+        int k = this.reaches(t);
+        if (k < 0 || !this.seen.add(span_at(f, lo, hi))) {
+            return;
+        }
+        clsinfo c = this.c.cls(k);
+        string why = c.is_res ? "an object or a closure may refer to a `{c.name}`" : "a `{c.name}` refers to a resource";
+        this.b.err_span(f, lo, hi, "this thread is given a `" + this.c.t.show(t) + "`, and {why}, which stays in the thread that made it; make it inside the thread (section 9.2)");
+    }
+
+    // A class in `bound` that a value of type `t` may reach, or -1.
+    fn reaches(int t): int {
+        if (this.known.has(t)) {
+            return this.known.get(t, -1);
+        }
+        int found = this.search(t);
+        this.known[t] = found;
+        return found;
+    }
+
+    fn search(int start): int {
+        set<int> done = set();
+        set<int> classes = set();
+        array<int> todo = [start];
+        while (true) {
+            int t = todo.pop() ?? -1;
+            if (t < 0) {
+                return -1;
+            }
+            if (!done.add(t)) {
+                continue;
+            }
+            ty x = this.c.t.get(t);
+            array<int> cs = [];
+            array<int> more = inner_types(this.c, x);
+            if (x.k == types.K_CLASS) {
+                cs.push(x.a);
+            } elseif (x.k == types.K_IFACE) {
+                cs = implementers(this.c, x.a);
+            } elseif (x.k == types.K_FUNC) {
+                // One with as many parameters, whatever their types.
+                more = this.captured.filter(fn(int m) => (m >> 32) == x.list.length).map(fn(int m) => m & 0xffffffff);
+            }
+            foreach (more as m) {
+                todo.push(m);
+            }
+            while (true) {
+                int k = cs.pop() ?? -1;
+                if (k < 0) {
+                    break;
+                }
+                if (!classes.add(k)) {
+                    continue;
+                }
+                if (this.bound.has(k)) {
+                    return k;
+                }
+                clsinfo c = this.c.cls(k);
+                foreach (c.fields as f) {
+                    todo.push(f.ty);
+                }
+                if (items.held_by(this.c, k) >= 0) {
+                    todo.push(items.held_by(this.c, k));
+                }
+                if (c.parent >= 0) {
+                    cs.push(c.parent);
+                }
+                foreach (this.c.classes as i => y) {
+                    if (y.parent == k) {
+                        cs.push(i);
+                    }
+                }
+            }
+        }
+    }
+}

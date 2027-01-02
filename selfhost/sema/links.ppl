@@ -1,0 +1,679 @@
+// What a body does with the objects that its parameters reach, for the pass
+// over threads (`sharing.ppl`): the groups its values are in, as `groups` has
+// them there, but with the calls left open. Each body is gone through once;
+// what the functions do together is then worked out from the links alone,
+// which is much less to go through, as often as it takes.
+import sema.types;
+import sema.checker.{checker};
+import sema.body.{bodyck};
+import sema.hir.{hx, sx, plc, armx, selx, lcl, fnbody, fparam, X_LOCAL, X_DEREF, X_WAIT, X_STATIC, X_INTERP, X_UNARY, X_IS, X_FIELD, X_TRY, X_FILL, X_MOVE, X_COERCE, X_NARROW, X_OBJFIELD, X_BINARY, X_CONCAT, X_COALESCE, X_TERNARY, X_ARRAY, X_SET, X_RECORD, X_BUILTIN, X_SYNC, X_CLOSURE, X_MAP, X_WITH, X_INDEX, X_MATCH, X_CHECK, X_LOCKTRY, X_INCDEC, X_PLACEADDR, X_COLLMUT, X_COLL, X_CALLVALUE, X_NEW, X_CALL, X_VIRTUAL, X_IFACECALL, X_SPAWN, P_LOCAL, P_DEREF, P_STATIC, P_FIELD, P_INDEX, P_OBJFIELD, S_LET, S_ASSIGN, S_ASSIGNOP, S_EXPR, S_BLOCK, S_IF, S_LOOP, S_FORRANGE, S_FORSTRING, S_FORCOLL, S_RETURN, S_CLOSE, S_ECHO, S_MATCH, S_CHECK, S_LOCK, S_SELECT, SEL_RECEIVE, SEL_SEND};
+import sema.walk.{root};
+import sema.effects.{calls_of, destructs, given_functions, runnable, takes_function, WORD};
+import sema.order.{callees_first};
+import sema.setup.{strip};
+
+// A call, with the group of each argument and of the result, or -1.
+record call_in {
+    int f;
+    array<int> args;
+    int out;
+}
+
+class link {
+    // The group of each parameter, then of the result, then of what is
+    // static.
+    array<int> ends = [];
+    // How many groups there are; and objects of class `changed_c[i]` that
+    // change in group `changed_g[i]`.
+    int count = 0;
+    array<int> changed_g = [];
+    array<int> changed_c = [];
+    // The same for what a constructor sets on `this`, which counts only when
+    // `this` leaves it.
+    array<int> own_g = [];
+    array<int> own_c = [];
+    array<call_in> calls = [];
+    // The functions called with nothing that reaches an object.
+    set<int> plain = set();
+    // The types of the function values that it calls, and whether it calls C.
+    set<int> values = set();
+    bool any_c = false;
+    // Joins no ends and changes nothing by itself.
+    bool still = false;
+    // Has a `shared` variable or a thread, so that there is something to say.
+    bool news = false;
+    construct() {}
+}
+
+// What a function does, through its calls too: the group of each end, named by
+// its first end, and the classes changed through it, as bits.
+class sum_of {
+    array<int> groups = [];
+    array<array<int>> changed = [];
+    // Neither joins anything nor changes it.
+    bool nothing = true;
+    construct(int ends) {
+        for (int i = 0; i < ends; i++) {
+            this.groups.push(i);
+            this.changed.push([]);
+        }
+    }
+
+    fn same(sum_of o): bool {
+        return this.groups == o.groups && this.changed == o.changed;
+    }
+}
+
+// Sets of classes, as bits. An empty one has no words.
+fn with_bits(array<int> a, array<int> b): array<int> {
+    if (a.is_empty()) {
+        return b;
+    }
+    array<int> out = a;
+    foreach (b as i => x) {
+        if (i >= out.length) {
+            out.push(x);
+        } elseif ((out[i] | x) != out[i]) {
+            out[i] = out[i] | x;
+        }
+    }
+    return out;
+}
+
+fn with_bit(array<int> a, int k): array<int> {
+    array<int> out = a;
+    while (out.length <= k / WORD) {
+        out.push(0);
+    }
+    int i = k / WORD;
+    int v = (out.get(i) ?? 0) | (1 << (k % WORD));
+    discard out[i] = v;
+    return out;
+}
+
+fn set_of(array<int> a): set<int> {
+    set<int> out = set();
+    foreach (a as i => x) {
+        for (int j = 0; j < WORD && x >> j != 0; j++) {
+            if (((x >> j) & 1) == 1) {
+                discard out.add(i * WORD + j);
+            }
+        }
+    }
+    return out;
+}
+
+fn end_at(array<int> up, int n): int {
+    int x = n;
+    while (true) {
+        int p = up.get(x) ?? x;
+        if (p == x) {
+            return x;
+        }
+        x = p;
+    }
+}
+
+// Goes through one body. -1 stands for a value that reaches no object.
+class linker {
+    checker c;
+    types.types t;
+    link l = new link();
+    array<int> up = [];
+    map<int, int> nth = [];
+    int ret;
+    int global;
+
+    // `carries` is whether a value of a type may reach an object.
+    construct(public bodyck b, public fnbody body, public fn(int): bool carries) {
+        this.c = b.c;
+        this.t = b.c.t;
+        this.ret = body.locals.length;
+        this.global = body.locals.length + 1;
+        for (int i = 0; i < body.locals.length + 2; i++) {
+            this.up.push(i);
+        }
+    }
+
+    fn run(): link {
+        this.block(this.body.block);
+        this.l.news = this.l.news || this.body.locals.any(fn(lcl x) => this.t.handle_kind(x.ty) == types.H_SHARED);
+        array<int> ends = this.body.params.map(fn(fparam p) => p.local);
+        ends.push(this.ret);
+        ends.push(this.global);
+        this.l.ends = ends.map(fn(int n) => this.num(n));
+        this.l.changed_g = this.l.changed_g.map(fn(int n) => this.num(n));
+        this.l.own_g = this.l.own_g.map(fn(int n) => this.num(n));
+        this.l.calls = this.l.calls.map(fn(call_in x): call_in => call_in(f: x.f, args: x.args.map(fn(int n) => this.num(n)), out: this.num(x.out)));
+        this.l.count = this.nth.length;
+        // The ends come first, so each that is alone has its own number.
+        this.l.still = this.l.changed_g.is_empty() && this.l.own_g.is_empty();
+        foreach (this.l.ends as i => g) {
+            this.l.still = this.l.still && i == g;
+        }
+        return this.l;
+    }
+
+    // The number of the group of `n` among those that matter.
+    fn num(int n): int {
+        if (n < 0) {
+            return -1;
+        }
+        int r = end_at(this.up, n);
+        if (!this.nth.has(r)) {
+            this.nth[r] = this.nth.length;
+        }
+        return this.nth.get(r, 0);
+    }
+
+    fn join(int a, int b) {
+        int x = end_at(this.up, a);
+        int y = end_at(this.up, b);
+        if (x < y) {
+            discard this.up[y] = x;
+        } elseif (y < x) {
+            discard this.up[x] = y;
+        }
+    }
+
+    // Joins two values, either of which may be -1; the group of both.
+    fn both(int a, int b): int {
+        if (a >= 0 && b >= 0) {
+            this.join(a, b);
+        }
+        return a >= 0 ? a : b;
+    }
+
+    fn fresh(): int {
+        this.up.push(this.up.length);
+        return this.up.length - 1;
+    }
+
+    fn holds(int t): bool {
+        fn(int): bool f = this.carries;
+        return f(t);
+    }
+
+    fn local(int l): int {
+        return this.holds((this.body.locals.get(l) ?? lcl(name: "", ty: 0)).ty) ? l : -1;
+    }
+
+    // --------------------------------------------------------- statements
+
+    fn block(int bl) {
+        if (bl < 0) {
+            return;
+        }
+        array<int> all = this.b.blk(bl);
+        foreach (all as s) {
+            this.stmt(this.b.st(s));
+        }
+        // The resources declared here close at the end.
+        foreach (all as s) {
+            sx x = this.b.st(s);
+            if (x.k == S_LET) {
+                this.closes(x.a);
+            }
+        }
+    }
+
+    // The `destruct` blocks that run when `l` is closed.
+    fn closes(int l) {
+        foreach (destructs(this.c, (this.body.locals.get(l) ?? lcl(name: "", ty: 0)).ty) as d) {
+            this.apply(d, [this.local(l)], -1);
+        }
+    }
+
+    fn declare(int l, int v) {
+        int n = this.local(l);
+        if (n >= 0 && v >= 0) {
+            this.join(n, v);
+        }
+    }
+
+    fn stmt(sx s) {
+        int k = s.k;
+        if (k == S_LET) {
+            this.declare(s.a, this.value(s.b));
+        } elseif (k == S_ASSIGN) {
+            int v = this.value(s.b);
+            plc p = this.b.pl(s.a);
+            if (p.k == P_STATIC && types.is_box(this.t, p.elem)) {
+                // The first value of a `static shared` one: `sharing` looks
+                // where it comes from.
+                this.l.news = true;
+                return;
+            }
+            discard this.both(this.written(s.a), v);
+        } elseif (k == S_ASSIGNOP) {
+            discard this.value(s.b);
+            discard this.written(s.a);
+        } elseif (k == S_EXPR) {
+            discard this.value(s.a);
+        } elseif (k == S_BLOCK || k == S_LOCK) {
+            this.block(s.a);
+        } elseif (k == S_IF || k == S_LOOP) {
+            discard this.value(s.a);
+            this.block(s.b);
+            this.block(s.c);
+        } elseif (k == S_FORRANGE) {
+            discard this.value(s.b);
+            discard this.value(s.c);
+            this.block(s.d);
+        } elseif (k == S_FORSTRING) {
+            discard this.value(s.c);
+            this.block(s.d);
+        } elseif (k == S_FORCOLL) {
+            int v = this.value(s.c);
+            this.declare(s.a, v);
+            if (s.b >= 0) {
+                this.declare(s.b, v);
+            }
+            this.block(s.d);
+        } elseif (k == S_RETURN) {
+            int v = this.value(s.a);
+            if (v >= 0) {
+                this.join(this.ret, v);
+            }
+        } elseif (k == S_CLOSE) {
+            this.closes(s.a);
+        } elseif (k == S_ECHO) {
+            foreach (s.xs as x) {
+                discard this.value(x);
+            }
+        } elseif (k == S_MATCH || k == S_CHECK) {
+            discard this.arms(this.b.h(s.a));
+        } elseif (k == S_SELECT) {
+            foreach (s.xs as j) {
+                selx a = this.b.sel(j);
+                discard this.value(a.guard);
+                int ch = this.value(a.chan);
+                int v = this.value(a.value);
+                if (a.k == SEL_RECEIVE && a.bind >= 0) {
+                    this.declare(a.bind, ch);
+                } elseif (a.k == SEL_SEND) {
+                    discard this.both(ch, v);
+                }
+                this.block(a.b);
+            }
+        }
+    }
+
+    // A `match` or `check`; the group of what its arms give.
+    fn arms(hx m): int {
+        int v = this.value(m.a);
+        if (m.k == X_CHECK && m.a >= 0) {
+            this.declare(m.b, v);
+        }
+        int out = -1;
+        foreach (m.xs as i) {
+            armx a = this.b.ar(i);
+            foreach (a.values as x) {
+                discard this.value(x);
+            }
+            int got = -1;
+            if (a.x >= 0) {
+                got = this.value(a.x);
+            } else {
+                this.block(a.b);
+            }
+            out = this.both(out, got);
+        }
+        return out;
+    }
+
+    // ------------------------------------------------------------- places
+
+    // The group of what place `p` holds.
+    fn place(int p): int {
+        plc x = this.b.pl(p);
+        if (x.k == P_LOCAL || x.k == P_DEREF) {
+            return this.local(x.a);
+        } elseif (x.k == P_STATIC) {
+            return this.global;
+        } elseif (x.k == P_FIELD) {
+            return this.place(x.a);
+        } elseif (x.k == P_INDEX) {
+            int k = this.value(x.b);
+            int y = this.place(x.a);
+            if (y >= 0 && k >= 0) {
+                this.join(y, k);
+            }
+            return y;
+        }
+        return this.value(x.a);
+    }
+
+    // Place `p` gets a new value, or part of it does: the object it is in
+    // changes.
+    fn written(int p): int {
+        int n = this.place(p);
+        plc r = root(this.b, p);
+        if (r.k == P_OBJFIELD && n >= 0) {
+            hx o = strip(this.b, r.a);
+            ?fparam me = this.body.params.first();
+            if (o.k == X_LOCAL && me is fparam && o.iv == me.local) {
+                this.l.own_g.push(n);
+                this.l.own_c.push(r.cls);
+            } else {
+                this.l.changed_g.push(n);
+                this.l.changed_c.push(r.cls);
+            }
+        }
+        return n;
+    }
+
+    // ------------------------------------------------------------- values
+
+    // Goes through `x`; gives the group of the objects it may reach, or -1
+    // when its type holds no object.
+    fn value(int x): int {
+        if (x < 0) {
+            return -1;
+        }
+        hx e = this.b.h(x);
+        int v = this.inner(e);
+        if (!this.holds(e.ty)) {
+            return -1;
+        }
+        return v >= 0 ? v : this.fresh();
+    }
+
+    fn many(array<int> xs): int {
+        int out = -1;
+        foreach (xs as x) {
+            out = this.both(out, this.value(x));
+        }
+        return out;
+    }
+
+    fn inner(hx e): int {
+        int k = e.k;
+        if (k == X_LOCAL || k == X_DEREF || k == X_WAIT) {
+            return this.local(e.iv);
+        } elseif (k == X_STATIC) {
+            // What is behind a `static shared` one is a group of its own, as
+            // with a `shared` variable: it is reached only inside a `lock`.
+            return types.is_box(this.t, e.ty) ? -1 : this.global;
+        } elseif (k == X_UNARY || k == X_IS || k == X_FIELD || k == X_TRY || k == X_FILL || k == X_MOVE || k == X_COERCE || k == X_NARROW || k == X_OBJFIELD) {
+            return this.value(e.a);
+        } elseif (k == X_BINARY || k == X_CONCAT) {
+            discard this.value(e.a);
+            discard this.value(e.b);
+            return -1;
+        } elseif (k == X_COALESCE) {
+            return this.both(this.value(e.a), this.value(e.b));
+        } elseif (k == X_TERNARY) {
+            discard this.value(e.a);
+            return this.both(this.value(e.b), this.value(e.c));
+        } elseif (k == X_INTERP || k == X_ARRAY || k == X_SET || k == X_RECORD || k == X_BUILTIN || k == X_SYNC || k == X_CLOSURE || k == X_MAP) {
+            return this.many(e.xs);
+        } elseif (k == X_WITH) {
+            int a = this.value(e.a);
+            for (int i = 1; i < e.xs.length; i += 2) {
+                a = this.both(a, this.value(e.xs.get(i) ?? -1));
+            }
+            return a;
+        } elseif (k == X_INDEX) {
+            discard this.value(e.b);
+            return this.value(e.a);
+        } elseif (k == X_MATCH || k == X_CHECK) {
+            return this.arms(e);
+        } elseif (k == X_LOCKTRY) {
+            discard this.value(e.a);
+            this.block(e.b);
+            return -1;
+        } elseif (k == X_INCDEC || k == X_PLACEADDR) {
+            discard this.written(e.a);
+            return -1;
+        } elseif (k == X_COLLMUT || k == X_COLL) {
+            int n = this.many(e.xs);
+            if (k == X_COLLMUT) {
+                n = this.both(this.written(e.a), n);
+            }
+            if (takes_function(this.b, e)) {
+                foreach (given_functions(this.b, e) as g) {
+                    if (g.f >= 0) {
+                        // It is written here and runs here.
+                        this.apply(g.f, this.b.fun(g.f).params.map(fn(fparam p) => n), n);
+                    } else {
+                        this.unknown_call(n, g.ty);
+                    }
+                }
+            }
+            foreach (calls_of(this.b, e) as f) {
+                this.apply(f, [n, n], -1);
+            }
+            return n;
+        } elseif (k == X_CALLVALUE) {
+            int a = this.value(e.a);
+            this.unknown_call(this.both(a, this.many(e.xs)), this.b.h(e.a).ty);
+            return this.global;
+        } elseif (k == X_NEW) {
+            int n = this.fresh();
+            array<int> args = [n];
+            foreach (e.xs as y) {
+                args.push(this.value(y));
+            }
+            this.calls(e, args, -1);
+            return n;
+        } elseif (k == X_CALL || k == X_VIRTUAL || k == X_IFACECALL || k == X_SPAWN) {
+            array<int> args = e.xs.map(fn(int y) => this.value(y));
+            int out = this.holds(e.ty) ? this.fresh() : -1;
+            if (k == X_SPAWN) {
+                this.l.news = true;
+                this.apply(e.iv, args, out);
+                return out;
+            }
+            this.calls(e, args, out);
+            if (k == X_CALL) {
+                // A thread that comes back may still use the arguments.
+                this.l.news = this.l.news || this.t.joins(e.ty);
+                this.l.any_c = this.l.any_c || this.c.c_imports.has(e.iv);
+            }
+            return out;
+        }
+        return -1;
+    }
+
+    // Calls a function value of type `t` with what is in the group of `n`.
+    fn unknown_call(int n, int t) {
+        if (n >= 0) {
+            this.join(this.global, n);
+        }
+        discard this.l.values.add(t);
+    }
+
+    fn calls(hx e, array<int> args, int out) {
+        foreach (calls_of(this.b, e) as f) {
+            this.apply(f, args, out);
+        }
+    }
+
+    fn apply(int f, array<int> args, int out) {
+        if (out < 0 && !args.any(fn(int a) => a >= 0)) {
+            discard this.l.plain.add(f);
+        } else {
+            this.l.calls.push(call_in(f: f, args: args, out: out));
+        }
+    }
+}
+
+// What each function of a program does, from its links.
+class summed {
+    array<sum_of> sums = [];
+    // What each number of `open` may change.
+    map<int, array<int>> any = [];
+    sum_of none = new sum_of(2);
+
+    // `quiet` are the constructors that keep `this` to themselves, and `open`
+    // says what the call of a function value may run; without it there is none.
+    construct(public array<link> all, public set<int> quiet, public ?runnable open) {
+        array<array<int>> callees = [];
+        // By function, the numbers that it runs for.
+        map<int, array<int>> stands = [];
+        if (open is runnable) {
+            foreach (open.runs as i => fs) {
+                foreach (fs as f) {
+                    array<int> had = stands.get(f, []);
+                    had.push(open.first + i);
+                    stands[f] = had;
+                }
+            }
+        }
+        foreach (all as l) {
+            this.sums.push(new sum_of(l.ends.length));
+            set<int> fs = l.plain;
+            foreach (l.calls as x) {
+                discard fs.add(x.f);
+            }
+            callees.push(fs.to_array());
+        }
+        array<int> order = callees_first(callees);
+        // The first time all of it, then what calls one that grew.
+        bool first = true;
+        array<bool> grew = all.map(fn(link l) => false);
+        bool any_grew = false;
+        bool more = true;
+        while (more) {
+            more = false;
+            array<bool> now = all.map(fn(link l) => false);
+            bool more_any = false;
+            foreach (order as i) {
+                link l = all.get(i) ?? new link();
+                if (!first && !(any_grew && this.calls_open(l)) && !(callees.get(i) ?? []).any(fn(int f) => (grew.get(f) ?? false) || (now.get(f) ?? false))) {
+                    continue;
+                }
+                if (l.still && !this.calls_open(l) && !(callees.get(i) ?? []).any(fn(int f) => !this.of(f).nothing)) {
+                    // As it was at first.
+                    continue;
+                }
+                sum_of s = this.sum_up(i, l);
+                if (s.same(this.of(i))) {
+                    continue;
+                }
+                discard this.sums[i] = s;
+                discard now[i] = true;
+                more = true;
+                foreach (stands.get(i, []) as k) {
+                    more_any = this.grows(k, s.changed, stands) || more_any;
+                }
+            }
+            grew = now;
+            any_grew = more_any;
+            more = more || any_grew;
+            first = false;
+        }
+    }
+
+    fn calls_open(link l): bool {
+        return !l.values.is_empty() || l.any_c && (this.open?.from_c ?? false);
+    }
+
+    // Number `k` may change these too, and so what it runs for: C runs values
+    // that the runtime was given. Whether that is more.
+    fn grows(int k, array<array<int>> changed, map<int, array<int>> stands): bool {
+        array<int> had = this.any.get(k, []);
+        array<int> now = had;
+        foreach (changed as m) {
+            now = with_bits(now, m);
+        }
+        if (now == had) {
+            return false;
+        }
+        this.any[k] = now;
+        foreach (stands.get(k, []) as up) {
+            discard this.grows(up, [now], stands);
+        }
+        return true;
+    }
+
+    fn of(int f): sum_of {
+        return this.sums.get(f) ?? this.none;
+    }
+
+    fn sum_up(int i, link l): sum_of {
+        array<int> up = [];
+        array<array<int>> changed = [];
+        for (int j = 0; j < l.count; j++) {
+            up.push(j);
+            changed.push([]);
+        }
+        foreach (l.changed_g as j => g) {
+            discard changed[g] = with_bit(changed.get(g) ?? [], l.changed_c.get(j) ?? 0);
+        }
+        if (!this.quiet.has(i)) {
+            foreach (l.own_g as j => g) {
+                discard changed[g] = with_bit(changed.get(g) ?? [], l.own_c.get(j) ?? 0);
+            }
+        }
+        int global = l.ends.last() ?? 0;
+        array<int> through = [];
+        ?runnable o = this.open;
+        if (o is runnable) {
+            foreach (o.called(l.values, l.any_c) as k) {
+                through = with_bits(through, this.any.get(k, []));
+            }
+        }
+        foreach (l.plain as f) {
+            sum_of s = this.of(f);
+            if (!s.nothing) {
+                through = with_bits(through, s.changed.last() ?? []);
+            }
+        }
+        if (!through.is_empty()) {
+            discard changed[global] = with_bits(changed.get(global) ?? [], through);
+        }
+        foreach (l.calls as x) {
+            sum_of s = this.of(x.f);
+            if (s.nothing) {
+                continue;
+            }
+            // Joins the arguments as it joins its parameters.
+            int n = s.groups.length - 2;
+            foreach (s.groups as j => g) {
+                int a = j < n ? x.args.get(j) ?? -1 : j == n ? x.out : global;
+                if (a < 0) {
+                    continue;
+                }
+                a = end_at(up, a);
+                array<int> more = s.changed.get(j) ?? [];
+                if (!more.is_empty()) {
+                    discard changed[a] = with_bits(changed.get(a) ?? [], more);
+                }
+                // The first end of the same group that is given here.
+                for (int m = g; m < j; m++) {
+                    if ((s.groups.get(m) ?? -1) != g) {
+                        continue;
+                    }
+                    int y = m < n ? x.args.get(m) ?? -1 : m == n ? x.out : global;
+                    if (y < 0) {
+                        continue;
+                    }
+                    y = end_at(up, y);
+                    if (y != a) {
+                        int to = y.min(a);
+                        int from = y.max(a);
+                        discard up[from] = to;
+                        discard changed[to] = with_bits(changed.get(to) ?? [], changed.get(from) ?? []);
+                    }
+                    break;
+                }
+            }
+        }
+        sum_of out = new sum_of(0);
+        map<int, int> first = [];
+        foreach (l.ends as j => g) {
+            int r = end_at(up, g);
+            if (!first.has(r)) {
+                first[r] = j;
+            }
+            int at = first.get(r, j);
+            array<int> cs = changed.get(r) ?? [];
+            out.groups.push(at);
+            out.changed.push(cs);
+            out.nothing = out.nothing && at == j && cs.is_empty();
+        }
+        return out;
+    }
+}

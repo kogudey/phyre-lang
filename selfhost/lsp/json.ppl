@@ -1,0 +1,378 @@
+// A small JSON reader and writer for the language server's messages. Keys
+// are written in order, so the same answer is always the same text.
+import cli.host;
+
+const int J_NULL = 0;
+const int J_BOOL = 1;
+const int J_NUM = 2;
+const int J_STR = 3;
+const int J_ARR = 4;
+const int J_OBJ = 5;
+
+// What has been written so far.
+class sink {
+    array<string> parts = [];
+    construct() {}
+}
+
+class jv {
+    bool flag = false;
+    float number = 0.0;
+    string text = "";
+    array<jv> items = [];
+    map<string, jv> fields = [];
+    construct(public int k) {}
+
+    fn get(string key): jv {
+        return this.fields.get(key, nothing);
+    }
+
+    // `a.b.c` as a path of keys.
+    fn at(string path): jv {
+        jv x = this;
+        foreach (path.split(".") as k) {
+            x = x.get(k);
+        }
+        return x;
+    }
+
+    // Adds a field, for building an object.
+    fn set(string key, jv value): jv {
+        this.fields[key] = value;
+        return this;
+    }
+
+    fn str(): ?string {
+        return this.k == J_STR ? this.text : null;
+    }
+
+    fn int_of(): ?int {
+        if (this.k != J_NUM) {
+            return null;
+        }
+        float n = this.number;
+        if (n >= 9223372036854775000.0) {
+            return 9223372036854775807;
+        } elseif (n <= -9223372036854775000.0) {
+            return -9223372036854775808;
+        }
+        int i = int(n);
+        return float(i) == n ? i : null;
+    }
+
+    fn write(): string {
+        sink out = new sink();
+        this.put(out);
+        return out.parts.join("");
+    }
+
+    fn put(sink out) {
+        if (this.k == J_NULL) {
+            out.parts.push("null");
+        } elseif (this.k == J_BOOL) {
+            out.parts.push(this.flag ? "true" : "false");
+        } elseif (this.k == J_NUM) {
+            ?int i = this.int_of();
+            out.parts.push(i is int ? string(i) : string(this.number));
+        } elseif (this.k == J_STR) {
+            out.parts.push(quoted(this.text));
+        } elseif (this.k == J_ARR) {
+            out.parts.push("[");
+            foreach (this.items as i => x) {
+                if (i > 0) {
+                    out.parts.push(",");
+                }
+                x.put(out);
+            }
+            out.parts.push("]");
+        } else {
+            out.parts.push("\{");
+            foreach (this.fields.keys().sorted() as i => key) {
+                out.parts.push((i > 0 ? "," : "") + quoted(key) + ":");
+                this.get(key).put(out);
+            }
+            out.parts.push("}");
+        }
+    }
+}
+
+static readonly jv nothing = new jv(J_NULL);
+
+fn null_value(): jv {
+    return new jv(J_NULL);
+}
+
+fn flag(bool b): jv {
+    jv x = new jv(J_BOOL);
+    x.flag = b;
+    return x;
+}
+
+fn num(int n): jv {
+    jv x = new jv(J_NUM);
+    x.number = float(n);
+    return x;
+}
+
+fn text(string s): jv {
+    jv x = new jv(J_STR);
+    x.text = s;
+    return x;
+}
+
+fn list(array<jv> items): jv {
+    jv x = new jv(J_ARR);
+    x.items = items;
+    return x;
+}
+
+fn obj(): jv {
+    return new jv(J_OBJ);
+}
+
+fn quoted(string s): string {
+    bytes b = s.bytes();
+    array<string> out = ["\""];
+    int run = 0;
+    for (int i = 0; i < b.length; i++) {
+        int c = b[i];
+        string esc = "";
+        if (c == 34) {
+            esc = "\\\"";
+        } elseif (c == 92) {
+            esc = "\\\\";
+        } elseif (c == 10) {
+            esc = "\\n";
+        } elseif (c == 13) {
+            esc = "\\r";
+        } elseif (c == 9) {
+            esc = "\\t";
+        } elseif (c < 32) {
+            string digits = "0123456789abcdef";
+            esc = "\\u00" + digits.slice(c / 16, c / 16 + 1) + digits.slice(c % 16, c % 16 + 1);
+        } else {
+            continue;
+        }
+        out.push(host.text_of(b.slice(run, i)));
+        out.push(esc);
+        run = i + 1;
+    }
+    out.push(host.text_of(b.slice(run)));
+    out.push("\"");
+    return out.join("");
+}
+
+// Reads one JSON value.
+fn parse(string s): !jv {
+    reader r = new reader(s.bytes());
+    r.space();
+    jv v = try r.value(0);
+    r.space();
+    if (r.i != r.b.length) {
+        return error("unexpected text at byte {r.i}");
+    }
+    return v;
+}
+
+class reader {
+    int i = 0;
+    construct(public bytes b) {}
+
+    fn now(): int {
+        ?byte c = this.b.get(this.i);
+        return c is byte ? int(c) : -1;
+    }
+
+    fn space() {
+        while (this.now() == 32 || this.now() == 9 || this.now() == 10 || this.now() == 13) {
+            this.i++;
+        }
+    }
+
+    fn word(string w, jv v): !jv {
+        if (!this.b.slice(this.i).starts_with(w.bytes())) {
+            return error("bad value at byte {this.i}");
+        }
+        this.i += w.length;
+        return v;
+    }
+
+    fn value(int depth): !jv {
+        if (depth > 200) {
+            return error("nested too deeply");
+        }
+        int c = this.now();
+        if (c < 0) {
+            return error("unexpected end");
+        } elseif (c == 110) {
+            return this.word("null", null_value());
+        } elseif (c == 116) {
+            return this.word("true", flag(true));
+        } elseif (c == 102) {
+            return this.word("false", flag(false));
+        } elseif (c == 34) {
+            return text(try this.str());
+        } elseif (c == 91) {
+            return this.arr(depth);
+        } elseif (c == 123) {
+            return this.fields(depth);
+        } elseif (c == 45 || (c >= 48 && c <= 57)) {
+            return this.number();
+        }
+        return error("unexpected character at byte {this.i}");
+    }
+
+    fn number(): !jv {
+        int start = this.i;
+        this.i++;
+        int c = this.now();
+        while ((c >= 48 && c <= 57) || c == 46 || c == 101 || c == 69 || c == 43 || c == 45) {
+            this.i++;
+            c = this.now();
+        }
+        string s = host.text_of(this.b.slice(start, this.i));
+        if (n = float.parse(s) is) {
+            error: return error("bad number `{s}`");
+            float: {
+                jv x = num(0);
+                x.number = n;
+                return x;
+            }
+        }
+    }
+
+    fn arr(int depth): !jv {
+        this.i++;
+        array<jv> items = [];
+        this.space();
+        if (this.now() == 93) {
+            this.i++;
+            return list(items);
+        }
+        while (true) {
+            this.space();
+            items.push(try this.value(depth + 1));
+            this.space();
+            int c = this.now();
+            if (c != 44 && c != 93) {
+                return error("expected `,` or `]` at byte {this.i}");
+            }
+            this.i++;
+            if (c == 93) {
+                return list(items);
+            }
+        }
+    }
+
+    fn fields(int depth): !jv {
+        this.i++;
+        jv out = obj();
+        this.space();
+        if (this.now() == 125) {
+            this.i++;
+            return out;
+        }
+        while (true) {
+            this.space();
+            string key = try this.str();
+            this.space();
+            if (this.now() != 58) {
+                return error("expected `:` at byte {this.i}");
+            }
+            this.i++;
+            this.space();
+            jv v = try this.value(depth + 1);
+            out.fields[key] = v;
+            this.space();
+            int c = this.now();
+            if (c != 44 && c != 125) {
+                return error("expected `,` or `}` at byte {this.i}");
+            }
+            this.i++;
+            if (c == 125) {
+                return out;
+            }
+        }
+    }
+
+    fn hex4(): !int {
+        if (this.i + 4 > this.b.length) {
+            return error("short \\u escape");
+        }
+        int v = 0;
+        for (int k = 0; k < 4; k++) {
+            int d = host.hex_digit(this.now());
+            if (d < 0) {
+                return error("bad \\u escape");
+            }
+            v = v * 16 + d;
+            this.i++;
+        }
+        return v;
+    }
+
+    fn str(): !string {
+        if (this.now() != 34) {
+            return error("expected `\"` at byte {this.i}");
+        }
+        this.i++;
+        // The message is valid UTF-8 and a piece starts and ends next to a
+        // quote or an escape, so each piece is text on its own.
+        array<string> out = [];
+        int run = this.i;
+        while (true) {
+            int c = this.now();
+            if (c < 0) {
+                return error("unterminated string");
+            }
+            this.i++;
+            if (c == 34) {
+                out.push(host.text_of(this.b.slice(run, this.i - 1)));
+                return out.join("");
+            }
+            if (c == 92) {
+                out.push(host.text_of(this.b.slice(run, this.i - 1)));
+                out.push(try this.escape());
+                run = this.i;
+            }
+        }
+    }
+
+    // What follows a `\`.
+    fn escape(): !string {
+        int c = this.now();
+        if (c < 0) {
+            return error("unterminated string");
+        }
+        this.i++;
+        if (c == 34) {
+            return "\"";
+        } elseif (c == 92) {
+            return "\\";
+        } elseif (c == 47) {
+            return "/";
+        } elseif (c == 98) {
+            return "\u{8}";
+        } elseif (c == 102) {
+            return "\u{c}";
+        } elseif (c == 110) {
+            return "\n";
+        } elseif (c == 114) {
+            return "\r";
+        } elseif (c == 116) {
+            return "\t";
+        } elseif (c != 117) {
+            return error("bad escape");
+        }
+        int u = try this.hex4();
+        if (u >= 55296 && u < 56320 && this.b.slice(this.i).starts_with(b"\\u")) {
+            this.i += 2;
+            int low = try this.hex4();
+            u = 65536 + ((u - 55296) << 10) + ((low - 56320) & 1023);
+        }
+        if (s = string.from_code_point(u) is) {
+            error: return "\u{fffd}";
+            string: return s;
+        }
+    }
+}

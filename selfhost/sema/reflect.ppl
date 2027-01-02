@@ -1,0 +1,638 @@
+// `std.reflect` (section 13.3).
+//
+// When a program imports `std.reflect`, the module calls `__reflect_…`
+// functions. For each one the checker writes a small PPL function (see
+// `made.ppl`):
+//
+// - `__reflect_types()` and `__reflect_fns()` build the lists of types and
+//   functions. Every listed type, field, method and function is a *site*,
+//   numbered from 0, which is how the other functions name it.
+// - `__reflect_attrs(site, type<A>)` gives the `A` attributes on a site.
+// - `__reflect_fn<I>(site)` gives a function or static method as a value of
+//   the function interface `I` when it matches, otherwise `null`.
+// - `__reflect_get(obj, site)` and `__reflect_static(site)` read a field;
+//   `__reflect_val(x)` turns a value into a `reflect.value`.
+//
+// The generated code names program types as `__tN`, functions as
+// `__fnref_N`, attribute values as `__attr_N` and static properties as
+// `__static_C_I`, and it may reach private members.
+import sema.types;
+import sema.types.{ty};
+import sema.checker;
+import sema.checker.{checker, clsinfo, recinfo, ifaceinfo, finfo, fnsig, glob, fld};
+import sema.body.{bodyck, bcx, attr_value};
+import sema.hir.{hx, X_CALL, X_INT, X_STR, X_STATIC};
+import sema.made.{maker, lit, module_of, class_of, site, nothing, named_type, make, number, place};
+import syntax.ast.{node, nk};
+import sema.restricted.{listed};
+
+// What a site is.
+const int W_TYPE = 0;
+const int W_FIELD = 1;
+const int W_STATIC = 2;
+const int W_METHOD = 3;
+// A function, or a static method.
+const int W_FUNC = 4;
+
+record spot {
+    int what;
+    // The class (0) or record (1) of a field, and which one.
+    int owner_k = 0;
+    int owner = -1;
+    // The number of the field or function.
+    int index = -1;
+    // Its attributes, as keys of `attr_vals`, in source order.
+    array<int> attrs = [];
+}
+
+// The program's reflection data, worked out on first use.
+class data {
+    array<spot> sites = [];
+    // The site of each listed class and record.
+    map<int, int> type_site = [];
+    // The bodies of `__reflect_types` and `__reflect_fns`.
+    string types_src = "";
+    string fns_src = "";
+    // The attribute value behind each `__attr_N`.
+    array<int> attr_list = [];
+
+    construct() {}
+
+    fn add(spot s): int {
+        this.sites.push(s);
+        return this.sites.length - 1;
+    }
+}
+
+fn is_std(checker c, int f): bool {
+    return c.md(f).name.starts_with("std.");
+}
+
+// Whether reflection leaves out what file `f` declares: the standard
+// library always, and a namespace that `--reflect-allow` does not name.
+fn hidden(bodyck b, int f): bool {
+    return is_std(b.c, f) || !listed(b.reflect_allow, b.c.md(f).name);
+}
+
+// `module.name`, or just `name` in a module without a name.
+fn qname(checker c, int f, string name): string {
+    string m = c.md(f).name;
+    return m == "" ? name : "{m}.{name}";
+}
+
+fn iface_name(checker c, int i): string {
+    ifaceinfo x = c.ifc(i);
+    return x.decl >= 0 && x.inst_g < 0 ? qname(c, x.file, x.name) : x.name;
+}
+
+// The user-defined attributes in the list `anns` of file `f`.
+fn attrs_of(bodyck b, int f, int anns): array<int> {
+    array<int> out = [];
+    for (int i = 0; i < b.c.count(f, anns); i++) {
+        int k = (f << 32) | b.c.item(f, anns, i);
+        if (b.attr_vals.has(k)) {
+            out.push(k);
+        }
+    }
+    return out;
+}
+
+fn decl_attrs(bodyck b, int f, int decl): array<int> {
+    return attrs_of(b, f, b.c.item_anns.get((f << 32) | decl, -1));
+}
+
+// The attributes of the field `name` among a type's members.
+fn member_attrs(bodyck b, int f, int members, string name): array<int> {
+    checker c = b.c;
+    for (int i = 0; i < c.count(f, members); i++) {
+        node m = c.nd(f, c.item(f, members, i));
+        node k = c.nd(f, m.c);
+        if (k.k == nk.field && c.text(f, k.b) == name) {
+            return attrs_of(b, f, m.a);
+        }
+    }
+    return [];
+}
+
+// The `param_info` values of a function's parameters, as code; a variadic
+// one shows its element type (section 13.3).
+fn params_code(checker c, int fid): string {
+    fnsig s = c.sig(fid);
+    bool v = c.variadic.has(fid);
+    array<string> parts = [];
+    foreach (s.params as i => p) {
+        bool last = v && i == s.params.length - 1;
+        ty x = c.t.get(p.ty);
+        int t = last && x.k == types.K_ARRAY ? x.a : p.ty;
+        parts.push("param_info(name: " + lit(p.name) + ", type_name: " + lit(c.t.show(t)) + ", variadic: " + (last ? "true" : "false") + ")");
+    }
+    return parts.join(", ");
+}
+
+fn fn_type(checker c, int fid): int {
+    fnsig s = c.sig(fid);
+    return c.t.vfunc(s.params.map(fn(checker.psig p) => p.ty), s.ret, c.variadic.has(fid));
+}
+
+// The code that makes one `field_info`.
+fn field_code(checker c, fld f, string vis, bool is_static, string owner, int at): string {
+    array<string> mods = [lit(vis)];
+    if (f.set_vis == checker.VIS_PRIVATE) {
+        mods.push(lit("private(set)"));
+    } elseif (f.set_vis == checker.VIS_PROTECTED) {
+        mods.push(lit("protected(set)"));
+    }
+    if (is_static) {
+        mods.push(lit("static"));
+    }
+    if (f.ro) {
+        mods.push(lit("readonly"));
+    }
+    string list = mods.join(", ");
+    string n = lit(f.name);
+    string t = lit(c.t.show(f.ty));
+    string o = lit(owner);
+    return "new field_info({n}, {t}, [{list}], {o}, {at}, {is_static})";
+}
+
+// The code that makes one `method_info`, adding the method's site; `m` is
+// the method's member in file `f`.
+fn method_code(bodyck b, data d, int f, node m, int fid, string owner): string {
+    checker c = b.c;
+    array<string> words = c.words(f, m.b);
+    array<string> mods = [lit(words.contains("private") ? "private" : words.contains("protected") ? "protected" : "public")];
+    foreach (["static", "abstract", "final"] as w) {
+        if (words.contains(w)) {
+            mods.push(lit(w));
+        }
+    }
+    array<int> attrs = attrs_of(b, f, m.a);
+    string t = lit(c.t.show(fn_type(c, fid)));
+    int at = d.add(spot(what: words.contains("static") ? W_FUNC : W_METHOD, index: fid, attrs: attrs));
+    string n = lit(c.text(f, c.nd(f, m.c).a));
+    string list = mods.join(", ");
+    string o = lit(owner);
+    string ps = params_code(c, fid);
+    return "new method_info({n}, {t}, [{list}], {o}, {at}, [{ps}])";
+}
+
+fn depth_of(checker c, int cl): int {
+    int d = 0;
+    for (int k = c.cls(cl).parent; k >= 0 && d <= c.classes.length; k = c.cls(k).parent) {
+        d++;
+    }
+    return d;
+}
+
+// Works out the sites and the code that lists them, once.
+fn data_of(bodyck b): data {
+    ?data old = b.reflection;
+    if (old is data) {
+        return old;
+    }
+    checker c = b.c;
+    data d = new data();
+    b.reflection = d;
+    // Classes, parents first.
+    array<int> classes = [];
+    foreach (c.as_read(c.classes.map(fn(clsinfo k) => k.file)) as i) {
+        clsinfo ci = c.cls(i);
+        if (ci.inst_g < 0 && !hidden(b, ci.file) && !ci.name.starts_with("module ")) {
+            classes.push(i);
+        }
+    }
+    int deepest = classes.reduce(0, fn(int m, int x) => depth_of(c, x) > m ? depth_of(c, x) : m);
+    for (int depth = 0; depth <= deepest; depth++) {
+        foreach (classes as cl) {
+            if (depth_of(c, cl) == depth) {
+                list_class(b, d, cl);
+            }
+        }
+    }
+    foreach (c.as_read(c.records.map(fn(recinfo k) => k.file)) as r) {
+        recinfo rec = c.rec(r);
+        if (rec.decl >= 0 && rec.inst_g < 0 && !hidden(b, rec.file)) {
+            list_record(b, d, r);
+        }
+    }
+    // Top-level functions, in the order they were declared.
+    foreach (c.as_read(c.sigs.map(fn(fnsig k) => k.file)) as i) {
+        fnsig s = c.sig(i);
+        if (s.src != checker.S_PLAIN || s.decl < 0 || hidden(b, s.file)) {
+            continue;
+        }
+        string name = c.text(s.file, c.nd(s.file, s.decl).a);
+        glob g = c.md(s.file).own.get(name, glob(k: checker.G_NONE));
+        if (g.k != checker.G_FN || g.i != i) {
+            continue;
+        }
+        string t = lit(c.t.show(fn_type(c, i)));
+        int at = d.add(spot(what: W_FUNC, index: i, attrs: decl_attrs(b, s.file, s.decl)));
+        string n = lit(qname(c, s.file, name));
+        string ps = params_code(c, i);
+        d.fns_src += "    all.push(new fn_info({n}, {t}, {at}, [{ps}]));\n";
+    }
+    return d;
+}
+
+fn list_class(bodyck b, data d, int cl) {
+    checker c = b.c;
+    clsinfo ci = c.cls(cl);
+    int members = c.nd(ci.file, ci.decl).e;
+    int at = d.add(spot(what: W_TYPE, attrs: decl_attrs(b, ci.file, ci.decl)));
+    d.type_site[c.t.class_ty(cl)] = at;
+    string name = qname(c, ci.file, ci.name);
+    string kind = ci.is_res ? "resource" : "class";
+    int up = ci.parent < 0 ? -1 : d.type_site.get(c.t.class_ty(ci.parent), -1);
+    string parent = up < 0 ? "null" : "t{up}";
+    string ifaces = ci.ifaces.map(fn(int i) => lit(iface_name(c, i))).join(", ");
+    // Only the fields this class declares.
+    array<string> fields = [];
+    // Those of a shared class are for its methods alone (section 11.11).
+    foreach (ci.fields as i => f) {
+        if (ci.is_shared) {
+            break;
+        }
+        int vis = ci.fmap.get(f.name, finfo(cls: 0, index: 0, ty: 0, ro: false, vis: checker.VIS_PUBLIC)).vis;
+        int s = d.add(spot(what: W_FIELD, owner: cl, index: i, attrs: member_attrs(b, ci.file, members, f.name)));
+        fields.push(field_code(c, f, checker.vis_words.get(vis) ?? "", false, name, s));
+    }
+    array<string> statics = [];
+    foreach (ci.statics as i => f) {
+        int vis = ci.smap.get(f.name, finfo(cls: 0, index: 0, ty: 0, ro: false, vis: checker.VIS_PUBLIC)).vis;
+        int s = d.add(spot(what: W_STATIC, owner: cl, index: i, attrs: member_attrs(b, ci.file, members, f.name)));
+        statics.push(field_code(c, f, checker.vis_words.get(vis) ?? "", true, name, s));
+    }
+    array<string> methods = [];
+    foreach (ci.om_fn as i => fid) {
+        if (!c.generic_method.has(fid)) {
+            methods.push(method_code(b, d, ci.file, c.nd(ci.file, c.item(ci.file, members, ci.om_idx.get(i) ?? 0)), fid, name));
+        }
+    }
+    string q = lit(name);
+    string f1 = fields.join(", ");
+    string f2 = statics.join(", ");
+    string f3 = methods.join(", ");
+    d.types_src += "    type_info t{at} = new type_info({q}, type_kind.{kind}, {parent}, [{ifaces}], {at}, [{f1}], [{f2}], [{f3}]);\n    all.push(t{at});\n";
+}
+
+fn list_record(bodyck b, data d, int r) {
+    checker c = b.c;
+    recinfo rec = c.rec(r);
+    int members = c.nd(rec.file, rec.decl).c;
+    int at = d.add(spot(what: W_TYPE, attrs: decl_attrs(b, rec.file, rec.decl)));
+    d.type_site[c.t.record_ty(r)] = at;
+    string name = qname(c, rec.file, rec.name);
+    array<string> fields = [];
+    foreach (rec.fields as i => f) {
+        int s = d.add(spot(what: W_FIELD, owner_k: 1, owner: r, index: i, attrs: member_attrs(b, rec.file, members, f.name)));
+        fields.push(field_code(c, f, "public", false, name, s));
+    }
+    array<string> methods = [];
+    foreach (c.sigs as fid => s) {
+        if (s.src != checker.S_METHOD || s.owner_k != 1 || s.owner != r) {
+            continue;
+        }
+        for (int i = 0; i < c.count(rec.file, members); i++) {
+            node m = c.nd(rec.file, c.item(rec.file, members, i));
+            if (m.c == s.decl) {
+                methods.push(method_code(b, d, rec.file, m, fid, name));
+                break;
+            }
+        }
+    }
+    string q = lit(name);
+    string f1 = fields.join(", ");
+    string f2 = methods.join(", ");
+    d.types_src += "    type_info t{at} = new type_info({q}, type_kind.record, null, [], {at}, [{f1}], [], [{f2}]);\n    all.push(t{at});\n";
+}
+
+// ------------------------------------------------------------ calls
+
+// One `__reflect_…` call being checked.
+class caller {
+    checker c;
+    data d;
+    int m;
+    place at;
+
+    construct(public bodyck b, public bcx cx, public string name, public int targs, public int args, public int f, public int lo, public int hi) {
+        this.c = b.c;
+        this.d = data_of(b);
+        this.m = module_of(b.c, "std.reflect");
+        this.at = site(b.c, f, lo, hi);
+    }
+
+    fn none(): int {
+        return nothing(this.b, this.f, this.lo, this.hi);
+    }
+
+    fn bad(): int {
+        string n = this.name;
+        this.b.err_span(this.f, this.lo, this.hi, "wrong use of `{n}`");
+        return this.none();
+    }
+
+    // An error where the program used the library.
+    fn fail(string msg): int {
+        this.c.error(this.at.f, this.at.lo, this.at.hi, msg);
+        return this.none();
+    }
+
+    fn arg(int i): node {
+        return this.b.nd(this.cx, this.b.item(this.cx, this.args, i));
+    }
+
+    // The type that argument `i` names.
+    fn type_arg(int i): int {
+        node a = this.arg(i);
+        return named_type(this.b, this.b.expr(this.cx, a.b, -1), "user", this.f, a.lo, a.hi);
+    }
+
+    // Argument `i`, the number of a site.
+    fn site_arg(int i): int {
+        return this.b.coerce(this.b.expr(this.cx, this.arg(i).b, types.INT), types.INT);
+    }
+
+    // `reflect.value`.
+    fn value_ty(): int {
+        glob g = this.c.md(this.m).own.get("value", glob(k: checker.G_NONE));
+        return g.k == checker.G_ALIAS ? this.c.resolve_alias(g.i, 0, 0, 0) : types.UNKNOWN;
+    }
+
+    fn start(string key, string label, int ret): maker {
+        maker g = new maker(this.m, "reflect {key}", label, "reflection", label);
+        g.ret = ret;
+        return g;
+    }
+
+    // The call of the generated function with these arguments.
+    fn finish(maker g, array<int> xs): int {
+        int fi = make(this.b, g, this.at);
+        if (fi < 0) {
+            return this.none();
+        }
+        return this.b.put(hx(k: X_CALL, ty: g.ret, f: this.f, lo: this.lo, hi: this.hi, iv: fi, xs: xs));
+    }
+
+    fn run(): int {
+        int n = this.b.count(this.cx, this.args);
+        string name = this.name;
+        if (name == "__reflect_types" || name == "__reflect_fns") {
+            return this.list(name == "__reflect_types");
+        } elseif (name == "__reflect_site" && n == 1) {
+            return this.type_number();
+        } elseif (name == "__reflect_iface" && n == 1) {
+            return this.iface();
+        } elseif (name == "__reflect_attrs" && n == 2) {
+            return this.attrs();
+        } elseif (name == "__reflect_fn" && n == 1 && this.b.count(this.cx, this.targs) == 1) {
+            return this.function();
+        } elseif (name == "__reflect_get" && n == 2) {
+            return this.get();
+        } elseif (name == "__reflect_static" && n == 1) {
+            return this.get_static();
+        } elseif (name == "__reflect_val" && n == 1) {
+            return this.val();
+        }
+        return this.bad();
+    }
+
+    fn list(bool of_types): int {
+        string name = this.name;
+        string elem = of_types ? "type_info" : "fn_info";
+        int ret = this.c.t.array_t(class_of(this.c, this.m, elem));
+        maker g = this.start(name, name, ret);
+        string body = of_types ? this.d.types_src : this.d.fns_src;
+        g.src = "fn {name}_fn(): array<{elem}> \{\n    array<{elem}> all = [];\n{body}    return all;\n}\n";
+        return this.finish(g, []);
+    }
+
+    fn type_number(): int {
+        int t = this.type_arg(0);
+        if (t == types.UNKNOWN) {
+            return this.none();
+        }
+        int s = this.d.type_site.get(t, -1);
+        if (s < 0) {
+            string shown = this.c.t.show(t);
+            if (!this.b.reflect_allow.is_empty()) {
+                string allowed = this.b.reflect_allow.join(", ");
+                return this.fail("reflection lists the program's own classes, resources and records in the namespaces this build allows ({allowed}), not `{shown}` (sections 13.3 and 15.11)");
+            }
+            return this.fail("reflection lists the program's own classes, resources and records, not `{shown}` (section 13.3)");
+        }
+        return this.b.put(hx(k: X_INT, ty: types.INT, f: this.f, lo: this.lo, hi: this.hi, iv: s));
+    }
+
+    fn iface(): int {
+        int t = this.type_arg(0);
+        ty x = this.c.t.get(t);
+        if (t == types.UNKNOWN) {
+            return this.none();
+        } elseif (x.k != types.K_IFACE) {
+            string shown = this.c.t.show(t);
+            return this.fail("`implementors` takes an interface, not `{shown}` (section 13.3)");
+        }
+        return this.b.put(hx(k: X_STR, ty: types.STRING, f: this.f, lo: this.lo, hi: this.hi, s: iface_name(this.c, x.a)));
+    }
+
+    fn attrs(): int {
+        checker c = this.c;
+        int sx = this.site_arg(0);
+        int t = this.type_arg(1);
+        if (t == types.UNKNOWN) {
+            return this.none();
+        }
+        ty x = c.t.get(t);
+        string shown = c.t.show(t);
+        recinfo rec = c.rec(x.a);
+        if (x.k != types.K_RECORD || rec.decl < 0 || c.nd(rec.file, rec.decl).f != 2) {
+            return this.fail("`{shown}` is not an attribute record; declare it with `attribute record` (section 4.8)");
+        }
+        maker g = this.start("attrs {t}", "__reflect_attrs<{shown}>", c.t.array_t(t));
+        string me = g.ty(t);
+        string body = "";
+        foreach (this.d.sites as i => s) {
+            array<string> items = [];
+            foreach (s.attrs as k) {
+                if (this.b.attr_vals.get(k, attr_value(r: -1, x: -1)).r != x.a) {
+                    continue;
+                }
+                int at = this.d.attr_list.index_of(k) ?? -1;
+                if (at < 0) {
+                    at = this.d.attr_list.length;
+                    this.d.attr_list.push(k);
+                }
+                items.push("__attr_{at}");
+            }
+            if (!items.is_empty()) {
+                string list = items.join(", ");
+                body += "    if (site == {i}) \{\n        return [{list}];\n    }\n";
+            }
+        }
+        g.src = "fn __reflect_attrs_fn(int site): array<{me}> \{\n{body}    return [];\n}\n";
+        g.param("site", types.INT);
+        return this.finish(g, [sx]);
+    }
+
+    fn function(): int {
+        checker c = this.c;
+        int t = c.resolve_ty(this.cx.f, this.b.item(this.cx, this.targs, 0));
+        int sx = this.site_arg(0);
+        if (t == types.UNKNOWN) {
+            return this.none();
+        }
+        string shown = c.t.show(t);
+        if (c.t.kind(t) != types.K_FUNC) {
+            return this.fail("`function<I>()` takes a function interface, such as `interface handler(int id): string;`, not `{shown}` (section 13.3)");
+        }
+        maker g = this.start("fn {t}", "__reflect_fn<{shown}>", c.t.union([t, types.NULL]));
+        string me = g.ty(t);
+        string body = "";
+        foreach (this.d.sites as i => s) {
+            if (s.what == W_FUNC && c.t.assignable(fn_type(c, s.index), t)) {
+                body += "    if (site == {i}) \{\n        return __fnref_{s.index};\n    }\n";
+            }
+        }
+        g.src = "fn __reflect_fn_fn(int site): ?{me} \{\n{body}    return null;\n}\n";
+        g.param("site", types.INT);
+        return this.finish(g, [sx]);
+    }
+
+    fn get(): int {
+        checker c = this.c;
+        int ox = this.b.expr(this.cx, this.arg(0).b, -1);
+        int sx = this.site_arg(1);
+        int t = this.b.ty_of(ox);
+        if (t == types.UNKNOWN) {
+            return this.none();
+        }
+        int ret = this.value_ty();
+        string shown = c.t.show(t);
+        maker g = this.start("get {t}", "__reflect_get<{shown}>", ret);
+        string me = g.ty(t);
+        ty x = c.t.get(t);
+        if (x.k != types.K_RECORD && x.k != types.K_CLASS && x.k != types.K_IFACE) {
+            return this.fail("`get` reads a field of an object or a record, not of `{shown}` (section 13.3)");
+        }
+        string body = "";
+        foreach (this.d.sites as i => s) {
+            if (s.what != W_FIELD) {
+                continue;
+            }
+            // Whether the value always, or only sometimes, has the field.
+            bool always = false;
+            bool may = false;
+            string f = "";
+            if (s.owner_k == 1) {
+                always = x.k == types.K_RECORD && x.a == s.owner;
+                f = (c.rec(s.owner).fields.get(s.index) ?? fld(name: "", ty: 0)).name;
+            } else {
+                always = x.k == types.K_CLASS && c.t.is_subclass(x.a, s.owner);
+                may = (x.k == types.K_CLASS && c.t.is_subclass(s.owner, x.a)) || (x.k == types.K_IFACE && c.cls(s.owner).ifaces.contains(x.a));
+                f = (c.cls(s.owner).fields.get(s.index) ?? fld(name: "", ty: 0)).name;
+            }
+            if (always) {
+                body += "    if (site == {i}) \{\n        return __reflect_val(obj.{f});\n    }\n";
+            } elseif (may) {
+                string dn = g.ty(c.t.class_ty(s.owner));
+                body += "    if (site == {i} && obj is {dn}) \{\n        return __reflect_val(obj.{f});\n    }\n";
+            }
+        }
+        string msg = lit("this field is not part of the `{shown}` given to get()");
+        g.src = "fn __reflect_get_fn({me} obj, int site): value \{\n{body}    panic({msg});\n}\n";
+        g.param("obj", t);
+        g.param("site", types.INT);
+        return this.finish(g, [ox, sx]);
+    }
+
+    fn get_static(): int {
+        int sx = this.site_arg(0);
+        maker g = this.start("static", "__reflect_static", this.value_ty());
+        string body = "";
+        foreach (this.d.sites as i => s) {
+            if (s.what == W_STATIC) {
+                body += "    if (site == {i}) \{\n        return __reflect_val(__static_{s.owner}_{s.index});\n    }\n";
+            }
+        }
+        g.src = "fn __reflect_static_fn(int site): value \{\n{body}    panic('not a static property');\n}\n";
+        g.param("site", types.INT);
+        return this.finish(g, [sx]);
+    }
+
+    fn val(): int {
+        int x = this.b.expr(this.cx, this.arg(0).b, -1);
+        int t = this.b.ty_of(x);
+        if (t == types.UNKNOWN) {
+            return this.none();
+        }
+        int ret = this.value_ty();
+        string shown = this.c.t.show(t);
+        maker g = this.start("val {t}", "__reflect_val<{shown}>", ret);
+        string me = g.ty(t);
+        string body = val_body(this.c, t, g);
+        g.src = "fn __reflect_val_fn({me} x): value \{\n{body}}\n";
+        g.param("x", t);
+        return this.finish(g, [x]);
+    }
+}
+
+fn val_body(checker c, int t, maker g): string {
+    ty x = c.t.get(t);
+    if (x.k == types.K_BOOL || x.k == types.K_STRING || t == types.INT || t == types.FLOAT) {
+        return "    return x;\n";
+    } elseif (x.k == types.K_INT && x.a == types.U64) {
+        return "    if (x > uint64(9223372036854775807)) \{\n        return other(type_name: 'uint64');\n    }\n    return int(x);\n";
+    } elseif (x.k == types.K_INT && types.int_bits(x.a) == 128) {
+        // One that an `int` holds is an `int`, as for `uint64`.
+        string n = types.int_name(x.a);
+        string low = types.int_signed(x.a) ? "x < {n}(-9223372036854775807) - 1 || " : "";
+        return "    if ({low}x > {n}(9223372036854775807)) \{\n        return other(type_name: '{n}');\n    }\n    return int(x);\n";
+    } elseif (x.k == types.K_INT) {
+        return "    return int(x);\n";
+    } elseif (x.k == types.K_FLOAT) {
+        return "    return float(x);\n";
+    } elseif (x.k == types.K_NULL || x.k == types.K_UNDEFINED) {
+        return "    return null;\n";
+    } elseif (x.k == types.K_ENUM) {
+        string me = g.ty(t);
+        string s = "";
+        foreach (c.rec_enum(x.a).cases as cs) {
+            string q = lit(cs);
+            s += "    if (x == {me}.{cs}) \{\n        return {q};\n    }\n";
+        }
+        return s + "    return '';\n";
+    } elseif (x.k == types.K_UNION) {
+        string s = "";
+        foreach (x.list as m) {
+            string n = m == types.NULL ? "null" : m == types.UNDEFINED ? "undefined" : g.ty(m);
+            s += "    if (x is {n}) \{\n        return __reflect_val(x);\n    }\n";
+        }
+        return s + "    panic('a value of no member type');\n";
+    }
+    return "    return other(type_name: " + lit(c.t.show(t)) + ");\n";
+}
+
+// The names generated code uses for functions, attribute values and static
+// properties; -1 for any other name.
+fn named(bodyck b, string name, int f, int lo, int hi): int {
+    ?data d = b.reflection;
+    array<string> parts = name.split("_");
+    int last = number(parts.last() ?? "");
+    if (last < 0 || d is null) {
+        return -1;
+    } elseif (name.starts_with("__fnref_")) {
+        return b.fn_ref(last, f, lo, hi);
+    } elseif (name.starts_with("__attr_")) {
+        int x = b.attr_vals.get(d.attr_list.get(last) ?? -1, attr_value(r: -1, x: -1)).x;
+        return x < 0 ? -1 : b.default_here(x, f, lo, hi);
+    } elseif (name.starts_with("__static_") && parts.length == 5) {
+        int cl = number(parts.get(3) ?? "");
+        ?fld s = b.c.cls(cl).statics.get(last);
+        if (s is fld) {
+            return b.put(hx(k: X_STATIC, ty: s.ty, f: f, lo: lo, hi: hi, b: cl, iv: last));
+        }
+    }
+    return -1;
+}

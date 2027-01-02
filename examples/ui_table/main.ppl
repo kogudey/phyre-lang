@@ -1,0 +1,124 @@
+// The rows of an SQL query in a table, with std.ui: 20,000 of them, of
+// which only those in view have elements. The name, role and note can be
+// edited, Insert adds a member and Ctrl+Delete removes one; a row is
+// written to the database when the user leaves it. The fields above the
+// table search it and choose roles.
+//
+// Build the css plugin once, then the project, in this folder:
+//
+//   mkdir -p plugins
+//   pplc build ../../plugins/css.ppl -o plugins/css
+//   pplc -c . -o members && ./members
+//
+// It needs SQLite where it is built and SDL3 where it runs (libsdl3-0 and
+// libsqlite3-dev on Debian and Ubuntu).
+import std.condition.{condition, condition_operator};
+import std.data;
+import std.sql;
+import std.sql.sqlite;
+import std.ui;
+import std.ui.dom.{element};
+import std.ui.widget;
+import std.ui.widget.{choice_input, column, input, label, multi_select, option, row_change, table};
+
+const string PATH = "members.db";
+
+// Makes the database anew, with `n` members.
+fn make_members(int n): !void {
+    auto db = try sqlite.reuse(PATH);
+    try db.exec("drop table if exists member; create table member (id integer primary key, name text, role integer not null, note text)");
+    discard try db.run(sql.raw(sql.any_row, "with recursive n(i) as (select 1 union all select i + 1 from n where i < ?) insert into member select i, 'member ' || i, i % 3, case when i % 5 = 0 then 'joined last year' end from n", [n]));
+}
+
+fn members(): !array<sql.any_row> {
+    auto db = try sqlite.reuse(PATH);
+    return try db.fetch_all(sql.raw(sql.any_row, "select id, name, role, note from member order by id"));
+}
+
+// Writes the changes, all of them or none.
+fn save(array<row_change> all): !void {
+    auto db = try sqlite.reuse(PATH);
+    sql.transaction t = try db.begin();
+    foreach (all as c) {
+        try save_one(t, c);
+    }
+    try t.commit();
+}
+
+fn save_one(sql.connection db, row_change c): !void {
+    ?data.row before = c.before;
+    ?data.row after = c.after;
+    if (before is data.row && after is data.row) {
+        discard try db.run(sql.raw(sql.any_row, "update member set name = ?, role = ?, note = ? where id = ?", [after.get("name"), after.get("role"), after.get("note"), before.get("id")]));
+    } elseif (after is data.row) {
+        sql.done added = try db.run(sql.raw(sql.any_row, "insert into member (name, role, note) values (?, ?, ?)", [after.get("name"), after.get("role"), after.get("note")]));
+        // The table shows the number that the database gave the member.
+        c.after = after.replace("id", added.last_id);
+    } elseif (before is data.row) {
+        discard try db.run(sql.raw(sql.any_row, "delete from member where id = ?", [before.get("id")]));
+    }
+}
+
+const array<option> ROLES = [option(value: 0, label: "viewer"), option(value: 1, label: "editor"), option(value: 2, label: "owner")];
+
+ui.app app = new ui.app();
+app.style = <:css
+    body { display: flex; flex-direction: column; gap: 8px; }
+    table { flex: 1; }
+    .row { display: flex; gap: 8px; }
+    .row > input { flex: 1; }
+:>;
+ui.window w = try app.open("Members", 520, 400);
+
+label status = new label("Click a head to sort, drag its right edge to resize, double-click a cell to edit");
+table t = new table();
+t.selectable = true;
+// With Ctrl and Shift; Ctrl+Delete then removes all of them.
+t.multiple = true;
+t.editable = true;
+t.add_column(new column("id", "No.", sortable: true, editable: false));
+t.add_column(new column("name", "Name", sortable: true, required: true));
+t.add_column(new column("role", "Role", sortable: true, input: new choice_input(ROLES), required: true));
+t.add_column("note", "Note");
+
+t.on(ui.event.change, fn(ui.change_event e) {
+    ?sql.any_row r = t.data(t.selected);
+    if (r is sql.any_row) {
+        int more = t.picked_rows().length - 1;
+        status.text = "Picked " + r.text("name") + (more > 0 ? " and {more} more" : "");
+    }
+} using (t, status));
+
+t.can_add = true;
+t.can_remove = true;
+t.save_immediate = true;
+t.on_save = fn(array<row_change> all): !void {
+    try save(all);
+    status.text = "Saved";
+} using (status);
+
+try make_members(20000);
+t.fill(try members());
+
+// Both hold together: the words of the search, in any column, and the
+// roles, as a condition that `sql.where` could give a database too.
+input find = new input(placeholder: "Search");
+multi_select roles = new multi_select(ROLES, "Every role");
+fn(): void count = fn() {
+    status.text = t.shown_count() + " of " + t.row_count() + " members";
+} using (t, status);
+find.on(ui.event.input, fn(ui.change_event e) {
+    t.search(find.value);
+    count();
+} using (t, find, count));
+roles.on(ui.event.input, fn(ui.change_event e) {
+    t.filter(roles.values().is_empty() ? null : new condition(condition_operator.is_in, "role", roles.values()));
+    count();
+} using (t, roles, count));
+element row = widget.div("row");
+row.append(find);
+row.append(roles);
+w.body.append(row);
+w.body.append(t);
+w.body.append(status);
+try app.run();

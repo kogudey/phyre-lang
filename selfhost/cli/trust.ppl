@@ -1,0 +1,188 @@
+// Which plugins that a project names in its project.ini may run when the
+// project is only opened (section 14.11): opening a folder starts the
+// language server, and that would run the programs which came with the
+// folder. The user is asked, and the answer holds for the very file, by its
+// SHA-256, in every project. The answers are in `pplc/trusted.json` of the
+// user's configuration.
+import std.env;
+import std.fs;
+import std.time;
+import cli.host;
+import cli.installed;
+import cli.paths;
+import cli.sha256;
+import lsp.json;
+import lsp.json.{jv};
+
+// A plugin as the user is asked about it.
+record seen {
+    string name;
+    // The full path with links followed, and the same to show.
+    string file;
+    string shown;
+    string sha256;
+    // What else there is to know about the file, in a line.
+    string about;
+}
+
+// An answer. With `always` it holds for whatever is at the path, for a
+// plugin that the user builds; else for the file with this SHA-256.
+record answer {
+    string file;
+    string sha256;
+    string day;
+    bool always = false;
+}
+
+// Where the answers are, or "" without a home.
+fn store(): string {
+    string dir = env.get("XDG_CONFIG_HOME") ?? "";
+    if (!paths.is_absolute(dir)) {
+        string home = env.home_dir();
+        if (!paths.is_absolute(home)) {
+            return "";
+        }
+        dir = paths.joined(home, ".config");
+    }
+    return paths.joined(dir, "pplc/trusted.json");
+}
+
+fn answers(): array<answer> {
+    array<answer> out = [];
+    string text = "";
+    if (t = fs.read_text(store()) is) {
+        error: return out;
+        string: text = t;
+    }
+    if (v = json.parse(text) is) {
+        error: return out;
+        jv: {
+            foreach (v.get("trusted").items as x) {
+                jv always = x.get("always");
+                out.push(answer(file: x.get("file").str() ?? "", sha256: x.get("sha256").str() ?? "", day: x.get("day").str() ?? "", always: always.k == json.J_BOOL && always.flag));
+            }
+        }
+    }
+    return out;
+}
+
+fn write(array<answer> all): !void {
+    string to = store();
+    if (to == "") {
+        return error("there is no folder for the user's configuration");
+    }
+    array<jv> items = [];
+    foreach (all as a) {
+        jv x = json.obj().set("file", json.text(a.file)).set("sha256", json.text(a.sha256)).set("day", json.text(a.day));
+        items.push(a.always ? x.set("always", json.flag(true)) : x);
+    }
+    try fs.make_dir(paths.folder_of(to));
+    try fs.write_text(to + ".new", json.obj().set("trusted", json.list(items)).write() + "\n");
+    try fs.rename(to + ".new", to);
+}
+
+fn hash_of(string file): string {
+    if (b = fs.read_bytes(file) is) {
+        error: return "";
+        bytes: return sha256.hex(b);
+    }
+}
+
+// Whether the plugin at `path` may run: the user trusted it, or it is one
+// of the installed ones, whatever way project.ini names it.
+fn is_trusted(string path): bool {
+    string file = host.real_path(path) ?? "";
+    if (file == "") {
+        // The build says that there is no such file.
+        return true;
+    }
+    foreach (installed.folders() as dir) {
+        ?string real = host.real_path(dir);
+        if (real is string && paths.folder_of(file) == real) {
+            return true;
+        }
+    }
+    array<answer> all = answers();
+    if (all.any(fn(answer a) => a.always && a.file == file)) {
+        return true;
+    }
+    if (all.is_empty()) {
+        return false;
+    }
+    string sum = hash_of(file);
+    return sum != "" && all.any(fn(answer a) => a.sha256 == sum && !a.always);
+}
+
+fn size_text(int n): string {
+    if (n < 1024) {
+        return "{n} bytes";
+    }
+    return n < 1048576 ? "" + n / 1024 + " KB" : "" + n / 1048576 + "." + n % 1048576 * 10 / 1048576 + " MB";
+}
+
+// A path without the signs that could make a window or a terminal show
+// something else: control characters, and those that turn the direction of
+// the text.
+fn plain(string s): string {
+    string out = "";
+    foreach (s.chars() as c) {
+        bool hidden = c < " " || c >= "\u{7f}" && c < "\u{a0}" || c >= "\u{200b}" && c <= "\u{200f}" || c >= "\u{2028}" && c <= "\u{202e}" || c >= "\u{2060}" && c <= "\u{206f}" || c == "\u{feff}";
+        out += hidden ? "\u{fffd}" : c;
+    }
+    return out;
+}
+
+// What the user should know of a plugin; nothing when there is no such
+// file. It is read, and not run.
+fn look(string name, string path, string root): ?seen {
+    string file = host.real_path(path) ?? "";
+    string sum = file == "" ? "" : hash_of(file);
+    if (sum == "") {
+        return null;
+    }
+    array<string> about = [];
+    string folder = host.real_path(root) ?? root;
+    about.push(file.starts_with(folder + "/") ? "in the folder of the project" : "outside of the folder of the project");
+    if (i = fs.info(file) is) {
+        error: {}
+        default: {
+            about.push(size_text(i.size));
+            about.push("changed " + time.from_unix(i.modified / 1000000000).in_zone(time.local_zone()).to_string().slice(0, 16).replace("T", " "));
+        }
+    }
+    if (b = fs.read_bytes(file) is) {
+        error: {}
+        bytes: {
+            if (b.starts_with(b"#!")) {
+                about.push("a script, which may start other files");
+            }
+        }
+    }
+    about.push("not signed");
+    string day = "";
+    foreach (answers() as a) {
+        day = a.file == file && a.sha256 != sum ? a.day : day;
+    }
+    if (day != "") {
+        about.push("you trusted another version of it on " + day);
+    }
+    return seen(name: name, file: file, shown: plain(file), sha256: sum, about: about.join(", "));
+}
+
+// Writes down that the user trusts these; `always` has the names of those
+// that may change.
+fn allow(array<seen> all, array<string> always): !void {
+    array<answer> kept = answers();
+    string day = time.today(time.local_zone()).to_string();
+    foreach (all as s) {
+        bool any = always.contains(s.name);
+        kept = kept.filter(fn(answer a) => !(a.file == s.file && (a.always || a.sha256 == s.sha256)));
+        kept.push(answer(file: s.file, sha256: s.sha256, day: day, always: any));
+    }
+    try write(kept);
+}
+
+// Takes back every answer about these files.
+fn forget(array<seen> all): !void {
+    try write(answers().filter(fn(answer a) => !all.any(fn(seen s) => s.file == a.file || s.sha256 == a.sha256)));
+}

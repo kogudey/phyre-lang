@@ -1,0 +1,603 @@
+// The C that `pplc test --list` writes, cut into its functions, types and
+// constants, and a hash of all that a test reaches, for ppl-tester.
+//
+// The C has everything settled that the source leaves open: generics,
+// overridden methods, default values, constants. What has no meaning are the
+// numbers in its names, as `f0_2_total`, and those of its types: they move
+// when something is added before them. So a name counts by the order in which
+// a test comes to it, and not by its letters.
+import std.fs;
+import std.path;
+
+const int LETTER = 1;
+const int DIGIT = 2;
+
+static readonly array<int> kinds = make_kinds();
+
+fn make_kinds(): array<int> {
+    array<int> out = [];
+    for (int c = 0; c < 256; c++) {
+        bool letter = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 || c >= 128;
+        out.push(letter ? LETTER : (c >= 48 && c <= 57 ? DIGIT : 0));
+    }
+    return out;
+}
+
+// Words that never name a declaration.
+static readonly set<string> no_names = set("static", "const", "extern", "typedef", "struct", "union", "enum", "PPL_UNUSED", "PPL_APART", "PPL_STATE", "PPL_NORETURN", "PPL_PRINTF", "PPL_COLD", "PPL_HOT", "PPL_INLINE", "inline", "volatile", "unsigned", "signed", "void", "bool", "int", "char", "long", "double", "float", "_Thread_local", "_Noreturn", "__attribute__", "__asm__", "if", "while", "for", "switch", "return", "sizeof");
+
+// They have a line for each type or file of the program, which says nothing
+// about a test that does not use that type.
+static readonly set<string> about_all = set("ppl_is_error_tag", "ppl_err_fields", "ppl_err_trace", "ppl_cause_is_text", "ppl_file_table", "ppl_globals_end", "main");
+
+// A number from here on is that of a type: it comes from what the type is
+// (spec 15.10), and the few below are told by the number itself. A number
+// that the program itself has is written with its type, as `INT64_C(300000)`
+// and `(int32_t)5`.
+const int FIRST_TYPE = 262144;
+
+// And from here on it is a place in the source, a file with a line.
+const int FIRST_PLACE = 4294967296;
+
+// Two hashes of 31 bits side by side.
+class mixer {
+    int a = 7;
+    int b = 11;
+
+    construct() {}
+
+    fn add(int x) {
+        int low = x & 0x7FFFFFF;
+        int high = (x >> 27) & 0x7FFFFFF;
+        this.a = ((this.a * 1000003 + low) % 2147483647 * 31 + high) % 2147483647;
+        this.b = ((this.b * 998244353 + low) % 2147483629 * 37 + high) % 2147483629;
+    }
+
+    fn add_all(bytes b, int from, int to) {
+        for (int i = from; i < to && i < b.length; i++) {
+            this.add(int(b[i]));
+        }
+    }
+
+    fn value(): int {
+        return (this.a << 31) | this.b;
+    }
+}
+
+// One top-level piece of C.
+class piece {
+    // The hash of its text without the names it uses.
+    int own = 0;
+    // Those, in their order: the number of a name, or of a type below 0.
+    array<int> uses = [];
+    // What it is called in the source; "" for what the source does not name.
+    string shown = "";
+
+    construct(public bytes code, public int from, public int to) {}
+}
+
+class c_code {
+    array<piece> pieces = [];
+    // Every name that is declared, and the pieces that do.
+    map<string, int> number = [];
+    array<array<int>> declared = [];
+    // Those that declare no name that could be found: they count for all.
+    array<int> loose = [];
+
+    construct() {}
+
+    // Reads the files in the folder, and `more`, the program's own C.
+    static fn read(string dir, array<string> more): !c_code {
+        c_code out = new c_code();
+        array<string> names = try fs.list(dir);
+        names.sort();
+        ?piece main = null;
+        array<string> files = names.filter(fn(string n) => n.ends_with(".h") || n.ends_with(".c")).map(fn(string n) => path.join(dir, n));
+        files.push(...more);
+        foreach (files as f) {
+            bytes b = try fs.read_bytes(f);
+            if (path.base_name(f) == "0_data.c") {
+                try out.data(dir, b);
+                continue;
+            }
+            ?piece m = out.cut(b);
+            main = m is piece ? m : main;
+        }
+        foreach (out.pieces as p) {
+            out.look(p);
+        }
+        if (main is piece) {
+            out.setup(main);
+        }
+        out.tidy();
+        return out;
+    }
+
+    fn id_of(string name): int {
+        ?int have = this.number.has(name) ? this.number.get(name, 0) : null;
+        if (have is int) {
+            return have;
+        }
+        int n = this.declared.length;
+        this.number[name] = n;
+        this.declared.push([]);
+        return n;
+    }
+
+    fn add(piece p, array<string> given) {
+        array<string> names = given;
+        if (!names.any(fn(string n) => n != "" && !no_names.has(n))) {
+            string text = slice_text(p.code, p.from, p.to);
+            // `typedef int (*name)(…)`, or a variable of such a type.
+            int star = text.find("(*") ?? -1;
+            if (star >= 0) {
+                names.push(first_name(text.slice(star + 2)));
+            } elseif (text.contains("pplc build ")) {
+                // Which pplc made it.
+                return;
+            }
+        }
+        int at = this.pieces.length;
+        this.pieces.push(p);
+        bool known = false;
+        foreach (names as n) {
+            if (n != "" && !no_names.has(n)) {
+                array<int> all = this.declared.get(this.id_of(n)) ?? [];
+                all.push(at);
+                discard this.declared[this.id_of(n)] = all;
+                known = true;
+            }
+        }
+        if (!known) {
+            this.loose.push(at);
+        }
+    }
+
+    // The files that `@embed` put into the program.
+    fn data(string dir, bytes b): !void {
+        foreach (slice_text(b, 0, b.length).lines() as l) {
+            if (l.starts_with("BLOB(")) {
+                array<string> parts = l.split("\"");
+                string n = (parts.first() ?? "").replace("BLOB(", "").replace(",", "").trim();
+                mixer m = new mixer();
+                bytes data = try fs.read_bytes(path.join(dir, parts.get(1) ?? ""));
+                m.add_all(data, 0, data.length);
+                piece p = new piece(b"", 0, 0);
+                p.own = m.value();
+                this.add(p, ["ppl_blob_" + n]);
+            }
+        }
+    }
+
+    // Cuts a file into pieces; gives the one with `main`.
+    fn cut(bytes b): ?piece {
+        ?piece main = null;
+        int from = 0;
+        int i = 0;
+        int depth = 0;
+        // The names outside all brackets. A declaration of a type has all
+        // of them, and an `enum` those inside too; any other its last one
+        // before `(`, `=`, `[`, `,` or `;`.
+        array<string> names = [];
+        string last = "";
+        bool fresh = true;
+        bool of_type = false;
+        bool of_enum = false;
+        bool named = false;
+        bool body = false;
+        int n = b.length;
+        // How deep each `#if` began: both of its sides may open a bracket
+        // that is closed once.
+        array<int> ifs = [];
+        while (i < n) {
+            int c = b[i];
+            int k = kinds.get(c) ?? 0;
+            if (c == 35 && at_line_start(b, i)) {
+                string word = first_name(slice_text(b, i + 1, i + 20).trim_start());
+                if (word.starts_with("if")) {
+                    ifs.push(depth);
+                } elseif (word == "endif") {
+                    discard ifs.pop();
+                } elseif (word.starts_with("el")) {
+                    depth = ifs.last() ?? depth;
+                }
+                if (depth > 0) {
+                    i += 1 + word.length;
+                    continue;
+                }
+            }
+            if (c == 35 && depth == 0 && fresh) {
+                int start = i;
+                while (i < n && b[i] != 10) {
+                    i += b[i] == 92 ? 2 : 1;
+                }
+                i = i < n ? i + 1 : n;
+                string line = slice_text(b, start, i);
+                if (line.starts_with("#define ")) {
+                    this.add(new piece(b, start + 8, i), [first_name(line.slice(8))]);
+                }
+                from = i;
+                continue;
+            }
+            if (k == LETTER) {
+                int at = i;
+                while (i < n && (kinds.get(int(b[i])) ?? 0) != 0) {
+                    i++;
+                }
+                if (depth == 0 || of_enum) {
+                    string word = slice_text(b, at, i);
+                    if (fresh) {
+                        of_type = word == "typedef" || word == "struct" || word == "union" || word == "enum";
+                    }
+                    of_enum = of_enum || of_type && word == "enum";
+                    if (of_type) {
+                        names.push(word);
+                    }
+                    if (!no_names.has(word)) {
+                        last = word;
+                    }
+                    fresh = false;
+                }
+                continue;
+            } elseif (k == DIGIT) {
+                while (i < n && (kinds.get(int(b[i])) ?? 0) != 0) {
+                    i++;
+                }
+                continue;
+            } elseif (c == 34 || c == 39) {
+                i = after_quoted(b, i);
+                continue;
+            } elseif (is_comment(b, i)) {
+                i = after_comment(b, i);
+                continue;
+            }
+            i++;
+            if (c == 32 || c == 10 || c == 9 || c == 13) {
+                continue;
+            }
+            fresh = false;
+            if (depth == 0 && !of_type && !named && last != "" && (c == 40 || c == 61 || c == 91 || c == 44 || c == 59)) {
+                names.push(last);
+                body = c == 40;
+                named = c != 44;
+            }
+            bool ends = false;
+            if (c == 40 || c == 91 || c == 123) {
+                depth++;
+            } elseif (c == 41 || c == 93 || c == 125) {
+                depth--;
+                ends = depth == 0 && c == 125 && body && !of_type;
+            } elseif (c == 59 && depth == 0) {
+                ends = true;
+            }
+            if (ends) {
+                piece p = new piece(b, from, i);
+                p.shown = body ? source_name(b, from) : "";
+                if (body && names.contains("main")) {
+                    main = p;
+                }
+                this.add(p, names);
+                from = i;
+                names = [];
+                last = "";
+                fresh = true;
+                of_type = false;
+                of_enum = false;
+                named = false;
+                body = false;
+            }
+        }
+        if (depth != 0) {
+            // Both sides of an `#if` open a bracket: the file counts whole.
+            this.add(new piece(b, 0, n), []);
+        } elseif (from < n && slice_text(b, from, n).trim() != "") {
+            this.add(new piece(b, from, n), names);
+        }
+        return main;
+    }
+
+    // Finds what a piece uses, and the hash of the rest.
+    fn look(piece p) {
+        if (p.code.is_empty()) {
+            return;
+        }
+        bytes b = p.code;
+        mixer m = new mixer();
+        int i = p.from;
+        // Whether a number that comes now has its type before it.
+        bool typed = false;
+        while (i < p.to) {
+            int c = b[i];
+            int k = kinds.get(c) ?? 0;
+            if (c == 32 || c == 10 || c == 9 || c == 13) {
+                i++;
+                continue;
+            }
+            if (is_comment(b, i)) {
+                i = after_comment(b, i);
+                continue;
+            }
+            if (c == 34 || c == 39) {
+                int to = after_quoted(b, i);
+                string s = slice_text(b, i, to);
+                // A closure is called after its line.
+                bytes said = (s.contains("closure@") ? without_line(s) : s).bytes();
+                m.add_all(said, 0, said.length);
+                i = to;
+                typed = false;
+                continue;
+            }
+            if (k == LETTER) {
+                int at = i;
+                while (i < p.to && (kinds.get(int(b[i])) ?? 0) != 0) {
+                    i++;
+                }
+                string word = slice_text(b, at, i);
+                if (this.number.has(word)) {
+                    m.add(1000);
+                    p.uses.push(this.number.get(word, 0));
+                } else {
+                    this.plain_word(p, m, word);
+                }
+                typed = word.ends_with("_C") || word.ends_with("_t");
+                continue;
+            }
+            if (k == DIGIT) {
+                int at = i;
+                while (i < p.to && ((kinds.get(int(b[i])) ?? 0) != 0 || b[i] == 46)) {
+                    i++;
+                }
+                int value = number_at(b, at, i);
+                if (value >= FIRST_PLACE && !typed) {
+                    // A line of the source says nothing about what is done.
+                    m.add(1004);
+                } elseif (value >= FIRST_TYPE && !typed) {
+                    m.add(1001);
+                    p.uses.push(-value);
+                } else {
+                    m.add_all(b, at, i);
+                }
+                m.add(1002);
+                typed = false;
+                continue;
+            }
+            m.add(c);
+            typed = typed && (c == 40 || c == 41 || c == 45);
+            i++;
+        }
+        p.own = m.value();
+    }
+
+    // Each C file has the declarations that it needs, so there are copies. Of
+    // those one is left, in an order that does not depend on the files.
+    fn tidy() {
+        foreach (this.declared as n => all) {
+            map<string, int> each = [];
+            foreach (all as at) {
+                ?piece p = this.pieces.get(at);
+                if (p is piece) {
+                    string key = "{p.own} " + p.uses.map(fn(int u) => string(u)).join(",");
+                    if (!each.has(key)) {
+                        each[key] = at;
+                    }
+                }
+            }
+            array<int> left = each.values();
+            if (left.length > 1) {
+                left.sort(fn(int x, int y) => (this.pieces.get(x)?.own ?? 0) <=> (this.pieces.get(y)?.own ?? 0));
+            }
+            discard this.declared[n] = left;
+        }
+    }
+
+    // A word that nothing declares at the top, as a variable or a field;
+    // that of a union is called after the number of its type, as `m262144`.
+    fn plain_word(piece p, mixer m, string word) {
+        int cut = 0;
+        bytes b = word.bytes();
+        cut = b.length;
+        while (cut > 0 && (kinds.get(int(b.get(cut - 1) ?? 0)) ?? 0) == DIGIT) {
+            cut--;
+        }
+        int value = cut < b.length ? number_at(b, cut, b.length) : 0;
+        if (value >= FIRST_TYPE) {
+            p.uses.push(-value);
+        } else {
+            cut = b.length;
+        }
+        m.add_all(b, 0, cut);
+        m.add(1003);
+    }
+
+    // `main` gives the constants their values and has each module set its
+    // statics: whoever uses one of them uses that too.
+    fn setup(piece main) {
+        foreach (slice_text(main.code, main.from, main.to).split("\n    ") as line) {
+            int eq = line.find(" = ") ?? -1;
+            string name = eq > 0 ? line.slice(0, eq) : "";
+            if (name.starts_with("k") && this.number.has(name)) {
+                bytes b = line.bytes();
+                piece p = new piece(b, 0, b.length);
+                this.add(p, [name]);
+                this.look(p);
+                continue;
+            }
+            string call = line.trim();
+            if (!call.ends_with("();") || !this.number.has(call.slice(0, call.length - 3))) {
+                continue;
+            }
+            int f = this.number.get(call.slice(0, call.length - 3), 0);
+            array<int> all = this.declared.get(f) ?? [];
+            set<int> statics = set();
+            foreach (all as at) {
+                foreach (this.pieces.get(at)?.uses ?? [] as u) {
+                    if (u >= 0) {
+                        statics.add(u);
+                    }
+                }
+            }
+            foreach (this.number as word => n) {
+                if (statics.has(n) && is_static(word)) {
+                    array<int> now = this.declared.get(n) ?? [];
+                    now.push(...all);
+                    discard this.declared[n] = now;
+                }
+            }
+        }
+    }
+
+    fn reached(string start): reach {
+        set<int> found = set();
+        mixer m = new mixer();
+        map<int, int> order = [];
+        array<int> todo = [];
+        set<int> skip = set();
+        foreach (about_all as n) {
+            if (this.number.has(n)) {
+                skip.add(this.number.get(n, 0));
+            }
+        }
+        array<int> first = this.loose;
+        int next = 0;
+        order[this.number.get(start, 0)] = 0;
+        todo.push(this.number.get(start, 0));
+        while (!first.is_empty() || next < todo.length) {
+            array<int> now = first;
+            if (first.is_empty()) {
+                now = this.declared.get(todo.get(next) ?? 0) ?? [];
+                next++;
+            }
+            first = [];
+            foreach (now as at) {
+                ?piece p = this.pieces.get(at);
+                if (!(p is piece) || !found.add(at)) {
+                    continue;
+                }
+                m.add(p.own);
+                foreach (p.uses as u) {
+                    if (u >= 0 && skip.has(u)) {
+                        continue;
+                    }
+                    int have = order.get(u, -1);
+                    if (have < 0) {
+                        have = order.length;
+                        order[u] = have;
+                        if (u >= 0) {
+                            todo.push(u);
+                        }
+                    }
+                    m.add(have);
+                }
+            }
+        }
+        return reach(code: m.value(), pieces: found);
+    }
+}
+
+// What a test reaches: its hash, and the numbers of the pieces.
+record reach {
+    int code;
+    set<int> pieces;
+}
+
+// `s0_1_2_name`, as a static is called.
+fn is_static(string word): bool {
+    array<string> parts = word.split("_");
+    return word.starts_with("s") && parts.length > 3 && int.parse(parts.get(1) ?? "") is int && int.parse(parts.get(2) ?? "") is int;
+}
+
+// The name in the comment that pplc puts before a function.
+fn source_name(bytes b, int from): string {
+    int i = from;
+    while (i < b.length && (b[i] == 10 || b[i] == 32)) {
+        i++;
+    }
+    if (!is_comment(b, i)) {
+        return "";
+    }
+    string s = slice_text(b, i, after_comment(b, i));
+    return s.starts_with("/* fn ") ? s.slice(6, s.length - 3) : "";
+}
+
+fn first_name(string s): string {
+    bytes b = s.bytes();
+    int i = 0;
+    while (i < b.length && (kinds.get(int(b[i])) ?? 0) != 0) {
+        i++;
+    }
+    return slice_text(b, 0, i);
+}
+
+// `closure@14` without the number.
+fn without_line(string s): string {
+    array<string> parts = s.split("closure@");
+    return parts.map(fn(string p): string {
+        int i = 0;
+        while (i < p.length && "0123456789".contains(p.slice(i, i + 1))) {
+            i++;
+        }
+        return p.slice(i);
+    }).join("closure@");
+}
+
+// A whole number in tens, or -1.
+fn number_at(bytes b, int from, int to): int {
+    int out = 0;
+    // A place has the number of its file above the line, 19 digits at most;
+    // more, or 19 that start with 9, may be more than an `int` holds.
+    if (to - from > 19 || (to - from == 19 && b[from] == 57)) {
+        return -1;
+    }
+    for (int i = from; i < to; i++) {
+        int c = b[i];
+        if (c < 48 || c > 57) {
+            return -1;
+        }
+        out = out * 10 + c - 48;
+    }
+    return out;
+}
+
+// Where the string or character that starts at `at` ends.
+fn after_quoted(bytes b, int at): int {
+    int q = b[at];
+    int i = at + 1;
+    while (i < b.length && b[i] != q) {
+        i += b[i] == 92 ? 2 : 1;
+    }
+    return i + 1 < b.length ? i + 1 : b.length;
+}
+
+fn after_comment(bytes b, int at): int {
+    int i = at + 2;
+    if (b[at + 1] == 47) {
+        while (i < b.length && b[i] != 10) {
+            i++;
+        }
+        return i;
+    }
+    while (i + 1 < b.length && !(b[i] == 42 && b[i + 1] == 47)) {
+        i++;
+    }
+    return i + 2 < b.length ? i + 2 : b.length;
+}
+
+// Whether only blanks are before it on its line.
+fn at_line_start(bytes b, int at): bool {
+    int i = at - 1;
+    while (i >= 0 && ((b.get(i) ?? 0) == 32 || (b.get(i) ?? 0) == 9)) {
+        i--;
+    }
+    return i < 0 || (b.get(i) ?? 0) == 10;
+}
+
+fn is_comment(bytes b, int i): bool {
+    return i + 1 < b.length && b[i] == 47 && (b[i + 1] == 42 || b[i + 1] == 47);
+}
+
+fn slice_text(bytes b, int from, int to): string {
+    if (s = string.from_utf8(b.slice(from, to)) is) {
+        string: return s;
+        default: return "";
+    }
+}

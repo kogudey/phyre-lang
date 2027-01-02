@@ -1,0 +1,245 @@
+// `pplc fmt`: formats source files in place (section 15.7).
+//
+// `pplc fmt [paths…]` rewrites every `.ppl` file under the paths (the
+// current folder by default) that is not formatted, and names each one.
+// `pplc fmt --check [paths…]` changes nothing, names the files that are not
+// formatted and fails when there is one, for use in CI. `pplc fmt -` reads
+// one file from standard input and writes it formatted to standard output,
+// for editors. Many files are shared out over copies of this program, `-j`
+// of them at the same time; what they print keeps the order of the files.
+import std.env;
+import std.fs;
+import std.io;
+import syntax.format;
+import sema.load;
+import sema.checker.{cdiag};
+import cli.files;
+import cli.build.{temp_dir};
+import cli.host;
+import cli.jobs;
+import cli.messages;
+import cli.messages.{say};
+import cli.paths;
+
+const string USAGE = "usage: pplc fmt [--check] [-j <n>] [<file or folder>…]\n       pplc fmt -        (standard input to standard output)";
+// From how many files on they are shared out.
+const int MANY = 8;
+const string NOT_TEXT = "stream did not contain valid UTF-8";
+
+fn usage(): int {
+    say(USAGE);
+    return 2;
+}
+
+// Formats one file's text, or says on standard error why it does not;
+// `shown` names the file there.
+fn format_text(string shown, string src): ?string {
+    bool ellipsis = env.get("PPL_ALLOW_ELLIPSIS") is string;
+    format.result r = format.format(src, ellipsis);
+    if (r.ok()) {
+        return r.text;
+    }
+    if (r.reason != "") {
+        say("{shown}: not formatted, because {r.reason}");
+        return null;
+    }
+    discard io.stdout.flush();
+    load.file f = load.parse_one(shown, "", src.bytes(), ellipsis);
+    foreach (r.errors as d) {
+        discard io.stderr.write(messages.render(f, cdiag(file: 0, lo: d.lo, hi: d.hi, message: d.message)));
+    }
+    return null;
+}
+
+// Puts the formatted text in the file, unless someone changed it since it
+// was read. The new text goes to a file next to it, which then takes its
+// name, so a full disk or a stop half-way leaves the old text.
+fn write_back(string path, string src, string text): !void {
+    if (now = fs.read_bytes(path) is) {
+        error: return error(paths.os_text(now));
+        bytes: {
+            if (now != src.bytes()) {
+                return error("it changed while it was being formatted; nothing was written");
+            }
+        }
+    }
+    if (done = files.replace_file(path, text) is) {
+        error: return error("cannot write it, so it was left as it was: " + paths.os_text(done));
+        default: {}
+    }
+}
+
+fn command(array<string> args): int {
+    bool check = false;
+    int most = host.cores();
+    array<string> places = [];
+    for (int i = 0; i < args.length; i++) {
+        string a = args.get(i) ?? "";
+        if (a == "--check") {
+            check = true;
+        } elseif (a == "-j") {
+            i++;
+            ?int n = host.number(args.get(i) ?? "");
+            if (n is null || n <= 0) {
+                say("pplc fmt: -j needs a number above 0");
+                return usage();
+            }
+            most = n;
+        } elseif (a == "-") {
+            return args.length == 1 ? from_stdin() : usage();
+        } elseif (a.starts_with("-")) {
+            return usage();
+        } else {
+            places.push(a);
+        }
+    }
+    if (places.is_empty()) {
+        places.push(".");
+    }
+    array<string> all = [];
+    foreach (places as p) {
+        if (paths.is_file(p)) {
+            all.push(p);
+            continue;
+        }
+        load.finder found = new load.finder();
+        found.look(p);
+        if (found.failed != "") {
+            say("pplc fmt: " + found.failed);
+            return 2;
+        }
+        foreach (found.found as f) {
+            all.push(f);
+        }
+    }
+    // One file under two names, such as a link to it, is formatted once.
+    set<string> seen = set();
+    array<string> once = [];
+    foreach (all as f) {
+        if (seen.add(paths.file_key(f))) {
+            once.push(f);
+        }
+    }
+    all = once;
+    if (most > 1 && all.length >= MANY) {
+        ?int code = shared_out(all, check, most);
+        if (code is int) {
+            return code;
+        }
+    }
+    bool bad = false;
+    foreach (all as f) {
+        bad = !one(f, check) || bad;
+    }
+    return bad ? 1 : 0;
+}
+
+// Formats the files with several copies of this program; gives the exit
+// code, or nothing, with nothing done, when there is no way to start them.
+fn shared_out(array<string> all, bool check, int most): ?int {
+    string self = env.os() == env.os_kind.macos ? "" : host.own_path();
+    if (self == "" || all.any(fn(string f) => f.starts_with("-"))) {
+        return null;
+    }
+    string dir = "";
+    if (d = temp_dir() is) {
+        error: return null;
+        string: dir = d;
+    }
+    host.watch_signals();
+    // More shares than programs, since some files are longer than others.
+    int share = (all.length / (most * 4)).max(1);
+    array<jobs.job> list = [];
+    for (int i = 0; i < all.length; i += share) {
+        array<string> cmd = [self, "fmt", "-j", "1"];
+        if (check) {
+            cmd.push("--check");
+        }
+        foreach (all.slice(i, (i + share).min(all.length)) as f) {
+            cmd.push(f);
+        }
+        list.push(new jobs.job(cmd, paths.joined(dir, "share-{i}")));
+    }
+    jobs.run_all(list, most, false);
+    int code = 0;
+    foreach (list as j) {
+        discard io.stdout.write_bytes(j.written(".out"));
+        discard io.stdout.flush();
+        discard io.stderr.write_bytes(j.written(".err"));
+        if (!j.ok()) {
+            code = 1;
+        }
+        if (j.trouble != "") {
+            say("pplc fmt: cannot start a copy of this program: " + j.trouble);
+        } elseif (host.caught() == 0 && !j.ok() && (host.end_signal(j.status) != 0 || host.end_code(j.status) != 1)) {
+            say("pplc fmt: a copy of this program stopped before it was done; run it again with `-j 1`");
+        }
+    }
+    discard fs.remove_all(dir);
+    return host.caught() == 0 ? code : 128 + host.caught();
+}
+
+// Formats one file, or with `check` only looks; whether all is well.
+fn one(string path, bool check): bool {
+    string src = "";
+    if (b = fs.read_bytes(path) is) {
+        error: {
+            say("{path}: " + paths.os_text(b));
+            return false;
+        }
+        bytes: {
+            if (s = string.from_utf8(b) is) {
+                error: {
+                    say("{path}: {NOT_TEXT}");
+                    return false;
+                }
+                string: src = s;
+            }
+        }
+    }
+    ?string text = format_text(path, src);
+    if (text is null) {
+        return false;
+    }
+    if (text == src) {
+        return true;
+    }
+    if (check) {
+        echo "not formatted: ", path, "\n";
+        return false;
+    }
+    if (done = write_back(path, src, text) is) {
+        error: {
+            say("pplc fmt: {path}: {done.message}");
+            return false;
+        }
+        default: {}
+    }
+    echo "formatted ", path, "\n";
+    return true;
+}
+
+fn from_stdin(): int {
+    string src = "";
+    if (b = io.stdin.read_all_bytes() is) {
+        error: {
+            say("pplc fmt: " + paths.os_text(b));
+            return 2;
+        }
+        bytes: {
+            if (s = string.from_utf8(b) is) {
+                error: {
+                    say("pplc fmt: {NOT_TEXT}");
+                    return 2;
+                }
+                string: src = s;
+            }
+        }
+    }
+    ?string text = format_text("<stdin>", src);
+    if (text is null) {
+        return 1;
+    }
+    echo text;
+    return 0;
+}

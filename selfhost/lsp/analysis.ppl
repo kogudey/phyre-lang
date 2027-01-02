@@ -1,0 +1,331 @@
+// Checking a program for the language server: the same steps as `pplc
+// check`, reading open files from the editor and going on past parse
+// errors, so every file gets its messages.
+import std.env;
+import std.fs;
+import std.time;
+import sema.load;
+import sema.checker;
+import sema.checker.{cdiag};
+import sema.body;
+import sema.index;
+import sema.pulse;
+import sema.again;
+import sema.decls;
+import cli.dsl;
+import cli.generate;
+import cli.paths;
+import cli.project;
+
+// A program the server checks as one: a project (a folder with a
+// `project.ini` and every file under it) or a start file and what it
+// imports. `start` is "" when project.ini names none.
+record unit {
+    string root;
+    string start;
+    bool project;
+
+    fn key(): string {
+        return "{this.root}\n{this.start}\n{this.project}";
+    }
+}
+
+// An open file: what the editor has, which may not be saved.
+record doc {
+    string uri;
+    string text;
+    int version;
+}
+
+// When a file was changed last, and its size; not `known` when there is no
+// such file, or it changed too recently to tell a later change by.
+record stamp {
+    bool known = false;
+    int modified = 0;
+    int size = 0;
+}
+
+fn stamp_of(string path): stamp {
+    if (i = fs.info(path) is) {
+        error: return stamp();
+        default: return stamp(known: true, modified: i.modified, size: i.size);
+    }
+}
+
+// The result of checking a unit.
+class analysis {
+    // Empty when the files could not be read; `errors` says why.
+    array<load.file> files = [];
+    // For each file its key, or "" for a module of the standard library,
+    // which is inside the compiler and not on disk.
+    array<string> keys = [];
+    ?body.bodyck program = null;
+    // Made by `all_names` the first time that it is asked for: messages need
+    // none.
+    ?index.index names = null;
+    ?index.index some_names = null;
+    // Parse and type errors, with parse errors first. A file with parse
+    // errors keeps only those, since later errors there are mostly echoes.
+    array<cdiag> diags = [];
+    // Errors without a place in a file, such as an unreadable folder.
+    array<string> errors = [];
+    // What plugins said is wrong in the files that they read (section
+    // 14.12).
+    array<generate.trouble> made = [];
+    // The text this took from the editor, by key.
+    map<string, string> open = [];
+    map<string, stamp> stamps = [];
+    // Given up for a request that came while it ran (`yields`).
+    bool stopped = false;
+    // Then also whether the analysis before it is of no use any more.
+    bool spoiled = false;
+    construct(public unit u) {}
+
+    // Takes the messages and the types of a check; `broken` are the files with
+    // parse errors.
+    fn finish(body.bodyck b, set<int> broken) {
+        foreach (decls.sorted(b.c) as d) {
+            if (!broken.has(d.file)) {
+                this.diags.push(d);
+            }
+        }
+        this.program = b;
+    }
+
+    // What each name in the files means, or null when it was not checked.
+    fn all_names(): ?index.index {
+        ?index.index had = this.names;
+        ?body.bodyck b = this.program;
+        if (had is index.index || b is null) {
+            return had;
+        }
+        index.index made = new index.index(b);
+        this.names = made;
+        return made;
+    }
+
+    // The same for the names in one file, which takes much less time.
+    fn names_in(int file): ?index.index {
+        ?index.index had = this.names;
+        if (had is null) {
+            had = this.some_names;
+        }
+        ?body.bodyck b = this.program;
+        if (had is index.index && (had.only < 0 || had.only == file) || b is null) {
+            return had;
+        }
+        index.index made = new index.index(b, file);
+        this.some_names = made;
+        return made;
+    }
+
+    // The number of the file with this key, or -1.
+    fn file_of(string key): int {
+        return key == "" ? -1 : this.keys.index_of(key) ?? -1;
+    }
+
+    fn is_std(int file): bool {
+        return (this.keys.get(file) ?? "") == "";
+    }
+
+    // True when it was made from the current text of every file it read.
+    fn is_fresh(map<string, doc> docs): bool {
+        foreach (this.keys as k) {
+            if (k == "") {
+                continue;
+            }
+            if (docs.has(k)) {
+                if (!this.open.has(k) || this.open.get(k, "") != docs.get(k, no_doc).text) {
+                    return false;
+                }
+            } else {
+                stamp s = this.stamps.get(k, stamp());
+                if (!s.known || s != stamp_of(k)) {
+                    return false;
+                }
+            }
+        }
+        return !this.files.is_empty();
+    }
+
+    fn file(int i): load.file {
+        return this.files.get(i) ?? load.empty_file();
+    }
+
+    fn text(int i): bytes {
+        return this.file(i).src;
+    }
+}
+
+// The last whole check of each unit, by its key, to go on from.
+class checks {
+    map<string, again.kept> of = [];
+    construct() {}
+}
+
+fn no_check(): again.kept {
+    return new again.kept(new checker.checker([]));
+}
+
+static readonly doc no_doc = doc(uri: "", text: "", version: 0);
+
+// The folder holding `project.ini` above a file, or "".
+fn project_root(string path): string {
+    string dir = path;
+    while (dir != "." && paths.folder_of(dir) != dir) {
+        dir = paths.folder_of(dir);
+        if (paths.is_file(paths.joined(dir, "project.ini"))) {
+            return dir;
+        }
+    }
+    return "";
+}
+
+// A unit, and what is wrong with its project.ini, or "".
+record found {
+    unit u;
+    string trouble = "";
+    // Whether to look at the folder again, where files may be new, and not
+    // only at those that are known.
+    bool again = true;
+}
+
+// The unit a file belongs to. A file under a project folder belongs to the
+// project; any other file is a start file, unless a start file the server
+// already checks imports it.
+fn unit_of(string path, map<string, analysis> known): found {
+    string root = project_root(path);
+    unit script = unit(root: paths.folder_of(path), start: path, project: false);
+    if (root != "") {
+        if (p = project.read_ini(root, paths.joined(root, "project.ini")) is) {
+            error: return found(u: script, trouble: p.message);
+            default: return found(u: unit(root: root, start: p.start, project: true));
+        }
+    }
+    string key = paths.file_key(path);
+    foreach (known as a) {
+        if (!a.u.project && a.keys.contains(key)) {
+            return found(u: a.u);
+        }
+    }
+    return found(u: script);
+}
+
+// The plugins of a unit, as its project.ini and the command line say.
+fn plugins_for(unit u, dsl.open_plugins hosts): dsl.plugins {
+    dsl.config ini = dsl.config();
+    if (u.project) {
+        // One with an error in it makes no unit, see `unit_of`.
+        if (p = project.read_ini(u.root, paths.joined(u.root, "project.ini")) is) {
+            error: ini = dsl.config();
+            default: ini = p.plugins;
+        }
+    }
+    return hosts.of(u.root, ini);
+}
+
+// Reads, parses and checks a unit, taking open files from `docs`. With
+// `only`, the key of a file, it is a quick look for one request: the
+// declarations of every file, but the function bodies of that file alone,
+// and none of the passes that only find what is wrong. Such an analysis
+// has the types and names in that file and is not kept. With `yields`, the
+// check is given up as soon as the editor sends something (`stopped`). With
+// `keep`, files whose text is as it was are not parsed again. `loaded` runs once
+// all files are read and the plugins have made code of their blocks.
+// `last` has the last whole check of this unit: when only bodies of functions
+// changed since, only those are checked again. It gets this one.
+fn analyze(unit u, map<string, doc> docs, dsl.open_plugins hosts, string only = "", bool yields = false, ?load.parse_cache keep = null, ?fn(): void loaded = null, ?checks last = null): analysis {
+    analysis a = new analysis(u);
+    map<string, string> overlay = [];
+    foreach (docs as k => d) {
+        overlay[k] = d.text;
+    }
+    // Disks keep times in steps; a file changed within this long before the
+    // check may change again without its time showing it.
+    int settled = time.now().unix_nanos() - 50000000;
+    dsl.plugins sessions = plugins_for(u, hosts);
+    if (u.project) {
+        generate.refresh_libraries(sessions, u.root);
+        generate.refresh(sessions, u.root);
+        a.made = sessions.troubles;
+    }
+    load.program p = load.load(u.root, u.start, u.project, env.get("PPL_ALLOW_ELLIPSIS") is string, sessions, overlay, keep: keep);
+    if (loaded is fn(): void) {
+        loaded();
+    }
+    discard pulse.waits();
+    if (!p.errors.is_empty()) {
+        a.errors = p.errors;
+        return a;
+    }
+    a.files = p.files;
+    set<int> broken = set();
+    foreach (p.files as i => f) {
+        string k = f.module.starts_with("std.") ? "" : paths.file_key(f.path);
+        a.keys.push(k);
+        if (docs.has(k)) {
+            a.open[k] = docs.get(k, no_doc).text;
+        } elseif (k != "") {
+            stamp s = stamp_of(k);
+            a.stamps[k] = s.modified < settled ? s : stamp();
+        }
+        foreach (f.diags as d) {
+            broken.add(i);
+            a.diags.push(cdiag(file: i, lo: d.lo, hi: d.hi, message: d.message, notes: d.notes, fixes: d.fixes));
+        }
+    }
+    fn(array<load.file>): checker.checker declared = fn(array<load.file> files): checker.checker {
+        checker.checker c = new checker.checker(files);
+        c.test_mode = true;
+        c.has_start = u.start != "" && !files.is_empty();
+        c.from_plugins(p.dsl);
+        c.run();
+        return c;
+    } using (p, u);
+    if (only != "" && a.file_of(only) >= 0) {
+        checker.checker c = declared(p.files);
+        body.bodyck q = new body.bodyck(c);
+        q.only_file = a.file_of(only);
+        q.run();
+        a.finish(q, broken);
+        return a;
+    }
+    checker.checker c = declared(p.files.map(load.copy_of));
+    string k = u.key();
+    ?again.kept had = last is checks && last.of.has(k) ? last.of.get(k, no_check()) : null;
+    if (had is again.kept && last is checks) {
+        ?set<int> changed = had.changed(c.files);
+        if (changed is set<int>) {
+            // It is quick, so no request has to wait for long.
+            if (had.take(c, changed)) {
+                had.finish();
+                a.finish(had.b, broken);
+                return a;
+            }
+            a.spoiled = had.touched;
+            c = declared(p.files);
+        }
+    }
+    again.kept now = new again.kept(c);
+    now.b.yields = yields;
+    now.run();
+    // A program that does not parse has lost some of its declarations; the
+    // last one that has them all is better to go on from.
+    if (last is checks && now.usable && (broken.is_empty() || had is null || !had.usable)) {
+        last.of[k] = now;
+    }
+    if (!now.b.gives_way()) {
+        now.finish();
+    }
+    if (now.b.stopped) {
+        // A request came: this check is given up. Once all bodies are gone
+        // through, the next one goes on from them.
+        a.stopped = true;
+        now.b.stopped = false;
+        now.b.yields = false;
+        return a;
+    }
+    now.b.yields = false;
+    a.finish(now.b, broken);
+    return a;
+}

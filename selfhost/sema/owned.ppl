@@ -1,0 +1,2319 @@
+// Which objects have one owner all their life (section 12.2).
+//
+// An object has one owner when, at any time, one thing is responsible for
+// it: a variable, a field, an element of a collection or a call that gives
+// it back. It can then be freed at a known point, without a count. The
+// language does not ask for this, so nothing here is an error: an object
+// for which it cannot be shown keeps its count, with the reason.
+//
+// The pass follows every object from the `new` that makes it through the
+// whole program. Places are kept by kind, not one by one: a field is one
+// place for all objects of its class, and a collection is one place with
+// what is in it. Such a place is a `spot`. When an object may move from one
+// spot to another, the two are joined, since code that frees what is in a
+// spot must know whether it is counted. A group of joined spots is shared
+// when something gives an object in it a second owner, or may free one that
+// is still used; the first reason found is kept.
+//
+// What a value may be is a set of `origin`s: an object made here (or given
+// by a call or taken out of a collection), which this code owns; a
+// parameter; or one that a spot owns and this code only looks at.
+import sema.types;
+import sema.types.{ty};
+import sema.checker.{checker, clsinfo, fld, fnsig};
+import sema.body.{bodyck};
+import sema.hir.{hx, plc, sx, lcl, fparam, selx, armx, fnbody, X_LOCAL, X_BINARY, X_TERNARY, X_COALESCE, X_FIELD, X_CALL, X_BUILTIN, X_RECORD, X_WITH, X_TRY, X_MOVE, X_MATCH, X_CHECK, X_COERCE, X_ARRAY, X_MAP, X_SET, X_INDEX, X_COLL, X_COLLMUT, X_INCDEC, X_NARROW, X_OBJFIELD, X_STATIC, X_NEW, X_VIRTUAL, X_IFACECALL, X_CLOSURE, X_FNREF, X_CALLVALUE, X_FILL, X_PLACEADDR, X_SPAWN, X_WAIT, X_DEREF, X_LOCKTRY, X_SYNC, P_LOCAL, P_FIELD, OPENED, P_INDEX, P_OBJFIELD, P_STATIC, P_DEREF, S_LET, S_ASSIGN, S_ASSIGNOP, S_EXPR, S_BLOCK, S_IF, S_LOOP, S_FORRANGE, S_FORSTRING, S_FORCOLL, S_BREAK, S_CONTINUE, S_RETURN, S_CLOSE, S_ECHO, S_MATCH, S_CHECK, S_LOCK, S_SELECT};
+import sema.walk.{visitor, root, parts};
+import sema.effects.{calls_of, calls_value};
+import sema.keeps.{implementers, inner_types};
+import sema.load.{file};
+
+// The kinds of origin.
+const int O_SPOT = 0;
+const int O_OWNED = 1;
+const int O_PARAM = 2;
+
+record origin {
+    int k;
+    int spot;
+    // The expression that makes or gives the object, or the parameter.
+    int x = -1;
+}
+
+// Why a spot is shared: what happens, and where.
+record reason {
+    string what = "";
+    string hint = "";
+    int f = 0;
+    int lo = 0;
+}
+
+// One argument of a call: what it may be, and its type.
+record given {
+    set<int> from;
+    int ty;
+}
+
+// A store of one origin in a function.
+record store {
+    // Whether a variable still names the object afterwards.
+    bool live;
+    int x;
+}
+
+// What is found for one `new`.
+const int R_LOCAL = 0;
+const int R_OWNED = 1;
+const int R_COUNTED = 2;
+
+record site {
+    // The `new`.
+    int x;
+    int cls;
+    int f;
+    int lo;
+    int kind;
+    reason why = reason();
+    // The object may be part of a dead cycle, and other threads may
+    // reach it.
+    bool cyclic = false;
+    bool threads = false;
+}
+
+// The locals that a part of a body reads, and those it declares.
+class used_locals extends visitor {
+    set<int> reads = set();
+    set<int> lets = set();
+    construct(bodyck b) {
+        parent.construct(b);
+    }
+
+    fn on_expr(int x) {
+        hx e = this.b.h(x);
+        if (e.k == X_LOCAL || e.k == X_WAIT) {
+            discard this.reads.add(e.iv);
+        }
+    }
+
+    fn on_place(int p, bool whole) {
+        plc r = root(this.b, p);
+        if (r.k == P_LOCAL && !(whole && this.b.pl(p).k == P_LOCAL)) {
+            discard this.reads.add(r.a);
+        }
+    }
+
+    fn on_stmt(sx s) {
+        if (s.k == S_LET) {
+            discard this.lets.add(s.a);
+        }
+    }
+}
+
+// Whether a part of an expression may take an object of the classes `ks`
+// out of a collection or field.
+class takes extends visitor {
+    bool found = false;
+    construct(public ownership o, public set<int> ks) {
+        parent.construct(o.b);
+    }
+
+    fn on_expr(int x) {
+        hx e = this.b.h(x);
+        set<int> none = set();
+        array<int> fs = calls_of(this.b, e);
+        if (e.k == X_CALLVALUE) {
+            foreach (this.o.targets(e.a) as g => n) {
+                fs.push(g);
+            }
+        }
+        if (e.k == X_COLL && calls_value(this.b, e, false)) {
+            this.found = true;
+        }
+        foreach (fs as g) {
+            this.found = this.found || meet(this.o.frees.get(g, none), this.ks);
+        }
+    }
+
+    fn on_place(int p, bool whole) {
+        this.found = true;
+    }
+}
+
+fn joined(set<int> a, set<int> b): set<int> {
+    if (a.is_empty()) {
+        return b;
+    } elseif (b.is_empty()) {
+        return a;
+    }
+    return a.union(b);
+}
+
+// Whether something is in both.
+fn meet(set<int> a, set<int> b): bool {
+    set<int> less = a.length < b.length ? a : b;
+    set<int> more = a.length < b.length ? b : a;
+    foreach (less as x) {
+        if (more.has(x)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Sets of numbers by a number, which grow in place, also for the compiler in Rust: a copy of a large set
+// for each thing that comes into it would take long.
+class facts {
+    map<int, numbers> of = [];
+    readonly numbers nothing = new numbers(set());
+    construct() {}
+
+    fn get(int i, set<int> none): set<int> {
+        return this.of.has(i) ? this.of.get(i, this.nothing).all : none;
+    }
+
+    // Adds `x` to set `i`; whether it is new there.
+    fn add(int i, int x): bool {
+        if (this.of.has(i)) {
+            numbers had = this.of.get(i, this.nothing);
+            return had.all.add(x);
+        }
+        this.of[i] = new numbers(set(x));
+        return true;
+    }
+
+    // Adds all of `xs` to set `i`; whether any is new there.
+    fn add_all(int i, set<int> xs): bool {
+        if (!this.of.has(i)) {
+            this.of[i] = new numbers(xs);
+            return !xs.is_empty();
+        }
+        numbers had = this.of.get(i, this.nothing);
+        bool any = false;
+        foreach (xs as x) {
+            any = had.all.add(x) || any;
+        }
+        return any;
+    }
+}
+
+class numbers {
+    construct(public set<int> all) {}
+}
+
+class ownership {
+    // Spots: which other spot each one is joined to, and why its group is
+    // shared, kept at the group's first spot.
+    array<int> up = [];
+    map<string, int> spot_of = [];
+    map<int, reason> shared_by = [];
+
+    array<origin> origins = [];
+    map<int, int> origin_at = [];
+
+    // For each local of each function, what it may hold.
+    map<int, set<int>> holds = [];
+
+    // For each function: the parameters it keeps, those it gives back, the
+    // spots that own what it gives back, whether it gives back something
+    // new, the classes of the objects it may free, and the spots whose
+    // collections it changes.
+    facts keeps = new facts();
+    facts gives_param = new facts();
+    facts gives_spot = new facts();
+    set<int> gives_new = set();
+    facts frees = new facts();
+    facts changes = new facts();
+    // By a function and one that it calls: how many classes the second one
+    // freed and spots it changed when those became the first one's too. The
+    // sets only grow, so with the same number there is nothing new.
+    map<int, int> freed_of = [];
+    map<int, int> changed_of = [];
+    // The origins that a function stores somewhere, by function.
+    facts moved = new facts();
+
+    // A collection that a `foreach` goes through and one changed meanwhile.
+    // By the two spots, of 30 bits each.
+    map<int, reason> pairs = [];
+
+    // Objects stored at least once, or given back: they leave the function
+    // that makes them.
+    set<int> leaves = set();
+    set<int> thread_classes = set();
+    bool many_threads = false;
+    // The types of what closures captured, each once.
+    set<int> captured_types = set();
+    // The closures of the program; once `stays` is known, those of them that may leave
+    // their function (`know_stays`); and by a function type, the types of what those of
+    // that type captured.
+    array<int> closures = [];
+    array<int> kept_closures = [];
+    map<int, set<int>> kept_by = [];
+    bool knows_stays = false;
+    array<int> values = [];
+    // For each function type, what `targets` found.
+    map<int, map<int, int>> fitting = [];
+    array<int> sites = [];
+
+    map<int, set<int>> kinds_of = [];
+    map<int, set<int>> reach_of = [];
+    map<int, set<int>> class_reach = [];
+    map<int, bool> in_cycle = [];
+    map<int, set<int>> link_reach = [];
+    // What `called` gave.
+    map<int, string> names_shown = [];
+    map<int, array<int>> subs = [];
+    // How often a spot was made or joined: `inside_of` holds, for a type,
+    // the spots inside its values as they were at `inside_at`.
+    int turns = 0;
+    map<int, set<int>> inside_of = [];
+    map<int, int> inside_at = [];
+    // Whether a value of one type may lead to an object of another.
+    map<int, bool> leads_to = [];
+
+    // Where expressions run: the loop and the branch each one is in, what
+    // is around each loop, and where code leaves a loop or a function.
+    map<int, int> loop_of = [];
+    map<int, int> branch_of = [];
+    map<int, int> outer = [];
+    map<int, array<int>> exits = [];
+    // The order in which the expressions of a function run.
+    map<int, int> turn_of = [];
+    // For each origin, the turns of the expressions that store it.
+    facts stored_at = new facts();
+    // The functions that each function names.
+    map<int, set<int>> names = [];
+    // The origins that are stored on every way through the code.
+    set<int> sure = set();
+
+    // The function values that are only run by the call they are passed to
+    // (`sema/groups.ppl`): they only look at what they captured.
+    set<int> stays = set();
+
+    // The reads of a local after which nothing reads the value it has.
+    set<int> last = set();
+
+    // The classes of resources with a `destruct`, once they were looked for.
+    ?array<int> ends_with = null;
+
+    // Whether the last round found anything new.
+    bool grew = true;
+    // The first rounds only follow where objects go. What is shared is
+    // decided after that, since a store found late can show that an object
+    // is not freed at the end of a block.
+    bool deciding = false;
+
+    construct(public bodyck b) {}
+
+    fn c(): checker {
+        return this.b.c;
+    }
+
+    // ------------------------------------------------------------ types
+
+    // Class `k` and those that extend it.
+    fn with_subs(int k): array<int> {
+        if (!this.subs.has(k)) {
+            array<int> out = [];
+            foreach (this.c().classes as i => x) {
+                if (this.c().t.is_subclass(i, k)) {
+                    out.push(i);
+                }
+            }
+            this.subs[k] = out;
+        }
+        return this.subs.get(k, []);
+    }
+
+    // The classes that a value of type `t` refers to itself, resources
+    // included. Each type is looked at once: function types lead to all that
+    // closures captured, function types among them, so there are far too
+    // many ways through them to follow each.
+    fn classes_in(int t): set<int> {
+        return this.classes_by(t, false);
+    }
+
+    // The same; with `links`, a function value holds what the closures of its type
+    // captured that are kept, and else what any closure captured.
+    fn classes_by(int t, bool links): set<int> {
+        set<int> out = set();
+        set<int> seen = set();
+        array<int> todo = [t];
+        while (!todo.is_empty()) {
+            int at = todo.pop() ?? types.VOID;
+            if (!seen.add(at)) {
+                continue;
+            }
+            ty x = this.c().t.get(at);
+            if (x.k == types.K_CLASS) {
+                foreach (this.with_subs(x.a) as i) {
+                    discard out.add(i);
+                }
+            } elseif (x.k == types.K_IFACE) {
+                foreach (implementers(this.c(), x.a) as i) {
+                    discard out.add(i);
+                }
+            } elseif (x.k == types.K_FUNC) {
+                foreach (links ? this.kept_types(at) : this.captured_types as y) {
+                    todo.push(y);
+                }
+            } else {
+                foreach (inner_types(this.c(), x) as y) {
+                    todo.push(y);
+                }
+            }
+        }
+        return out;
+    }
+
+    // The classes of the counted objects that a value of type `t` refers to
+    // itself. A function value is left out: what it captures is counted.
+    fn kinds(int t): set<int> {
+        if (!this.kinds_of.has(t)) {
+            set<int> out = set();
+            if (this.c().t.kind(t) != types.K_FUNC) {
+                foreach (this.classes_in(t) as i) {
+                    if (!this.c().cls(i).is_res) {
+                        discard out.add(i);
+                    }
+                }
+            }
+            this.kinds_of[t] = out;
+        }
+        return this.kinds_of.get(t, set());
+    }
+
+    fn follows(int t): bool {
+        return !this.kinds(t).is_empty();
+    }
+
+    // The classes of the objects that may be freed when a value of type `t`
+    // goes: what it refers to, and what those objects hold.
+    fn reach(int t): set<int> {
+        if (!this.reach_of.has(t)) {
+            this.reach_of[t] = this.with_held(this.classes_in(t));
+        }
+        return this.reach_of.get(t, set());
+    }
+
+    // The classes `ks` and those of all the objects that theirs hold.
+    fn with_held(set<int> ks): set<int> {
+        set<int> out = set();
+        array<int> todo = ks.to_array();
+        while (!todo.is_empty()) {
+            int k = todo.pop() ?? 0;
+            if (!out.add(k)) {
+                continue;
+            }
+            foreach (this.held_by(k) as i) {
+                if (!out.has(i)) {
+                    todo.push(i);
+                }
+            }
+            int up = this.c().cls(k).parent;
+            if (up >= 0 && !out.has(up)) {
+                // The fields that the class inherits are named by it.
+                todo.push(up);
+            }
+        }
+        return out;
+    }
+
+    // The classes that the fields of class `k`, its own and those of the
+    // classes it extends, refer to.
+    fn held_by(int k): set<int> {
+        if (!this.class_reach.has(k)) {
+            set<int> out = set();
+            int at = k;
+            while (at >= 0) {
+                clsinfo x = this.c().cls(at);
+                foreach (x.fields as f) {
+                    out = joined(out, this.classes_in(f.ty));
+                }
+                at = x.parent;
+            }
+            this.class_reach[k] = out;
+        }
+        return this.class_reach.get(k, set());
+    }
+
+    // Called when `stays` is full. A closure in it, as one that is written in a call of
+    // `map`, never gets into an object that outlives its function, so no cycle that
+    // is found later goes through it: `cyclic` leaves out what only such ones captured.
+    // Nothing else may leave that out: they do hold it while they run.
+    fn know_stays() {
+        this.kept_closures = this.closures.filter(fn(int x) => !this.stays.has(x));
+        this.knows_stays = true;
+        // What was said before took every closure for one that is kept.
+        this.in_cycle = [];
+    }
+
+    // The types of what a kept closure of the function type `t` captured. A function
+    // type only fits itself, which `targets` goes by too.
+    fn kept_types(int t): set<int> {
+        if (!this.kept_by.has(t)) {
+            ty want = this.c().t.get(t);
+            set<int> out = set();
+            foreach (this.kept_closures as x) {
+                hx e = this.b.h(x);
+                if (e.ty == t || this.has_type(e.iv, e.xs.length, want)) {
+                    foreach (e.xs as a) {
+                        discard out.add(this.b.h(a).ty);
+                    }
+                }
+            }
+            this.kept_by[t] = out;
+        }
+        return this.kept_by.get(t, set());
+    }
+
+    // The classes that the fields of class `k` refer to, as far as a cycle goes.
+    fn linked_by(int k): set<int> {
+        if (!this.knows_stays) {
+            return this.held_by(k);
+        }
+        if (!this.link_reach.has(k)) {
+            set<int> out = set();
+            int at = k;
+            while (at >= 0) {
+                clsinfo x = this.c().cls(at);
+                foreach (x.fields as f) {
+                    out = joined(out, this.classes_by(f.ty, true));
+                }
+                at = x.parent;
+            }
+            this.link_reach[k] = out;
+        }
+        return this.link_reach.get(k, set());
+    }
+
+    // Whether objects of class `k` can form a cycle.
+    fn cyclic(int k): bool {
+        if (!this.in_cycle.has(k)) {
+            this.in_cycle[k] = this.leads_back(k);
+        }
+        return this.in_cycle.get(k, true);
+    }
+
+    fn leads_back(int k): bool {
+        set<int> seen = set();
+        array<int> todo = this.linked_by(k).to_array();
+        while (!todo.is_empty()) {
+            int i = todo.pop() ?? -1;
+            if (i == k) {
+                return true;
+            }
+            if (seen.add(i)) {
+                foreach (this.linked_by(i) as j) {
+                    todo.push(j);
+                }
+            }
+        }
+        return false;
+    }
+
+    fn place_ty(fnbody fun, int p): int {
+        types.types t = this.c().t;
+        plc x = this.b.pl(p);
+        if (x.k == P_LOCAL) {
+            return this.local_ty(fun, x.a);
+        } elseif (x.k == P_DEREF) {
+            return t.handle_inner(this.local_ty(fun, x.a));
+        } elseif (x.k != P_FIELD || x.cls == OPENED) {
+            return x.elem;
+        }
+        foreach (t.members(this.place_ty(fun, x.a)) as m) {
+            ty r = t.get(m);
+            if (r.k == types.K_RECORD) {
+                ?fld f = this.c().rec(r.a).fields.get(x.b);
+                if (f is fld) {
+                    return f.ty;
+                }
+            }
+        }
+        return types.UNKNOWN;
+    }
+
+    // Function `f` in a message: by its name or, for one without, its place.
+    fn called(int f): string {
+        if (!this.names_shown.has(f)) {
+            fnsig s = this.c().sig(f);
+            ?int at = s.name.find("@");
+            ?file x = this.c().files.get(s.file);
+            this.names_shown[f] = at is int && x is file ? "the function of " + x.shown + ":" + s.name.slice(at + 1) : "`" + s.name + "`";
+        }
+        return this.names_shown.get(f, "");
+    }
+
+    fn local_ty(fnbody fun, int l): int {
+        return (fun.locals.get(l) ?? lcl(name: "", ty: types.UNKNOWN)).ty;
+    }
+
+    // ------------------------------------------------------------ spots
+
+    fn spot(string name): int {
+        if (!this.spot_of.has(name)) {
+            this.spot_of[name] = this.up.length;
+            this.up.push(this.up.length);
+            this.turns++;
+        }
+        return this.spot_of.get(name, 0);
+    }
+
+    fn first(int s): int {
+        int at = s;
+        int next = this.up.get(at) ?? at;
+        while (next != at) {
+            // Every second step shortens the way for the next search.
+            int over = this.up.get(next) ?? next;
+            discard this.up[at] = over;
+            at = next;
+            next = this.up.get(at) ?? at;
+        }
+        return at;
+    }
+
+    fn join(int a, int b) {
+        int x = this.first(a);
+        int y = this.first(b);
+        if (x == y) {
+            return;
+        }
+        this.grew = true;
+        this.turns++;
+        int keep = x.min(y);
+        int gone = x.max(y);
+        discard this.up[gone] = keep;
+        if (this.shared_by.has(gone) && !this.shared_by.has(keep)) {
+            this.shared_by[keep] = this.shared_by.get(gone, reason());
+        }
+    }
+
+    // Whether `share` has nothing to do for a spot: this round only follows
+    // where objects go, or the spot is shared already. It stays so.
+    fn settled(int s): bool {
+        return !this.deciding || this.shared_by.has(this.first(s));
+    }
+
+    // `x` is the expression that shares it; for a `close`, -2 and below
+    // name the statement.
+    fn share(int s, string what, string hint, int x) {
+        if (!this.settled(s)) {
+            hx e = this.b.h(x);
+            sx y = this.b.st(-2 - x);
+            this.share_for(s, x <= -2 ? reason(what: what, hint: hint, f: y.f, lo: y.lo) : reason(what: what, hint: hint, f: e.f, lo: e.lo));
+        }
+    }
+
+    // The same with a reason that has its place.
+    fn share_for(int s, reason why) {
+        int at = this.first(s);
+        if (this.deciding && !this.shared_by.has(at)) {
+            this.grew = true;
+            this.shared_by[at] = why;
+        }
+    }
+
+    fn param_spot(int f, int i): int {
+        return this.spot("p{f}.{i}");
+    }
+
+    fn ret_spot(int f): int {
+        return this.spot("r{f}");
+    }
+
+    fn at_spot(int s): set<int> {
+        return this.origin_set(origin(k: O_SPOT, spot: s));
+    }
+
+    fn origin_set(origin o): set<int> {
+        // A spot and an expression each have fewer than 2^30 numbers.
+        int key = (o.k << 60) | (o.spot << 30) | (o.x + 1);
+        if (!this.origin_at.has(key)) {
+            this.origin_at[key] = this.origins.length;
+            this.origins.push(o);
+        }
+        set<int> out = set();
+        discard out.add(this.origin_at.get(key, 0));
+        return out;
+    }
+
+    fn org(int o): origin {
+        return this.origins.get(o) ?? origin(k: O_SPOT, spot: 0);
+    }
+
+    // What is inside `from`, for code that only looks at it.
+    fn view(set<int> from): set<int> {
+        set<int> out = set();
+        foreach (from as o) {
+            out = joined(out, this.at_spot(this.org(o).spot));
+        }
+        return out;
+    }
+
+    fn share_all(set<int> from, string what, string hint, int x) {
+        foreach (from as o) {
+            this.share(this.org(o).spot, what, hint, x);
+        }
+    }
+
+    fn note(facts to, int i, int x) {
+        if (to.add(i, x)) {
+            this.grew = true;
+        }
+    }
+
+    fn destructs(): array<int> {
+        ?array<int> have = this.ends_with;
+        if (have is array<int>) {
+            return have;
+        }
+        array<int> out = [];
+        foreach (this.c().classes as i => k) {
+            if (k.dtor >= 0) {
+                out.push(i);
+            }
+        }
+        this.ends_with = out;
+        return out;
+    }
+
+    // Whether loop `inner` is `loop` or inside it.
+    fn within(int inner, int loop): bool {
+        int at = inner;
+        while (at > 0 && at != loop) {
+            at = this.outer.get(at, 0);
+        }
+        return at == loop;
+    }
+
+    // Whether a value of type `from` may lead to an object that one of
+    // type `into` refers to.
+    fn leads(int from, int into): bool {
+        int key = (from << 31) | into;
+        if (!this.leads_to.has(key)) {
+            this.leads_to[key] = meet(this.reach(from), this.kinds(into));
+        }
+        return this.leads_to.get(key, true);
+    }
+
+    // The spots that something inside a value of type `t` may be in.
+    fn inside(int t): set<int> {
+        if (this.inside_at.get(t, -1) != this.turns) {
+            this.inside_of[t] = this.field_spots(this.reach(t));
+            this.inside_at[t] = this.turns;
+        }
+        return this.inside_of.get(t, set());
+    }
+
+    // The spots that the fields of the classes `ks` are.
+    fn field_spots(set<int> ks): set<int> {
+        set<int> out = set();
+        foreach (ks as k) {
+            int n = this.c().cls(k).fields.length;
+            for (int i = 0; i < n; i++) {
+                string name = "f{k}.{i}";
+                if (this.spot_of.has(name)) {
+                    discard out.add(this.first(this.spot(name)));
+                }
+            }
+        }
+        return out;
+    }
+
+    // ------------------------------------------------------------ calls
+
+    // The functions that a call of function value `fv` may run, and how
+    // many of the first parameters of each take what it captured.
+    fn targets(int fv): map<int, int> {
+        map<int, int> out = [];
+        hx e = this.b.h(this.plain(fv));
+        if (e.k == X_FNREF) {
+            out[e.iv] = 0;
+        } elseif (e.k == X_CLOSURE) {
+            out[e.iv] = e.xs.length;
+        } elseif (this.fitting.has(e.ty)) {
+            out = this.fitting.get(e.ty, []);
+        } else {
+            ty want = this.c().t.get(e.ty);
+            foreach (this.values as f) {
+                int first = this.b.fun(f).params.length - want.list.length;
+                if (want.k != types.K_FUNC) {
+                    out[f] = 0;
+                } elseif (first >= 0 && this.has_type(f, first, want)) {
+                    out[f] = first;
+                }
+            }
+            this.fitting[e.ty] = out;
+        }
+        return out;
+    }
+
+    // Whether function `f`, without its first parameters, has the function
+    // type `want`. A function type only fits itself.
+    fn has_type(int f, int first, ty want): bool {
+        fnbody x = this.b.fun(f);
+        foreach (x.params as i => p) {
+            if (i >= first && p.ty != (want.list.get(i - first) ?? -1) && p.ty != types.UNKNOWN) {
+                return false;
+            }
+        }
+        return x.ret == want.b || x.ret == types.UNKNOWN || x.ret == types.NEVER;
+    }
+
+    // `x` without the conversions around it.
+    fn plain(int x): int {
+        int at = x;
+        hx e = this.b.h(at);
+        while (e.k == X_COERCE || e.k == X_NARROW || e.k == X_FILL || e.k == X_MOVE) {
+            at = e.a;
+            e = this.b.h(at);
+        }
+        return at;
+    }
+}
+
+// One function: first what each local may hold, then, from the end to the
+// start, what each store, call and change does while later code still uses
+// other objects.
+class follower {
+    // What the expressions around the code have already read and use once
+    // it has run, such as the first argument while the second one runs.
+    array<given> pending = [];
+    // The locals that code further on still reads.
+    set<int> live = set();
+    // For each loop around the code: the locals read after it and at its
+    // next turn.
+    array<set<int>> after = [];
+    array<set<int>> again = [];
+    // The loop the code is in, the one around each loop, and the loop in
+    // which each expression runs.
+    int loop = 0;
+    // The collections that `foreach` statements around the code go through.
+    array<set<int>> walked = [];
+    map<int, array<store>> stores = [];
+    set<int> moved = set();
+
+    construct(public ownership o, public int f, public fnbody fun) {
+        this.moved = o.moved.get(f, set());
+    }
+
+    fn e(int x): hx {
+        return this.o.b.h(x);
+    }
+
+    fn local(int l): set<int> {
+        return this.o.holds.get((this.f << 24) | l, set());
+    }
+
+    fn add_local(int l, set<int> from) {
+        if (l < 0 || from.is_empty()) {
+            return;
+        }
+        set<int> was = this.local(l);
+        set<int> now = joined(was, from);
+        if (now.length != was.length) {
+            this.o.grew = true;
+            this.o.holds[(this.f << 24) | l] = now;
+            // What a variable owns is freed in one way, so all it may hold
+            // is counted or none of it is.
+            array<int> all = now.to_array();
+            if (all.any(fn(int i) => this.o.org(i).k == O_OWNED)) {
+                int one = this.o.org(all.first() ?? 0).spot;
+                foreach (all as i) {
+                    this.o.join(one, this.o.org(i).spot);
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ origins
+
+    fn owned(string name, int x): set<int> {
+        return this.o.origin_set(origin(k: O_OWNED, spot: this.o.spot(name), x: x));
+    }
+
+    // What expression `x` may be.
+    fn from(int x): set<int> {
+        if (x < 0) {
+            return set();
+        }
+        hx e = this.e(x);
+        int k = e.k;
+        if (!this.o.follows(e.ty)) {
+            return set();
+        }
+        if (k == X_LOCAL) {
+            return this.local(e.iv);
+        } elseif (k == X_TRY || k == X_MOVE || k == X_COERCE || k == X_NARROW || k == X_FILL) {
+            return this.from(e.a);
+        } elseif (k == X_TERNARY) {
+            return joined(this.from(e.b), this.from(e.c));
+        } elseif (k == X_COALESCE) {
+            return joined(this.from(e.a), this.from(e.b));
+        } elseif (k == X_FIELD || k == X_INDEX) {
+            return this.o.view(this.from(e.a));
+        } elseif (k == X_OBJFIELD) {
+            int cls = e.b;
+            int i = e.iv;
+            return this.o.at_spot(this.o.spot("f{cls}.{i}"));
+        } elseif (k == X_STATIC) {
+            int cls = e.b;
+            int i = e.iv;
+            return this.o.at_spot(this.o.spot("s{cls}.{i}"));
+        } elseif (k == X_NEW || k == X_RECORD || k == X_WITH || k == X_ARRAY || k == X_SET || k == X_MAP) {
+            return this.owned("x{x}", x);
+        } elseif (k == X_CALL || k == X_VIRTUAL || k == X_IFACECALL) {
+            set<int> out = set();
+            foreach (calls_of(this.o.b, e) as g) {
+                out = joined(out, this.given_back(g, e.xs.map(fn(int a) => given(from: this.from(a), ty: this.e(a).ty)), x));
+            }
+            return out;
+        } elseif (k == X_CALLVALUE) {
+            set<int> out = set();
+            foreach (this.o.targets(e.a) as g => n) {
+                out = joined(out, this.given_back(g, this.value_args(g, n, e.a, e.xs.map(fn(int a) => given(from: this.from(a), ty: this.e(a).ty))), x));
+            }
+            return out;
+        } elseif (k == X_MATCH || k == X_CHECK) {
+            set<int> out = set();
+            foreach (e.xs as a) {
+                out = joined(out, this.from(this.o.b.ar(a).x));
+            }
+            return out;
+        } elseif (k == X_COLLMUT) {
+            return this.owned("t{x}", x);
+        } elseif (k == X_COLL) {
+            return this.from_coll(e, x);
+        } elseif (k == X_DEREF) {
+            return this.in_shared(e.iv, x);
+        }
+        // A thread's result, what came through a channel, and the few
+        // built-ins that give objects.
+        return this.owned("u{x}", x);
+    }
+
+    // What a method that reads a collection gives.
+    fn from_coll(hx e, int x): set<int> {
+        set<int> inside = this.o.view(this.from(e.xs.first() ?? -1));
+        string m = e.s;
+        if (m == "first" || m == "last" || m == "get" || m == "find") {
+            return inside;
+        } elseif (m == "get_or") {
+            return joined(inside, this.from(e.xs.get(2) ?? -1));
+        }
+        return this.owned("x{x}", x);
+    }
+
+    // What function `g` gives back when called with `args`.
+    fn given_back(int g, array<given> args, int x): set<int> {
+        set<int> out = set();
+        if (this.o.gives_new.has(g)) {
+            out = this.o.origin_set(origin(k: O_OWNED, spot: this.o.ret_spot(g), x: x));
+        }
+        foreach (this.o.gives_spot.get(g, set()) as s) {
+            out = joined(out, this.o.at_spot(s));
+        }
+        foreach (this.o.gives_param.get(g, set()) as i) {
+            ?given a = args.get(i);
+            if (a is given) {
+                out = joined(out, a.from);
+            }
+        }
+        return out;
+    }
+
+    // The arguments of function `g` when it is called as a value: what it
+    // captured, which is counted, and then `args`.
+    fn value_args(int g, int captured, int fv, array<given> args): array<given> {
+        array<given> out = [];
+        hx e = this.e(this.o.plain(fv));
+        for (int i = 0; i < captured; i++) {
+            int x = e.k == X_CLOSURE ? (e.xs.get(i) ?? -1) : -1;
+            set<int> none = set();
+            out.push(x < 0 ? given(from: none, ty: types.VOID) : given(from: this.o.view(this.from(x)), ty: this.e(x).ty));
+        }
+        foreach (args as a) {
+            out.push(a);
+        }
+        return out;
+    }
+
+    // The spots of the collection or record that place `p` is in or is.
+    fn place_spots(int p): set<int> {
+        plc r = root(this.o.b, p);
+        if (r.k == P_LOCAL) {
+            return this.o.view(this.local(r.a));
+        } elseif (r.k == P_OBJFIELD) {
+            int cls = r.cls;
+            int i = r.b;
+            return this.o.at_spot(this.o.spot("f{cls}.{i}"));
+        } elseif (r.k == P_STATIC) {
+            int cls = r.a;
+            int i = r.b;
+            return this.o.at_spot(this.o.spot("s{cls}.{i}"));
+        }
+        return this.in_shared(r.a, -1);
+    }
+
+    // What is in the `shared` local `l`: any thread may use it.
+    fn in_shared(int l, int x): set<int> {
+        int f = this.f;
+        int s = this.o.spot("d{f}.{l}");
+        string name = this.shown(l);
+        this.o.share(s, "kept in {name}, which is `shared`", "", x);
+        return this.o.at_spot(s);
+    }
+
+    // ------------------------------------------------------------ events
+
+    fn shown(int l): string {
+        string name = (this.fun.locals.get(l) ?? lcl(name: "", ty: types.UNKNOWN)).name;
+        return name == "" ? "a value" : "`{name}`";
+    }
+
+    // Whether a local that is read later still names origin `i`.
+    fn named_later(int i): bool {
+        foreach (this.live as l) {
+            if (this.local(l).has(i)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Whether the code here may run twice for object `i`: it is made
+    // outside a loop around the code, or a variable still holds it at the
+    // next turn.
+    fn runs_again(int i): bool {
+        origin a = this.o.org(i);
+        int made = a.k == O_OWNED ? this.o.loop_of.get(a.x, 0) : 0;
+        if (!this.o.within(made, this.loop)) {
+            return true;
+        }
+        foreach (this.again as ls) {
+            foreach (ls as l) {
+                if (this.local(l).has(i)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Whether object `i` may already be stored somewhere when `x` runs.
+    fn moved_before(int i, int x): bool {
+        if (!this.moved.has(i)) {
+            return false;
+        }
+        origin a = this.o.org(i);
+        int made = a.k == O_OWNED ? this.o.loop_of.get(a.x, 0) : 0;
+        int at = this.o.turn_of.get(x, 0);
+        set<int> none = set();
+        if (this.loop != made) {
+            return true;
+        }
+        foreach (this.o.stored_at.get(i, none) as s) {
+            if (s <= at) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Whether a store at `x` is reached whenever object `i` is made.
+    fn always_stored(int i, int x): bool {
+        origin a = this.o.org(i);
+        int made = a.k == O_OWNED ? this.o.branch_of.get(a.x, 0) : 0;
+        if (made != this.o.branch_of.get(x, 0)) {
+            return false;
+        }
+        int from = a.k == O_OWNED ? this.o.turn_of.get(a.x, 0) : -1;
+        int to = this.o.turn_of.get(x, 0);
+        return !this.o.exits.get(this.f, []).any(fn(int at) => at > from && at < to);
+    }
+
+    // An object goes to the spots `to`, at expression `x`.
+    // `used`: its value is used again after that, without a variable.
+    fn keep(set<int> from, set<int> to, int x, bool back = false, bool used = false) {
+        foreach (from as i) {
+            origin a = this.o.org(i);
+            if (a.k == O_SPOT) {
+                string what = back ? "given back while something else still holds it" : "stored here while something else still holds it";
+                this.o.share(a.spot, what, "store it in one place only; elsewhere keep an index or a key", x);
+                this.o.share_all(to, what, "store it in one place only; elsewhere keep an index or a key", x);
+                continue;
+            }
+            foreach (to as j) {
+                this.o.join(a.spot, this.o.org(j).spot);
+            }
+            if (a.k == O_OWNED) {
+                discard this.o.leaves.add(i);
+            } else {
+                this.o.note(this.o.keeps, this.f, a.x);
+            }
+            if (!back) {
+                // Nothing in this function runs after a `return`.
+                this.o.note(this.o.moved, this.f, i);
+                this.o.note(this.o.stored_at, i, this.o.turn_of.get(x, 0));
+            }
+            if (!this.o.sure.has(i) && this.always_stored(i, x)) {
+                discard this.o.sure.add(i);
+                this.o.grew = true;
+            }
+            if (this.o.settled(a.spot)) {
+                // The rest only says why it is shared.
+                continue;
+            }
+            bool live = !back && (used || this.named_later(i));
+            if (!back && this.runs_again(i)) {
+                this.o.share(a.spot, "stored here at each turn of a loop", "make a new object at each turn, store it once, or pass it as an argument instead of keeping it", x);
+            }
+            array<store> was = this.stores.get(i, []);
+            foreach (was as s) {
+                if (s.live || live) {
+                    // The walk goes backwards, so `s` comes later.
+                    this.o.share(a.spot, "stored here a second time", "store it in one place only; elsewhere keep an index or a key", s.x);
+                }
+            }
+            // Once more the same one would say nothing else.
+            store now = store(live: live, x: x);
+            if (!was.contains(now)) {
+                was.push(now);
+                this.stores[i] = was;
+            }
+        }
+    }
+
+    // Objects of the classes `gone` may be freed at `x`: none of them may
+    // be one that later code, or an argument in `args`, only looks at.
+    // `by` is the function that is called, or -1.
+    fn lets_go(set<int> goes, array<given> args, int x, string what, int by = -1) {
+        if (goes.is_empty() || !this.o.deciding) {
+            return;
+        }
+        // A resource's `destruct` may free more.
+        set<int> gone = goes;
+        foreach (this.o.destructs() as k) {
+            if (goes.has(k)) {
+                gone = joined(gone, this.o.frees.get(this.o.c().cls(k).dtor, set()));
+            }
+        }
+        string hint = "use it before this line, or take it out of the collection or field first";
+        foreach (this.live as l) {
+            int t = this.o.local_ty(this.fun, l);
+            if (this.o.follows(t) && meet(this.o.kinds(t), gone)) {
+                foreach (this.local(l) as i) {
+                    origin a = this.o.org(i);
+                    if ((a.k == O_SPOT || this.moved.has(i)) && !this.o.settled(a.spot)) {
+                        string name = this.shown(l);
+                        this.o.share(a.spot, "{name} is still used after {what}, which may free it", hint, x);
+                    }
+                }
+            }
+        }
+        foreach (this.pending as a) {
+            if (!meet(this.o.kinds(a.ty), gone)) {
+                continue;
+            }
+            foreach (a.from as i) {
+                origin y = this.o.org(i);
+                if ((y.k == O_SPOT || this.moved.has(i)) && !this.o.settled(y.spot)) {
+                    this.o.share(y.spot, "read before {what}, which may free it, and used after it", hint, x);
+                }
+            }
+        }
+        foreach (args as a) {
+            if (!meet(this.o.kinds(a.ty), gone)) {
+                continue;
+            }
+            foreach (a.from as i) {
+                origin y = this.o.org(i);
+                if ((y.k == O_SPOT || this.moved.has(i)) && !this.o.settled(y.spot)) {
+                    this.o.share(y.spot, "passed to {what}, which may free it", hint, x);
+                }
+            }
+        }
+        foreach (this.walked as w) {
+            foreach (w as i) {
+                foreach (this.spot_kinds(i).intersect(gone) as k) {
+                    this.o.share(this.o.org(i).spot, "a `foreach` goes through it during {what}, which may free it", hint, x);
+                    break;
+                }
+            }
+        }
+        int key = (this.f << 24) | by;
+        if (by < 0 || this.o.freed_of.get(key, 0) != gone.length) {
+            this.frees(gone);
+            if (by >= 0) {
+                this.o.freed_of[key] = gone.length;
+            }
+        }
+    }
+
+    // The classes seen in what a `foreach` goes through.
+    map<int, set<int>> walk_kinds = [];
+    fn spot_kinds(int i): set<int> {
+        return this.walk_kinds.get(i, set());
+    }
+
+    fn frees(set<int> gone) {
+        if (this.o.frees.add_all(this.f, gone)) {
+            this.o.grew = true;
+        }
+    }
+
+    // A collection or record in the spots `at` changes at `x`.
+    fn changed(set<int> at, int x) {
+        if (!this.o.deciding) {
+            return;
+        }
+        set<int> spots = set();
+        foreach (at as i) {
+            int s = this.o.org(i).spot;
+            this.o.note(this.o.changes, this.f, s);
+            discard spots.add(s);
+        }
+        this.changed_in_turn(spots, x);
+    }
+
+    // The same for these spots while a `foreach` around the code goes through
+    // a collection: that may be the one that changes.
+    fn changed_in_turn(set<int> spots, int x) {
+        if (!this.o.deciding || this.walked.is_empty()) {
+            return;
+        }
+        array<int> around = [];
+        foreach (this.walked as w) {
+            foreach (w as j) {
+                int s = this.o.org(j).spot;
+                if (!this.o.settled(s)) {
+                    around.push(s);
+                }
+            }
+        }
+        if (around.is_empty()) {
+            return;
+        }
+        hx e = this.e(x);
+        reason why = reason(what: "changed here while a `foreach` goes through it, which copies it", hint: "collect the changes and make them after the loop", f: e.f, lo: e.lo);
+        foreach (spots as s) {
+            if (!this.o.settled(s)) {
+                foreach (around as other) {
+                    this.o.pairs[(s << 30) | other] = why;
+                }
+            }
+        }
+    }
+
+    // An object goes into a field or collection of something in `into`:
+    // refused when the object may hold that thing itself, since nothing
+    // outside would then own the two. `x` is the object's expression.
+    fn may_tie(set<int> into, int into_t, set<int> from, int from_t, int x) {
+        if (into_t < 0 || into.is_empty() || !this.o.leads(from_t, into_t)) {
+            return;
+        }
+        foreach (into as i) {
+            origin a = this.o.org(i);
+            bool moved = this.moved_before(i, x);
+            if (a.k != O_SPOT && !moved) {
+                continue;
+            }
+            // Whether something inside the object may be there.
+            int at = this.o.first(a.spot);
+            bool there = this.o.inside(from_t).has(at);
+            foreach (from as j) {
+                there = there || this.o.first(this.o.org(j).spot) == at;
+            }
+            if (there && (moved || !this.is_new(x, from, this.o.kinds(into_t)))) {
+                string what = "the two objects here may hold each other";
+                string hint = "keep a pointer in one direction only, and an index or a key in the other";
+                this.o.share_all(from, what, hint, x);
+                this.o.share_all(into, what, hint, x);
+                return;
+            }
+        }
+    }
+
+    // Whether `x` is an object that was just made, and making it took
+    // nothing of the classes `ks` out of where it was.
+    fn is_new(int x, set<int> from, set<int> ks): bool {
+        if (this.e(this.o.plain(x)).k == X_LOCAL) {
+            return false;
+        }
+        foreach (from as i) {
+            if (this.o.org(i).k != O_OWNED) {
+                return false;
+            }
+        }
+        takes t = new takes(this.o, ks);
+        t.expr(x);
+        return !t.found;
+    }
+
+    // A call of function `g` with `args`; `at` holds the expression of each
+    // argument, or -1.
+    fn call(int g, array<given> args, array<int> at, int x) {
+        set<int> kept = this.o.keeps.get(g, set());
+        set<int> given_on = this.o.gives_param.get(g, set());
+        string name = this.o.called(g);
+        set<int> seen = set();
+        set<int> twice = set();
+        foreach (args as i => a) {
+            foreach (a.from as j) {
+                if (!seen.add(j)) {
+                    discard twice.add(j);
+                }
+            }
+        }
+        array<given> looked = args;
+        foreach (at as ax) {
+            int cx = ax < 0 ? -1 : this.o.plain(ax);
+            if (cx < 0 || !this.o.stays.has(cx)) {
+                continue;
+            }
+            // What a function value passed here captured: the call may use
+            // it all the time it runs.
+            hx c = this.e(cx);
+            set<int> keeps = this.o.keeps.get(c.iv, set());
+            set<int> gives = this.o.gives_param.get(c.iv, set());
+            foreach (c.xs as i => y) {
+                set<int> from = this.from(y);
+                looked.push(given(from: from, ty: this.e(y).ty));
+                if (keeps.has(i) || gives.has(i)) {
+                    this.o.share_all(from, "captured by a function value that keeps it or gives it back", "pass it as an argument", y);
+                }
+            }
+        }
+        this.lets_go(this.o.frees.get(g, set()), looked, x, "the call of {name}", g);
+        set<int> changes = this.o.changes.get(g, set());
+        int key = (this.f << 24) | g;
+        if (this.o.deciding && this.o.changed_of.get(key, 0) != changes.length) {
+            if (this.o.changes.add_all(this.f, changes)) {
+                this.o.grew = true;
+            }
+            this.o.changed_of[key] = changes.length;
+        }
+        this.changed_in_turn(changes, x);
+        foreach (args as i => a) {
+            if (!kept.has(i)) {
+                continue;
+            }
+            int ax = at.get(i) ?? -1;
+            foreach (a.from as j) {
+                if (twice.has(j)) {
+                    this.o.share(this.o.org(j).spot, "passed twice to {name}, which keeps it", "store it in one place only; elsewhere keep an index or a key", x);
+                }
+            }
+            this.keep(a.from, this.o.at_spot(this.o.param_spot(g, i)), ax < 0 ? x : ax, used: given_on.has(i));
+            foreach (args as j => into) {
+                if (i != j && ax >= 0) {
+                    this.may_tie(into.from, into.ty, a.from, a.ty, ax);
+                }
+            }
+        }
+    }
+
+    // The functions that a method of a collection calls for its elements.
+    fn call_each(hx e, set<int> inside, int elem, int x) {
+        foreach (e.xs as a) {
+            if (this.o.c().t.kind(this.e(a).ty) != types.K_FUNC) {
+                continue;
+            }
+            foreach (this.o.targets(a) as g => n) {
+                array<given> args = this.value_args(g, n, a, []);
+                int all = this.o.b.fun(g).params.length;
+                while (args.length < all) {
+                    fnbody gf = this.o.b.fun(g);
+                    ?int t = gf.params.map(fn(fparam p) => p.ty).get(args.length);
+                    args.push(given(from: inside, ty: t ?? elem));
+                }
+                this.call(g, args, [], x);
+                if (e.s == "map" || e.s == "reduce") {
+                    this.keep(this.given_back(g, args, x), this.from(x), x);
+                }
+            }
+        }
+    }
+
+    // What expression `x` itself does, once the ones inside it have run.
+    fn event(int x) {
+        hx e = this.e(x);
+        int k = e.k;
+        if (k == X_CALL || k == X_VIRTUAL || k == X_IFACECALL) {
+            array<given> args = e.xs.map(fn(int a) => given(from: this.from(a), ty: this.e(a).ty));
+            foreach (calls_of(this.o.b, e) as g) {
+                this.call(g, args, e.xs, x);
+                this.from_loose(g, e.xs, x);
+            }
+        } elseif (k == X_NEW) {
+            int g = this.o.c().cls(e.iv).ctor;
+            if (g >= 0) {
+                set<int> none = set();
+                array<given> args = [given(from: none, ty: types.VOID)];
+                array<int> at = [-1];
+                foreach (e.xs as a) {
+                    args.push(given(from: this.from(a), ty: this.e(a).ty));
+                    at.push(a);
+                }
+                this.call(g, args, at, x);
+                if (this.o.keeps.get(g, set()).has(0)) {
+                    this.o.share_all(this.from(x), "its `construct` stores `this`", "store the object after `new`", x);
+                }
+            }
+        } elseif (k == X_CALLVALUE) {
+            array<given> args = e.xs.map(fn(int a) => given(from: this.from(a), ty: this.e(a).ty));
+            foreach (this.o.targets(e.a) as g => n) {
+                array<int> at = [];
+                for (int i = 0; i < n; i++) {
+                    at.push(-1);
+                }
+                foreach (e.xs as a) {
+                    at.push(a);
+                }
+                this.call(g, this.value_args(g, n, e.a, args), at, x);
+                this.from_loose(g, at, x);
+            }
+        } elseif (k == X_RECORD || k == X_ARRAY || k == X_SET || k == X_MAP) {
+            foreach (e.xs as a) {
+                this.keep(this.from(a), this.from(x), a);
+            }
+        } elseif (k == X_WITH) {
+            this.o.share_all(this.from(e.a), "copied by `with`", "change the record in place", x);
+            for (int i = 1; i < e.xs.length; i += 2) {
+                int a = e.xs.get(i) ?? -1;
+                this.keep(this.from(a), this.from(x), a);
+            }
+        } elseif (k == X_COLL) {
+            this.coll(e, x);
+        } elseif (k == X_COLLMUT) {
+            this.coll_change(e, x);
+        } elseif (k == X_CLOSURE) {
+            foreach (e.xs as a) {
+                this.o.share_all(this.from(a), "captured by a closure", "pass it as an argument", x);
+            }
+        } elseif (k == X_SPAWN) {
+            string name = this.o.called(e.iv);
+            foreach (e.xs as i => a) {
+                this.o.share_all(this.from(a), "used by the thread that runs {name}", "", a);
+                this.o.share(this.o.param_spot(e.iv, i), "used by the thread that runs {name}", "", a);
+            }
+            this.o.share(this.o.ret_spot(e.iv), "given back by the thread that runs {name}", "", x);
+        } elseif (k == X_SYNC || k == X_BUILTIN || k == X_WAIT) {
+            foreach (e.xs as a) {
+                this.o.share_all(this.from(a), k == X_SYNC ? "sent to another thread" : "used in a way that is not followed", "", a);
+            }
+            this.o.share_all(this.from(x), k == X_BUILTIN ? "comes from a built-in function" : "comes from another thread", "", x);
+        } elseif (k == X_OBJFIELD || k == X_FIELD || k == X_INDEX) {
+            this.looks_into(e.a, x);
+        }
+    }
+
+    // `x` looks at a part of `base`. When `base` is an object that no local
+    // owns, it is freed at the end of the statement, so its parts would not
+    // last.
+    fn looks_into(int base, int x) {
+        hx e = this.e(this.o.plain(base));
+        if (e.k == X_LOCAL || !this.o.follows(this.e(x).ty)) {
+            return;
+        }
+        bool loose = e.k == X_WAIT;
+        foreach (this.from(base) as i) {
+            loose = loose || this.o.org(i).k == O_OWNED;
+        }
+        if (loose) {
+            this.o.share_all(this.o.view(this.from(x)), "read from an object that no variable holds", "keep that object in a variable first", x);
+        }
+    }
+
+    // `g`, called with the arguments `xs`, may give back a part of one of
+    // them. An argument that no variable holds is freed at the end of the
+    // statement.
+    fn from_loose(int g, array<int> xs, int x) {
+        int t = this.e(x).ty;
+        if (!this.o.follows(t)) {
+            return;
+        }
+        set<int> none = set();
+        set<int> kept = this.o.keeps.get(g, none);
+        foreach (xs as i => a) {
+            if (a < 0 || kept.has(i) || this.e(this.o.plain(a)).k == X_LOCAL || !meet(this.o.reach(this.e(a).ty), this.o.kinds(t))) {
+                continue;
+            }
+            bool loose = this.o.c().t.holds_resource(this.e(a).ty);
+            foreach (this.from(a) as j) {
+                loose = loose || this.o.org(j).k == O_OWNED;
+            }
+            if (loose) {
+                foreach (this.from(x) as j) {
+                    origin b = this.o.org(j);
+                    if (b.k == O_SPOT) {
+                        this.o.share(b.spot, "read from an object that no variable holds", "keep that object in a variable first", x);
+                    }
+                }
+            }
+        }
+    }
+
+    fn coll(hx e, int x) {
+        int c = e.xs.first() ?? -1;
+        set<int> inside = this.o.view(this.from(c));
+        string m = e.s;
+        this.call_each(e, inside, this.e(c).ty, x);
+        if (!this.o.follows(e.ty)) {
+            return;
+        }
+        if (m == "first" || m == "last" || m == "get" || m == "find" || m == "get_or") {
+            this.looks_into(c, x);
+        } elseif (m != "map" && m != "reduce") {
+            foreach (e.xs as a) {
+                this.o.share_all(this.from(a), "copied into a new collection by `{m}`", "go through the collection itself, or use `filter` only to count and test", x);
+            }
+            this.o.share_all(this.from(x), "copied into a new collection by `{m}`", "go through the collection itself, or use `filter` only to count and test", x);
+        } elseif (m == "reduce") {
+            this.keep(this.from(e.xs.get(1) ?? -1), this.from(x), x);
+        }
+    }
+
+    // `push`, `remove` and the other methods that change a collection.
+    fn coll_change(hx e, int x) {
+        set<int> at = this.place_spots(e.a);
+        int t = this.o.place_ty(this.fun, e.a);
+        string m = e.s;
+        this.call_each(e, at, t, x);
+        if (!this.o.follows(t)) {
+            return;
+        }
+        this.changes_copy(e.a, x);
+        this.changed(at, x);
+        if (m == "clear" || m == "remove" || m == "truncate" || m == "pop") {
+            this.lets_go(this.o.reach(t), [], x, "`{m}`");
+        }
+        if (m == "push_all") {
+            // The items are in both arrays from here on.
+            foreach (e.xs as a) {
+                this.o.share_all(this.from(a), "copied into another array by `push`", "push the items one by one", a);
+            }
+            this.o.share_all(at, "copied into another array by `push`", "push the items one by one", x);
+            return;
+        }
+        foreach (e.xs as a) {
+            if (this.o.follows(this.e(a).ty)) {
+                this.keep(this.from(a), at, a);
+                this.ties_place(e.a, a);
+            }
+        }
+        // What `pop` and `remove` give is taken out of the collection.
+        foreach (this.from(x) as i) {
+            foreach (at as j) {
+                this.o.join(this.o.org(i).spot, this.o.org(j).spot);
+            }
+        }
+    }
+
+    // Collections and records are values: one that a local shares with
+    // something else is copied when it changes, and what is in it then has
+    // two owners.
+    fn changes_copy(int p, int x) {
+        plc r = root(this.o.b, p);
+        if (r.k != P_LOCAL) {
+            return;
+        }
+        foreach (this.local(r.a) as i) {
+            origin a = this.o.org(i);
+            bool other = a.k != O_OWNED || this.moved_before(i, x);
+            foreach (this.live as l) {
+                other = other || (l != r.a && this.local(l).has(i));
+            }
+            if (other) {
+                string name = this.shown(r.a);
+                this.o.share(a.spot, "{name} is a copy that is changed here", "change the collection where it is kept", x);
+            }
+        }
+    }
+
+    // Object `x` goes into place `p`.
+    fn ties_place(int p, int x) {
+        plc r = root(this.o.b, p);
+        if (r.k == P_OBJFIELD) {
+            this.may_tie(this.from(r.a), this.e(r.a).ty, this.from(x), this.e(x).ty, x);
+        }
+    }
+
+    // ------------------------------------------------------------ the walk
+
+    fn expr(int x) {
+        if (x < 0) {
+            return;
+        }
+        hx e = this.e(x);
+        int k = e.k;
+        if (k == X_LOCAL || k == X_WAIT) {
+            if (k == X_WAIT) {
+                this.event(x);
+            }
+            if (k == X_LOCAL && !this.live.has(e.iv)) {
+                discard this.o.last.add(x);
+            }
+            discard this.live.add(e.iv);
+        } elseif (k == X_TERNARY) {
+            set<int> then = this.live;
+            this.expr(e.b);
+            set<int> yes = this.live;
+            this.live = then;
+            this.expr(e.c);
+            this.live = joined(this.live, yes);
+            this.expr(e.a);
+        } elseif (k == X_COALESCE || (k == X_BINARY && (e.s == "&&" || e.s == "||"))) {
+            set<int> then = this.live;
+            this.expr(e.b);
+            this.live = joined(this.live, then);
+            this.expr(e.a);
+        } elseif (k == X_MATCH || k == X_CHECK) {
+            this.arms(e);
+        } elseif (k == X_COLLMUT || k == X_INCDEC || k == X_PLACEADDR) {
+            if (k == X_COLLMUT) {
+                this.event(x);
+            }
+            int n = this.pending.length;
+            this.waits_for(this.base_of(e.a));
+            this.arguments(e.xs);
+            this.pending.truncate(n);
+            this.place(e.a);
+        } elseif (k == X_LOCKTRY) {
+            set<int> then = this.live;
+            this.block(e.b);
+            this.live = joined(this.live, then);
+            this.expr(e.a);
+        } else {
+            this.event(x);
+            this.arguments(parts(e));
+        }
+    }
+
+    // The object whose field place `p` is in, or -1.
+    fn base_of(int p): int {
+        plc r = root(this.o.b, p);
+        return r.k == P_OBJFIELD ? r.a : -1;
+    }
+
+    fn waits_for(int x) {
+        if (x >= 0 && this.o.follows(this.e(x).ty)) {
+            this.pending.push(given(from: this.from(x), ty: this.e(x).ty));
+        }
+    }
+
+    // `xs`, which run in this order.
+    fn arguments(array<int> xs) {
+        int n = this.pending.length;
+        array<int> before = [];
+        foreach (xs as x) {
+            before.push(this.pending.length);
+            this.waits_for(x);
+        }
+        for (int i = xs.length - 1; i >= 0; i--) {
+            this.pending.truncate(before.get(i) ?? n);
+            this.argument(xs.get(i) ?? -1);
+        }
+        this.pending.truncate(n);
+    }
+
+    // An argument. A closure that only the call runs lends what it
+    // captured; `call` and `call_each` follow that.
+    fn argument(int x) {
+        hx e = this.e(this.o.plain(x));
+        if (e.k == X_CLOSURE && this.o.stays.has(this.o.plain(x))) {
+            for (int i = e.xs.length - 1; i >= 0; i--) {
+                this.expr(e.xs.get(i) ?? -1);
+            }
+        } else {
+            this.expr(x);
+        }
+    }
+
+    fn arms(hx e) {
+        set<int> then = this.live;
+        set<int> all = set();
+        foreach (e.xs as i) {
+            armx a = this.o.b.ar(i);
+            this.live = then;
+            this.block(a.b);
+            this.expr(a.x);
+            foreach (a.values as v) {
+                this.expr(v);
+            }
+            all = joined(all, this.live);
+        }
+        this.live = joined(all, then);
+        if (e.k == X_CHECK && e.a >= 0) {
+            discard this.live.remove(e.b);
+        }
+        this.expr(e.a);
+    }
+
+    fn place(int p) {
+        plc x = this.o.b.pl(p);
+        if (x.k == P_LOCAL || x.k == P_DEREF) {
+            discard this.live.add(x.a);
+        } elseif (x.k == P_FIELD) {
+            this.place(x.a);
+        } elseif (x.k == P_INDEX) {
+            this.expr(x.b);
+            this.place(x.a);
+        } elseif (x.k == P_OBJFIELD) {
+            this.expr(x.a);
+        }
+    }
+
+    fn block(int i) {
+        if (i < 0) {
+            return;
+        }
+        array<int> ss = this.o.b.blk(i);
+        this.ends(ss);
+        for (int j = ss.length - 1; j >= 0; j--) {
+            this.stmt(ss.get(j) ?? -1);
+        }
+    }
+
+    // Whether local `l` may free something of its own when it ends or,
+    // with `now`, when it gets another value before that.
+    fn owns(int l, int t, bool now): bool {
+        bool out = this.o.c().t.holds_resource(t);
+        foreach (this.local(l) as i) {
+            origin a = this.o.org(i);
+            bool may = a.k == O_OWNED || (a.k == O_PARAM && this.moved.has(i));
+            out = out || (may && (now || !this.o.sure.has(i)));
+        }
+        return out;
+    }
+
+    // The end of the block `ss`: what its locals own is freed.
+    fn ends(array<int> ss) {
+        if (!this.o.deciding) {
+            return;
+        }
+        set<int> was = this.live;
+        // `break` and `continue` end the block too.
+        foreach (this.after as ls) {
+            this.live = joined(this.live, ls);
+        }
+        foreach (this.again as ls) {
+            this.live = joined(this.live, ls);
+        }
+        foreach (ss as j) {
+            sx s = this.o.b.st(j);
+            if (s.k == S_LET) {
+                int t = this.o.local_ty(this.fun, s.a);
+                if (this.owns(s.a, t, false)) {
+                    this.lets_go(this.o.reach(t), [], s.b, "the end of the block of " + this.shown(s.a));
+                }
+            }
+        }
+        this.live = was;
+    }
+
+    fn assign(sx s) {
+        plc p = this.o.b.pl(s.a);
+        int t = this.o.place_ty(this.fun, s.a);
+        bool follows = this.o.follows(t);
+        if (p.k == P_LOCAL) {
+            discard this.live.remove(p.a);
+            if (this.owns(p.a, t, true)) {
+                int n = this.pending.length;
+                this.waits_for(s.b);
+                this.lets_go(this.o.reach(t), [], s.b, "a new value for " + this.shown(p.a));
+                this.pending.truncate(n);
+            }
+        } else {
+            this.lets_go(this.o.reach(t), [], s.b, "the new value here");
+            if (follows) {
+                set<int> at = this.place_spots(s.a);
+                if (p.k == P_FIELD || p.k == P_INDEX) {
+                    this.changes_copy(s.a, s.b);
+                    this.changed(at, s.b);
+                }
+                this.keep(this.from(s.b), at, s.b);
+                this.ties_place(s.a, s.b);
+            }
+        }
+        int n = this.pending.length;
+        this.waits_for(this.base_of(s.a));
+        this.expr(s.b);
+        this.pending.truncate(n);
+        if (p.k != P_LOCAL) {
+            this.place(s.a);
+        }
+    }
+
+    // A loop with the given parts, which run in this order; `bound` are the
+    // locals it sets itself at each turn.
+    fn turns(int id, array<int> exprs, array<int> blocks, array<int> bound) {
+        used_locals u = new used_locals(this.o.b);
+        foreach (exprs as x) {
+            u.expr(x);
+        }
+        foreach (blocks as i) {
+            u.block(i);
+        }
+        set<int> then = this.live;
+        set<int> next = then;
+        foreach (u.reads as l) {
+            if (!u.lets.has(l) && !bound.contains(l)) {
+                discard next.add(l);
+            }
+        }
+        this.after.push(then);
+        this.again.push(next);
+        int around = this.loop;
+        this.loop = id + 1;
+        this.live = next;
+        for (int i = blocks.length - 1; i >= 0; i--) {
+            this.block(blocks.get(i) ?? -1);
+        }
+        foreach (exprs as x) {
+            this.expr(x);
+        }
+        this.live = joined(this.live, next);
+        this.loop = around;
+        discard this.after.pop();
+        discard this.again.pop();
+    }
+
+    fn jump(array<set<int>> to, int n) {
+        set<int> none = set();
+        this.live = to.get(to.length - n.max(1)) ?? none;
+    }
+
+    fn stmt(int i) {
+        sx s = this.o.b.st(i);
+        int k = s.k;
+        if (k == S_LET) {
+            discard this.live.remove(s.a);
+            this.expr(s.b);
+        } elseif (k == S_ASSIGN) {
+            this.assign(s);
+        } elseif (k == S_ASSIGNOP) {
+            this.place(s.a);
+            this.expr(s.b);
+        } elseif (k == S_EXPR || k == S_MATCH || k == S_CHECK) {
+            this.expr(s.a);
+        } elseif (k == S_BLOCK || k == S_LOCK) {
+            this.block(s.a);
+            foreach (s.xs as l) {
+                discard this.live.add(l);
+            }
+        } elseif (k == S_IF) {
+            set<int> then = this.live;
+            this.block(s.b);
+            set<int> yes = this.live;
+            this.live = then;
+            this.block(s.c);
+            this.live = joined(this.live, yes);
+            this.expr(s.a);
+        } elseif (k == S_LOOP) {
+            this.turns(i, [s.a], [s.b, s.c], []);
+        } elseif (k == S_FORRANGE) {
+            this.turns(i, [], [s.d], [s.a]);
+            this.expr(s.c);
+            this.expr(s.b);
+        } elseif (k == S_FORSTRING) {
+            this.turns(i, [], [s.d], [s.a, s.b]);
+            this.expr(s.c);
+        } elseif (k == S_FORCOLL) {
+            set<int> at = this.o.view(this.from(s.c));
+            foreach (at as j) {
+                this.walk_kinds[j] = this.o.kinds(this.e(s.c).ty);
+            }
+            this.walked.push(at);
+            this.turns(i, [], [s.d], [s.a, s.b]);
+            discard this.walked.pop();
+            this.expr(s.c);
+        } elseif (k == S_CLOSE) {
+            this.lets_go(this.o.reach(this.o.local_ty(this.fun, s.a)), [], -2 - i, "`close`");
+            discard this.live.add(s.a);
+        } elseif (k == S_BREAK) {
+            this.jump(this.after, s.a);
+        } elseif (k == S_CONTINUE) {
+            this.jump(this.again, s.a);
+        } elseif (k == S_RETURN) {
+            set<int> none = set();
+            this.live = none;
+            this.gives(s.a);
+            this.expr(s.a);
+        } elseif (k == S_ECHO) {
+            for (int j = s.xs.length - 1; j >= 0; j--) {
+                this.expr(s.xs.get(j) ?? -1);
+            }
+        } elseif (k == S_SELECT) {
+            set<int> then = this.live;
+            set<int> all = set();
+            foreach (s.xs as j) {
+                selx a = this.o.b.sel(j);
+                this.live = then;
+                this.block(a.b);
+                all = joined(all, this.live);
+            }
+            this.live = all;
+            foreach (s.xs as j) {
+                selx a = this.o.b.sel(j);
+                this.o.share_all(this.from(a.value), "sent to another thread", "", a.value);
+                this.expr(a.value);
+                this.expr(a.chan);
+                this.expr(a.guard);
+            }
+        }
+    }
+
+    // `return x`.
+    fn gives(int x) {
+        if (x < 0 || !this.o.follows(this.e(x).ty)) {
+            return;
+        }
+        set<int> from = this.from(x);
+        bool mine = false;
+        bool others = false;
+        foreach (from as i) {
+            origin a = this.o.org(i);
+            if (a.k == O_OWNED) {
+                mine = true;
+            } else {
+                others = true;
+                if (a.k == O_PARAM) {
+                    this.o.note(this.o.gives_param, this.f, a.x);
+                } else {
+                    this.o.note(this.o.gives_spot, this.f, a.spot);
+                }
+            }
+        }
+        if (mine) {
+            if (!this.o.gives_new.has(this.f)) {
+                discard this.o.gives_new.add(this.f);
+                this.o.grew = true;
+            }
+            set<int> own = set();
+            foreach (from as i) {
+                if (this.o.org(i).k == O_OWNED) {
+                    discard own.add(i);
+                }
+            }
+            this.keep(own, this.o.at_spot(this.o.ret_spot(this.f)), x, true);
+        }
+        if (mine && others) {
+            string name = this.o.called(this.f);
+            string hint = "let the function always give a new object, or never";
+            this.o.share_all(from, "{name} gives back a new object or one that is kept elsewhere", hint, x);
+            this.o.share(this.o.ret_spot(this.f), "{name} gives back a new object or one that is kept elsewhere", hint, x);
+        }
+        // What the function owns is freed when it ends.
+        set<int> gone = set();
+        foreach (this.fun.locals as l => y) {
+            if (this.owns(l, y.ty, false)) {
+                gone = joined(gone, this.o.reach(y.ty));
+            }
+        }
+        if (meet(this.o.kinds(this.e(x).ty), gone)) {
+            foreach (from as i) {
+                origin a = this.o.org(i);
+                if (a.k == O_SPOT || (a.k == O_OWNED && this.moved.has(i))) {
+                    this.o.share(a.spot, "given back from an object that is freed when the function ends", "take it out of that object first", x);
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ locals
+
+    // Finds what the locals may hold, then follows the body.
+    fn run() {
+        finder find = new finder(this);
+        bool before = this.o.grew;
+        this.o.grew = true;
+        bool any = false;
+        while (this.o.grew) {
+            this.o.grew = false;
+            find.block(this.fun.block);
+            any = any || this.o.grew;
+        }
+        this.o.grew = before || any;
+        this.block(this.fun.block);
+        // An object that this function keeps as a parameter may be freed
+        // here, when it is not stored on every path.
+        foreach (this.o.keeps.get(this.f, set()) as i) {
+            bool sure = false;
+            foreach (this.o.origin_set(origin(k: O_PARAM, spot: this.o.param_spot(this.f, i), x: i)) as j) {
+                sure = this.o.sure.has(j);
+            }
+            if (sure || !this.o.deciding) {
+                continue;
+            }
+            ?int t = this.fun.params.map(fn(fparam p) => p.ty).get(i);
+            this.frees(this.o.reach(t ?? types.VOID));
+        }
+        // Two locals that outlive the turn of a loop that makes an object
+        // may hold the objects of different turns.
+        map<int, int> names = [];
+        foreach (this.fun.locals as l => y) {
+            foreach (this.local(l) as i) {
+                origin a = this.o.org(i);
+                int made = this.o.loop_of.get(a.x, 0);
+                if (a.k == O_OWNED && made > 0 && !this.o.within(find.let_in.get(l, 0), made)) {
+                    names[i] = names.get(i, 0) + 1;
+                }
+            }
+        }
+        foreach (names as i => n) {
+            if (n > 1) {
+                origin a = this.o.org(i);
+                this.o.share(a.spot, "several variables keep it from one turn of the loop to the next", "keep it in one variable, or in a collection", a.x);
+            }
+        }
+    }
+}
+
+// What each local may hold, and in which loops it is declared.
+class finder extends visitor {
+    map<int, int> let_in = [];
+    construct(public follower w) {
+        parent.construct(w.o.b);
+    }
+
+    fn on_stmt(sx s) {
+        follower w = this.w;
+        if (s.k == S_CHECK) {
+            // The walk goes straight to what is inside it.
+            this.on_expr(s.a);
+        } elseif (s.k == S_LET) {
+            w.add_local(s.a, w.from(s.b));
+            this.let_in[s.a] = w.o.loop_of.get(s.b, 0);
+        } elseif (s.k == S_ASSIGN) {
+            plc p = this.b.pl(s.a);
+            if (p.k == P_LOCAL) {
+                w.add_local(p.a, w.from(s.b));
+            }
+        } elseif (s.k == S_FORCOLL) {
+            set<int> in = w.o.view(w.from(s.c));
+            foreach ([s.a, s.b] as l) {
+                if (l >= 0 && w.o.follows(w.o.local_ty(w.fun, l))) {
+                    w.add_local(l, in);
+                }
+            }
+        } elseif (s.k == S_SELECT) {
+            foreach (s.xs as j) {
+                selx a = this.b.sel(j);
+                if (a.bind >= 0 && w.o.follows(w.o.local_ty(w.fun, a.bind))) {
+                    int x = a.chan;
+                    int at = w.o.spot("u{x}");
+                    w.o.share(at, "comes from another thread", "", x);
+                    w.add_local(a.bind, w.o.at_spot(at));
+                }
+            }
+        }
+    }
+
+    fn on_expr(int x) {
+        hx e = this.b.h(x);
+        if (e.k == X_CHECK && e.b >= 0 && e.a >= 0) {
+            this.w.add_local(e.b, this.w.from(e.a));
+        }
+    }
+
+    fn on_place(int p, bool whole) {}
+}
+
+// The `new`s of a program, its function values, and what threads can reach.
+// Also notes the loop and branch of each expression, and the exits.
+class surveyor extends visitor {
+    int f = 0;
+    int loop = 0;
+    int branch = 0;
+    int branches = 0;
+    int turn = 0;
+
+    fn body(int f, int block) {
+        this.f = f;
+        this.loop = 0;
+        this.branch = 0;
+        this.block(block);
+    }
+
+    fn leaves() {
+        array<int> was = this.o.exits.get(this.f, []);
+        this.turn++;
+        was.push(this.turn);
+        this.o.exits[this.f] = was;
+    }
+
+    // `x` or block `b`, which may not run.
+    fn maybe(int x, int b) {
+        int was = this.branch;
+        this.branches++;
+        this.branch = this.branches;
+        this.expr(x);
+        this.block(b);
+        this.branch = was;
+    }
+
+    fn stmt(int i) {
+        sx s = this.b.st(i);
+        int k = s.k;
+        int around = this.loop;
+        if (k == S_IF) {
+            this.expr(s.a);
+            this.maybe(-1, s.b);
+            this.maybe(-1, s.c);
+        } elseif (k == S_LOOP) {
+            this.enter(i);
+            this.maybe(s.a, -1);
+            this.maybe(-1, s.b);
+            this.maybe(-1, s.c);
+            this.loop = around;
+        } elseif (k == S_FORRANGE || k == S_FORSTRING || k == S_FORCOLL) {
+            if (k == S_FORRANGE) {
+                this.expr(s.b);
+            }
+            this.expr(s.c);
+            this.enter(i);
+            this.maybe(-1, s.d);
+            this.loop = around;
+        } elseif (k == S_SELECT) {
+            foreach (s.xs as j) {
+                selx a = this.b.sel(j);
+                this.expr(a.guard);
+                this.expr(a.chan);
+                this.expr(a.value);
+                this.maybe(-1, a.b);
+            }
+        } else {
+            parent.stmt(i);
+            if (k == S_BREAK || k == S_CONTINUE || k == S_RETURN) {
+                this.leaves();
+            }
+        }
+    }
+
+    fn enter(int i) {
+        this.o.outer[i + 1] = this.loop;
+        this.loop = i + 1;
+    }
+
+    fn arms(array<int> ids) {
+        foreach (ids as i) {
+            armx a = this.b.ar(i);
+            foreach (a.values as v) {
+                this.maybe(v, -1);
+            }
+            this.maybe(a.x, a.b);
+        }
+    }
+
+    fn inside(int x) {
+        hx e = this.b.h(x);
+        this.o.loop_of[x] = this.loop;
+        this.o.branch_of[x] = this.branch;
+        if (e.k == X_TERNARY) {
+            this.expr(e.a);
+            this.maybe(e.b, -1);
+            this.maybe(e.c, -1);
+        } elseif (e.k == X_COALESCE || (e.k == X_BINARY && (e.s == "&&" || e.s == "||"))) {
+            this.expr(e.a);
+            this.maybe(e.b, -1);
+        } elseif (e.k == X_LOCKTRY) {
+            this.expr(e.a);
+            this.maybe(-1, e.b);
+        } else {
+            parent.inside(x);
+        }
+        this.turn++;
+        this.o.turn_of[x] = this.turn;
+        if (e.k == X_TRY) {
+            this.leaves();
+        }
+    }
+
+    construct(public ownership o) {
+        parent.construct(o.b);
+    }
+
+    fn crosses(int t) {
+        this.o.thread_classes = joined(this.o.thread_classes, this.o.reach(t));
+    }
+
+    fn on_expr(int x) {
+        hx e = this.b.h(x);
+        set<int> to = this.o.names.get(this.f, set());
+        foreach (calls_of(this.b, e) as g) {
+            discard to.add(g);
+        }
+        if (e.k == X_FNREF || e.k == X_CLOSURE) {
+            discard to.add(e.iv);
+        }
+        this.o.names[this.f] = to;
+        if (e.k == X_NEW) {
+            if (!this.b.c.cls(e.iv).is_res) {
+                this.o.sites.push(x);
+            }
+        } elseif (e.k == X_FNREF) {
+            this.o.values.push(e.iv);
+        } elseif (e.k == X_CLOSURE) {
+            this.o.values.push(e.iv);
+            this.o.closures.push(x);
+            foreach (e.xs as a) {
+                discard this.o.captured_types.add(this.b.h(a).ty);
+            }
+        }
+    }
+
+    fn on_place(int p, bool whole) {}
+}
+
+// The same, for what needs the captured types.
+class thread_surveyor extends visitor {
+    bool spawns = false;
+    construct(public surveyor s) {
+        parent.construct(s.b);
+    }
+
+    fn on_expr(int x) {
+        hx e = this.b.h(x);
+        if (e.k == X_SPAWN || e.k == X_SYNC || e.k == X_DEREF) {
+            this.spawns = this.spawns || e.k == X_SPAWN;
+            foreach (e.xs as a) {
+                this.s.crosses(this.b.h(a).ty);
+            }
+            this.s.crosses(e.ty);
+        }
+    }
+
+    fn on_place(int p, bool whole) {}
+}
+
+// The functions of the program and, as number `n`, the code outside them,
+// each after those it calls where that is possible. What is found for a
+// function is then there when its callers are looked at.
+fn callees_first(ownership o, int n): array<int> {
+    array<int> out = [];
+    set<int> seen = set();
+    set<int> none = set();
+    for (int i = 0; i <= n; i++) {
+        // A function is first on the list to visit what it calls, and the
+        // second time, as `-1 - f`, to take its own place.
+        array<int> todo = [i];
+        while (!todo.is_empty()) {
+            int f = todo.pop() ?? 0;
+            if (f < 0) {
+                out.push(-1 - f);
+            } elseif (seen.add(f)) {
+                todo.push(-1 - f);
+                foreach (o.names.get(f, none) as g) {
+                    if (g >= 0 && g < n && !seen.has(g)) {
+                        todo.push(g);
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// Finds the `new`s, the function values and what threads can reach.
+fn survey(bodyck b): ownership {
+    checker c = b.c;
+    ownership o = new ownership(b);
+    surveyor look = new surveyor(o);
+    array<int> fs = [];
+    for (int i = 0; i < c.sigs.length; i++) {
+        fs.push(i);
+        look.body(i, b.fun(i).block);
+    }
+    look.body(c.sigs.length, b.main.block);
+    thread_surveyor threads = new thread_surveyor(look);
+    foreach (fs as i) {
+        threads.block(b.fun(i).block);
+    }
+    threads.block(b.main.block);
+    // A thread may read any static property, and so may the threads of a C
+    // program that call an exported function.
+    bool many = threads.spawns || !c.c_exports.is_empty();
+    if (many) {
+        foreach (c.classes as k) {
+            foreach (k.statics as f) {
+                look.crosses(f.ty);
+            }
+        }
+    }
+    foreach (c.c_exports as f) {
+        o.values.push(f);
+    }
+    o.many_threads = many;
+    return o;
+}
+
+// Follows every object of the program.
+fn follow(ownership o) {
+    bodyck b = o.b;
+    checker c = b.c;
+    foreach (c.c_exports as f) {
+        foreach (b.fun(f).params as i => p) {
+            o.share(o.param_spot(f, i), "passed by C", "", -1);
+        }
+    }
+    for (int i = 0; i < c.sigs.length; i++) {
+        foreach (b.fun(i).params as j => p) {
+            if (o.follows(p.ty)) {
+                o.holds[(i << 24) | p.local] = o.origin_set(origin(k: O_PARAM, spot: o.param_spot(i, j), x: j));
+            }
+        }
+    }
+    int main = c.sigs.length;
+    array<int> order = callees_first(o, main);
+    while (o.grew || !o.deciding) {
+        if (!o.deciding && !o.grew) {
+            o.deciding = true;
+            if (o.many_threads) {
+                foreach (c.classes as i => k) {
+                    foreach (k.statics as j => f) {
+                        if (o.follows(f.ty)) {
+                            string name = f.name;
+                            o.share_for(o.spot("s{i}.{j}"), reason(what: "kept in the static property `{name}`, which another thread may read", f: k.file, lo: f.lo));
+                        }
+                    }
+                }
+            }
+        }
+        o.grew = false;
+        foreach (order as i) {
+            fnbody f = i == main ? b.main : b.fun(i);
+            if (f.block >= 0) {
+                (new follower(o, i, f)).run();
+            }
+        }
+        foreach (o.pairs as key => why) {
+            int s = o.first(key >> 30);
+            if (s == o.first(key & 0x3FFFFFFF) && !o.shared_by.has(s)) {
+                o.shared_by[s] = why;
+                o.grew = true;
+            }
+        }
+    }
+}
+
+// What was found for every `new` of the program, in the order of the source.
+fn sites(ownership o): array<site> {
+    bodyck b = o.b;
+    array<site> out = [];
+    foreach (o.sites as x) {
+        hx e = b.h(x);
+        int at = o.first(o.spot("x{x}"));
+        bool left = false;
+        foreach (o.origin_set(origin(k: O_OWNED, spot: o.spot("x{x}"), x: x)) as i) {
+            left = o.leaves.has(i);
+        }
+        if (o.shared_by.has(at)) {
+            out.push(site(x: x, cls: e.iv, f: e.f, lo: e.lo, kind: R_COUNTED, why: o.shared_by.get(at, reason()), cyclic: o.cyclic(e.iv), threads: o.thread_classes.has(e.iv)));
+        } else {
+            out.push(site(x: x, cls: e.iv, f: e.f, lo: e.lo, kind: left ? R_OWNED : R_LOCAL));
+        }
+    }
+    out.sort(fn(site a, site b) => a.f != b.f ? a.f <=> b.f : a.lo <=> b.lo);
+    return out;
+}

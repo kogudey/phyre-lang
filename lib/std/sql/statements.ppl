@@ -1,0 +1,189 @@
+// std.sql.statements (section 19.22): cuts a text into its statements, by the rules of the
+// database. A `;` in a text, a comment or the body of a trigger ends none, and MySQL's DELIMITER
+// lines work as in its own client.
+@hosting_safe;
+
+import std.sql.tokens;
+import std.sql.tokens.{dialect, token, token_kind};
+
+public record piece {
+    // Without the `;`, and without blanks around it.
+    string text;
+    // Where it stands, in bytes of the whole text: from its first letter to
+    // behind its last.
+    int lo;
+    int hi;
+    // The line of its start, from 1.
+    int line;
+    // Its first words in small letters, as "select" or "create trigger".
+    string verb;
+    // It changes or removes every row of a table, since it has no `where`.
+    bool all_rows = false;
+}
+
+class cutter {
+    readonly bytes b;
+    readonly dialect of;
+    readonly array<token> all;
+    readonly array<tokens.comment> comments;
+    array<piece> out = [];
+    private int line = 1;
+    private int counted = 0;
+
+    construct(string text, dialect of) {
+        this.b = text.bytes();
+        this.of = of;
+        tokens.tokenizer t = new tokens.tokenizer(text, of);
+        this.all = t.tokens.filter(fn(token x) => x.kind != token_kind.end);
+        this.comments = t.comments;
+    }
+
+    fn at(int i): token {
+        return this.all.get(i) ?? token(kind: token_kind.end, lo: this.b.length, hi: this.b.length, value: "");
+    }
+
+    fn part(int lo, int hi): string {
+        if (s = string.from_utf8(this.b.slice(lo, hi)) is) {
+            string: return s;
+            error: return "";
+        }
+    }
+
+    // The statements come in order, so each line is counted once.
+    fn line_of(int at): int {
+        while (this.counted < at) {
+            this.line += (this.b.get(this.counted) ?? 0) == 10 ? 1 : 0;
+            this.counted++;
+        }
+        return this.line;
+    }
+
+    // The end of the line that `at` is in.
+    fn line_end(int at): int {
+        return this.b.find(b"\n", at) ?? this.b.length;
+    }
+
+    fn cut() {
+        string mark = ";";
+        int i = 0;
+        while (i < this.all.length) {
+            if (this.at(i).value == ";" && this.at(i).kind == token_kind.sign) {
+                i++;
+                continue;
+            }
+            if (this.of == dialect.mysql && this.at(i).low == "delimiter") {
+                int end = this.line_end(this.at(i).hi);
+                string said = this.part(this.at(i).hi, end).trim();
+                mark = said == "" ? ";" : said;
+                while (i < this.all.length && this.at(i).lo < end) {
+                    i++;
+                }
+                continue;
+            }
+            i = mark == ";" ? this.one(i) : this.marked(i, mark);
+        }
+    }
+
+    // The statement that begins at token `i`, up to its `;`; gives the token
+    // behind that.
+    fn one(int i): int {
+        bool body = this.has_body(i);
+        int deep = 0;
+        int k = i;
+        while (k < this.all.length) {
+            token t = this.at(k);
+            if (body && t.kind == token_kind.word) {
+                if (t.low == "begin" || t.low == "case" && this.at(k - 1).low != "end") {
+                    deep++;
+                } elseif (t.low == "end" && !["if", "loop", "while", "repeat"].contains(this.at(k + 1).low)) {
+                    deep--;
+                }
+            }
+            if (deep <= 0 && t.kind == token_kind.sign && t.value == ";") {
+                break;
+            }
+            k++;
+        }
+        this.add(i, k - 1, this.at(k - 1).hi);
+        return k + 1;
+    }
+
+    // The same with another mark than `;`, as `$$`, which may be right behind
+    // a word.
+    fn marked(int i, string mark): int {
+        bytes m = mark.bytes();
+        int from = this.at(i).lo;
+        int at = this.b.find(m, from) ?? this.b.length;
+        while (at < this.b.length && this.is_closed(at)) {
+            at = this.b.find(m, at + 1) ?? this.b.length;
+        }
+        int k = i;
+        while (k < this.all.length && this.at(k).lo < at) {
+            k++;
+        }
+        if (at > from) {
+            this.add(i, k - 1, at);
+        }
+        int end = at + m.length;
+        while (k < this.all.length && this.at(k).lo < end) {
+            k++;
+        }
+        return k;
+    }
+
+    fn is_closed(int at): bool {
+        return this.comments.any(fn(tokens.comment c) => c.lo <= at && at < c.hi) || this.all.any(fn(token t) => t.lo <= at && at < t.hi && (t.kind == token_kind.text || t.kind == token_kind.quoted));
+    }
+
+    // Whether it makes something with `begin … end` in it.
+    fn has_body(int i): bool {
+        if (this.at(i).low != "create") {
+            return false;
+        }
+        for (int k = i + 1; k < i + 16; k++) {
+            string w = this.at(k).low;
+            if (["trigger", "procedure", "function", "event"].contains(w)) {
+                return true;
+            }
+            if (["table", "index", "view", "select"].contains(w)) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    fn add(int from, int to, int hi) {
+        int lo = this.at(from).lo;
+        string verb = this.at(from).low;
+        if (["create", "drop", "alter", "show"].contains(verb)) {
+            string what = this.at(from + 1).low;
+            for (int k = from + 1; k <= to && k < from + 16; k++) {
+                if (["table", "view", "trigger", "procedure", "function", "event", "index", "database", "user"].contains(this.at(k).low)) {
+                    what = this.at(k).low;
+                    break;
+                }
+            }
+            verb += " " + what;
+        }
+        bool all_rows = false;
+        if (verb == "update" || verb == "delete") {
+            all_rows = true;
+            int deep = 0;
+            for (int k = from; k <= to; k++) {
+                token t = this.at(k);
+                deep += t.value == "(" && t.kind == token_kind.sign ? 1 : (t.value == ")" && t.kind == token_kind.sign ? -1 : 0);
+                if (deep == 0 && (t.low == "where" || t.low == "limit")) {
+                    all_rows = false;
+                }
+            }
+        }
+        string text = this.part(lo, hi).trim_end();
+        this.out.push(piece(text: text, lo: lo, hi: lo + text.bytes().length, line: this.line_of(lo), verb: verb, all_rows: all_rows));
+    }
+}
+
+public fn split(string text, dialect of): array<piece> {
+    cutter c = new cutter(text, of);
+    c.cut();
+    return c.out;
+}

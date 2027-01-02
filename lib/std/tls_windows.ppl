@@ -1,0 +1,220 @@
+unsafe;
+@hosting_safe;
+
+// std.tls for programs for Windows (section 15.4), with the same names as
+// tls.ppl: over the system's own TLS, so a program needs no other library.
+// The server's certificate is always checked, against the authorities that
+// Windows knows, or those in the file that `SSL_CERT_FILE` names, and
+// against the host name. It speaks TLS 1.2.
+
+import std.env;
+import std.io;
+import std.net;
+import std.time;
+
+extern c library "tls_sys.c" header "tls_sys.h" {
+    fn ppl_tls_new(cint fd, readonly cstring host, cint address, readonly cstring only, readonly cstring more): cpointer;
+    fn ppl_tls_unblock(cint fd);
+    fn ppl_tls_start(mutates cpointer t): cint;
+    fn ppl_tls_read(mutates cpointer t, cint max): cint;
+    noresource fn ppl_tls_data(readonly cpointer t): cpointer;
+    fn ppl_tls_write(mutates cpointer t, readonly bytes from, cint n): cint;
+    fn ppl_tls_wait(mutates cpointer t, cint read, cint ms);
+    noresource fn ppl_tls_why(readonly cpointer t): cstring;
+    fn ppl_tls_distrust(readonly cpointer t): cint;
+    fn ppl_tls_free(mutates cpointer t);
+}
+
+extern c library "secur32" header "tls_sys.h" {
+}
+
+extern c library "crypt32" header "tls_sys.h" {
+}
+
+extern c library "ws2_32" header "tls_sys.h" {
+}
+
+const int WANT_READ = -2;
+const int WANT_WRITE = -3;
+const int CHUNK = 65536;
+
+// The certificate of the server could not be trusted for that host, or
+// TLS failed; `message` says why.
+public error record failed {
+    string address;
+}
+
+// A TLS connection to `host`, with the time limit of each wait (10 seconds
+// when none is given).
+public fn connect(string host, net.port port, ?duration timeout = null): !connection {
+    duration limit = timeout ?? 10s;
+    net.connection tcp = try net.connect_tcp(host, port, limit);
+    connection c = new connection(move tcp, host + ":" + port, limit);
+    try c.start(host);
+    return c;
+}
+
+// The same for std.http.client, whose socket never blocks: each wait then ends
+// at its limit, also one for a server that sends nothing.
+fn connect_limited(string host, net.port port, duration limit): !connection {
+    net.connection tcp = try net.connect_tcp(host, port, limit);
+    ppl_tls_unblock(cint(tcp.fd()));
+    connection c = new connection(move tcp, host + ":" + port, limit);
+    try c.start(host);
+    return c;
+}
+
+// TLS on a connection that is already open, for a protocol that begins in
+// the clear and goes on in TLS, as a database's does: `tcp` becomes the
+// TLS connection's. `host` is the name the server's certificate must be
+// for. With `ca_file`, the certificate may also come from an authority in
+// that file (PEM), as one that an organisation keeps for its own servers;
+// the certificate is checked all the same.
+public fn upgrade(move net.connection tcp, string host, ?duration timeout = null, string ca_file = ""): !connection {
+    duration limit = timeout ?? 10s;
+    string where = tcp.peer();
+    connection c = new connection(move tcp, where, limit);
+    try c.start(host, ca_file);
+    return c;
+}
+
+// Whether `host` is an IPv4 or IPv6 address, and not a name.
+fn is_address(string host): bool {
+    if (host.contains(":")) {
+        return true;
+    }
+    array<string> parts = host.split(".");
+    return parts.length == 4 && parts.all(fn(string p) => p != "" && p.chars().all(fn(string c) => c >= "0" && c <= "9"));
+}
+
+fn now_ms(): int {
+    return time.monotonic().to_nanos() / 1000000;
+}
+
+public resource connection implements io.reader, io.writer {
+    net.connection tcp;
+    cpointer t = cpointer(0);
+    string where;
+    int limit_ms;
+    bool ended = false;
+
+    construct(move net.connection tcp, string where, duration limit) {
+        this.tcp = move tcp;
+        this.where = where;
+        this.limit_ms = limit.to_nanos() / 1000000;
+    }
+
+    // For the pool of `std.sql`: what the connection is made of goes on without this
+    // object, and `taken` makes another one of it. There are five parts on every system.
+    fn give_away(): array<int> {
+        array<int> all = [this.tcp.give_away(), int64(this.t), 0, 0, 0];
+        this.t = cpointer(0);
+        return all;
+    }
+
+    fn take(array<int> all) {
+        this.tcp.take(all.get(0) ?? 0);
+        this.t = cpointer(all.get(1) ?? 0);
+    }
+
+    fn start(string host, string ca_file = ""): !void {
+        string only = env.get("SSL_CERT_FILE") ?? "";
+        if ((host + only + ca_file).contains("\u{0}")) {
+            return failed(address: this.where, message: "a name for TLS holds a 0 byte");
+        }
+        this.t = ppl_tls_new(cint(this.tcp.fd()), host, cint(is_address(host) ? 1 : 0), only, ca_file);
+        int deadline = now_ms() + this.limit_ms;
+        while (true) {
+            int r = int(ppl_tls_start(this.t));
+            if (r == 1) {
+                return;
+            }
+            if (r == WANT_READ || r == WANT_WRITE) {
+                try this.wait(r == WANT_READ, deadline);
+                continue;
+            }
+            if (int(ppl_tls_distrust(this.t)) != 0) {
+                return failed(address: this.where, message: "the certificate of " + this.where + " cannot be trusted: " + string(ppl_tls_why(this.t)));
+            }
+            return this.fail("the TLS handshake with " + this.where + " failed");
+        }
+    }
+
+    fn fail(string what): error {
+        string why = string(ppl_tls_why(this.t));
+        return failed(address: this.where, message: what + (why == "" ? "" : ": " + why));
+    }
+
+    // Waits until the socket can be read (or written), up to the deadline.
+    fn wait(bool read, int deadline): !void {
+        int left = deadline - now_ms();
+        if (left <= 0) {
+            return net.timed_out(address: this.where, message: "no answer from " + this.where + " in time");
+        }
+        ppl_tls_wait(this.t, cint(read ? 1 : 0), cint(left.min(2147483647)));
+    }
+
+    // What has come, up to `max` bytes; empty bytes at the end.
+    public fn read(int max): !bytes {
+        if (this.ended) {
+            return b"";
+        }
+        int deadline = now_ms() + this.limit_ms;
+        while (true) {
+            int r = int(ppl_tls_read(this.t, cint(max.min(CHUNK).max(1))));
+            if (r > 0) {
+                return ppl_tls_data(this.t).read_bytes(r);
+            }
+            if (r == 0) {
+                this.ended = true;
+                return b"";
+            }
+            if (r != WANT_READ && r != WANT_WRITE) {
+                return this.fail("reading from " + this.where + " failed");
+            }
+            try this.wait(r == WANT_READ, deadline);
+        }
+    }
+
+    public fn write_bytes(bytes data): !void {
+        int at = 0;
+        int deadline = now_ms() + this.limit_ms;
+        while (at < data.length) {
+            bytes part = data.slice(at, at + (data.length - at).min(CHUNK));
+            int r = int(ppl_tls_write(this.t, part, cint(part.length)));
+            if (r > 0) {
+                at += r;
+                continue;
+            }
+            if (r != WANT_READ && r != WANT_WRITE) {
+                return this.fail("writing to " + this.where + " failed");
+            }
+            try this.wait(r == WANT_READ, deadline);
+        }
+    }
+
+    public fn write(string text): !void {
+        try this.write_bytes(text.bytes());
+    }
+
+    // Writes are not buffered, so there is nothing to flush.
+    public fn flush(): !void {}
+
+    // Who is on the other side: "host:port".
+    public fn peer(): string {
+        return this.where;
+    }
+
+    destruct {
+        if (!this.t.is_null()) {
+            ppl_tls_free(this.t);
+        }
+    }
+}
+
+// The connection that `give_away` gave.
+fn taken(array<int> all, string where, duration limit): connection {
+    connection c = new connection(new net.connection(0), where, limit);
+    c.take(all);
+    return c;
+}

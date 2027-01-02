@@ -1,0 +1,346 @@
+// std.sql.ddl (section 19.23): the tables of a database, described in the
+// same way for every database. The classes that the sql plugin writes for a
+// program's tables extend `table_of`, and a connection writes rows by them.
+// `std.sql.schema` reads such descriptions from `.sql` files.
+@hosting_safe;
+
+import std.data;
+import std.sql;
+
+// What a column holds, whatever its database calls it.
+public enum value_kind {
+    whole;
+    // Whole numbers up to 18,446,744,073,709,551,615.
+    big_unsigned;
+    fraction;
+    // A `decimal`.
+    exact;
+    truth;
+    text;
+    blob;
+    date;
+    clock;
+    // A date and a time of day, wherever that is.
+    date_time;
+    // A moment, the same everywhere.
+    instant;
+    json;
+    // One of the column's `values`, or any number of them.
+    one_of;
+    some_of;
+    other;
+}
+
+// The column that another one refers to.
+public record reference {
+    string table;
+    string column;
+}
+
+// A column of a table, for conditions and orders.
+public class column {
+    public readonly string label;
+
+    construct(
+        // As in the database.
+        public readonly string name,
+        // As the database writes it, as "varchar(100)".
+        public readonly string sql_type,
+        public readonly value_kind kind = value_kind.other,
+        public readonly bool primary = false,
+        public readonly bool nullable = false,
+        public readonly bool unique = false,
+        // The database makes the value when none is given.
+        public readonly bool automatic = false,
+        // The database calculates it, so nothing can be written to it.
+        public readonly bool generated = false,
+        public readonly ?int max_length = null,
+        // Digits after the point of a `decimal`.
+        public readonly ?int scale = null,
+        public readonly array<string> values = [],
+        // The default as SQL writes it, and its value when that is not
+        // something to calculate, as `current_timestamp` is.
+        public readonly ?string default_sql = null,
+        public readonly data.value default_value = null,
+        // As in the database, with what `directive` finds in it.
+        public readonly string comment = "",
+        // The column that this one refers to, by name, because two tables
+        // may refer to each other. `schema.column_of` finds it.
+        public readonly ?reference references = null,
+        // What people read; made of the name when it is not given.
+        string label = "",
+    ) {
+        this.label = label == "" ? label_of(name) : label;
+    }
+
+    // Whether `insert` needs a value for it.
+    public fn required(): bool {
+        return !this.nullable && !this.automatic && !this.generated && this.default_sql is null;
+    }
+}
+
+// What a key or an index is for.
+public enum key_kind {
+    primary;
+    unique;
+    // An index that is not unique.
+    plain;
+    foreign;
+}
+
+// A primary key, an index or a foreign key.
+public record key {
+    key_kind kind;
+    string name = "";
+    array<string> columns;
+    // Of a foreign key.
+    string target = "";
+    array<string> target_columns = [];
+}
+
+// A table. What it has beside the columns starts with `__`, because the
+// classes that the plugin writes have a field for each column.
+public class table {
+    public readonly string __label;
+    private readonly array<column> __list;
+
+    construct(public readonly string __name, string __label = "", array<column> columns = [], public readonly array<key> __keys = [], public readonly string __comment = "") {
+        this.__label = __label == "" ? label_of(__name) : __label;
+        this.__list = columns;
+    }
+
+    public fn __columns(): array<column> {
+        return this.__list;
+    }
+
+    // The column of that name, in any case.
+    public fn __column(string name): ?column {
+        string n = name.lower();
+        foreach (this.__columns() as c) {
+            if (c.name.lower() == n) {
+                return c;
+            }
+        }
+        return null;
+    }
+
+    public fn __primary(): array<column> {
+        return this.__columns().filter(fn(column c) => c.primary);
+    }
+}
+
+// A table whose rows are written from records of type `R`.
+public abstract class table_of<R> extends table {
+    construct(string name, string label = "", array<key> keys = [], string comment = "") {
+        parent.construct(name, label, [], keys, comment);
+    }
+
+    // What `r` says of each column, in the order of `__columns()`;
+    // `undefined` for one that it says nothing about.
+    public abstract fn __values(R r): array<undefined|data.value>;
+}
+
+// ------------------------------------------------------- writing rows
+
+// A row that cannot be written, because columns that it needs say nothing.
+public error record incomplete {
+    string table;
+    array<string> columns;
+}
+
+fn missing(string table, array<string> columns, string why): incomplete {
+    return incomplete(table: table, columns: columns, message: columns.map(fn(string c) => "`{table}.{c}`").join(", ") + (columns.length == 1 ? " is " : " are ") + why);
+}
+
+fn quoted(sql.connection db, string name): string {
+    string q = db.dialect() == "mysql" ? "`" : "\"";
+    return q + name.replace(q, q + q) + q;
+}
+
+// Runs a text with a value between each two of its parts.
+fn run(sql.connection db, array<string> parts, array<data.value> values): !sql.raw_rows {
+    array<sql.piece> pieces = [];
+    foreach (parts as i => p) {
+        pieces.push(p);
+        if (i < values.length) {
+            pieces.push(sql.bound(value: values.get(i)));
+        }
+    }
+    return try sql.send(db, pieces);
+}
+
+// Inserts a row with the columns that `r` says something about; the database
+// fills the others. `db.insert`, `db.update` and `db.delete`, in the module
+// that the sql plugin writes, call these three.
+public fn insert<R>(sql.connection db, table_of<R> t, R r): !sql.done {
+    array<undefined|data.value> given = t.__values(r);
+    array<string> needed = [];
+    array<string> names = [];
+    array<data.value> values = [];
+    foreach (t.__columns() as i => c) {
+        undefined|data.value v = try given[i];
+        if (!(v is undefined)) {
+            names.push(quoted(db, c.name));
+            values.push(v);
+        } elseif (c.required()) {
+            needed.push(c.name);
+        }
+    }
+    if (!needed.is_empty()) {
+        return missing(t.__name, needed, "required");
+    }
+    string head = "insert into " + quoted(db, t.__name);
+    // PostgreSQL has no other way to ask for a key that it has made.
+    array<column> key = t.__primary();
+    column|index_error first = key[0];
+    string back = db.dialect() == "postgres" && key.length == 1 && first is column ? " returning " + quoted(db, first.name) : "";
+    if (names.is_empty()) {
+        sql.raw_rows x = try run(db, [head + (db.dialect() == "mysql" ? " () values ()" : " default values" + back)], []);
+        return sql.done(affected: x.changed, last_id: x.last);
+    }
+    array<string> parts = [head + " (" + names.join(", ") + ") values ("];
+    for (int i = 1; i < names.length; i++) {
+        parts.push(", ");
+    }
+    parts.push(")" + back);
+    sql.raw_rows x = try run(db, parts, values);
+    return sql.done(affected: x.changed, last_id: x.last);
+}
+
+record keyed {
+    array<string> parts;
+    array<data.value> values;
+}
+
+// ` where id = ?` for the primary key in `given`, after the text `head`.
+fn by_key<R>(sql.connection db, table_of<R> t, array<undefined|data.value> given, string head): !keyed {
+    array<string> parts = [];
+    array<data.value> values = [];
+    array<string> needed = [];
+    string text = head;
+    foreach (t.__columns() as i => c) {
+        if (!c.primary) {
+            continue;
+        }
+        undefined|data.value v = try given[i];
+        if (v is undefined || v is null) {
+            needed.push(c.name);
+            continue;
+        }
+        parts.push(text + (values.is_empty() ? " where " : " and ") + quoted(db, c.name) + " = ");
+        text = "";
+        values.push(v);
+    }
+    if (parts.is_empty() && needed.is_empty()) {
+        return error("table `{t.__name}` has no primary key, so no single row can be named");
+    }
+    if (!needed.is_empty()) {
+        return missing(t.__name, needed, "needed: the key says which row is meant");
+    }
+    parts.push("");
+    return keyed(parts: parts, values: values);
+}
+
+// Writes the columns that `r` says something about to the row with the
+// primary key in `r`; gives the number of rows changed.
+public fn update<R>(sql.connection db, table_of<R> t, R r): !int {
+    array<undefined|data.value> given = t.__values(r);
+    array<string> parts = [];
+    array<data.value> values = [];
+    foreach (t.__columns() as i => c) {
+        undefined|data.value v = try given[i];
+        if (!c.primary && !(v is undefined)) {
+            parts.push((parts.is_empty() ? "update " + quoted(db, t.__name) + " set " : ", ") + quoted(db, c.name) + " = ");
+            values.push(v);
+        }
+    }
+    keyed k = try by_key(db, t, given, "");
+    if (parts.is_empty()) {
+        return 0;
+    }
+    return (try run(db, joined(parts, k.parts), joined(values, k.values))).changed;
+}
+
+// Deletes the row with the primary key `key`, or with the one in a record,
+// for a key of several columns; gives the number of rows deleted.
+public fn delete<R>(sql.connection db, table_of<R> t, data.value|R key): !int {
+    array<undefined|data.value> given = [];
+    if (key is R) {
+        given = t.__values(key);
+    } else {
+        if (t.__primary().length > 1) {
+            return error("the key of `{t.__name}` has several columns: give a record with them");
+        }
+        foreach (t.__columns() as c) {
+            if (c.primary) {
+                given.push(key);
+            } else {
+                given.push(undefined);
+            }
+        }
+    }
+    keyed k = try by_key(db, t, given, "delete from " + quoted(db, t.__name));
+    return (try run(db, k.parts, k.values)).changed;
+}
+
+fn joined<T>(array<T> a, array<T> b): array<T> {
+    array<T> out = a;
+    foreach (b as x) {
+        out.push(x);
+    }
+    return out;
+}
+
+// What `r` says of a `bigint unsigned`: the larger half of its numbers is
+// more than a `data.value` holds, and goes as text, which the database reads
+// as the same number.
+public fn big(undefined|uint64|null n): undefined|data.value {
+    if (n is uint64) {
+        return n <= 9223372036854775807 ? int(n) : string(n);
+    }
+    return n is null ? null : undefined;
+}
+
+// --------------------------------------------------------- comments
+
+// What a comment of a table or a column says after `name:`; "" when it says
+// nothing. Directives stand between `;`, as in "label:E-mail; validate:email".
+public fn directive(string comment, string name): string {
+    // A `;` in parentheses belongs to its directive.
+    array<string> parts = [];
+    string part = "";
+    int deep = 0;
+    foreach (comment as c) {
+        deep += c == "(" ? 1 : (c == ")" ? -1 : 0);
+        if (c == ";" && deep <= 0) {
+            parts.push(part);
+            part = "";
+        } else {
+            part += c;
+        }
+    }
+    parts.push(part);
+    foreach (parts as p) {
+        string s = p.trim();
+        if (s.starts_with(name + ":")) {
+            return s.slice(name.length + 1, s.length).trim();
+        }
+    }
+    return "";
+}
+
+// `user_id` as people read it: "User id".
+public fn label_of(string name): string {
+    string s = name.replace("_", " ").trim();
+    return s == "" ? name : s.slice(0, 1).upper() + s.slice(1, s.length);
+}
+
+// A name of the database as one of PPL: what cannot be in it becomes `_`.
+public fn plain_name(string name): string {
+    string out = "";
+    foreach (name as c) {
+        out += c >= "a" && c <= "z" || c >= "A" && c <= "Z" || c >= "0" && c <= "9" || c == "_" ? c : "_";
+    }
+    string first = out.slice(0, 1);
+    return out == "" ? "empty" : (first >= "0" && first <= "9" ? "_" + out : out);
+}

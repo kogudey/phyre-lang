@@ -1,0 +1,1533 @@
+// std.regex (section 14.13): regular expressions in RE2 syntax.
+//
+// A pattern becomes a small program, and a search follows all the ways
+// through it at once, one character at a time. So the time grows with the
+// length of the text and never explodes, also for patterns and texts from
+// users; in return there are no lookarounds and no backreferences. When
+// several matches start at the same place, the one that Perl and PHP would
+// take is found: the first choice of `a|b` wins, and `*` takes as much as it
+// can, `*?` as little.
+import std.regex.tables;
+
+// A mistake in a pattern: `at` is the character it starts at, from 0, and
+// `length` how many characters it takes.
+public error record bad_pattern {
+    int at;
+    int length;
+}
+
+// ------------------------------------------------------------ matches
+
+// One match. Positions count characters, as `s[i]` does, and `end` is the
+// position after the last one.
+public record regex_match {
+    string text;
+    int start;
+    int end;
+    array<?string> groups;
+    map<string, int> names;
+
+    // The text of group `n`, counted by its `(` from 1; 0 is the whole
+    // match. Nothing when the group took no part or there is no such group.
+    public fn group(int n): ?string {
+        if (n < 0) {
+            return null;
+        }
+        return this.groups.get(n);
+    }
+
+    // The text of the group written `(?<name>…)` or `(?P<name>…)`.
+    public fn named(string name): ?string {
+        return this.group(this.names.get(name, -1));
+    }
+}
+
+// ------------------------------------------------------------ patterns
+
+// What one step of the program does. `x` is the next step for all of them.
+const int CHAR = 0;      // takes the character `y`
+const int FOLDED = 1;    // takes any form of the letter `y`
+const int SET = 2;       // takes a character of the set `y`
+const int ANY = 3;       // takes any character
+const int LINE = 4;      // takes any character but a newline
+const int SPLIT = 5;     // goes on at `x` or, as second choice, at `y`
+const int JUMP = 6;      // goes on at `x`
+const int SAVE = 7;      // notes the position in slot `y`
+const int TEST = 8;      // goes on when the place is right, see `holds`
+const int FOUND = 9;     // the pattern is complete
+const int FAIL = 10;     // never goes on
+
+// The places TEST looks for.
+const int TEXT_START = 0;
+const int TEXT_END = 1;
+const int LINE_START = 2;
+const int LINE_END = 3;
+const int WORD_EDGE = 4;
+const int NO_EDGE = 5;
+
+// Limits that keep a pattern from a user small.
+const int MAX_STEPS = 200000;
+const int MAX_NEST = 1000;
+const int MAX_COUNT = 1000;
+
+// A set of characters: the first and last of each range, in order, and for
+// ASCII a direct answer.
+class char_set {
+    array<bool> low = [];
+    construct(public readonly array<int> ranges) {
+        for (int c = 0; c < 128; c++) {
+            this.low.push(in_ranges(ranges, c));
+        }
+    }
+
+    fn has(int c): bool {
+        return this.low.get(c) ?? in_ranges(this.ranges, c);
+    }
+}
+
+fn in_ranges(array<int> ranges, int c): bool {
+    int a = 0;
+    int b = ranges.length / 2;
+    while (a < b) {
+        int m = (a + b) / 2;
+        if (c < (ranges.get(2 * m) ?? 0)) {
+            b = m;
+        } elseif (c > (ranges.get(2 * m + 1) ?? 0)) {
+            a = m + 1;
+        } else {
+            return true;
+        }
+    }
+    return false;
+}
+
+// A pattern that is ready to use. It never changes, so threads can share it.
+public class regex {
+    public readonly string pattern;
+    public readonly string flags;
+    private readonly program steps;
+
+    private construct(string pattern, string flags, program steps) {
+        this.pattern = pattern;
+        this.flags = flags;
+        this.steps = steps;
+    }
+
+    // Makes a pattern while the program runs. `flags` holds `i` to ignore
+    // case, `m` to let `^` and `$` match at each line, and `s` to let `.`
+    // match a newline. A mistake gives `bad_pattern`.
+    public static fn compile(string pattern, string flags = ""): !regex {
+        int f = 0;
+        foreach (flags.chars() as i => c) {
+            int bit = c == "i" ? IGNORE_CASE : c == "m" ? LINES : c == "s" ? DOT_ALL : 0;
+            if (bit == 0) {
+                return bad_pattern(at: i, length: 1, message: "`{c}` is not a flag; the flags are `i`, `m` and `s`");
+            }
+            f = f | bit;
+        }
+        reader r = new reader(points(pattern), f);
+        int top = try r.whole();
+        program p = new program(r.groups + 1, r.names);
+        writer w = new writer(r.nodes, p);
+        w.put(SAVE, 0);
+        try w.node(top);
+        w.put(SAVE, 1);
+        w.put(FOUND, 0);
+        p.finish();
+        return new regex(pattern, flags, p);
+    }
+
+    // The pattern of a `regex` block, which the plugin has checked: a
+    // mistake ends the program.
+    public static fn checked(string pattern, string flags = ""): regex {
+        if (r = regex.compile(pattern, flags) is) {
+            error: panic("the regex pattern is wrong: " + r.message);
+            regex: return r;
+        }
+    }
+
+    // Whether the pattern matches somewhere in `s`; `^` and `$` in the
+    // pattern ask for the whole text.
+    public fn matches(string s): bool {
+        return !(new search(this.steps, s.bytes(), false)).next(0).is_empty();
+    }
+
+    // The first match.
+    public fn find(string s): ?regex_match {
+        bytes b = s.bytes();
+        array<int> at = (new search(this.steps, b, true)).next(0);
+        if (at.is_empty()) {
+            return null;
+        }
+        return this.found(b, at, count(b, 0, at.get(0) ?? 0));
+    }
+
+    // Every match, from left to right; none overlaps the one before.
+    public fn find_all(string s): array<regex_match> {
+        bytes b = s.bytes();
+        array<regex_match> out = [];
+        // How many characters there are before the byte `seen`.
+        int seen = 0;
+        int chars = 0;
+        foreach (this.all(b, true) as at) {
+            int lo = at.get(0) ?? 0;
+            chars += count(b, seen, lo);
+            seen = lo;
+            out.push(this.found(b, at, chars));
+        }
+        return out;
+    }
+
+    // The text with every match replaced. In `to`, `$1` and `${name}` stand
+    // for groups, `$0` for the whole match and `$$` for a `$`; a group that
+    // took no part, or that the pattern does not have, gives nothing.
+    public fn replace(string s, string to): string {
+        bytes b = s.bytes();
+        array<bytes> parts = pieces(to.bytes(), this.steps.names);
+        array<bytes> out = [];
+        int from = 0;
+        foreach (this.all(b, parts.length > 1) as at) {
+            out.push(b.slice(from, at.get(0) ?? 0));
+            foreach (parts as i => p) {
+                // Text and group numbers take turns.
+                if (i % 2 == 0) {
+                    out.push(p);
+                } else {
+                    int g = number(p, 0, p.length);
+                    int lo = at.get(2 * g) ?? -1;
+                    if (lo >= 0) {
+                        out.push(b.slice(lo, at.get(2 * g + 1) ?? lo));
+                    }
+                }
+            }
+            from = at.get(1) ?? 0;
+        }
+        out.push(b.slice(from));
+        return text(out.join(b""));
+    }
+
+    // The parts of the text between the matches. A match of no characters
+    // at the very start or end of the text splits nothing.
+    public fn split(string s): array<string> {
+        bytes b = s.bytes();
+        array<string> out = [];
+        int from = 0;
+        foreach (this.all(b, false) as at) {
+            int lo = at.get(0) ?? 0;
+            int hi = at.get(1) ?? 0;
+            if (hi == 0 || (lo == hi && lo == b.length)) {
+                continue;
+            }
+            out.push(text(b.slice(from, lo)));
+            from = hi;
+        }
+        out.push(text(b.slice(from)));
+        return out;
+    }
+
+    // The slots of every match.
+    private fn all(bytes b, bool groups): array<array<int>> {
+        search run = new search(this.steps, b, true);
+        array<array<int>> out = [];
+        int at = 0;
+        int last = -1;
+        while (at <= b.length) {
+            array<int> m = run.next(at);
+            if (m.is_empty()) {
+                break;
+            }
+            int lo = m.get(0) ?? 0;
+            int hi = m.get(1) ?? 0;
+            // No empty match right after another match.
+            if (hi > lo || lo != last) {
+                out.push(m);
+            }
+            last = hi;
+            at = hi > at ? hi : at + width(b, at);
+        }
+        return out;
+    }
+
+    private fn found(bytes b, array<int> at, int start): regex_match {
+        array<?string> groups = [];
+        for (int i = 0; i + 1 < at.length; i += 2) {
+            int lo = at.get(i) ?? -1;
+            int hi = at.get(i + 1) ?? -1;
+            groups.push(lo < 0 || hi < 0 ? null : text(b.slice(lo, hi)));
+        }
+        string whole = groups.get(0) ?? "";
+        return regex_match(text: whole, start: start, end: start + whole.length, groups: groups, names: this.steps.names);
+    }
+}
+
+// The same as `regex.compile` on the type, for `import std.regex;`.
+public fn compile(string pattern, string flags = ""): !regex {
+    return regex.compile(pattern, flags);
+}
+
+// The text with a `\` before every character that has a meaning in a
+// pattern, so that the pattern matches the text itself.
+public fn escape(string s): string {
+    array<string> out = [];
+    foreach (s.chars() as c) {
+        if ("\\.+*?()|[]\{}^$".contains(c)) {
+            out.push("\\");
+        }
+        out.push(c);
+    }
+    return out.join("");
+}
+
+// ------------------------------------------------------------ text
+
+// The character at byte `i` and how many bytes it takes, as one number: 8
+// times the character, plus the bytes. The text is valid UTF-8.
+fn char_at(bytes b, int i): int {
+    int c = b.get(i) ?? 0;
+    if (c < 128) {
+        return c * 8 + 1;
+    }
+    int c1 = (b.get(i + 1) ?? 0) & 63;
+    if (c < 224) {
+        return (((c & 31) << 6) | c1) * 8 + 2;
+    }
+    int c2 = (b.get(i + 2) ?? 0) & 63;
+    if (c < 240) {
+        return (((c & 15) << 12) | (c1 << 6) | c2) * 8 + 3;
+    }
+    return (((c & 7) << 18) | (c1 << 12) | (c2 << 6) | ((b.get(i + 3) ?? 0) & 63)) * 8 + 4;
+}
+
+// How many bytes the character at byte `i` takes; 1 at the end.
+fn width(bytes b, int i): int {
+    return char_at(b, i) & 7;
+}
+
+// How many characters start from byte `lo` to before `hi`.
+fn count(bytes b, int lo, int hi): int {
+    int n = 0;
+    for (int i = lo; i < hi && i < b.length; i++) {
+        if ((b.get(i) ?? 0) & 192 != 128) {
+            n++;
+        }
+    }
+    return n;
+}
+
+// The characters of a text as numbers.
+fn points(string s): array<int> {
+    bytes b = s.bytes();
+    array<int> out = [];
+    int i = 0;
+    while (i < b.length) {
+        int c = char_at(b, i);
+        out.push(c / 8);
+        i += c & 7;
+    }
+    return out;
+}
+
+fn text(bytes b): string {
+    // A match starts and ends between characters, so this is never an error.
+    if (s = string.from_utf8(b) is) {
+        error: return "";
+        string: return s;
+    }
+}
+
+fn is_digit(int c): bool {
+    return c >= 48 && c <= 57;
+}
+
+fn is_word(int c): bool {
+    return is_digit(c) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+}
+
+// The number the digits from `lo` to `hi` spell; one too large for a group
+// gives a number no group has.
+fn number(bytes b, int lo, int hi): int {
+    int n = 0;
+    for (int i = lo; i < hi; i++) {
+        int c = b.get(i) ?? 0;
+        if (!is_digit(c) || n > 1000000) {
+            return 1000000;
+        }
+        n = n * 10 + c - 48;
+    }
+    return n;
+}
+
+// A replacement as text and group numbers in turn, text first and last.
+fn pieces(bytes to, map<string, int> names): array<bytes> {
+    array<bytes> out = [];
+    bytes before = b"";
+    int from = 0;
+    int i = 0;
+    while (i < to.length) {
+        if ((to.get(i) ?? 0) != 36) {
+            i++;
+            continue;
+        }
+        int next = to.get(i + 1) ?? 0;
+        int end = i + 1;
+        int group = -1;
+        if (next == 36) {
+            before += to.slice(from, i + 1);
+            i += 2;
+            from = i;
+            continue;
+        } elseif (next == 123) {
+            ?int close = to.find(b"}", i);
+            if (close is int) {
+                bytes name = to.slice(i + 2, close);
+                int first = name.get(0) ?? 0;
+                group = is_digit(first) ? number(name, 0, name.length) : names.get(text(name), 1000000);
+                end = close + 1;
+            }
+        } else {
+            while (is_digit(to.get(end) ?? 0)) {
+                end++;
+            }
+            if (end > i + 1) {
+                group = number(to, i + 1, end);
+            }
+        }
+        if (group < 0) {
+            // A `$` before anything else stands for itself.
+            i++;
+            continue;
+        }
+        out.push(before + to.slice(from, i));
+        out.push("{group}".bytes());
+        before = b"";
+        from = end;
+        i = end;
+    }
+    out.push(before + to.slice(from));
+    return out;
+}
+
+// ------------------------------------------------------------ letters
+
+// The next form of a letter, as `K` for `k`; the character itself when it
+// has no other form. From the last form one comes to the first.
+fn next_form(int c): int {
+    if (c < 128) {
+        if (c == 75) {
+            return 107;
+        } elseif (c == 107) {
+            return 8490;
+        } elseif (c == 83) {
+            return 115;
+        } elseif (c == 115) {
+            return 383;
+        }
+        return c >= 65 && c <= 90 ? c + 32 : c >= 97 && c <= 122 ? c - 32 : c;
+    }
+    for (int i = 0; i + 3 < tables.folds.length; i += 4) {
+        int lo = tables.folds.get(i) ?? 0;
+        if (c >= lo && c <= (tables.folds.get(i + 1) ?? 0)) {
+            int step = tables.folds.get(i + 2) ?? 1;
+            if ((c - lo) % step == 0) {
+                return c + (tables.folds.get(i + 3) ?? 0);
+            }
+        }
+    }
+    return c;
+}
+
+// One form to stand for all forms of a letter: the lowest.
+fn lowest_form(int c): int {
+    if (c < 128) {
+        return c >= 97 && c <= 122 ? c - 32 : c;
+    }
+    int low = c;
+    int x = next_form(c);
+    while (x != c) {
+        low = low.min(x);
+        x = next_form(x);
+    }
+    return low;
+}
+
+// ------------------------------------------------------------ ranges
+
+// The ranges in order, with those that touch joined.
+fn tidy(array<int> ranges): array<int> {
+    array<int> starts = [];
+    for (int i = 0; i + 1 < ranges.length; i += 2) {
+        // Both ends in one number, so that plain numbers are sorted.
+        starts.push((ranges.get(i) ?? 0) * 2097152 + (ranges.get(i + 1) ?? 0));
+    }
+    starts.sort();
+    array<int> out = [];
+    int lo = -1;
+    int hi = -2;
+    foreach (starts as x) {
+        int a = x / 2097152;
+        int b = x % 2097152;
+        if (a <= hi + 1) {
+            hi = hi.max(b);
+            continue;
+        }
+        if (lo >= 0) {
+            out.push(lo, hi);
+        }
+        lo = a;
+        hi = b;
+    }
+    if (lo >= 0) {
+        out.push(lo, hi);
+    }
+    return out;
+}
+
+const int LAST_CHAR = 1114111;
+
+// Every character that is not in the ranges, which are in order.
+fn others(array<int> ranges): array<int> {
+    array<int> out = [];
+    int next = 0;
+    for (int i = 0; i + 1 < ranges.length; i += 2) {
+        int lo = ranges.get(i) ?? 0;
+        if (next < lo) {
+            out.push(next, lo - 1);
+        }
+        next = (ranges.get(i + 1) ?? 0) + 1;
+    }
+    if (next <= LAST_CHAR) {
+        out.push(next, LAST_CHAR);
+    }
+    return out;
+}
+
+// The ranges with every other form of their letters.
+fn with_forms(array<int> ranges): array<int> {
+    array<int> all = tidy(ranges);
+    array<int> fresh = all;
+    // A letter has at most four forms.
+    for (int round = 0; round < 3 && !fresh.is_empty(); round++) {
+        array<int> more = [];
+        for (int i = 0; i + 1 < fresh.length; i += 2) {
+            int lo = fresh.get(i) ?? 0;
+            int hi = fresh.get(i + 1) ?? 0;
+            for (int c = lo; c <= hi && c < 128; c++) {
+                int x = next_form(c);
+                if (x != c) {
+                    more.push(x, x);
+                }
+            }
+            for (int k = 0; k + 3 < tables.folds.length; k += 4) {
+                int a = (tables.folds.get(k) ?? 0);
+                int b = (tables.folds.get(k + 1) ?? 0).min(hi);
+                int step = tables.folds.get(k + 2) ?? 1;
+                int delta = tables.folds.get(k + 3) ?? 0;
+                if (a < lo) {
+                    a += (lo - a + step - 1) / step * step;
+                }
+                if (a > b) {
+                    continue;
+                }
+                if (step == 1) {
+                    more.push(a + delta, b + delta);
+                } else {
+                    for (int c = a; c <= b; c += step) {
+                        more.push(c + delta, c + delta);
+                    }
+                }
+            }
+        }
+        fresh = tidy(more);
+        foreach (fresh as x) {
+            more.push(x);
+        }
+        all = tidy(joined(all, fresh));
+    }
+    return all;
+}
+
+fn joined(array<int> a, array<int> b): array<int> {
+    array<int> out = a;
+    foreach (b as x) {
+        out.push(x);
+    }
+    return out;
+}
+
+// The ranges of `\p{name}`, or nothing when there is no such name. Case,
+// spaces, `-` and `_` in the name do not count.
+fn named_ranges(string name): ?array<int> {
+    string n = name.lower().replace("_", "").replace("-", "").replace(" ", "");
+    if (n == "any") {
+        return [0, LAST_CHAR];
+    } elseif (n == "ascii") {
+        return [0, 127];
+    } elseif (n == "assigned") {
+        return others(unpacked(tables.ranges("cn") ?? ""));
+    }
+    ?string packed = tables.ranges(n);
+    return packed is string ? tidy(unpacked(packed)) : null;
+}
+
+fn unpacked(string packed): array<int> {
+    array<int> out = [];
+    int end = 0;
+    foreach (packed.split(" ") as part) {
+        array<int> p = part.split(".").map(fn(string x) => number(x.bytes(), 0, x.length));
+        int lo = end + (p.get(0) ?? 0);
+        end = lo + (p.get(1) ?? 0);
+        int step = p.get(2) ?? 1;
+        if (step == 1) {
+            out.push(lo, end);
+        } else {
+            for (int c = lo; c <= end; c += step) {
+                out.push(c, c);
+            }
+        }
+    }
+    return out;
+}
+
+// `[:alpha:]` and the like, by the name between the colons.
+fn posix(string name): ?array<int> {
+    if (name ==) {
+        "alnum": return [48, 57, 65, 90, 97, 122];
+        "alpha": return [65, 90, 97, 122];
+        "ascii": return [0, 127];
+        "blank": return [9, 9, 32, 32];
+        "cntrl": return [0, 31, 127, 127];
+        "digit": return [48, 57];
+        "graph": return [33, 126];
+        "lower": return [97, 122];
+        "print": return [32, 126];
+        "punct": return [33, 47, 58, 64, 91, 96, 123, 126];
+        "space": return [9, 13, 32, 32];
+        "upper": return [65, 90];
+        "word": return [48, 57, 65, 90, 95, 95, 97, 122];
+        "xdigit": return [48, 57, 65, 70, 97, 102];
+        default: return null;
+    }
+}
+
+// ------------------------------------------------------------ reading
+
+// The flags while reading.
+const int IGNORE_CASE = 1;
+const int LINES = 2;
+const int DOT_ALL = 4;
+const int LAZY = 8;
+
+// The kinds of node a pattern is read into.
+const int N_EMPTY = 0;
+const int N_CHAR = 1;    // the character `a`
+const int N_FOLDED = 2;  // any form of `a`
+const int N_SET = 3;     // a character of `ranges`
+const int N_ANY = 4;     // any character; with `a` 1 no newline
+const int N_TEST = 5;    // the place `a`
+const int N_GROUP = 6;   // group `a` around `kids`
+const int N_SEQUENCE = 7;
+const int N_CHOICE = 8;
+const int N_REPEAT = 9;  // `kids` from `a` to `b` times; -1 is no limit
+
+class node {
+    int a = 0;
+    int b = 0;
+    bool lazy = false;
+    array<int> ranges = [];
+    array<int> kids = [];
+    construct(public int k) {}
+}
+
+// Reads a pattern; `i` is the character it is at.
+class reader {
+    array<node> nodes = [];
+    int groups = 0;
+    map<string, int> names = [];
+    int i = 0;
+    int depth = 0;
+    construct(public array<int> p, public int flags) {}
+
+    fn wrong(int from, string why): bad_pattern {
+        return bad_pattern(at: from, length: (this.i.min(this.p.length) - from).max(1), message: why);
+    }
+
+    // The character `n` further on, or -1.
+    fn peek(int n = 0): int {
+        return this.p.get(this.i + n) ?? -1;
+    }
+
+    fn add(node x): int {
+        this.nodes.push(x);
+        return this.nodes.length - 1;
+    }
+
+    fn simple(int k, int a): int {
+        node x = new node(k);
+        x.a = a;
+        return this.add(x);
+    }
+
+    fn one_char(int c): int {
+        bool folds = this.flags & IGNORE_CASE != 0 && next_form(c) != c;
+        return this.simple(folds ? N_FOLDED : N_CHAR, folds ? lowest_form(c) : c);
+    }
+
+    fn whole(): !int {
+        int top = try this.choice();
+        if (this.i < this.p.length) {
+            this.i++;
+            return this.wrong(this.i - 1, "this `)` has no `(` before it; write `\\)` for the character itself");
+        }
+        return top;
+    }
+
+    // `a|b|c`, up to a `)` or the end.
+    fn choice(): !int {
+        node out = new node(N_CHOICE);
+        out.kids.push(try this.sequence());
+        while (this.peek() == 124) {
+            this.i++;
+            out.kids.push(try this.sequence());
+        }
+        if (out.kids.length == 1) {
+            return out.kids.first() ?? 0;
+        }
+        return this.add(out);
+    }
+
+    fn sequence(): !int {
+        node out = new node(N_SEQUENCE);
+        // Where the last `*`, `+`, `?` or count starts, when the next
+        // character comes right after it.
+        int repeat = -1;
+        while (this.i < this.p.length) {
+            int c = this.peek();
+            if (c == 124 || c == 41) {
+                break;
+            }
+            int from = this.i;
+            int a = c == 42 || c == 63 ? 0 : 1;
+            int b = c == 63 ? 1 : -1;
+            bool counted = false;
+            if (c == 123) {
+                if (n = this.counts() is) {
+                    null: {}
+                    error: return n;
+                    default: {
+                        counted = true;
+                        a = n.least;
+                        b = n.most;
+                    }
+                }
+            }
+            if (counted || c == 42 || c == 43 || c == 63) {
+                if (!counted) {
+                    this.i++;
+                }
+                bool lazy = this.flags & LAZY != 0;
+                if (this.peek() == 63) {
+                    this.i++;
+                    lazy = !lazy;
+                }
+                if (repeat >= 0) {
+                    return this.wrong(repeat, "one repetition cannot follow another; put the first in `(?:…)`");
+                }
+                ?int last = out.kids.pop();
+                if (last is null) {
+                    return this.wrong(from, "there is nothing before this for it to repeat; write `\\` before it for the character itself");
+                }
+                node x = new node(N_REPEAT);
+                x.a = a;
+                x.b = b;
+                x.lazy = lazy;
+                x.kids = [last];
+                int made = this.add(x);
+                if (counted && !this.small(made, MAX_COUNT)) {
+                    return this.wrong(from, "this repeats more than {MAX_COUNT} times");
+                }
+                out.kids.push(made);
+                repeat = from;
+                continue;
+            }
+            repeat = -1;
+            if (c == 92 && this.peek(1) == 81) {
+                // `\Q…\E`: the text as it is.
+                this.i += 2;
+                while (this.i < this.p.length && !(this.peek() == 92 && this.peek(1) == 69)) {
+                    out.kids.push(this.one_char(this.peek()));
+                    this.i++;
+                }
+                this.i = (this.i + 2).min(this.p.length);
+                continue;
+            }
+            int x = try this.item();
+            if (x >= 0) {
+                out.kids.push(x);
+            }
+        }
+        if (out.kids.length == 1) {
+            return out.kids.first() ?? 0;
+        }
+        return this.add(out);
+    }
+
+    // Whether the counts inside one another do not multiply to more than
+    // `most`.
+    fn small(int at, int most): bool {
+        ?node x = this.nodes.get(at);
+        if (x is null) {
+            return true;
+        }
+        int left = most;
+        if (x.k == N_REPEAT) {
+            int n = x.b < 0 ? x.a : x.b;
+            if (x.b == 0) {
+                return true;
+            } elseif (n > left) {
+                return false;
+            } elseif (n > 0) {
+                left = left / n;
+            }
+        }
+        foreach (x.kids as k) {
+            if (!this.small(k, left)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // `{n}`, `{n,}` or `{n,m}`; nothing when the `{` is an ordinary
+    // character, and then nothing was read.
+    fn counts(): ?!span {
+        int from = this.i;
+        this.i++;
+        int a = this.digits();
+        int b = a;
+        if (a >= 0 && this.peek() == 44) {
+            this.i++;
+            b = this.peek() == 125 ? -1 : this.digits();
+            if (b < 0 && this.peek() != 125) {
+                a = -1;
+            }
+        }
+        if (a < 0 || this.peek() != 125) {
+            this.i = from;
+            return null;
+        }
+        this.i++;
+        if (a > MAX_COUNT || b > MAX_COUNT) {
+            return this.wrong(from, "this repeats more than {MAX_COUNT} times");
+        }
+        if (b >= 0 && a > b) {
+            return this.wrong(from, "the first count is larger than the second");
+        }
+        return span(least: a, most: b);
+    }
+
+    // A number without zeros before it, or -1.
+    fn digits(): int {
+        int n = -1;
+        if (this.peek() == 48 && is_digit(this.peek(1))) {
+            return -1;
+        }
+        while (is_digit(this.peek())) {
+            n = n < 0 ? 0 : n;
+            if (n <= MAX_COUNT) {
+                n = n * 10 + this.peek() - 48;
+            }
+            this.i++;
+        }
+        return n;
+    }
+
+    // One character, set, place or group; -1 for `(?i)` and the like, which
+    // only change the flags.
+    fn item(): !int {
+        int from = this.i;
+        int c = this.peek();
+        if (c == 40) {
+            return this.group();
+        } elseif (c == 91) {
+            return this.set_of(try this.brackets());
+        } elseif (c == 92) {
+            return this.escaped();
+        }
+        this.i++;
+        bool by_line = this.flags & LINES != 0;
+        if (c == 94) {
+            return this.simple(N_TEST, by_line ? LINE_START : TEXT_START);
+        } elseif (c == 36) {
+            return this.simple(N_TEST, by_line ? LINE_END : TEXT_END);
+        } elseif (c == 46) {
+            return this.simple(N_ANY, this.flags & DOT_ALL != 0 ? 0 : 1);
+        }
+        return this.one_char(c);
+    }
+
+    fn set_of(array<int> ranges): int {
+        node x = new node(N_SET);
+        x.ranges = ranges;
+        return this.add(x);
+    }
+
+    fn group(): !int {
+        int from = this.i;
+        int before = this.flags;
+        node out = new node(N_GROUP);
+        this.i++;
+        if (this.peek() == 63) {
+            int c = this.peek(1);
+            int name = c == 80 && this.peek(2) == 60 ? 3 : c == 60 ? 2 : 0;
+            if (name > 0) {
+                this.i += name;
+                string n = try this.group_name(from);
+                this.groups++;
+                this.names[n] = this.groups;
+                out.a = this.groups;
+            } else {
+                this.i++;
+                if (try this.flag_group(from)) {
+                    return -1;
+                }
+            }
+        } else {
+            this.groups++;
+            out.a = this.groups;
+        }
+        this.depth++;
+        if (this.depth > MAX_NEST) {
+            return this.wrong(from, "groups are nested more than {MAX_NEST} deep");
+        }
+        int inside = try this.choice();
+        this.depth--;
+        if (this.peek() != 41) {
+            this.i = from + 1;
+            return this.wrong(from, "this `(` has no `)`; write `\\(` for the character itself");
+        }
+        this.i++;
+        this.flags = before;
+        if (out.a == 0) {
+            return inside;
+        }
+        out.kids = [inside];
+        return this.add(out);
+    }
+
+    // The name of a group, after `(?<`, with the `>`.
+    fn group_name(int from): !string {
+        int start = this.i;
+        while (is_word(this.peek())) {
+            this.i++;
+        }
+        if (this.i == start || this.peek() != 62) {
+            this.i++;
+            return this.wrong(from, "a group name looks like `(?<name>…)`, with letters, digits and `_`");
+        }
+        array<string> out = [];
+        for (int k = start; k < this.i; k++) {
+            out.push(letter(this.p.get(k) ?? 0));
+        }
+        this.i++;
+        string n = out.join("");
+        if (this.names.has(n)) {
+            return this.wrong(from, "another group is called `{n}` already");
+        }
+        return n;
+    }
+
+    // The flags after `(?`, as in `(?i)` and `(?s-i:`; whether the group ends
+    // with them.
+    fn flag_group(int from): !bool {
+        int flags = this.flags;
+        bool off = false;
+        bool seen = false;
+        while (true) {
+            int c = this.peek();
+            this.i++;
+            int bit = c == 105 ? IGNORE_CASE : c == 109 ? LINES : c == 115 ? DOT_ALL : c == 85 ? LAZY : 0;
+            if (bit != 0) {
+                flags = off ? flags & ~bit : flags | bit;
+                seen = true;
+            } elseif (c == 45 && !off) {
+                off = true;
+                seen = false;
+            } elseif ((c == 58 || c == 41) && (seen || !off)) {
+                this.flags = flags;
+                return c == 41;
+            } elseif (c == 61 || c == 33 || (c == 60 && (this.peek() == 61 || this.peek() == 33))) {
+                return this.wrong(from, "lookarounds are not supported, because a search must take time that grows only with the text");
+            } else {
+                return this.wrong(from, "`(?` starts a group such as `(?:…)`, `(?<name>…)` or `(?i)`; this is none of them");
+            }
+        }
+    }
+
+    // What follows a `\` outside brackets.
+    fn escaped(): !int {
+        int c = this.peek(1);
+        int from = this.i;
+        int place = c == 65 ? TEXT_START : c == 122 ? TEXT_END : c == 98 ? WORD_EDGE : c == 66 ? NO_EDGE : -1;
+        if (place >= 0) {
+            this.i += 2;
+            return this.simple(N_TEST, place);
+        }
+        ?array<int> set = try this.class_escape();
+        if (set is array<int>) {
+            return this.set_of(tidy(set));
+        }
+        return this.one_char(try this.char_escape());
+    }
+
+    // `\d`, `\pL` and the like; nothing, with nothing read, for any other
+    // escape.
+    fn class_escape(): !?array<int> {
+        int from = this.i;
+        int c = this.peek(1);
+        bool not = c == 68 || c == 83 || c == 87 || c == 80;
+        ?array<int> got = null;
+        if (c == 100 || c == 68) {
+            got = [48, 57];
+        } elseif (c == 115 || c == 83) {
+            got = [9, 10, 12, 13, 32, 32];
+        } elseif (c == 119 || c == 87) {
+            got = [48, 57, 65, 90, 95, 95, 97, 122];
+        } elseif (c == 112 || c == 80) {
+            this.i += 2;
+            string name = "";
+            if (this.peek() == 123) {
+                this.i++;
+                while (this.i < this.p.length && this.peek() != 125) {
+                    name += letter(this.peek());
+                    this.i++;
+                }
+                if (this.peek() != 125) {
+                    return this.wrong(from, "this `\\p\{` has no `}`");
+                }
+            } elseif (this.peek() >= 0) {
+                name = letter(this.peek());
+            }
+            this.i++;
+            if (name.starts_with("^")) {
+                not = !not;
+                name = name.slice(1);
+            }
+            got = named_ranges(name);
+            if (got is null) {
+                return this.wrong(from, "there is no Unicode category or script called `{name}`");
+            }
+            this.i -= 2;
+        }
+        if (got is null) {
+            return null;
+        }
+        this.i += 2;
+        array<int> all = this.flags & IGNORE_CASE != 0 ? with_forms(got) : got;
+        return not ? others(all) : all;
+    }
+
+    // The character an escape such as `\n`, `\x41` or `\.` stands for.
+    fn char_escape(): !int {
+        int from = this.i;
+        int c = this.peek(1);
+        this.i += 2;
+        if (c < 0) {
+            return this.wrong(from, "a `\\` at the end; write `\\\\` for the character itself");
+        }
+        if (c >= 48 && c <= 55 && (c == 48 || (this.peek() >= 48 && this.peek() <= 55))) {
+            int n = c - 48;
+            for (int k = 0; k < 2 && this.peek() >= 48 && this.peek() <= 55; k++) {
+                n = n * 8 + this.peek() - 48;
+                this.i++;
+            }
+            return n;
+        }
+        if (is_digit(c)) {
+            return this.wrong(from, "references to groups are not supported, because a search must take time that grows only with the text");
+        }
+        if (c == 120) {
+            return this.hex(from);
+        }
+        int plain = c == 97 ? 7 : c == 102 ? 12 : c == 110 ? 10 : c == 114 ? 13 : c == 116 ? 9 : c == 118 ? 11 : -1;
+        if (plain >= 0) {
+            return plain;
+        }
+        if (c < 128 && (!is_word(c) || c == 95)) {
+            return c;
+        }
+        return this.wrong(from, "`\\" + letter(c) + "` has no meaning in a pattern");
+    }
+
+    // `\x41` and `\x{20AC}`.
+    fn hex(int from): !int {
+        bool braces = this.peek() == 123;
+        if (braces) {
+            this.i++;
+        }
+        int n = 0;
+        int digits = 0;
+        while (digits < (braces ? 100 : 2)) {
+            int c = this.peek();
+            int d = is_digit(c) ? c - 48 : c >= 97 && c <= 102 ? c - 87 : c >= 65 && c <= 70 ? c - 55 : -1;
+            if (d < 0) {
+                break;
+            }
+            n = (n * 16 + d).min(LAST_CHAR + 1);
+            digits++;
+            this.i++;
+        }
+        bool closed = !braces || this.peek() == 125;
+        if (braces) {
+            this.i++;
+        }
+        if (!closed || digits == 0 || (!braces && digits < 2) || n > LAST_CHAR) {
+            return this.wrong(from, "a character by its number is `\\x41`, with two digits, or `\\x\{20AC}`, up to 10FFFF");
+        }
+        return n;
+    }
+
+    // `[…]`, as ranges.
+    fn brackets(): !array<int> {
+        int from = this.i;
+        this.i++;
+        bool not = this.peek() == 94;
+        if (not) {
+            this.i++;
+        }
+        array<int> all = [];
+        bool first = true;
+        while (first || this.peek() != 93) {
+            first = false;
+            if (this.i >= this.p.length) {
+                this.i = from + 1;
+                return this.wrong(from, "this `[` has no `]`; write `\\[` for the character itself");
+            }
+            int at = this.i;
+            if (this.peek() == 91 && this.peek(1) == 58) {
+                ?array<int> named = try this.posix_class();
+                if (named is array<int>) {
+                    all = joined(all, named);
+                    continue;
+                }
+            }
+            if (this.peek() == 92) {
+                ?array<int> set = try this.class_escape();
+                if (set is array<int>) {
+                    all = joined(all, set);
+                    continue;
+                }
+            }
+            int lo = try this.bracket_char();
+            int hi = lo;
+            if (this.peek() == 45 && this.peek(1) >= 0 && this.peek(1) != 93) {
+                this.i++;
+                hi = try this.bracket_char();
+                if (hi < lo) {
+                    return this.wrong(at, "the first character of this range comes after the last");
+                }
+            }
+            all = joined(all, this.flags & IGNORE_CASE != 0 ? with_forms([lo, hi]) : [lo, hi]);
+        }
+        this.i++;
+        all = tidy(all);
+        return not ? others(all) : all;
+    }
+
+    fn bracket_char(): !int {
+        if (this.peek() == 92) {
+            return this.char_escape();
+        }
+        this.i++;
+        return this.peek(-1);
+    }
+
+    // `[:name:]` or `[:^name:]` inside brackets; nothing when there is no
+    // `:]`.
+    fn posix_class(): !?array<int> {
+        int from = this.i;
+        string name = "";
+        int k = 2;
+        while (this.peek(k) >= 0 && !(this.peek(k) == 58 && this.peek(k + 1) == 93)) {
+            name += letter(this.peek(k));
+            k++;
+        }
+        if (this.peek(k) < 0) {
+            return null;
+        }
+        this.i += k + 2;
+        bool not = name.starts_with("^");
+        ?array<int> got = posix(not ? name.slice(1) : name);
+        if (got is null) {
+            return this.wrong(from, "there is no character class `[:{name}:]`");
+        }
+        array<int> all = this.flags & IGNORE_CASE != 0 ? with_forms(got) : got;
+        return not ? others(all) : all;
+    }
+}
+
+record span {
+    int least;
+    int most;
+}
+
+// A character as text.
+fn letter(int c): string {
+    if (s = string.from_code_point(c) is) {
+        error: return "\u{fffd}";
+        string: return s;
+    }
+}
+
+// ------------------------------------------------------------ writing
+
+// The steps a pattern is searched with.
+class program {
+    array<int> op = [];
+    array<int> x = [];
+    array<int> y = [];
+    array<char_set> sets = [];
+    // What every match starts with, when that is plain text.
+    bytes starts = b"";
+    // Whether a match can only start at the start of the text.
+    bool at_start = false;
+    bool folds = false;
+    construct(public readonly int groups, public readonly map<string, int> names) {}
+
+    // Looks at what a match starts with.
+    fn finish() {
+        // Step 0 notes the start.
+        int at = 1;
+        array<string> out = [];
+        while ((this.op.get(at) ?? 0) == CHAR || (this.op.get(at) ?? 0) == SAVE) {
+            if ((this.op.get(at) ?? 0) == CHAR) {
+                out.push(letter(this.y.get(at) ?? 0));
+            }
+            at = this.x.get(at) ?? 0;
+        }
+        this.starts = out.join("").bytes();
+        this.at_start = out.is_empty() && (this.op.get(at) ?? 0) == TEST && (this.y.get(at) ?? 0) == TEXT_START;
+        this.folds = this.op.contains(FOLDED);
+    }
+}
+
+class writer {
+    construct(public array<node> nodes, public program p) {}
+
+    // Adds a step that goes on at the one after it; its number.
+    fn put(int op, int y): int {
+        this.p.op.push(op);
+        this.p.x.push(this.p.op.length);
+        this.p.y.push(y);
+        return this.p.op.length - 1;
+    }
+
+    fn here(): int {
+        return this.p.op.length;
+    }
+
+    // A choice: the two ways are set later with `ways`.
+    fn split(): int {
+        return this.put(SPLIT, 0);
+    }
+
+    // Where the choice at `at` goes: to `first`, or to `second` when that
+    // fails; the other way round when `lazy`.
+    fn ways(int at, int first, int second, bool lazy) {
+        discard this.p.x[at] = lazy ? second : first;
+        discard this.p.y[at] = lazy ? first : second;
+    }
+
+    // Whether the node can match no characters.
+    fn can_be_empty(int i): bool {
+        ?node n = this.nodes.get(i);
+        if (n is null) {
+            return true;
+        }
+        if (n.k == N_CHAR || n.k == N_FOLDED || n.k == N_SET || n.k == N_ANY) {
+            return false;
+        } elseif (n.k == N_REPEAT && n.a == 0) {
+            return true;
+        } elseif (n.k == N_CHOICE) {
+            return n.kids.any(fn(int k) => this.can_be_empty(k));
+        }
+        return n.kids.all(fn(int k) => this.can_be_empty(k));
+    }
+
+    fn node(int i): !void {
+        ?node n = this.nodes.get(i);
+        if (n is null) {
+            return;
+        }
+        if (this.here() > MAX_STEPS) {
+            return bad_pattern(at: 0, length: 1, message: "the pattern is too large");
+        }
+        if (n.k == N_CHAR) {
+            this.put(CHAR, n.a);
+        } elseif (n.k == N_FOLDED) {
+            this.put(FOLDED, n.a);
+        } elseif (n.k == N_SET) {
+            if (n.ranges.is_empty()) {
+                this.put(FAIL, 0);
+                return;
+            }
+            this.p.sets.push(new char_set(n.ranges));
+            this.put(SET, this.p.sets.length - 1);
+        } elseif (n.k == N_ANY) {
+            this.put(n.a == 1 ? LINE : ANY, 0);
+        } elseif (n.k == N_TEST) {
+            this.put(TEST, n.a);
+        } elseif (n.k == N_GROUP) {
+            this.put(SAVE, 2 * n.a);
+            try this.all(n.kids);
+            this.put(SAVE, 2 * n.a + 1);
+        } elseif (n.k == N_SEQUENCE) {
+            try this.all(n.kids);
+        } elseif (n.k == N_CHOICE) {
+            try this.choice(n.kids);
+        } elseif (n.k == N_REPEAT) {
+            try this.repeat(n);
+        }
+    }
+
+    fn all(array<int> kids): !void {
+        foreach (kids as k) {
+            try this.node(k);
+        }
+    }
+
+    fn choice(array<int> kids): !void {
+        array<int> ends = [];
+        foreach (kids as i => k) {
+            if (i + 1 == kids.length) {
+                try this.node(k);
+                break;
+            }
+            int s = this.split();
+            try this.node(k);
+            ends.push(this.put(JUMP, 0));
+            this.ways(s, s + 1, this.here(), false);
+        }
+        foreach (ends as e) {
+            discard this.p.x[e] = this.here();
+        }
+    }
+
+    fn repeat(node n): !void {
+        int kid = n.kids.first() ?? 0;
+        // `x{2,}` is `xx+`, and `x{2,4}` is `xx(x(x)?)?`.
+        int plain = n.b < 0 ? n.a - 1 : n.a;
+        for (int i = 0; i < plain; i++) {
+            try this.node(kid);
+        }
+        if (n.b < 0) {
+            // `(x+)?` in place of `x*` when `x` can be empty: so the groups
+            // in `x` are noted also when it matches nothing.
+            bool maybe = n.a == 0;
+            bool whole = maybe && !this.can_be_empty(kid);
+            int s = maybe ? this.split() : -1;
+            int start = this.here();
+            try this.node(kid);
+            if (whole) {
+                int back = this.put(JUMP, 0);
+                discard this.p.x[back] = s;
+            } else {
+                int again = this.split();
+                this.ways(again, start, this.here(), n.lazy);
+            }
+            if (s >= 0) {
+                this.ways(s, start, this.here(), n.lazy);
+            }
+            return;
+        }
+        array<int> splits = [];
+        for (int i = n.a; i < n.b; i++) {
+            splits.push(this.split());
+            try this.node(kid);
+        }
+        foreach (splits as s) {
+            this.ways(s, s + 1, this.here(), n.lazy);
+        }
+    }
+}
+
+// ------------------------------------------------------------ searching
+
+// The ways through the steps that are alive at one position, the best first.
+class front {
+    array<int> steps = [];
+    // The slots of each, one after another.
+    array<int> slots = [];
+    // For each step the turn it was last reached in.
+    array<int> seen = [];
+    int turn = 0;
+    construct(int size) {
+        for (int i = 0; i < size; i++) {
+            this.seen.push(0);
+        }
+    }
+
+    // Empties it for a position; every position has a turn of its own.
+    fn begin(int turn) {
+        this.turn = turn;
+        this.steps.clear();
+        this.slots.clear();
+    }
+}
+
+// A search in one text. With `groups` it finds where the match and its
+// groups are; without, only whether there is one.
+class search {
+    private front now;
+    private front then;
+    private array<int> todo = [];
+    private array<int> slot = [];
+    private int turns = 0;
+    private readonly int width;
+
+    construct(private readonly program p, private readonly bytes b, bool groups) {
+        this.now = new front(p.op.length);
+        this.then = new front(p.op.length);
+        this.width = groups ? 2 * p.groups : 0;
+    }
+
+    // The slots of the first match that starts at byte `from` or later, or
+    // nothing: for each group where it starts and ends, or -1. Without
+    // `groups` a match gives one number.
+    fn next(int from): array<int> {
+        array<int> best = [];
+        int at = from;
+        this.turns++;
+        this.now.begin(this.turns);
+        while (true) {
+            if (this.now.steps.is_empty()) {
+                if (!best.is_empty() || (this.p.at_start && at > 0)) {
+                    break;
+                }
+                if (!this.p.starts.is_empty()) {
+                    ?int near = this.b.find(this.p.starts, at);
+                    if (near is null) {
+                        break;
+                    }
+                    at = near;
+                }
+            }
+            if (best.is_empty()) {
+                // A match may start here too, after all that started before.
+                this.slot.clear();
+                for (int i = 0; i < this.width; i++) {
+                    this.slot.push(-1);
+                }
+                this.reach(this.now, 0, at);
+            }
+            int got = char_at(this.b, at);
+            int c = at < this.b.length ? got / 8 : -1;
+            int after = at + (got & 7);
+            int low = c >= 0 && this.p.folds ? lowest_form(c) : c;
+            this.turns++;
+            this.then.begin(this.turns);
+            foreach (this.now.steps as i => s) {
+                int op = this.p.op.get(s) ?? 0;
+                int y = this.p.y.get(s) ?? 0;
+                if (op == FOUND) {
+                    if (this.width == 0) {
+                        return [1];
+                    }
+                    best = this.now.slots.slice(i * this.width, (i + 1) * this.width);
+                    // The ways after this one are worse.
+                    break;
+                }
+                bool ok = false;
+                if (op == CHAR) {
+                    ok = c == y;
+                } elseif (op == SET) {
+                    if (c >= 0) {
+                        ?char_set set = this.p.sets.get(y);
+                        ok = set is char_set && set.has(c);
+                    }
+                } elseif (op == LINE) {
+                    ok = c >= 0 && c != 10;
+                } elseif (op == ANY) {
+                    ok = c >= 0;
+                } elseif (op == FOLDED) {
+                    ok = low == y;
+                }
+                if (ok) {
+                    if (this.width > 0) {
+                        this.slot = this.now.slots.slice(i * this.width, (i + 1) * this.width);
+                    }
+                    this.reach(this.then, this.p.x.get(s) ?? 0, after);
+                }
+            }
+            front old = this.now;
+            this.now = this.then;
+            this.then = old;
+            if (c < 0) {
+                break;
+            }
+            at = after;
+        }
+        return best;
+    }
+
+    // Adds the steps that can be reached from `start` without taking a
+    // character, the better ones first. `todo` holds the second choices, and
+    // slots to set back: -1 - slot, with the old value before it.
+    private fn reach(front f, int start, int at) {
+        this.todo.clear();
+        this.todo.push(start);
+        while (true) {
+            ?int top = this.todo.pop();
+            if (top is null) {
+                return;
+            }
+            if (top < 0) {
+                int old = this.todo.pop() ?? 0;
+                discard this.slot[-1 - top] = old;
+                continue;
+            }
+            int s = top;
+            while ((f.seen.get(s) ?? 0) != f.turn) {
+                discard f.seen[s] = f.turn;
+                int op = this.p.op.get(s) ?? 0;
+                int y = this.p.y.get(s) ?? 0;
+                if (op == SPLIT) {
+                    this.todo.push(y);
+                } elseif (op == SAVE) {
+                    if (y < this.width) {
+                        this.todo.push(this.slot.get(y) ?? 0, -1 - y);
+                        discard this.slot[y] = at;
+                    }
+                } elseif (op == TEST) {
+                    if (!holds(this.b, at, y)) {
+                        break;
+                    }
+                } elseif (op != JUMP) {
+                    if (op != FAIL) {
+                        f.steps.push(s);
+                        foreach (this.slot as v) {
+                            f.slots.push(v);
+                        }
+                    }
+                    break;
+                }
+                s = this.p.x.get(s) ?? 0;
+            }
+        }
+    }
+}
+
+// Whether byte `at` is the place `what`.
+fn holds(bytes b, int at, int what): bool {
+    if (what == TEXT_START) {
+        return at == 0;
+    } elseif (what == TEXT_END) {
+        return at == b.length;
+    } elseif (what == LINE_START) {
+        return at == 0 || (b.get(at - 1) ?? 0) == 10;
+    } elseif (what == LINE_END) {
+        return at == b.length || (b.get(at) ?? 0) == 10;
+    }
+    bool before = at > 0 && is_word(b.get(at - 1) ?? 0);
+    bool after = at < b.length && is_word(b.get(at) ?? 0);
+    return (before != after) == (what == WORD_EDGE);
+}

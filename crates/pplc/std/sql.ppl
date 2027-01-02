@@ -1,0 +1,230 @@
+// std.sql (section 19.9): what every SQL database driver shares.
+//
+// A driver, such as `std.sql.sqlite`, gives a connection type that
+// implements `connection`. Values reach a query only as `?` parameters,
+// so a value can never change the SQL. A query reads every row before it
+// returns. Rows come as `any_row`, or as records of your own through
+// `sql.query(db, product, …)`, which the compiler writes the reading code
+// for (see `__sql_in` below).
+
+// A value sent to or read from a database. A `bool` is sent as the
+// dialect's true or false; SQLite stores it as 1 or 0 and reads it back
+// as an `int`.
+public type value = int|float|string|bytes|bool|null;
+
+// An error from the database: the SQL that caused it and the driver's
+// own error code.
+public error record sql_error {
+    string sql;
+    int code;
+}
+
+// An open connection to a database.
+public interface connection {
+    // "sqlite", "mysql" or "postgres".
+    fn dialect(): string;
+
+    // Runs SQL without parameters; it may hold several statements.
+    fn exec(string sql): !void;
+
+    // Runs one statement with `?` parameters and reads all its rows.
+    fn query(string sql, array<value> params): !result<any_row>;
+
+    // A value written as this database's SQL literal, for logs and
+    // debugging.
+    fn quote(value v): string;
+}
+
+// A connection that can also give a statement's rows as one list of
+// values, one row after another. `sql.query` reads records from such a
+// connection without making an `any_row` for each row. A driver need not
+// implement it.
+public interface table_source {
+    // Runs one statement with `?` parameters and reads all its rows.
+    fn query_table(string sql, array<value> params): !table;
+}
+
+// A statement's rows as one list of values, `names.length` to a row, and
+// what the statement changed.
+public class table {
+    construct(
+        public readonly array<string> names,
+        public readonly array<value> values,
+        public readonly int changed,
+        public readonly ?int last,
+    ) {}
+
+    // The rows as `any_row`s, which share the names.
+    public fn rows(): array<any_row> {
+        array<any_row> out = [];
+        int width = this.names.length;
+        if (width == 0) {
+            return out;
+        }
+        for (int at = 0; at + width <= this.values.length; at += width) {
+            out.push(new any_row(this.names, this.values.slice(at, at + width)));
+        }
+        return out;
+    }
+}
+
+// One row whose columns are known only while the program runs.
+public class any_row {
+    construct(public readonly array<string> names, public readonly array<value> values) {}
+
+    // Whether the row has a column called `name`.
+    public fn has(string name): bool {
+        return column_index(this.names, name) >= 0;
+    }
+
+    // The value of the column called `name`, or null when there is none.
+    public fn get(string name): value {
+        return this.at(column_index(this.names, name));
+    }
+
+    // The value of column `i`, counting from 0, or null when there is none.
+    public fn at(int i): value {
+        if (i < 0) {
+            return null;
+        }
+        return this.values.get(i);
+    }
+
+    // The value of the column called `name` as text, as `text()` writes it.
+    public fn text(string name): string {
+        return text(this.get(name));
+    }
+}
+
+// What a statement gave back: its rows, read one at a time with `fetch`
+// or all at once with `all`, and what it changed.
+public class result<R> {
+    private int next = 0;
+
+    construct(
+        private array<R> rows,
+        private array<string> names,
+        private int changed,
+        private ?int last,
+    ) {}
+
+    // The next row, or null after the last one.
+    public fn fetch(): ?R {
+        if (this.next >= this.rows.length) {
+            return null;
+        }
+        this.next += 1;
+        return this.rows.get(this.next - 1);
+    }
+
+    // The rows not fetched yet.
+    public fn all(): array<R> {
+        array<R> rest = this.rows.slice(this.next);
+        this.next = this.rows.length;
+        return rest;
+    }
+
+    // The column names, in select order.
+    public fn columns(): array<string> {
+        return this.names;
+    }
+
+    // The number of rows the statement changed.
+    public fn affected(): int {
+        return this.changed;
+    }
+
+    // The key of the row the statement inserted, where the database
+    // reports one.
+    public fn last_id(): ?int {
+        return this.last;
+    }
+}
+
+// Runs one statement and reads its rows as `T` records, matching each
+// field to the column of the same name. A column that is missing is an
+// error unless the field has a default, and so is a value that does not
+// fit its field: a field is `int`, `float`, `string`, `bytes` or `bool`,
+// or one of these with `null`.
+//
+// A connection that is a `table_source` gives its rows as one list, and
+// each record is made straight from it.
+public fn query<T>(connection db, type<T> target, string sql, array<value> params): !result<T> {
+    if (db is table_source) {
+        table t = try db.query_table(sql, params);
+        array<T> made = try __sql_in(t.names, t.values, target);
+        return new result<T>(made, t.names, t.changed, t.last);
+    }
+    result<any_row> raw = try db.query(sql, params);
+    array<string> names = raw.columns();
+    array<value> values = [];
+    foreach (raw.all() as r) {
+        for (int i = 0; i < names.length; i++) {
+            values.push(r.at(i));
+        }
+    }
+    array<T> rows = try __sql_in(names, values, target);
+    return new result<T>(rows, names, raw.affected(), raw.last_id());
+}
+
+// The first row of `query`, or null when there is none.
+public fn first<T>(connection db, type<T> target, string sql, array<value> params): !?T {
+    result<T> r = try query(db, target, sql, params);
+    return r.fetch();
+}
+
+// A value as text: numbers as PPL writes them, `bytes` as hex digits,
+// and null as "null".
+public fn text(value v): string {
+    if (v is int) {
+        return string(v);
+    }
+    if (v is float) {
+        return string(v);
+    }
+    if (v is string) {
+        return v;
+    }
+    if (v is bool) {
+        return v ? "true" : "false";
+    }
+    if (v is bytes) {
+        return hex(v);
+    }
+    return "null";
+}
+
+// `b` as upper-case hex digits, two for each byte.
+public fn hex(bytes b): string {
+    string digits = "0123456789ABCDEF";
+    string out = "";
+    for (int i = 0; i < b.length; i++) {
+        int n = int(b.get(i) ?? 0);
+        out += digits.slice(n / 16, n / 16 + 1) + digits.slice(n % 16, n % 16 + 1);
+    }
+    return out;
+}
+
+// The position of the column called `name`, or -1 when there is none.
+public fn column_index(array<string> names, string name): int {
+    foreach (names as i => n) {
+        if (n == name) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// The errors the code that reads rows as records gives back.
+fn missing_column(string field, string record_name, array<string> names): error {
+    string have = names.join(", ");
+    return error("the query has no column for field `{field}` of `{record_name}`; its columns are {have}");
+}
+
+fn wrong_value(string field, string record_name, string want, value v): error {
+    string got = text(v);
+    if (v is string) {
+        got = "'" + v + "'";
+    }
+    return error("column `{field}` holds {got}, which does not fit `{want}` in `{record_name}`");
+}

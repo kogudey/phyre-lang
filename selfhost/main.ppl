@@ -1,0 +1,448 @@
+// pplc, the PPL compiler, written in PPL: the command line (section 15.4).
+// `USAGE` lists the commands; they do the same as those of the compiler
+// written in Rust.
+import std.env;
+import std.fs;
+import std.io;
+import std.process;
+import syntax.lexer;
+import syntax.dump;
+import syntax.parser;
+import syntax.ast.{node};
+import syntax.printer;
+import syntax.treedump;
+import sema.load;
+import sema.checker;
+import sema.decls;
+import sema.translate;
+import sema.body;
+import sema.index;
+import cgen.gen;
+import cli.build;
+import cli.build.{target};
+import cli.doc;
+import cli.dsl;
+import cli.generate;
+import cli.fmt;
+import cli.listing;
+import cli.asking;
+import cli.compiled;
+import cli.messages;
+import cli.host;
+import cli.messages.{say};
+import cli.options;
+import cli.paths;
+import cli.edition;
+import cli.profile;
+import cli.project;
+import cli.restrict;
+import cli.tests;
+import cli.version.{VERSION};
+import lsp.server;
+import embed;
+import jsgen.commands;
+
+const string USAGE = "usage: pplc -c <start.ppl> <project dir or project.ini> [options]\n       pplc -c <project dir or project.ini> [options]\n       pplc build <file.ppl> [options]\n       pplc run <file.ppl> [args…]\n       pplc prepare [<dir>] [options]   (compiles the standard library once for all programs)\n       pplc test [<project dir, project.ini or file.ppl>] [--filter <text>] [-j <n>] [--test-timeout <s>] [--memory=<rc|tiered|check>]\n       pplc lsp\n       pplc --generate[:<dsl>:<how>] [<project dir or project.ini>]\n       pplc plugins [<project dir or project.ini>]\n       pplc trust [<project dir or project.ini>] [--yes] [--always] [--forget]\n       pplc doc [--json [<project dir>] | --source <module> | <word>…]\n       pplc pot [<project dir or project.ini>]\n       pplc profile <file.pplprof> [--top <n>] [--json | --folded]\n       pplc fmt [--check] [<file or folder>…]\n       pplc new [console|desktop|web|library] <dir>\n       pplc init\n       pplc fix --edition <year> [<project dir or project.ini>]\n       pplc <c|check|lex|parse|tree> <file.ppl>\n       pplc tokens [--count] <file.ppl>\n       pplc ast [--count] <file.ppl>\n       pplc decls <file.ppl>\n       pplc bodies <file.ppl>\n       pplc names <file.ppl>\n       pplc --help | --version\noptions: -o <output>  -j <n>  --emit-c <dir>  --cc <compiler>  --release  --debug  --memory=<rc|tiered|check>  --cycle-pass <size>  --no-cache\n         --profile   (the program writes <name>.pplprof when it ends; `pplc profile` reads it)\n         -static   (a program with all of its libraries in it)\n         --target=windows   (an .exe; needs the C compiler mingw-w64)\n         --lib=<static|shared|static,shared>  --memory-report[=all,json]\n         --restricted  --no-threads  --reflect-allow <namespace>   (also for `check`)\n         --site   (a project of `kind = site` or `kind = pages`: a site library)\nDSL plugins, for every command that checks a program; with `run`, before the file:\n         -dsl:<name> <path>  --dsl-set <name>.<key>=<value>  --dsl-time <seconds>  --verbose  --trusted-only\n";
+
+host.grow_stack();
+// The same program under the name `ppljs` is the compiler for browsers.
+if (paths.file_name(paths.typed(process.args().get(0) ?? "")).starts_with("ppljs")) {
+    process.exit(commands.command(typed(process.args().slice(1))));
+}
+process.exit(command(typed(process.args().slice(1))));
+
+// The arguments with `/` in their paths, as the rest of pplc has them, also
+// where the user typed `\`. What a program that is run gets, and texts,
+// stay as they are.
+fn typed(array<string> args): array<string> {
+    array<string> out = [];
+    bool file_given = false;
+    foreach (args as i => a) {
+        string before = args.get(i - 1) ?? "";
+        bool text = before == "--dsl-set" || before == "--filter" || file_given;
+        out.push(text ? a : paths.typed(a));
+        file_given = file_given || (args.first() ?? "") == "run" && i > 0 && a.lower().ends_with(".ppl");
+    }
+    return out;
+}
+
+fn usage(): int {
+    say(USAGE.trim_end());
+    return 2;
+}
+
+// The commands that check a program, and so use its DSL plugins.
+static readonly array<string> checking = ["-c", "build", "run", "test", "pot", "lsp", "c", "check", "decls", "bodies", "names", "plugins", "--generate"];
+
+fn command(array<string> all): int {
+    array<string> args = [];
+    dsl.config plugins = dsl.config();
+    if (l = dsl.take(all) is) {
+        error: {
+            say("pplc: " + l.message);
+            return usage();
+        }
+        dsl.command_line: {
+            args = l.rest;
+            plugins = l.dsl;
+        }
+    }
+    string cmd = args.get(0) ?? "";
+    array<string> rest = args.slice(1);
+    string file = rest.get(0) ?? "";
+    if (cmd == "--generate" || !plugins.generate.is_empty() && !checking.contains(cmd)) {
+        // `pplc --generate:sql:from-source shop` has no other command.
+        array<string> at = cmd == "--generate" ? rest : args;
+        return at.length > 1 ? usage() : generate.command(at.get(0) ?? "", plugins);
+    }
+    if (plugins.given && !args.is_empty() && !checking.contains(cmd)) {
+        say("pplc: `{cmd}` does not use DSL plugins");
+        return usage();
+    }
+    if (cmd ==) {
+        "--help", "-h", "help": {
+            echo USAGE;
+            return 0;
+        }
+        "--version", "-V": {
+            echo "pplc ", VERSION, " (build ", embed.BUILD, ")\n";
+            return 0;
+        }
+        "-c": return project_build(rest, plugins, false);
+        "prepare": {
+            string to = file.starts_with("-") ? "" : file;
+            ?options.options o = options.parse(to == "" ? rest : rest.slice(1));
+            return o is null ? usage() : compiled.prepare(to, o, plugins);
+        }
+        "build": return paths.is_dir(file) || file.ends_with("project.ini") ? project_build(rest, plugins, false) : rest.is_empty() ? usage() : file_build(file, rest.slice(1), plugins);
+        "run": return rest.is_empty() ? usage() : build.run(paths.folder_of(file), file, rest.slice(1), plugins);
+        "c": return rest.length != 1 ? usage() : one_file(file, plugins);
+        "check": {
+            if (paths.is_dir(file) || file.ends_with(".ini")) {
+                return project_build(rest, plugins, true);
+            }
+            return rest.is_empty() ? usage() : check(file, rest.slice(1), plugins);
+        }
+        "tokens", "ast": return syntax_dump(cmd, rest);
+        "decls", "bodies", "names": return rest.length != 1 ? usage() : checker_dump(cmd, file, plugins);
+        "test": return tests.command(rest, plugins);
+        "fmt": return fmt.command(rest);
+        "doc": return doc.command(rest);
+        "pot": return rest.length > 1 ? usage() : texts(rest.get(0) ?? ".", plugins);
+        "new": return rest.is_empty() || rest.length > 2 ? usage() : edition.new_project(rest.length == 1 ? "" : file, rest.last() ?? "");
+        "init": return rest.length != 0 ? usage() : edition.init_project();
+        "fix": {
+            if ((rest.get(0) ?? "") != "--edition" || rest.length < 2 || rest.length > 3) {
+                return usage();
+            }
+            return edition.fix(rest.get(1) ?? "", rest.get(2) ?? ".");
+        }
+        "lex", "parse", "tree": return rest.length != 1 ? usage() : syntax_text(cmd, file);
+        "lsp": return server.command(rest, plugins);
+        "trust": return asking.command(rest);
+        "profile": return profile.command(rest);
+        "plugins": return rest.length > 1 ? usage() : listing.command(rest.get(0) ?? "", plugins);
+        default: return usage();
+    }
+}
+
+// `pplc build <file>`.
+fn file_build(string start, array<string> args, dsl.config plugins): int {
+    ?options.options o = options.parse(args);
+    if (o is null) {
+        return usage();
+    }
+    string root = paths.folder_of(start);
+    string plain = paths.without_extension(start);
+    if (!o.lib.is_empty()) {
+        return build.build(root, start, false, o, plugins, target(libs: options.lib_files(o, root, paths.file_name(plain))));
+    }
+    return build.build(root, start, false, o, plugins, target(out: program_name(o, plain)));
+}
+
+// The name of the program to make, `plain` when `-o` gives none.
+fn program_name(options.options o, string plain): string {
+    string out = o.out == "" ? plain : o.out;
+    // Windows runs only files with this ending.
+    return o.windows && !out.lower().ends_with(".exe") ? out + ".exe" : out;
+}
+
+// `pplc -c <start> <dir or ini>` and `pplc -c <dir or ini>`; with
+// `only_check`, `pplc check <dir or ini>`, which makes nothing.
+fn project_build(array<string> args, dsl.config plugins, bool only_check): int {
+    string a = args.get(0) ?? "-";
+    string b = args.get(1) ?? "-";
+    bool two = a.ends_with(".ppl") && !b.starts_with("-");
+    if (!two && a.starts_with("-")) {
+        return usage();
+    }
+    string where = two ? b : a;
+    ?options.options o = options.parse(args.slice(two ? 2 : 1));
+    if (o is null) {
+        return usage();
+    }
+    o.only_check = only_check;
+    project.place place = project.place(root: "");
+    if (p = project.find_place(where) is) {
+        error: {
+            say("pplc: " + p.message);
+            return 1;
+        }
+        default: place = p;
+    }
+    if (!o.memory_given && place.memory >= 0) {
+        o.memory = place.memory;
+    }
+    o.screen = place.screen;
+    if (o.limits.restricted) {
+        string why = restrict.plugin_trouble(plugins, place.plugins);
+        if (why == "") {
+            why = restrict.file_trouble(place.root);
+        }
+        if (why != "") {
+            say("pplc: {why}");
+            return 1;
+        }
+    }
+    if (place.kind == "library") {
+        if (two) {
+            say("pplc: {place.root} is a library (`kind = library`), which has no start file: it is built into the programs that use it (section 15.13)");
+            return 1;
+        }
+        if (!only_check) {
+            return compiled.library(place, o, dsl.over(plugins, place.plugins));
+        }
+        return build.build(place.root, "", true, o, dsl.over(plugins, place.plugins), target());
+    }
+    if (place.kind != "" || o.limits.site != "") {
+        return site_build(place, two ? a : "", o, plugins);
+    }
+    // The start file on the command line wins over project.ini's; a
+    // relative one is taken from the current folder, as a shell would.
+    string start = two ? a : place.start;
+    if (start == "") {
+        say("pplc: no start file: give one, as in `pplc -c main.ppl {where}`, or set `start` under `[project]` in project.ini");
+        return 1;
+    }
+    if (!paths.is_file(start)) {
+        say("pplc: cannot read the start file {start}");
+        return 1;
+    }
+    string plain = paths.without_extension(start);
+    string name = place.name == "" ? paths.file_name(plain) : place.name;
+    if (!o.lib.is_empty()) {
+        return build.build(place.root, start, true, o, dsl.over(plugins, place.plugins), target(libs: options.lib_files(o, place.root, name)), texts: name);
+    }
+    string out = place.name == "" ? plain : paths.joined(place.root, place.name);
+    return build.build(place.root, start, true, o, dsl.over(plugins, place.plugins), target(out: program_name(o, out)), texts: name);
+}
+
+// `pplc -c . --site` for a project of `kind = site` or `kind = pages`: a
+// shared library with the entry points of spec/ocak.md, which the
+// compiler writes. A site has no start file.
+fn site_build(project.place place, string start, options.options o, dsl.config plugins): int {
+    string kind = place.kind == "" ? "site" : place.kind;
+    if (o.windows) {
+        say("pplc: this project is a site, a library for ocak, which is not there for Windows");
+        return 1;
+    }
+    if (start != "" || place.start != "") {
+        say("pplc: a site has no start file: its controllers or pages answer the requests; leave out `start`");
+        return 1;
+    }
+    if (o.lib.is_empty()) {
+        o.lib.push("shared");
+    }
+    if (o.lib.length != 1 || (o.lib.first() ?? "") != "shared") {
+        say("pplc: a site is built as a shared library; give `--site` without `--lib`");
+        return 1;
+    }
+    o.limits.site = kind;
+    o.limits.memory_name = (["rc", "tiered", "check"]).get(o.memory) ?? "rc";
+    string name = place.name == "" ? paths.file_name(place.root) : place.name;
+    if (name == "" || name == ".") {
+        name = "site";
+    }
+    string out = o.out == "" ? paths.joined(place.root, name + ".so") : o.out;
+    return build.build(place.root, "", true, o, dsl.over(plugins, place.plugins), target(libs: [options.lib_file(kind: "shared", path: out)]), texts: name);
+}
+
+// `pplc pot`: writes the list of the project's texts for the translators as a
+// build does, also when there is no folder `po` yet, and looks at its .po
+// files (section 19.26). The library's own list, `lib/std/po/std.pot`, comes
+// from it too.
+fn texts(string where, dsl.config plugins): int {
+    project.place place = project.place(root: "");
+    if (p = project.find_place(where) is) {
+        error: {
+            say("pplc: " + p.message);
+            return 1;
+        }
+        default: place = p;
+    }
+    string name = place.name;
+    if (name == "") {
+        name = paths.file_name(place.start == "" ? paths.file_key(place.root) : paths.without_extension(place.start));
+    }
+    dsl.plugins sessions = new dsl.plugins(dsl.over(plugins, place.plugins), place.root, false);
+    load.program p = load.load(place.root, place.start, true, env.get("PPL_ALLOW_ELLIPSIS") is string, sessions, po: translate.wishes(folder: place.root));
+    foreach (p.errors as e) {
+        say("pplc: {e}");
+    }
+    if (messages.report_parse(p.files) || !p.errors.is_empty()) {
+        return 1;
+    }
+    bool bad = messages.report_po(p.texts.files);
+    if (p.marks.is_empty()) {
+        say("pplc: no text is marked with `__()` yet, as in `__(\"Save\")` (section 19.26)");
+        return bad ? 1 : 0;
+    }
+    auto made = fs.make_dir(paths.joined(place.root, "po"));
+    if (made is error) {
+        say("pplc: " + made.message);
+        return 1;
+    }
+    return build.write_texts(p.marks, place.root, name, "pplc") && !bad ? 0 : 1;
+}
+
+// `pplc check <file>`: the messages, and with `--memory-report` the report.
+// It takes the options of a build, for those that say what it may not do.
+fn check(string start, array<string> args, dsl.config plugins): int {
+    ?options.options o = options.parse(args);
+    if (o is null) {
+        return usage();
+    }
+    o.only_check = true;
+    return build.build(paths.folder_of(start), start, false, o, plugins, target());
+}
+
+// `c`: the program as one C file.
+fn one_file(string start, dsl.config plugins): int {
+    build.front f = new build.front(paths.folder_of(start), start, false, plugins, po: paths.folder_of(start));
+    ?body.bodyck b = f.program;
+    if (b is null) {
+        return f.failed;
+    }
+    echo gen.generate(new gen.gen(b, false, load.runtime_text()));
+    return 0;
+}
+
+// `tokens` and `ast`, for comparing with the compiler written in Rust.
+fn syntax_dump(string cmd, array<string> args): int {
+    bool count = args.length == 2 && (args.get(0) ?? "") == "--count";
+    if (args.length != 1 && !count) {
+        return usage();
+    }
+    string file = args.last() ?? "";
+    bytes src = b"";
+    if (s = fs.read_bytes(file) is) {
+        error: {
+            say("pplc: cannot read {file}: " + paths.os_text(s));
+            return 1;
+        }
+        bytes: src = s;
+    }
+    auto l = lexer.lex(src, env.get("PPL_ALLOW_ELLIPSIS") is string);
+    bool bad = !l.diags.is_empty();
+    if (cmd == "ast") {
+        auto p = parser.parse(l);
+        if (count) {
+            node f = p.t.get(p.t.root);
+            echo p.t.count(f.d), " items\n";
+        } else {
+            treedump.print(l, p);
+        }
+        bad = bad || !p.diags.is_empty();
+    } elseif (count) {
+        echo l.tokens.length, " tokens\n";
+    } else {
+        dump.print(l);
+    }
+    return bad ? 1 : 0;
+}
+
+// `lex`, `parse` and `tree`: the tokens with their places, or the syntax
+// tree as source.
+fn syntax_text(string cmd, string path): int {
+    bytes src = b"";
+    if (s = fs.read_bytes(path) is) {
+        error: {
+            say("pplc: cannot read {path}: " + paths.os_text(s));
+            return 1;
+        }
+        bytes: src = s;
+    }
+    if (string.from_utf8(src) is error) {
+        say("pplc: cannot read {path}: stream did not contain valid UTF-8");
+        return 1;
+    }
+    bool ellipsis = env.get("PPL_ALLOW_ELLIPSIS") is string;
+    load.file f = load.parse_one(path, "", src, ellipsis);
+    if (cmd != "lex") {
+        echo printer.print_tree(f.t, f.lx, cmd == "tree");
+        return messages.report_parse([f]) ? 1 : 0;
+    }
+    // The parser splits some tokens, such as `>>`; here they are whole.
+    auto l = lexer.lex(src, ellipsis);
+    foreach (l.tokens as t) {
+        echo messages.line_col(f, t.lo), "\t", dump.described(t, l), "\n";
+    }
+    foreach (l.diags as d) {
+        discard io.stderr.write(messages.render(f, checker.cdiag(file: 0, lo: d.lo, hi: d.hi, message: d.message)));
+    }
+    return l.diags.is_empty() ? 0 : 1;
+}
+
+// `decls`, `bodies` and `names`, for the same comparison.
+fn checker_dump(string cmd, string start, dsl.config plugins): int {
+    string root = paths.folder_of(start);
+    load.program p = load.load(root, start, false, env.get("PPL_ALLOW_ELLIPSIS") is string, new dsl.plugins(plugins, root, false));
+    array<string> out = [];
+    foreach (p.errors as e) {
+        out.push("load " + dump.quote(e));
+    }
+    if (!out.is_empty()) {
+        echo out.join("\n"), "\n";
+        return 1;
+    }
+    bool bad = false;
+    foreach (p.files as f) {
+        out.push("file " + dump.quote(f.shown) + " " + f.module);
+    }
+    foreach (p.files as f) {
+        foreach (f.diags as d) {
+            out.push(decls.diag_line("error", f.shown, d.lo, d.hi, d.message));
+            foreach (d.notes as n) {
+                out.push("  note " + dump.quote(n));
+            }
+            bad = true;
+        }
+    }
+    if (bad) {
+        echo out.join("\n"), "\n";
+        return 1;
+    }
+    checker.checker c = new checker.checker(p.files);
+    c.from_plugins(p.dsl);
+    c.run();
+    body.bodyck b = new body.bodyck(c);
+    if (c.skip == "" && cmd != "decls") {
+        b.run();
+    }
+    if (c.skip != "") {
+        echo "skipped: ", c.skip, "\n";
+        return 3;
+    }
+    if (cmd == "decls") {
+        echo out.join("\n"), "\n", decls.dump(c);
+    } else {
+        foreach (cmd == "names" ? index.dump(b) : b.dump() as l) {
+            out.push(l);
+        }
+        foreach (decls.messages(c) as m) {
+            out.push(m);
+        }
+        echo out.join("\n"), "\n";
+    }
+    return decls.sorted(c).any(fn(checker.cdiag d) => !d.warning) ? 1 : 0;
+}

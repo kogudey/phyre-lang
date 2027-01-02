@@ -1,0 +1,227 @@
+// std.http.fastcgi and http.listen_fastcgi (section 19.12). The program
+// tests the codec, then starts itself a second time as a FastCGI
+// application on a Unix socket, sends it requests with the module's
+// client and with records of its own, and prints what comes back.
+import std.env;
+import std.fs;
+import std.http;
+import std.http.fastcgi;
+import std.io;
+import std.net;
+import std.process;
+
+resource home implements http.controller {
+    const string route = "/";
+
+    fn get(http.request req): http.response {
+        return http.response.text("home from " + req.remote_address + ":" + req.remote_port + ", host " + (req.header("host") ?? "none") + ", scheme " + req.scheme + ", target " + req.target + "\n");
+    }
+
+    destruct {}
+}
+
+resource echoing implements http.controller {
+    const string route = '/echo/{name}';
+
+    fn post(string name, http.request req): !http.response {
+        return http.response.text("echo " + name + ": " + (try req.text()) + "\n");
+    }
+
+    destruct {}
+}
+
+resource rows implements http.controller {
+    const string route = "/rows";
+
+    fn get(): http.response {
+        return http.response.streamed(fn(http.stream out): !void {
+            for (int i = 1; i <= 3; i += 1) {
+                try out.write("row " + i + "\n");
+                try out.flush();
+            }
+        }, content_type: "text/plain");
+    }
+
+    destruct {}
+}
+
+resource big implements http.controller {
+    const string route = "/big";
+
+    fn get(): http.response {
+        return http.response.text("x".repeat(100000));
+    }
+
+    destruct {}
+}
+
+class gathered {
+    array<bytes> out = [];
+    array<bytes> err = [];
+    construct() {}
+}
+
+fn params(string method, string uri, string query = "", int length = -1): array<http.field> {
+    array<http.field> p = [
+        http.field(name: "GATEWAY_INTERFACE", value: "CGI/1.1"),
+        http.field(name: "REQUEST_METHOD", value: method),
+        http.field(name: "REQUEST_URI", value: uri),
+        http.field(name: "SCRIPT_NAME", value: uri),
+        http.field(name: "QUERY_STRING", value: query),
+        http.field(name: "SERVER_PROTOCOL", value: "HTTP/1.1"),
+        http.field(name: "REMOTE_ADDR", value: "192.0.2.7"),
+        http.field(name: "REMOTE_PORT", value: "40000"),
+        http.field(name: "HTTP_HOST", value: "example.org"),
+        http.field(name: "HTTPS", value: "on"),
+    ];
+    if (length >= 0) {
+        p.push(http.field(name: "CONTENT_LENGTH", value: "" + length));
+        p.push(http.field(name: "CONTENT_TYPE", value: "text/plain"));
+    }
+    return p;
+}
+
+// Sends one request with the module's client and prints the head of the
+// answer as the gateway reader sees it, and its body.
+fn ask(net.connection c, string title, array<http.field> p, string body, bool keep): !void {
+    echo "--- ", title, "\n";
+    gathered g = new gathered();
+    io.memory_reader input = new io.memory_reader(body.bytes());
+    int status = try fastcgi.request(c, p, input, keep, fn(bytes part) {
+        g.out.push(part);
+    } using (g), fn(bytes part) {
+        g.err.push(part);
+    } using (g));
+    bytes all = g.out.join(b"");
+    io.memory_reader answer = new io.memory_reader(all);
+    http.gateway_head h = try http.read_gateway_head(answer);
+    echo "application status ", status, "; ", h.status, ", ", h.fields.length, " fields\n";
+    foreach (h.fields as f) {
+        echo "  ", f.name, ": ", f.value, "\n";
+    }
+    bytes rest = h.body_start;
+    while (true) {
+        bytes more = try answer.read(65536);
+        if (more.is_empty()) {
+            break;
+        }
+        rest = rest + more;
+    }
+    string text = try string.from_utf8(rest);
+    echo text.length > 200 ? "a body of " + text.length + " bytes\n" : text;
+}
+
+// Sends records as they are and prints what comes back, one line each.
+fn raw(string socket, string title, bytes records): !void {
+    echo "--- ", title, "\n";
+    net.connection c = try net.connect_unix(socket, timeout: 5s);
+    c.set_timeout(10s);
+    try c.write_bytes(records);
+    try c.close_write();
+    foreach (fastcgi.read_all(c) as line) {
+        echo "  ", line, "\n";
+    }
+}
+
+fn r(fastcgi.record_type kind, fastcgi.request_number id, bytes content): bytes {
+    return fastcgi.records(kind, id, content);
+}
+
+fn records_of(bytes data): string {
+    io.memory_reader m = new io.memory_reader(data);
+    return fastcgi.read_all(m).join(" | ");
+}
+
+fn codec(): !void {
+    echo "--- the codec\n";
+    array<http.field> pairs = [http.field(name: "A", value: ""), http.field(name: "N".repeat(200), value: "v".repeat(70000)), http.field(name: "Ünicode", value: "değer")];
+    bytes encoded = fastcgi.encode_params(pairs);
+    array<http.field> back = try fastcgi.decode_params(encoded);
+    echo "pairs back: ", back.length, ", the same: ", back == pairs, ", bytes: ", encoded.length, "\n";
+    bytes split = r(fastcgi.record_type.stdout, 3, "y".repeat(70000).bytes());
+    echo "70000 bytes in records of ", split.length, " bytes: ", records_of(split), "\n";
+    echo "padded to 8: ", r(fastcgi.record_type.stdout, 1, b"abc").length, "\n";
+    if (bad = fastcgi.decode_params(b"\x05\x01ab") is) {
+        error: echo "short: ", bad.message, "\n";
+        default: echo "short: read\n";
+    }
+    if (bad = fastcgi.decode_params(b"\x80\x00") is) {
+        error: echo "cut length: ", bad.message, "\n";
+        default: echo "cut length: read\n";
+    }
+    if (bad = fastcgi.decode_params(b"\x01\x01\xffv") is) {
+        error: echo "not UTF-8: ", bad.message, "\n";
+        default: echo "not UTF-8: read\n";
+    }
+    if (bad = fastcgi.decode_params(b"\x00\x01v") is) {
+        error: echo "no name: ", bad.message, "\n";
+        default: echo "no name: read\n";
+    }
+    if (bad = fastcgi.decode_params(b"\x01\x00a\x01\x00b", max_pairs: 1) is) {
+        error: echo "too many: ", bad.message, "\n";
+        default: echo "too many: read\n";
+    }
+    echo "version 2: ", records_of(b"\x02\x06\x00\x01\x00\x00\x00\x00"), "\n";
+    echo "cut head: ", records_of(b"\x01\x06\x00"), "\n";
+    echo "cut content: ", records_of(b"\x01\x06\x00\x01\x00\x09\x00\x00abc"), "\n";
+    echo "cut padding: ", records_of(b"\x01\x06\x00\x01\x00\x01\x07\x00a\x00"), "\n";
+    echo "unknown type: ", records_of(b"\x01\x63\x00\x00\x00\x00\x00\x00\x01\x03\x00\x01\x00\x00\x00\x00"), "\n";
+}
+
+fn client(string socket): !void {
+    net.connection c = try net.connect_unix(socket, timeout: 5s);
+    c.set_timeout(10s);
+    try ask(c, "GET /, keeping the connection", params("GET", "/?a=1", query: "a=1"), "", true);
+    try ask(c, "a body, on the same connection", params("POST", "/echo/sam", length: 5), "hello", true);
+    try ask(c, "a streamed answer", params("GET", "/rows"), "", true);
+    try ask(c, "an answer of many records", params("GET", "/big"), "", true);
+    try ask(c, "no route", params("GET", "/nothing"), "", true);
+    try ask(c, "a path with ..", params("GET", "/a/../b"), "", true);
+    try ask(c, "an unknown method", params("PROPFIND", "/"), "", true);
+    try ask(c, "a body that is too large", params("POST", "/echo/x", length: 5000), "z".repeat(5000), false);
+    bytes rest = try c.read(100);
+    echo "--- after a request without keep_conn the connection is closed: ", rest.is_empty(), "\n";
+
+    bytes values = fastcgi.encode_params([http.field(name: "FCGI_MPXS_CONNS", value: ""), http.field(name: "FCGI_MAX_CONNS", value: ""), http.field(name: "OTHER", value: "")]);
+    try raw(socket, "get_values", r(fastcgi.record_type.get_values, 0, values));
+    try raw(socket, "an unknown type", b"\x01\x63\x00\x00\x00\x00\x00\x00");
+    try raw(socket, "the authorizer role", r(fastcgi.record_type.begin_request, 1, fastcgi.begin_content(fastcgi.AUTHORIZER, true)));
+    bytes one = r(fastcgi.record_type.begin_request, 1, fastcgi.begin_content(fastcgi.RESPONDER, true)) + r(fastcgi.record_type.params, 1, fastcgi.encode_params(params("GET", "/")));
+    try raw(socket, "a second request while one is open", one + r(fastcgi.record_type.begin_request, 2, fastcgi.begin_content(fastcgi.RESPONDER, true)) + r(fastcgi.record_type.params, 1, b"") + r(fastcgi.record_type.stdin, 1, b""));
+    try raw(socket, "an abort", one + r(fastcgi.record_type.abort_request, 1, b""));
+    try raw(socket, "a broken record", one + b"\x07\x06\x00\x01\x00\x00\x00\x00");
+}
+
+fn run(): !void {
+    array<string> args = process.args();
+    if ((args.get(1) ?? "") == "serve") {
+        http.server s = try http.listen_fastcgi(args.get(2) ?? "", threads: 2, max_body: 4096);
+        echo "ready\n";
+        try io.stdout.flush();
+        try s.serve();
+        return;
+    }
+    try codec();
+    string root = env.temp_dir() + "/ppl-fastcgi-" + process.id();
+    try fs.make_dir(root);
+    string socket = root + "/app.sock";
+    process.child server = try process.start([args.get(0) ?? "", "serve", socket]);
+    if (e = talk(server, socket) is) {
+        error: echo "error: ", e.message, "\n";
+        default: {}
+    }
+    try server.kill();
+    discard server.wait();
+    echo "--- what the application wrote to standard error\n", try server.stderr.read_all();
+    try fs.remove_all(root);
+}
+
+fn talk(process.child server, string socket): !void {
+    discard try server.stdout.read_line();
+    try client(socket);
+}
+
+if (e = run() is) {
+    error: echo "error: ", e.message, "\n";
+    default: {}
+}

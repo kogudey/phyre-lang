@@ -1,0 +1,247 @@
+// `pplc test` (section 19.8): the `std.test` checks, descriptions of
+// values for their messages, and the `main` that runs the tests.
+import sema.types;
+import sema.types.{ty};
+import sema.checker.{enuminfo, recinfo};
+import sema.hir.{hx};
+import cgen.gen.{gen, text, two, ct, eq, is_cond, text_code, c_text, lit_s, tag_of, member_c};
+import cgen.mem.{error_records, pool_decl_text};
+import cgen.expr.{expr};
+import cgen.coll.{seq_view, map_desc};
+import cgen.resource.{statics_cleanup};
+import cgen.stmt.{emit, start_body, globals_end_fn, consts_init};
+
+// The C code of a check, the builtin `e`.
+fn test_check(gen g, hx e, int line): string {
+    int x0 = e.xs.get(0) ?? -1;
+    int t = g.h(x0).ty;
+    if (e.s == "test_equal") {
+        return equal(g, e, t, line);
+    } elseif (e.s == "test_near") {
+        string a = expr(g, x0);
+        string b = expr(g, e.xs.get(1) ?? -1);
+        string w = expr(g, e.xs.get(2) ?? -1);
+        string ta = g.tmp();
+        string te = g.tmp();
+        string tw = g.tmp();
+        string m = g.tmp();
+        return "(\{ double {ta} = {a}; double {te} = {b}; double {tw} = {w}; if (!(fabs({ta} - {te}) <= {tw})) \{ ppl_buf {m} = \{0}; ppl_desc_cstr(&{m}, \"test.near: \"); ppl_buf_str(&{m}, ppl_str_from_f64({ta})); ppl_desc_cstr(&{m}, \" is not within \"); ppl_buf_str(&{m}, ppl_str_from_f64({tw})); ppl_desc_cstr(&{m}, \" of \"); ppl_buf_str(&{m}, ppl_str_from_f64({te})); ppl_test_fail_buf({line}, &{m}); } })";
+    } elseif (e.s == "test_is_error") {
+        string c = ct(g, t);
+        string v = expr(g, x0);
+        string tv = g.tmp();
+        string m = g.tmp();
+        string cond = is_cond(g, tv, t, e.iv);
+        string d = desc(g, m, tv, t);
+        string want = lit_s(g.t.show(e.iv));
+        return "(\{ {c} {tv} = {v}; if (!{cond}) \{ ppl_buf {m} = \{0}; ppl_desc_cstr(&{m}, \"test.is_error: expected an error of type \"); ppl_buf_str(&{m}, {want}); ppl_desc_cstr(&{m}, \", found \"); {d} ppl_test_fail_buf({line}, &{m}); } })";
+    } elseif (e.s == "test_temp_dir") {
+        return "ppl_test_temp_dir({line})";
+    }
+    string msg = expr(g, x0);
+    return e.s == "test_fail" ? "ppl_test_fail({line}, {msg})" : "ppl_test_skip({line}, {msg})";
+}
+
+fn equal(gen g, hx e, int t, int line): string {
+    bool negate = e.iv == 1;
+    string c = ct(g, t);
+    string x = expr(g, e.xs.get(0) ?? -1);
+    string y = expr(g, e.xs.get(1) ?? -1);
+    string ta = g.tmp();
+    string tb = g.tmp();
+    string m = g.tmp();
+    string same = eq(g, ta, tb, t);
+    string da = desc(g, m, ta, t);
+    string db = desc(g, m, tb, t);
+    int k = g.kind(t);
+    if (!negate && (k == types.K_CLASS || k == types.K_IFACE)) {
+        string msg = lit_s("test.equal: these are two different objects of type " + g.t.show(t));
+        return "(\{ {c} {ta} = {x}; {c} {tb} = {y}; if (!({same})) ppl_test_fail({line}, {msg}); })";
+    }
+    if (negate) {
+        return "(\{ {c} {ta} = {x}; {c} {tb} = {y}; if ({same}) \{ ppl_buf {m} = \{0}; ppl_desc_cstr(&{m}, \"test.not_equal: both values are \"); {da} ppl_test_fail_buf({line}, &{m}); } })";
+    }
+    return "(\{ {c} {ta} = {x}; {c} {tb} = {y}; if (!({same})) \{ ppl_buf {m} = \{0}; ppl_desc_cstr(&{m}, \"test.equal: the values differ\\n    actual:   \"); {da} ppl_desc_cstr(&{m}, \"\\n    expected: \"); {db} ppl_test_fail_buf({line}, &{m}); } })";
+}
+
+// C statements that add a description of `code`, of type `t`, to the
+// `ppl_buf` named `buf`. `code` is read once.
+fn desc(gen g, string buf, string code, int t): string {
+    int k = g.kind(t);
+    if (k == types.K_STRING) {
+        return "ppl_desc_q(&{buf}, {code}, false);";
+    } elseif (k == types.K_BYTES) {
+        return "ppl_desc_q(&{buf}, {code}, true);";
+    } elseif (k == types.K_BOOL || k == types.K_INT || k == types.K_FLOAT || k == types.K_DURATION || k == types.K_DECIMAL || k == types.K_COMPLEX) {
+        string s = text_code(g, code, t);
+        return "ppl_buf_str_own(&{buf}, {s});";
+    } elseif (k == types.K_NULL) {
+        return "(void)({code}); ppl_desc_cstr(&{buf}, \"null\");";
+    } elseif (k == types.K_UNDEFINED) {
+        return "(void)({code}); ppl_desc_cstr(&{buf}, \"undefined\");";
+    } elseif (g.voidish(t)) {
+        return "ppl_desc_cstr(&{buf}, \"void\");";
+    } elseif (k == types.K_FUNC) {
+        return "(void)({code}); ppl_desc_cstr(&{buf}, \"<function>\");";
+    } elseif (k == types.K_CLASS || k == types.K_IFACE) {
+        string n = c_text("<" + g.t.show(t) + ">");
+        return "(void)({code}); ppl_desc_cstr(&{buf}, {n});";
+    }
+    string f = k == types.K_ERROR ? desc_err_fn(g) : desc_fn(g, t);
+    return "{f}(&{buf}, {code});";
+}
+
+// `desc` inside a description function, whose buffer is the pointer `b`.
+fn inner(gen g, string code, int t): string {
+    return desc(g, "*b", code, t).replace("&*b", "b");
+}
+
+fn add(string s): string {
+    return "    ppl_desc_cstr(b, " + c_text(s) + ");\n";
+}
+
+// `void ppl_desc_N(ppl_buf *b, T v)` for records, enums, unions and
+// collections.
+fn desc_fn(gen g, int t): string {
+    string name = "ppl_desc_" + g.tid(t);
+    if (!g.first(name)) {
+        return name;
+    }
+    string c = ct(g, t);
+    // A record may hold an array of itself, so it is named before.
+    g.proto("PPL_UNUSED static void {name}(ppl_buf *b, {c} v)");
+    string b = "PPL_UNUSED static void {name}(ppl_buf *b, {c} v) \{\n";
+    ty x = g.t.get(t);
+    int k = x.k;
+    if (k == types.K_RECORD) {
+        recinfo rec = g.rec(x.a);
+        b += add("{rec.name}(");
+        string sep = "";
+        foreach (rec.fields as i => f) {
+            // An error record shows its message and its own fields, not
+            // the cause and place the compiler fills in.
+            if (rec.is_error && i >= 1 && i < 5) {
+                continue;
+            }
+            b += add("{sep}{f.name}: ");
+            sep = ", ";
+            b += "    " + inner(g, "v." + g.field_c(x.a, i), f.ty) + "\n";
+        }
+        b += add(")");
+    } elseif (k == types.K_ENUM) {
+        enuminfo en = g.c.enums.get(x.a) ?? new enuminfo("", -1, -1);
+        b += "    switch (v) \{\n";
+        foreach (en.cases as i => cs) {
+            string s = c_text("{en.name}.{cs}");
+            b += "    case {i}: ppl_desc_cstr(b, {s}); break;\n";
+        }
+        b += "    default: ppl_desc_cstr(b, \"?\"); break;\n    }\n";
+    } elseif (k == types.K_UNION) {
+        b += desc_union(g, t, x.list);
+    } elseif (k == types.K_ARRAY || k == types.K_FIXED) {
+        string ec = ct(g, x.a);
+        two v = seq_view(g, "v", t);
+        string d = inner(g, "((const {ec} *){v.a})[i]", x.a);
+        b += "    ppl_desc_cstr(b, \"[\");\n    for (int64_t i = 0, n = {v.b}; i < n; i++) \{\n        if (i) ppl_desc_cstr(b, \", \");\n        {d}\n    }\n    ppl_desc_cstr(b, \"]\");\n";
+    } elseif (k == types.K_MAP) {
+        string mt = map_desc(g, t);
+        string en = "ppl_me_" + g.tid(t) + "";
+        string dk = inner(g, "en->k", x.a);
+        string dv = inner(g, "en->v", x.b);
+        b += "    if (!ppl_map_len(v)) \{ ppl_desc_cstr(b, \"[]\"); return; }\n    ppl_desc_cstr(b, \"[\");\n    bool first = true;\n    for (int64_t j = 0; j < v.h->used; j++) \{\n        const {en} *en = (const {en} *)(ppl_mdata(v) + j * {mt}.es);\n        if (!en->e.alive) continue;\n        if (!first) ppl_desc_cstr(b, \", \");\n        first = false;\n        {dk}\n        ppl_desc_cstr(b, \" => \");\n        {dv}\n    }\n    ppl_desc_cstr(b, \"]\");\n";
+    } elseif (k == types.K_SET) {
+        string mt = map_desc(g, t);
+        string en = "ppl_me_" + g.tid(t) + "";
+        string dk = inner(g, "en->k", x.a);
+        b += "    ppl_desc_cstr(b, \"set(\");\n    bool first = true;\n    for (int64_t j = 0; v.h && j < v.h->used; j++) \{\n        const {en} *en = (const {en} *)(ppl_mdata(v) + j * {mt}.es);\n        if (!en->e.alive) continue;\n        if (!first) ppl_desc_cstr(b, \", \");\n        first = false;\n        {dk}\n    }\n    ppl_desc_cstr(b, \")\");\n";
+    } else {
+        panic("no description function for type {t}");
+    }
+    g.helper(b + "}\n\n");
+    return name;
+}
+
+fn desc_union(gen g, int t, array<int> ms): string {
+    string b = "";
+    if (ms.any(fn(int m) => g.t.is_error_member(m))) {
+        string f = desc_err_fn(g);
+        b += "    if (ppl_is_error_tag(v.tag)) \{ {f}(b, v.u.err); return; }\n";
+    }
+    b += "    switch (" + tag_of(g, "v", t) + ") \{\n";
+    foreach (ms as m) {
+        if (g.t.is_error_member(m)) {
+            continue;
+        }
+        string d = "";
+        if (g.is_unit(m)) {
+            int k = g.kind(m);
+            string s = k == types.K_NULL ? "null" : k == types.K_UNDEFINED ? "undefined" : "void";
+            d = "ppl_desc_cstr(b, \"{s}\");";
+        } else {
+            d = inner(g, member_c(g, "v", t, m), m);
+        }
+        b += "    case " + g.tid(m) + ": {d} break;\n";
+    }
+    return b + "    default: break;\n    }\n";
+}
+
+// `void ppl_desc_err(ppl_buf *b, const ppl_err_head *e)`: an error value,
+// shown as its record when it is one.
+fn desc_err_fn(gen g): string {
+    string name = "ppl_desc_err";
+    if (!g.first(name)) {
+        return name;
+    }
+    string cases = "";
+    foreach (error_records(g) as t) {
+        string rc = ct(g, t);
+        string f = desc_fn(g, t);
+        cases += "    case " + g.tid(t) + ": {f}(b, *(const {rc} *)e); return;\n";
+    }
+    g.helper("PPL_UNUSED static void {name}(ppl_buf *b, const ppl_err_head *e) \{\n    switch (e->type) \{\n{cases}    default: ppl_desc_plain_error(b, e); return;\n    }\n}\n\n");
+    return name;
+}
+
+// The `main` of a test build: runs the tests whose numbers follow
+// `--run <report>`, writing each result to the report.
+fn test_main(gen g): string {
+    string top = "";
+    array<string> table = [];
+    foreach (g.c.tests as i => t) {
+        string rc = ct(g, g.fun(t.func).ret);
+        string fc = g.fn_c_name(t.func);
+        top += "static ppl_err_head *ppl_tw_{i}(void) \{\n    {rc} r = {fc}();\n    return ppl_is_error_tag(r.tag) ? r.u.err : NULL;\n}\n\n";
+        table.push("ppl_tw_{i}");
+    }
+    start_body(g, g.b.main, "main", types.INT, true, g.c.sigs.length);
+    top += globals_end_fn(g);
+    text out = new text();
+    out.add(top);
+    out.add("int main(int argc, char **argv) \{\n");
+    int error_ty = types.ERROR;
+    foreach (["ppl_stack_start();", "ppl_files = ppl_file_table;", "ppl_plain_error_type = {error_ty};", "if (argc < 3 || (strcmp(argv[1], \"--run\") != 0 && strcmp(argv[1], \"--note\") != 0)) \{", "    fprintf(stderr, \"this program runs tests; start it with pplc test\\n\");", "    return 2;", "}", "ppl_test_report = fopen(argv[2], \"a\");", "ppl_argc = 1;", "ppl_argv = argv;", "if (!ppl_test_report) return 2;", "if (argv[1][2] == 'n') \{", "    char notes[4096];", "    snprintf(notes, sizeof notes, \"%s.notes\", argv[2]);", "    ppl_test_notes = fopen(notes, \"ab\");", "}", "ppl_test_id = -1;"] as l) {
+        emit(g, out, l);
+    }
+    string head = out.s;
+    out.s = "";
+    g.open_scope();
+    consts_init(g, out);
+    discard g.scopes.pop();
+    int n = table.length;
+    if (n == 0) {
+        emit(g, out, "ppl_err_head *(*const *tests)(void) = NULL;");
+    } else {
+        emit(g, out, "static ppl_err_head *(*const tests[])(void) = \{ " + table.join(", ") + " };");
+    }
+    foreach (["for (int i = 3; i < argc; i++) \{", "    int64_t id = strtoll(argv[i], NULL, 10);", "    if (id < 0 || id >= {n}) continue;", "    ppl_test_id = id;", "    fflush(stdout); printf(\"\\036PPLTEST %\" PRId64 \"\\n\", id); fflush(stdout);", "    ppl_test_rec(\"start\", (ppl_str)\{\"\", 0}, 0, \"\", (ppl_str)\{\"\", 0});", "    ppl_err_head *e = tests[id]();", "    fflush(stdout);", "    ppl_test_cleanup();", "    if (e) ppl_test_rec(\"fail\", e->file, e->line, \"error passed up by try: \", e->message);", "    else ppl_test_rec(\"pass\", (ppl_str)\{\"\", 0}, 0, \"\", (ppl_str)\{\"\", 0});", "}", "ppl_test_id = -1;"] as l) {
+        emit(g, out, l);
+    }
+    string c = statics_cleanup(g);
+    if (c != "") {
+        emit(g, out, c.trim_end());
+    }
+    foreach (["fclose(ppl_test_report);", "ppl_test_report = NULL;", "ppl_globals_end();", "return 0;"] as l) {
+        emit(g, out, l);
+    }
+    return head + pool_decl_text(g) + out.s + "}\n";
+}

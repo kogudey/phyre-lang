@@ -1,0 +1,465 @@
+// The code plugins return for DSL blocks (section 14.8), the same as the
+// Rust compiler's `made.rs`.
+//
+// It is numbered as if it came after the file's own text and one newline,
+// so every token of it has a place of its own; `made_text.real` gives the
+// place in the block that a piece of it came from.
+import syntax.token.{a_token, kind, token, token_extra, str_part, path_name, dsl_block, lexed, diag, span};
+import syntax.lexer;
+
+// A member that is written in the class around a block: a field or a
+// parameter of the constructor that is one, with its type as it is written, or
+// a method, whose type is "fn".
+record own_member {
+    string name;
+    string ty;
+}
+
+// A block that needs a plugin.
+class blk {
+    // The class or record that it makes members for, after `use`; "" for a
+    // value.
+    string members_of = "";
+    // What that class has beside them.
+    array<own_member> has = [];
+    // The file that its text is from, for one with `src`; or "".
+    string path = "";
+    construct(public dsl_block d, public int lo, public int hi) {}
+}
+
+// What a plugin returned for a block.
+class answer {
+    // The block's own type, when the plugin gave one.
+    ?string own_type = null;
+    string declares = "";
+    // Whether a variable that holds the block is worked out where it is used
+    // (section 14.9).
+    bool live = false;
+    // `mode_type` is the type the block's mode gives.
+    construct(public string plugin, public string code, public string mode_type) {}
+}
+
+// A line of the code a plugin returned, and the part of the block it came
+// from.
+record made_line {
+    int lo;
+    int hi;
+    int real_lo;
+    int real_hi;
+    // Whether the line is a copy of the block's text from `real_lo` on.
+    bool exact;
+    string plugin;
+    string code;
+}
+
+// The code that plugins returned for one file's blocks.
+class made_text {
+    array<made_line> lines = [];
+    // `size` is the number of bytes in the file itself.
+    construct(public int size) {}
+
+    // The line of a plugin's code that `at` is in, or -1.
+    fn line_at(int at): int {
+        if (at <= this.size) {
+            return -1;
+        }
+        int a = -1;
+        int b = this.lines.length - 1;
+        while (a < b) {
+            int m = (a + b + 1) / 2;
+            ?made_line l = this.lines.get(m);
+            if (l is made_line && l.lo <= at) {
+                a = m;
+            } else {
+                b = m - 1;
+            }
+        }
+        return a;
+    }
+
+    // Where the text at `s` is in the file itself; nothing for code from a
+    // plugin that is not a copy of the block's text.
+    fn real_exact(span s): ?span {
+        ?made_line l = this.lines.get(this.line_at(s.lo));
+        if (l is null) {
+            return s;
+        }
+        if (!l.exact || s.hi > l.hi) {
+            return null;
+        }
+        return span(lo: l.real_lo + (s.lo - l.lo), hi: l.real_lo + (s.hi - l.lo));
+    }
+
+    // Where the text at `s` is in the file itself or, for code from a
+    // plugin, the part of the block it came from.
+    fn real(span s): span {
+        ?span e = this.real_exact(s);
+        if (e is span) {
+            return e;
+        }
+        e = this.real_name(s);
+        if (e is span) {
+            return e;
+        }
+        ?made_line l = this.lines.get(this.line_at(s.lo));
+        return l is made_line ? span(lo: l.real_lo, hi: l.real_hi) : s;
+    }
+
+    // Where the name at the end of `s` is in the file, when the plugin wrote
+    // only what comes before its last dot, as in `this.` and then `title`.
+    fn real_name(span s): ?span {
+        int at = this.line_at(s.hi - 1);
+        ?made_line before = this.lines.get(at - 1);
+        if (at < 1 || this.line_at(s.lo) == at || before is null || !before.code.ends_with(".")) {
+            return null;
+        }
+        return this.real_exact(span(lo: s.hi - 1, hi: s.hi)) is span ? this.from_start(at, s.hi) : null;
+    }
+
+    fn from_start(int at, int hi): ?span {
+        ?made_line l = this.lines.get(at);
+        return l is made_line ? this.real_exact(span(lo: l.lo, hi: hi)) : null;
+    }
+
+    // The place in the file itself that `at` stands for.
+    fn real_at(int at): int {
+        ?made_line l = this.lines.get(this.line_at(at));
+        if (l is null) {
+            return at;
+        }
+        return l.exact ? l.real_lo + (at.min(l.hi) - l.lo) : l.real_lo;
+    }
+
+    // For code from a plugin that is not a copy of the block's text, a note
+    // with the plugin's name and the line of code; "" for anything else.
+    fn made_by(span s): string {
+        ?made_line l = this.lines.get(this.line_at(s.lo));
+        if (l is null || this.real_exact(s) is span || this.real_name(s) is span) {
+            return "";
+        }
+        return "in the code from the plugin `{l.plugin}`: `" + l.code.trim() + "`";
+    }
+}
+
+// A message at its place in the file, see `made_text`.
+fn real_diag(made_text text, diag d): diag {
+    span s = span(lo: d.lo, hi: d.hi);
+    diag out = d;
+    string note = text.made_by(s);
+    if (note != "") {
+        out.notes.push(note);
+    }
+    span r = text.real(s);
+    out.lo = r.lo;
+    out.hi = r.hi;
+    return out;
+}
+
+// Tokens that are not in the file's own list, the last one `eof`.
+class piece {
+    array<token_extra> extras = [];
+    construct(public array<token> tokens) {}
+}
+
+// An answer as tokens.
+class made_code {
+    ?piece own_type = null;
+    bool live = false;
+    // The names that `declares` declares, each starting with `_`.
+    array<string> names = [];
+    construct(public string plugin, public piece code, public piece mode_type, public piece declares) {}
+}
+
+// A module that the code names in full, imported under a hidden name.
+record hidden_module {
+    string module;
+    string name;
+    int lo;
+    int hi;
+}
+
+// The answers for one file, for the parser.
+class made_set {
+    // By where the block starts; null for one whose plugin failed.
+    map<int, ?made_code> blocks = [];
+    map<string, hidden_module> imports = [];
+    array<diag> diags = [];
+    // `stem` is the file's name without its ending, the start of the names
+    // that the compiler gives.
+    construct(public string stem, public made_text text) {}
+}
+
+// Lexes the answers for the blocks of one file, whose text has `size`
+// bytes. `is_module` tells the modules that code may name in full.
+fn lex_answers(int size, string stem, array<blk> blocks, array<?answer> answers, fn(string): bool is_module, bool ellipsis): made_set {
+    made_set out = new made_set(stem, new made_text(size));
+    writer w = new writer(out, is_module, ellipsis);
+    foreach (blocks as i => b) {
+        ?answer a = answers.get(i);
+        if (a is null) {
+            out.blocks[b.lo] = null;
+            continue;
+        }
+        // Lexed in this order, so the places and messages are in it.
+        piece code = w.add(b, a.plugin, a.code);
+        piece mode_type = w.add(b, a.plugin, a.mode_type);
+        ?piece own_type = null;
+        ?string own = a.own_type;
+        if (own is string) {
+            own_type = w.add(b, a.plugin, own);
+        }
+        piece declares = without_namespace(w.add(b, a.plugin, a.declares));
+        made_code x = new made_code(a.plugin, code, mode_type, declares);
+        x.own_type = own_type;
+        x.live = a.live;
+        x.names = declared(declares.tokens);
+        ?string open = x.names.find(fn(string n) => !n.starts_with("_"));
+        if (open is string) {
+            out.diags.push(diag(lo: b.lo, hi: b.hi, message: "the plugin `{a.plugin}` declared the type `{open}`; this compiler takes only declarations whose names start with `_` yet (section 14.8)"));
+            out.blocks[b.lo] = null;
+            continue;
+        }
+        out.blocks[b.lo] = x;
+    }
+    return out;
+}
+
+class writer {
+    // Where the next piece starts in the file's numbering.
+    int at = 0;
+    construct(made_set to, fn(string): bool is_module, bool ellipsis) {
+        this.to = to;
+        this.is_module = is_module;
+        this.ellipsis = ellipsis;
+        this.at = to.text.size + 1;
+    }
+
+    made_set to;
+    fn(string): bool is_module;
+    bool ellipsis;
+
+    // Adds a piece of code and lexes it. `#line N` gives the line of the
+    // block that the lines after it came from, and `#line N C` says that
+    // the next line is a copy of the block's text from line N, column C on.
+    fn add(blk b, string plugin, string code): piece {
+        int start = this.at;
+        array<string> text = [];
+        span from = line_of(b, 1);
+        int copy = -1;
+        foreach (code.split("\n") as line) {
+            int size = line.bytes().length;
+            int lo = this.at;
+            array<int> mark = line_mark(line);
+            if (mark.is_empty()) {
+                text.push(line);
+                span real = copy < 0 ? from : span(lo: copy, hi: (copy + size).min(b.d.text_hi));
+                this.to.text.lines.push(made_line(lo: lo, hi: lo + size, real_lo: real.lo, real_hi: real.hi, exact: copy >= 0, plugin: plugin, code: line));
+                copy = -1;
+            } else {
+                int n = mark.get(0) ?? 1;
+                from = line_of(b, n);
+                copy = mark.length > 1 ? place_in(b, n, mark.get(1) ?? 0) : -1;
+                // The same length, so the places of the rest stay right.
+                text.push(" ".repeat(size));
+            }
+            this.at = lo + size + 1;
+        }
+        // Without the last newline, so the end of the code is on its last
+        // line.
+        lexed l = lexer.lex_piece(text.join("\n").bytes(), start, this.ellipsis);
+        foreach (l.diags as d) {
+            this.to.diags.push(d);
+        }
+        return this.hide_modules(l);
+    }
+
+    // Writes every module that is named in full, as in `std.shell.quote`,
+    // as its hidden name, and notes the import for it.
+    fn hide_modules(lexed l): piece {
+        array<token> toks = l.tokens;
+        array<token> out = [];
+        int i = 0;
+        while (i < toks.length) {
+            token t = toks.get(i) ?? no_token;
+            i++;
+            if (t.k != kind.ident || is_dot(out.last())) {
+                out.push(t);
+                continue;
+            }
+            // The longest part that is a module with something after it.
+            // One without a dot may just as well be a variable.
+            string path = t.text;
+            string module = "";
+            int last = i - 1;
+            int j = last;
+            while (is_dot(toks.get(j + 1))) {
+                token w = toks.get(j + 2) ?? no_token;
+                if (w.k != kind.ident && w.k != kind.keyword) {
+                    break;
+                }
+                if (j >= i && (this.is_module)(path)) {
+                    last = j;
+                    module = path;
+                }
+                path += "." + w.text;
+                j += 2;
+            }
+            if (module == "") {
+                out.push(t);
+                continue;
+            }
+            int hi = (toks.get(last) ?? t).hi;
+            string name = "__" + module.replace(".", "_");
+            if (!this.to.imports.has(module)) {
+                this.to.imports[module] = hidden_module(module: module, name: name, lo: t.lo, hi: hi);
+            }
+            out.push(a_token(kind.ident, lo: t.lo, hi: hi, text: name, extra: t.extra));
+            i = last + 1;
+        }
+        piece p = new piece(out);
+        p.extras = l.extras;
+        return p;
+    }
+}
+
+static readonly token no_token = a_token(kind.eof, lo: 0, hi: 0);
+
+fn is_dot(?token t): bool {
+    return t is token && t.k == kind.punct && t.text == ".";
+}
+
+// The numbers in `#line N` or `#line N C`; empty for any other line.
+fn line_mark(string line): array<int> {
+    string s = line.trim();
+    array<int> out = [];
+    if (!s.starts_with("#line ")) {
+        return [];
+    }
+    foreach (s.slice(6).replace("\t", " ").split(" ") as w) {
+        if (w == "") {
+            continue;
+        }
+        if (n = int.parse(w) is) {
+            error: return [];
+            int: {
+                if (n < 0) {
+                    return [];
+                }
+                out.push(n);
+            }
+        }
+    }
+    return out.length > 2 ? [] : out;
+}
+
+// Where line `n` of the block, from 1, has its text; its last line when
+// there is no such line, and the whole block for an empty one.
+fn line_of(blk b, int n): span {
+    int at = 0;
+    string line = "";
+    int from = 0;
+    foreach (b.d.text.split("\n") as i => l) {
+        line = l;
+        from = at;
+        if (i + 1 == n) {
+            break;
+        }
+        at += l.bytes().length + 1;
+    }
+    int size = line.bytes().length;
+    int lo = from + size - line.trim_start().bytes().length;
+    int hi = from + line.trim_end().bytes().length;
+    if (lo >= hi) {
+        return span(lo: b.lo, hi: b.hi);
+    }
+    return span(lo: b.d.text_lo + lo, hi: b.d.text_lo + hi);
+}
+
+// Where column `c` of line `n` of the block is, both from 1, or -1; the
+// end of the line is a column too.
+fn place_in(blk b, int n, int c): int {
+    int at = 0;
+    foreach (b.d.text.split("\n") as i => l) {
+        if (i + 1 == n) {
+            return c < 1 || c > l.length + 1 ? -1 : b.d.text_lo + at + l.slice(0, c - 1).bytes().length;
+        }
+        at += l.bytes().length + 1;
+    }
+    return -1;
+}
+
+// The declarations without a `namespace` line before them: names that
+// start with `_` go into the namespace of the block's file.
+fn without_namespace(piece p): piece {
+    token first = p.tokens.first() ?? no_token;
+    if (first.k != kind.keyword || first.text != "namespace") {
+        return p;
+    }
+    foreach (p.tokens as i => t) {
+        if (t.k == kind.punct && t.text == ";") {
+            piece out = new piece(p.tokens.slice(i + 1));
+            out.extras = p.extras;
+            return out;
+        }
+    }
+    return p;
+}
+
+// The names of the types that the tokens declare.
+fn declared(array<token> toks): array<string> {
+    array<string> out = [];
+    int depth = 0;
+    string before = "";
+    foreach (toks as t) {
+        if (t.k == kind.ident && depth == 0 && before != "") {
+            out.push(t.text);
+        }
+        before = "";
+        if (t.k == kind.punct && t.text == "\{") {
+            depth++;
+        } elseif (t.k == kind.punct && t.text == "}") {
+            depth--;
+        } elseif (t.k == kind.keyword && (t.text == "class" || t.text == "record" || t.text == "resource" || t.text == "enum" || t.text == "interface")) {
+            before = t.text;
+        }
+    }
+    return out;
+}
+
+// The name for `n`: `_` becomes `base`, and `_part` becomes `base_part`.
+fn new_name(string n, array<string> names, string base): string {
+    return !names.contains(n) ? n : n == "_" ? base : base + n;
+}
+
+// Gives the names in `names` the one the compiler chose.
+fn name_types(piece p, array<string> names, string base): piece {
+    if (names.is_empty()) {
+        return p;
+    }
+    array<token> out = [];
+    array<token_extra> extras = p.extras;
+    foreach (p.tokens as old) {
+        token t = old;
+        if (t.k == kind.ident && !is_dot(out.last())) {
+            t.text = new_name(t.text, names, base);
+        } elseif (t.k == kind.str) {
+            ?token_extra x = p.extras.get(t.extra);
+            if (x is token_extra) {
+                token_extra y = new token_extra();
+                y.doc = x.doc;
+                foreach (x.parts as q) {
+                    str_part r = new str_part(q.is_text, q.text);
+                    foreach (q.path as i => part) {
+                        r.path.push(i > 0 ? part : path_name(name: new_name(part.name, names, base), lo: part.lo, hi: part.hi));
+                    }
+                    y.parts.push(r);
+                }
+                discard extras[t.extra] = y;
+            }
+        }
+        out.push(t);
+    }
+    piece q = new piece(out);
+    q.extras = extras;
+    return q;
+}

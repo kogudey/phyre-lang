@@ -1,0 +1,316 @@
+// std.ui.plugin_host: an editor's side of the talk with the panel of a DSL
+// plugin (std.ui.plugin_panel, section 14.20 of the specification). It
+// finds the block that the panel is for in a `code_editor`, and does what
+// the panel asks for. The panel only ever changes that block; for the rest
+// it asks, and this is what decides.
+import std.json;
+import std.ui.blocks;
+import std.ui.blocks.{block, method};
+import std.ui.code.{code_editor, text_range};
+import std.ui.plugin_panel.{editor_look, number_at, put, read, text_at, write_look, written};
+
+// What a plugin says of a panel in its `hello`.
+public record panel_view {
+    string dsl;
+    string name;
+    string title = "";
+    // The modes of the blocks that it is for; none for all.
+    array<string> modes = [];
+    // What it needs beside the block: the text of the file around it, and
+    // the folder with the texts of the open files.
+    bool file = false;
+    bool files = false;
+    // The program, with its full path.
+    string program = "";
+}
+
+public fn is_for(panel_view v, block b): bool {
+    return v.dsl == b.name && (v.modes.is_empty() || (b.modes.is_empty() ? v.modes.contains("") : b.modes.any(fn(string m) => v.modes.contains(m))));
+}
+
+public class plugin_host {
+    public readonly panel_view view;
+    // The editor and the block that show.
+    private(set) ?code_editor page = null;
+    private(set) string path = "";
+    private(set) ?block shows = null;
+    // True while a step of the panel changes the text or moves the caret.
+    private(set) bool busy = false;
+    // Whether the panel said that it is there.
+    private(set) bool ready = false;
+
+    // Sends a message to the panel.
+    public fn(string, string): void sends = fn(string name, string value) {};
+    // How the editor looks, its folder, and the texts of its open files.
+    public fn(): editor_look look_now = fn(): editor_look => editor_look();
+    public fn(): string folder_now = fn(): string => "";
+    public fn(): map<string, string> open_now = fn(): map<string, string> => [];
+    // Gives the name at a row and column another one in every file; false
+    // when nothing can do that. The last one gets why it was not done or "".
+    public fn(code_editor, int, int, string, fn(string): void): bool on_rename = fn(code_editor p, int row, int col, string name, fn(string): void then): bool => false;
+    // The panel goes to code, which has to be there to be seen.
+    public fn(): void on_code = fn() {};
+
+    // The number of the text that the panel has, how many steps it made
+    // since, and the editor's own number of the text with those.
+    int version = 0;
+    int steps = 0;
+    int agreed = -1;
+    int caret = -1;
+
+    construct(panel_view view) {
+        this.view = view;
+    }
+
+    // ---- to the panel ----
+
+    fn send(string name, json.value v) {
+        this.sends(name, written(v));
+    }
+
+    fn send_look() {
+        if (this.ready) {
+            this.send("look", write_look(this.look_now()));
+        }
+    }
+
+    // Sends the texts of the open files; also after one was saved.
+    fn send_files() {
+        if (this.ready && this.view.files) {
+            json.value v = json.new_object();
+            put(v, "folder", this.folder_now());
+            put(v, "open", this.open_now());
+            this.send("files", v);
+        }
+    }
+
+    // Shows the block at the caret of an editor, or else the one that
+    // showed, or its first one. Nothing goes to the panel when it knows all
+    // of that.
+    fn show(?code_editor p, string path, bool again = false) {
+        ?code_editor was = this.page;
+        bool same = was is code_editor && p is code_editor ? was == p : was is null && p is null;
+        bool here = !again && same && this.path == path && this.agreed == (p is code_editor ? p.doc.version : 0);
+        this.page = p;
+        this.path = path;
+        if (p is null) {
+            this.shows = null;
+            this.caret = -1;
+            if (!here) {
+                this.tell();
+            }
+            return;
+        }
+        int row = p.caret_line() - 1;
+        int col = p.caret_column() - 1;
+        array<block> all = blocks.blocks_in(p.doc.lines).filter(fn(block b) => is_for(this.view, b));
+        block|null at = all.find(fn(block b) => blocks.covers(b, row, col));
+        block|null old = this.shows;
+        if (at is null && old is block) {
+            // It may have moved with lines above it.
+            at = all.find(fn(block b) => b.text == old.text);
+            if (at is null) {
+                at = all.find(fn(block b) => b.head_row == old.head_row);
+            }
+        }
+        block|null now = at is block ? at : all.first();
+        int caret = now is block ? blocks.offset_in(now, row, col) : -1;
+        if (!here || !(now is block && old is block ? now == old : now is null && old is null)) {
+            this.shows = now;
+            this.caret = caret;
+            this.tell();
+        } elseif (caret != this.caret) {
+            this.caret = caret;
+            json.value v = json.new_object();
+            put(v, "version", this.version);
+            put(v, "after", this.steps);
+            put(v, "caret", caret);
+            if (this.ready) {
+                this.send("caret", v);
+            }
+        }
+    }
+
+    // Sends the block as it is now, under a new number.
+    fn tell() {
+        ?code_editor p = this.page;
+        this.version++;
+        this.steps = 0;
+        this.agreed = p is code_editor ? p.doc.version : 0;
+        if (!this.ready) {
+            return;
+        }
+        json.value v = json.new_object();
+        put(v, "version", this.version);
+        put(v, "path", this.path);
+        put(v, "caret", this.caret);
+        if (this.view.file && p is code_editor) {
+            put(v, "file", p.doc.lines.join("\n"));
+        }
+        ?block b = this.shows;
+        if (b is block) {
+            json.value x = json.new_object();
+            put(x, "name", b.name);
+            put(x, "modes", b.modes);
+            put(x, "text", b.text);
+            put(x, "row", b.head_row);
+            put(x, "column", b.head_col);
+            put(v, "block", x);
+        }
+        this.send("show", v);
+    }
+
+    // ---- from the panel ----
+
+    fn take(string name, string value) {
+        json.value v = read(value);
+        if (name == "ready") {
+            this.ready = true;
+            this.send_look();
+            this.send_files();
+            this.tell();
+            return;
+        }
+        ?code_editor p = this.page;
+        ?block b = this.shows;
+        // A step for a text that is not there any more, since the user typed
+        // or another step before it was refused.
+        bool late = p is null || b is null || number_at(v, "version") != this.version || number_at(v, "after") != this.steps || p.doc.version != this.agreed;
+        if (late || p is null || b is null) {
+            if (name == "rename") {
+                this.answer(v, true, "The text changed in the meantime.");
+            }
+            if (name == "edit" || name == "take_back") {
+                // The next ones build on this one: none of them counts until
+                // the panel has the text again.
+                this.show(p, this.path, true);
+            }
+            return;
+        }
+        int from = number_at(v, "from");
+        int to = number_at(v, "to");
+        bool inside = from >= 0 && from <= to && to <= b.text.length;
+        if (name == "edit" && inside) {
+            this.busy = true;
+            this.mark(p, b, from, to);
+            p.insert_text(text_at(v, "text"));
+            this.busy = false;
+            this.stepped(p, b, b.text.slice(0, from) + text_at(v, "text") + b.text.slice(to));
+        } elseif (name == "take_back" && this.steps > 0) {
+            this.busy = true;
+            p.undo();
+            this.busy = false;
+            this.stepped(p, b, null);
+        } elseif (name == "select" && inside) {
+            this.busy = true;
+            this.mark(p, b, from, to);
+            this.busy = false;
+            // The panel knows where the caret is now.
+            this.caret = blocks.offset_in(b, p.caret_line() - 1, p.caret_column() - 1);
+        } elseif (name == "rename") {
+            text_range at = blocks.place_of(b, number_at(v, "at"));
+            bool can = this.on_rename(p, at.from_row, at.from_col, text_at(v, "name"), fn(string why) => this.answer(v, true, why));
+            if (!can) {
+                this.answer(v, false, "");
+            }
+        } elseif (name == "method") {
+            this.go_to_method(p, b, text_at(v, "name"), text_at(v, "module"), text_at(v, "takes"));
+        }
+    }
+
+    fn answer(json.value asked, bool done, string why) {
+        json.value v = json.new_object();
+        put(v, "id", number_at(asked, "id"));
+        put(v, "done", done);
+        put(v, "why", why);
+        this.send("renamed", v);
+    }
+
+    // The panel changed the text, and has the same one now; `wanted` is what
+    // it should be. When it is not, as with a `:>` that ends the block
+    // early, it gets the text.
+    fn stepped(code_editor p, block b, ?string wanted) {
+        this.steps++;
+        this.agreed = p.doc.version;
+        block|null now = blocks.blocks_in(p.doc.lines).find(fn(block x) => x.head_row == b.head_row && x.head_col == b.head_col);
+        this.shows = now;
+        if (now is null || wanted is string && now.text != wanted) {
+            this.show(p, this.path, true);
+            return;
+        }
+        this.caret = blocks.offset_in(now, p.caret_line() - 1, p.caret_column() - 1);
+    }
+
+    fn mark(code_editor p, block b, int from, int to) {
+        text_range a = blocks.place_of(b, from);
+        text_range z = blocks.place_of(b, to);
+        p.go_to(a.row + 1, a.col + 1);
+        p.select(text_range(from_row: a.row, from_col: a.col, row: z.row, col: z.col));
+    }
+
+    // ---- methods ----
+
+    fn go_to_method(code_editor p, block b, string name, string from, string takes) {
+        // Only names come into the text outside of the block.
+        fn(string): bool word = fn(string x) => x != "" && x.chars().all(fn(string c) => blocks.is_name(c));
+        if (!word(name) || takes != "" && (!word(takes) || !from.split(".").all(word))) {
+            return;
+        }
+        method|null there = blocks.methods_near(p.doc.lines, b.head_row).find(fn(method m) => m.name == name);
+        this.busy = true;
+        int row = there is method ? there.row : this.make_method(p, b.head_row, name, from, takes);
+        this.on_code();
+        p.go_to(row + 2, p.doc.line(row + 1).length + 1);
+        p.focus();
+        this.busy = false;
+        this.show(p, this.path, there is null);
+    }
+
+    // Writes an empty method, and the import that it needs, and returns its
+    // row.
+    fn make_method(code_editor p, int near, string name, string from, string takes): int {
+        int block_row = near;
+        string of = "";
+        if (takes != "") {
+            int last = -1;
+            foreach (p.doc.lines as i => l) {
+                if (l == "import " + from + ";") {
+                    of = from.split(".").last() ?? from;
+                } elseif (l.starts_with("import " + from + " as ")) {
+                    of = l.slice(("import " + from + " as ").length).replace(";", "").trim();
+                }
+                if (l.starts_with("import ")) {
+                    last = i;
+                } elseif (l.starts_with("class ") || l.starts_with("fn ")) {
+                    break;
+                }
+            }
+            if (of == "") {
+                of = from.split(".").last() ?? from;
+                this.write_line(p, last + 1, "import " + from + ";\n");
+                block_row++;
+            }
+        }
+        string head = "fn " + name + "(" + (takes == "" ? "" : of + "." + takes + " e") + ") \{\n";
+        ?text_range c = blocks.class_around(p.doc.lines, block_row);
+        if (c is text_range) {
+            this.write_line(p, c.row, "\n    " + head + "        \n    }\n");
+            return c.row + 1;
+        }
+        int end = p.doc.lines.length;
+        bool closed = p.doc.line(end - 1) == "";
+        int at = closed ? end - 1 : end;
+        this.write_line(p, at, (closed ? "" : "\n") + "\n" + head + "    \n}\n");
+        return at + 1;
+    }
+
+    // Puts text before a row of the file.
+    fn write_line(code_editor p, int row, string s) {
+        if (row < p.doc.lines.length) {
+            p.go_to(row + 1, 1);
+        } else {
+            p.go_to(row, p.doc.line(row - 1).length + 1);
+        }
+        p.insert_text(s);
+    }
+}

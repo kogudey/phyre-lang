@@ -1,0 +1,1647 @@
+// Prints a syntax tree back as PPL source.
+//
+// With `parens`, every compound expression is wrapped in parentheses, which
+// shows how the parser grouped it (`pplc tree`). Without it, the output
+// reads like ordinary code and parses back to the same tree, since every
+// grouping the author wrote is kept as a `paren` node.
+//
+// With `fmt`, the printer formats (`pplc fmt`): it keeps the comments, the
+// single blank lines between statements and members, and the spelling of
+// literals.
+import syntax.token.{a_token, kind, path_name, token, token_extra, dsl_block, dsl_form, lexed, span, txt_value, txtres};
+import syntax.ast.{nk, node, tree};
+
+// Text in double quotes, as a PPL string.
+fn quoted(string s): string {
+    bytes b = s.bytes();
+    array<string> out = ["\""];
+    int run = 0;
+    for (int i = 0; i < b.length; i++) {
+        int c = b[i];
+        string esc = "";
+        if (c == 10) {
+            esc = "\\n";
+        } elseif (c == 9) {
+            esc = "\\t";
+        } elseif (c == 13) {
+            esc = "\\r";
+        } elseif (c == 0) {
+            esc = "\\0";
+        } elseif (c == 92) {
+            esc = "\\\\";
+        } elseif (c == 34) {
+            esc = "\\\"";
+        } elseif (c == 123) {
+            esc = "\\\{";
+        } elseif (c < 32) {
+            esc = "\\u\{" + hex(c) + "}";
+        } else {
+            continue;
+        }
+        out.push(text_of(b.slice(run, i)));
+        out.push(esc);
+        run = i + 1;
+    }
+    out.push(text_of(b.slice(run)));
+    out.push("\"");
+    return out.join("");
+}
+
+// A number below 256 in upper-case hex, without a zero in front.
+fn hex(int v): string {
+    string digits = "0123456789ABCDEF";
+    string low = digits.slice(v % 16, v % 16 + 1);
+    return v < 16 ? low : digits.slice(v / 16, v / 16 + 1) + low;
+}
+
+fn text_of(bytes b): string {
+    if (s = string.from_utf8(b) is) {
+        error: return "";
+        string: return s;
+    }
+}
+
+// One comment's text, with spaces at line ends dropped.
+fn comment_text(bytes src, span c): string {
+    array<string> out = [];
+    array<string> lines = text_of(src.slice(c.lo, c.hi)).split("\n");
+    foreach (lines as i => l) {
+        if (i + 1 < lines.length || l != "") {
+            out.push(l.trim_end());
+        }
+    }
+    return out.join("\n");
+}
+
+fn is_stmt(nk k): bool {
+    if (k ==) {
+        nk.block, nk.var_s, nk.if_s, nk.while_s, nk.do_s, nk.for_s, nk.foreach_s, nk.return_s, nk.break_s, nk.continue_s, nk.echo_s, nk.discard_s, nk.wait_s, nk.close_s, nk.assign, nk.discardassign, nk.sexpr, nk.lock_s, nk.select_s, nk.elided_s, nk.wrapping_s, nk.const_decl: return true;
+        default: return false;
+    }
+}
+
+// White space or a comment.
+fn is_gap(string piece): bool {
+    string s = piece.trim();
+    return s == "" || s.starts_with("//") || s.starts_with("/*");
+}
+
+// What formatting keeps from the source.
+class layout {
+    // The first comment not printed yet.
+    int next = 0;
+    // The source position just after the last thing printed.
+    int last = 0;
+    // Just after an opening brace, where no blank line goes.
+    bool fresh = true;
+    // The pieces that are the space before a comment at a line end, to
+    // line those comments up.
+    array<int> marks = [];
+    construct(public bytes src, public array<span> comments) {}
+}
+
+class printer {
+    // The output, in pieces.
+    array<string> out = [];
+    int indent = 0;
+    // The number of pieces just after an `if` that gives a value.
+    int branch_end = -1;
+    // Where such an `if` ended a statement without a `;`, as numbers of
+    // pieces.
+    array<int> no_semi = [];
+    // The objects of the `?.` chains being printed, innermost last.
+    array<int> chain = [];
+    construct(public tree t, public lexed lx, public bool parens, public ?layout fmt) {}
+
+    fn text(): string {
+        // Before a type such as `?user` the `;` stays (section 6.6).
+        foreach (this.no_semi as i) {
+            string last = this.out.get(i - 1) ?? "";
+            int next = i;
+            while (next < this.out.length && is_gap(this.out.get(next) ?? "")) {
+                next++;
+            }
+            if (last.ends_with("}") && (this.out.get(next) ?? "").trim_start().starts_with("?")) {
+                discard this.out[i - 1] = last + ";";
+            }
+        }
+        return this.out.join("");
+    }
+
+    fn nd(int i): node {
+        return this.t.get(i);
+    }
+
+    // Item `i` of list `l`, as a node.
+    fn at(int l, int i): node {
+        return this.t.get(this.t.item(l, i));
+    }
+
+    fn name(int i): string {
+        return this.t.get(i).text;
+    }
+
+    fn tok(int i): token {
+        return this.lx.tokens.get(i) ?? a_token(kind.eof, lo: 0, hi: 0);
+    }
+
+    // ------------------------------------------------------------ formatting
+
+    fn next_comment(): ?span {
+        ?layout f = this.fmt;
+        return f is layout ? f.comments.get(f.next) : null;
+    }
+
+    fn next_before(int pos): ?span {
+        ?span c = this.next_comment();
+        return c is span && c.lo < pos ? c : null;
+    }
+
+    // Prints the next comment, without moving to a new line.
+    fn take_comment(layout f): span {
+        span c = f.comments.get(f.next) ?? span(lo: 0, hi: 0);
+        f.next++;
+        f.last = f.last.max(c.hi);
+        this.w(comment_text(f.src, c));
+        return c;
+    }
+
+    fn is_line_comment(layout f, span c): bool {
+        return (f.src.get(c.lo + 1) ?? 0) == 47;
+    }
+
+    // The number of line ends between two positions of the source.
+    fn newlines(layout f, int a, int b): int {
+        int n = 0;
+        for (int i = a; i < b && i < f.src.length; i++) {
+            if (f.src[i] == 10) {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    fn blank_between(layout f, int a, int b): bool {
+        return this.newlines(f, a, b) >= 2;
+    }
+
+    // Where the next element starting at `lo` begins, counting its comments.
+    fn first_of(int lo): int {
+        ?span c = this.next_before(lo);
+        return c is span ? c.lo : lo;
+    }
+
+    // Before a statement or member starting at `lo`: one blank line when
+    // the source had one, but none just after an opening brace.
+    fn gap(int lo) {
+        ?layout f = this.fmt;
+        if (f is null) {
+            return;
+        }
+        bool fresh = f.fresh;
+        f.fresh = false;
+        if (!fresh && this.blank_between(f, f.last, this.first_of(lo))) {
+            this.w("\n");
+        }
+    }
+
+    // After `{`: no blank line before the first element.
+    fn open_body() {
+        ?layout f = this.fmt;
+        if (f is layout) {
+            f.fresh = true;
+        }
+    }
+
+    // The comments before `lo`, each on its own line. Called at the start
+    // of a line.
+    fn lead(int lo) {
+        ?layout f = this.fmt;
+        if (f is null) {
+            return;
+        }
+        while (this.next_before(lo) is span) {
+            span c = this.take_comment(f);
+            if (this.blank_between(f, c.hi, this.first_of(lo))) {
+                this.w("\n");
+            }
+            this.nl();
+        }
+    }
+
+    // After an element ending at `hi`: comments left inside it, then the
+    // comments on the same line, up to `limit` (-1 for no limit), go at
+    // the end of the line.
+    //
+    // Gives an empty piece just before the first comment that needed a
+    // line of its own, or -1.
+    fn trail(int hi, int limit): int {
+        ?layout f = this.fmt;
+        if (f is null) {
+            return -1;
+        }
+        bool line_open = false;
+        int own_line = -1;
+        ?span next = this.next_comment();
+        while (next is span) {
+            span c = next;
+            bool same_line = (limit < 0 || c.lo < limit) && this.newlines(f, hi.max(f.last), c.lo) == 0;
+            if (c.lo >= hi && !same_line) {
+                break;
+            }
+            if (line_open) {
+                if (own_line < 0) {
+                    own_line = this.out.length;
+                    this.out.push("");
+                }
+                this.nl();
+            } else {
+                f.marks.push(this.out.length);
+                this.w(" ");
+            }
+            discard this.take_comment(f);
+            line_open = this.is_line_comment(f, c);
+            next = this.next_comment();
+        }
+        f.last = f.last.max(hi);
+        return own_line;
+    }
+
+    // The comments left before a closing brace at `hi`.
+    fn close_comments(int hi, bool blank_lines) {
+        ?layout f = this.fmt;
+        if (f is null) {
+            return;
+        }
+        ?span c = this.next_before(hi);
+        while (c is span) {
+            if (blank_lines) {
+                this.gap(c.lo);
+            }
+            this.nl();
+            discard this.take_comment(f);
+            c = this.next_before(hi);
+        }
+        f.fresh = false;
+        f.last = f.last.max(hi);
+    }
+
+    // The place after the comment that starts at `i`, or `i` when none does.
+    fn past_comment(bytes src, int i): int {
+        if ((src.get(i) ?? 0) != 47) {
+            return i;
+        }
+        int second = src.get(i + 1) ?? 0;
+        int at = i;
+        if (second == 47) {
+            while (at < src.length && src[at] != 10) {
+                at++;
+            }
+        } elseif (second == 42) {
+            at += 2;
+            while (at + 1 < src.length && !((src.get(at) ?? 0) == 42 && (src.get(at + 1) ?? 0) == 47)) {
+                at++;
+            }
+            at += 2;
+        }
+        return at;
+    }
+
+    // Just after a `{` that follows `from` in the source: a comment on the
+    // line of the `{` stays on it.
+    fn open_trail(int from, int first_lo) {
+        ?layout f = this.fmt;
+        if (f is null) {
+            return;
+        }
+        int i = from;
+        while (i < f.src.length && (f.src.get(i) ?? 0) != 123) {
+            int past = this.past_comment(f.src, i);
+            i = past > i ? past : i + 1;
+        }
+        if (i < f.src.length && i < first_lo) {
+            discard this.trail(i + 1, first_lo);
+        }
+    }
+
+    // The position of the closing bracket after a list's last element
+    // ending at `hi`, past spaces, comments and a trailing comma.
+    fn close_pos(layout f, int hi): int {
+        int i = hi;
+        bool comma = false;
+        while (i < f.src.length) {
+            int c = f.src.get(i) ?? 0;
+            if (c == 32 || c == 9 || c == 13 || c == 10) {
+                i++;
+            } elseif (c == 44 && !comma) {
+                comma = true;
+                i++;
+            } else {
+                int past = this.past_comment(f.src, i);
+                if (past == i) {
+                    break;
+                }
+                i = past;
+            }
+        }
+        return i.min(f.src.length);
+    }
+
+    // A list keeps one element per line when its first element began a
+    // line in the source, or a `//` comment sits inside it.
+    fn multi_line(int first_lo, int last_hi): bool {
+        ?layout f = this.fmt;
+        if (f is null) {
+            return false;
+        }
+        int i = first_lo - 1;
+        int c = f.src.get(i) ?? 0;
+        while (i >= 0 && (c == 32 || c == 9 || c == 13)) {
+            i--;
+            c = i < 0 ? 0 : f.src.get(i) ?? 0;
+        }
+        if (i >= 0 && c == 10) {
+            return true;
+        }
+        int end = this.close_pos(f, last_hi);
+        for (int k = f.next; k < f.comments.length; k++) {
+            span x = f.comments.get(k) ?? span(lo: end, hi: end);
+            if (x.lo >= end) {
+                break;
+            }
+            if (x.lo >= first_lo && this.is_line_comment(f, x) && !this.in_block(f, first_lo, x.lo)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Whether `at` is inside a `{ … }` block that starts after `from`, such
+    // as a function literal's body in an argument: a line comment there
+    // breaks the block's lines, not the list around it. Strings and other
+    // comments are skipped.
+    fn in_block(layout f, int from, int at): bool {
+        int depth = 0;
+        int i = from;
+        int k = 0;
+        while (i < at && i < f.src.length) {
+            while (k < f.comments.length && (f.comments.get(k) ?? span(lo: 0, hi: 0)).lo < i) {
+                k++;
+            }
+            span x = f.comments.get(k) ?? span(lo: -1, hi: -1);
+            if (x.lo == i) {
+                i = x.hi;
+                continue;
+            }
+            int c = f.src.get(i) ?? 0;
+            if (c == 34 || c == 39) {
+                i++;
+                while (i < at && i < f.src.length && (f.src.get(i) ?? 0) != c) {
+                    if ((f.src.get(i) ?? 0) == 92) {
+                        i++;
+                    }
+                    i++;
+                }
+            } elseif (c == 123) {
+                depth++;
+            } elseif (c == 125) {
+                depth--;
+            }
+            i++;
+        }
+        return depth > 0;
+    }
+
+    // Where an item of a bracketed list is in the source.
+    fn place(int x): span {
+        node n = this.nd(x);
+        return n.k == nk.pair ? span(lo: this.nd(n.a).lo, hi: this.nd(n.b).hi) : span(lo: n.lo, hi: n.hi);
+    }
+
+    // `open a, b close`, or one element per line with trailing commas.
+    fn list(string open, string close, int l) {
+        int n = this.t.count(l);
+        this.w(open);
+        if (n == 0 || !this.multi_line(this.place(this.t.item(l, 0)).lo, this.place(this.t.item(l, n - 1)).hi)) {
+            this.sep(l);
+            this.w(close);
+            return;
+        }
+        ?layout f = this.fmt;
+        int end = f is layout ? this.close_pos(f, this.place(this.t.item(l, n - 1)).hi) : 0;
+        this.indent++;
+        for (int i = 0; i < n; i++) {
+            int x = this.t.item(l, i);
+            span at = this.place(x);
+            this.nl();
+            this.lead(at.lo);
+            this.part(x);
+            this.w(",");
+            discard this.trail(at.hi, end);
+        }
+        this.close_comments(end, false);
+        this.indent--;
+        this.nl();
+        this.w(close);
+    }
+
+    // ------------------------------------------------------------ output
+
+    fn w(string s) {
+        if (s != "") {
+            this.out.push(s);
+        }
+    }
+
+    // The `;` that ends a statement; an `if` that gives a value needs none.
+    fn semi() {
+        if (this.branch_end != this.out.length) {
+            this.out.push(";");
+        } else {
+            this.no_semi.push(this.out.length);
+        }
+    }
+
+    fn nl() {
+        this.out.push("\n" + "    ".repeat(this.indent));
+    }
+
+    // The items of a list with `, ` between.
+    fn sep(int l) {
+        for (int i = 0; i < this.t.count(l); i++) {
+            if (i > 0) {
+                this.w(", ");
+            }
+            this.part(this.t.item(l, i));
+        }
+    }
+
+    fn qual(int q): string {
+        node n = this.nd(q);
+        array<string> parts = [];
+        for (int i = 0; i < this.t.count(n.a); i++) {
+            parts.push(this.at(n.a, i).text);
+        }
+        return parts.join(".");
+    }
+
+    // ------------------------------------------------------------ files
+
+    // The whole file, when not formatting.
+    fn file() {
+        node f = this.nd(this.t.root);
+        if (f.a >= 0) {
+            this.w("namespace " + this.qual(f.a) + ";\n");
+        }
+        if (f.b >= 0) {
+            this.w("unsafe;\n");
+        }
+        if (f.e >= 0) {
+            this.w("@hosting_safe;\n");
+        }
+        for (int i = 0; i < this.t.count(f.c); i++) {
+            this.import_line(this.at(f.c, i));
+            this.w("\n");
+        }
+        bool was_stmt = false;
+        for (int i = 0; i < this.t.count(f.d); i++) {
+            node item = this.at(f.d, i);
+            bool now_stmt = this.is_stmt_item(item);
+            if (i > 0 || f.a >= 0 || f.b >= 0 || this.t.count(f.c) > 0) {
+                // A blank line between declarations; statements stay
+                // together.
+                if (!now_stmt || (i > 0 && !was_stmt)) {
+                    this.w("\n");
+                }
+            }
+            this.item(item);
+            this.w("\n");
+            was_stmt = now_stmt;
+        }
+    }
+
+    fn is_stmt_item(node item): bool {
+        nk k = this.nd(item.c).k;
+        return k != nk.const_decl && is_stmt(k);
+    }
+
+    // A constant or module variable, which may sit on the line after
+    // another one with no blank line between.
+    fn one_line(node item): bool {
+        nk k = this.nd(item.c).k;
+        return (k == nk.const_decl || k == nk.static_item) && this.t.count(item.a) == 0 && (item.f & 2) == 0;
+    }
+
+    // Where an item or member starts, counting its annotations.
+    fn start(node n): int {
+        return this.t.count(n.a) > 0 ? this.at(n.a, 0).lo.min(n.lo) : n.lo;
+    }
+
+    // The whole file, formatted.
+    fn formatted(layout f) {
+        node root = this.nd(this.t.root);
+        array<node> tops = [];
+        if (root.a >= 0) {
+            tops.push(this.nd(root.a));
+        }
+        if (root.b >= 0) {
+            tops.push(this.nd(root.b));
+        }
+        if (root.e >= 0) {
+            tops.push(this.nd(root.e));
+        }
+        for (int i = 0; i < this.t.count(root.c); i++) {
+            tops.push(this.at(root.c, i));
+        }
+        for (int i = 0; i < this.t.count(root.d); i++) {
+            tops.push(this.at(root.d, i));
+        }
+        // Where comments after the last element began their own lines.
+        int own_line = -1;
+        ?node before = null;
+        foreach (tops as t) {
+            int lo = t.k == nk.item ? this.start(t) : t.lo;
+            if (before is node) {
+                this.w("\n");
+                // A blank line before each declaration, and wherever the
+                // source had one. A forced one goes before comments on
+                // lines of their own, as it would when they are formatted
+                // again. Constants and module variables on lines next to
+                // each other stay together.
+                bool force = false;
+                if (t.k == nk.item) {
+                    bool stmts = this.is_stmt_item(t) && before.k == nk.item && this.is_stmt_item(before);
+                    bool short = this.one_line(t) && before.k == nk.item && this.one_line(before);
+                    force = !stmts && !short;
+                }
+                bool blank = this.blank_between(f, f.last, this.first_of(lo));
+                if (own_line >= 0 && force) {
+                    discard this.out[own_line] = "\n";
+                    if (blank) {
+                        this.w("\n");
+                    }
+                } elseif (force || blank) {
+                    this.w("\n");
+                }
+            }
+            this.lead(lo);
+            if (t.k ==) {
+                nk.qual: {
+                    this.w("namespace " + this.qual(root.a));
+                    this.semi();
+                }
+                nk.unsafe_mod: this.w("unsafe;");
+                nk.annot: this.w("@hosting_safe;");
+                nk.import_decl: this.import_line(t);
+                default: this.item(t);
+            }
+            own_line = this.trail(t.k == nk.unsafe_mod ? t.hi + 1 : t.hi, -1);
+            before = t;
+        }
+        // Comments after the last declaration.
+        ?span c = this.next_comment();
+        while (c is span) {
+            if (!this.out.is_empty()) {
+                this.w("\n");
+                if (this.blank_between(f, f.last, c.lo)) {
+                    this.w("\n");
+                }
+            }
+            discard this.take_comment(f);
+            c = this.next_comment();
+        }
+        if (!this.out.is_empty()) {
+            this.w("\n");
+        }
+        this.align_comments(f);
+    }
+
+    // Lines in a row that end in comments get their comments lined up.
+    fn align_comments(layout f) {
+        // The line and column of the space before each comment.
+        array<int> lines = [];
+        array<int> cols = [];
+        int line = 0;
+        int col = 0;
+        int k = 0;
+        foreach (this.out as i => piece) {
+            if ((f.marks.get(k) ?? -1) == i) {
+                lines.push(line);
+                cols.push(col);
+                k++;
+            }
+            ?int nl = piece.find_last("\n");
+            if (nl is int) {
+                line += piece.split("\n").length - 1;
+                col = piece.length - nl - 1;
+            } else {
+                col += piece.length;
+            }
+        }
+        int i = 0;
+        while (i < lines.length) {
+            int j = i + 1;
+            int width = cols.get(i) ?? 0;
+            while (j < lines.length && (lines.get(j) ?? 0) == (lines.get(j - 1) ?? 0) + 1) {
+                width = width.max(cols.get(j) ?? 0);
+                j++;
+            }
+            for (int m = i; m < j; m++) {
+                discard this.out[f.marks.get(m) ?? 0] = " ".repeat(1 + width - (cols.get(m) ?? 0));
+            }
+            i = j;
+        }
+    }
+
+    fn import_line(node n) {
+        this.w("import " + this.qual(n.a));
+        if (n.b >= 0) {
+            this.w(".\{");
+            this.sep(n.b);
+            this.w("}");
+        }
+        if (n.c >= 0) {
+            this.w(" as " + this.name(n.c));
+        }
+        this.semi();
+    }
+
+    fn doc(node n) {
+        ?layout f = this.fmt;
+        // When formatting, they are printed with the other comments.
+        if (f is layout || (n.f & 2) == 0) {
+            return;
+        }
+        array<string> lines = n.text.split("\n");
+        foreach (lines as i => l) {
+            if (i + 1 < lines.length || l != "") {
+                this.w("/// ");
+                this.w(l.ends_with("\r") ? l.slice(0, l.length - 1) : l);
+                this.nl();
+            }
+        }
+    }
+
+    fn annotations(int l) {
+        for (int i = 0; i < this.t.count(l); i++) {
+            node a = this.at(l, i);
+            this.w("@" + this.qual(a.a));
+            if (a.b >= 0) {
+                this.w("(");
+                if (a.d >= 0) {
+                    this.part(a.d);
+                    if (this.t.count(a.b) > 0) {
+                        this.w(", ");
+                    }
+                }
+                this.sep(a.b);
+                this.w(")");
+            } elseif (this.t.count(a.c) > 0) {
+                this.w("(");
+                this.sep(a.c);
+                this.w(")");
+            }
+            this.nl();
+        }
+    }
+
+    fn item(node n) {
+        this.doc(n);
+        this.annotations(n.a);
+        if ((n.f & 1) != 0) {
+            this.w("public ");
+        }
+        if (n.b >= 0) {
+            this.w("export c ");
+        }
+        node d = this.nd(n.c);
+        if (d.k ==) {
+            nk.const_decl: this.const_decl(d);
+            nk.fn_decl: this.fn_decl(d);
+            nk.record_decl: {
+                this.w(d.f == 1 ? "error " : d.f == 2 ? "attribute " : "");
+                this.w("record " + this.name(d.a));
+                this.type_params(d.b);
+                this.members(d.c, this.nd(d.a).hi, n.hi);
+            }
+            nk.class_decl: {
+                this.w((d.f & 8) != 0 ? "shared " : "");
+                this.w((d.f & 2) != 0 ? "abstract " : "");
+                this.w((d.f & 4) != 0 ? "final " : "");
+                this.w((d.f & 1) != 0 ? "resource " : "class ");
+                this.w(this.name(d.a));
+                this.type_params(d.b);
+                if (d.c >= 0) {
+                    this.w(" extends ");
+                    this.part(d.c);
+                }
+                if (this.t.count(d.d) > 0) {
+                    this.w(" implements ");
+                    this.sep(d.d);
+                }
+                this.members(d.e, this.nd(d.a).hi, n.hi);
+            }
+            nk.interface_decl: {
+                this.w("interface " + this.name(d.a));
+                this.type_params(d.b);
+                this.members(d.c, this.nd(d.a).hi, n.hi);
+            }
+            nk.fninterface: {
+                this.w("interface " + this.name(d.a));
+                this.type_params(d.b);
+                this.list("(", ")", d.c);
+                this.ret(d.d);
+                this.semi();
+            }
+            nk.enum_decl: this.enum_decl(d, n.hi);
+            nk.alias: {
+                this.w("type " + this.name(d.a) + " = ");
+                this.part(d.b);
+                this.semi();
+            }
+            nk.extern_block: this.extern_block(d, n.hi);
+            nk.extend_decl: {
+                this.w("extend");
+                this.type_params(d.a);
+                this.w(" ");
+                this.part(d.b);
+                this.members(d.c, this.nd(d.b).hi, n.hi);
+            }
+            nk.test_decl: {
+                this.w("test " + quoted(d.text) + " ");
+                this.block(d.a);
+            }
+            nk.static_item: {
+                node m = this.nd(d.a);
+                this.modifiers(m.b);
+                this.field(this.nd(m.c));
+            }
+            default: this.stmt(n.c);
+        }
+    }
+
+    // `: type` after parameters, when there is one.
+    fn ret(int t) {
+        if (t >= 0) {
+            this.w(": ");
+            this.part(t);
+        }
+    }
+
+    fn enum_decl(node d, int hi) {
+        this.w("enum " + this.name(d.a));
+        this.ret(d.b);
+        this.w(" \{");
+        int n = this.t.count(d.c);
+        this.indent++;
+        this.open_trail(this.nd(d.a).hi, n == 0 ? hi : this.nd(this.at(d.c, 0).a).lo);
+        this.open_body();
+        for (int i = 0; i < n; i++) {
+            node c = this.at(d.c, i);
+            node id = this.nd(c.a);
+            this.gap(id.lo);
+            this.nl();
+            this.lead(id.lo);
+            this.w(id.text);
+            if (c.b >= 0) {
+                this.w(" = ");
+                this.part(c.b);
+            }
+            this.semi();
+            discard this.trail(c.b >= 0 ? this.nd(c.b).hi : id.hi, hi);
+        }
+        this.close_body(hi);
+    }
+
+    // The comments before the `}` at `hi`, and the `}`.
+    fn close_body(int hi) {
+        this.close_comments(hi, true);
+        this.indent--;
+        this.nl();
+        this.w("}");
+    }
+
+    fn extern_block(node d, int hi) {
+        this.w("extern c");
+        if (d.a >= 0) {
+            this.w(" library " + quoted(this.name(d.a)));
+        }
+        if (d.b >= 0) {
+            this.w(" header " + quoted(this.name(d.b)));
+        }
+        this.w(" \{");
+        this.indent++;
+        this.open_body();
+        for (int i = 0; i < this.t.count(d.c); i++) {
+            node x = this.at(d.c, i);
+            node f = this.nd(x.a);
+            this.gap(x.lo);
+            this.nl();
+            this.lead(x.lo);
+            this.w(x.f == 1 ? "noresource " : "");
+            this.w("fn " + this.name(f.a));
+            this.list("(", ")", f.c);
+            this.ret(f.d);
+            this.semi();
+            discard this.trail(x.hi, hi);
+        }
+        this.close_body(hi);
+    }
+
+    fn type_params(int l) {
+        if (this.t.count(l) > 0) {
+            this.w("<");
+            this.sep(l);
+            this.w(">");
+        }
+    }
+
+    fn modifiers(int l) {
+        for (int i = 0; i < this.t.count(l); i++) {
+            this.w(this.at(l, i).text + " ");
+        }
+    }
+
+    fn fn_decl(node n) {
+        this.w("fn " + this.name(n.a));
+        this.type_params(n.b);
+        this.list("(", ")", n.c);
+        this.ret(n.d);
+        if (n.e >= 0) {
+            this.w(" ");
+            this.block(n.e);
+        } else {
+            this.semi();
+        }
+    }
+
+    fn const_decl(node n) {
+        this.w("const ");
+        this.part(n.a);
+        this.w(" " + this.name(n.b));
+        if (n.c >= 0) {
+            this.w(" = ");
+            this.part(n.c);
+        }
+        this.semi();
+    }
+
+    fn field(node n) {
+        this.part(n.a);
+        this.w(" " + this.name(n.b));
+        if (n.c >= 0) {
+            this.w(" = ");
+            this.part(n.c);
+        }
+        this.semi();
+    }
+
+    fn members(int l, int from, int hi) {
+        int n = this.t.count(l);
+        if (n == 0 && this.next_before(hi) is null) {
+            this.w(" \{}");
+            return;
+        }
+        this.w(" \{");
+        this.indent++;
+        this.open_trail(from, n == 0 ? hi : this.start(this.at(l, 0)));
+        this.open_body();
+        for (int i = 0; i < n; i++) {
+            node m = this.at(l, i);
+            int lo = this.start(m);
+            this.gap(lo);
+            this.nl();
+            this.lead(lo);
+            this.doc(m);
+            this.annotations(m.a);
+            this.modifiers(m.b);
+            node d = this.nd(m.c);
+            if (d.k ==) {
+                nk.field: this.field(d);
+                nk.construct_m: {
+                    this.w("construct");
+                    this.list("(", ")", d.a);
+                    this.ret(d.c);
+                    this.w(" ");
+                    this.block(d.b);
+                }
+                nk.fn_decl: this.fn_decl(d);
+                nk.init_m: {
+                    this.w("init ");
+                    this.block(d.a);
+                }
+                nk.staticblock: {
+                    this.w("static ");
+                    this.block(d.a);
+                }
+                nk.destruct_m: {
+                    this.w("destruct ");
+                    this.block(d.a);
+                }
+                nk.const_decl: this.const_decl(d);
+                nk.use_m: {
+                    this.w("use ");
+                    this.dsl(this.tok(d.a));
+                    this.semi();
+                }
+                default: {}
+            }
+            discard this.trail(m.hi, hi);
+        }
+        this.close_body(hi);
+    }
+
+    // ------------------------------------------------------------ statements
+
+    fn block(int b) {
+        node n = this.nd(b);
+        int count = this.t.count(n.a);
+        if (count == 0 && this.next_before(n.hi) is null) {
+            this.w("\{}");
+            return;
+        }
+        this.w("\{");
+        // A comment on the line of `{` stays there.
+        ?layout f = this.fmt;
+        this.indent++;
+        if (f is layout && (f.src.get(n.lo) ?? 0) == 123) {
+            discard this.trail(n.lo + 1, count == 0 ? n.hi : this.at(n.a, 0).lo);
+        }
+        this.open_body();
+        for (int i = 0; i < count; i++) {
+            int s = this.t.item(n.a, i);
+            node x = this.nd(s);
+            this.gap(x.lo);
+            this.nl();
+            this.lead(x.lo);
+            this.stmt(s);
+            discard this.trail(x.hi, n.hi);
+        }
+        this.close_body(n.hi);
+    }
+
+    // A statement used inside a `for` header, without its `;`.
+    fn header_stmt(int s) {
+        int from = this.out.length;
+        this.stmt(s);
+        string last = this.out.last() ?? "";
+        if (last.ends_with(";") && this.out.length > from) {
+            discard this.out.pop();
+            this.w(last.slice(0, last.length - 1));
+        }
+    }
+
+    // `word a;` or `word a, b;`
+    fn simple(string word, int x) {
+        this.w(word);
+        this.part(x);
+        this.semi();
+    }
+
+    // `word (cond) { … }`
+    fn guarded(string word, int cond, int b) {
+        this.w(word + " (");
+        this.part(cond);
+        this.w(") ");
+        this.block(b);
+    }
+
+    fn stmt(int s) {
+        node n = this.nd(s);
+        if (n.k ==) {
+            nk.var_s: {
+                this.w(n.f == 1 ? "shared " : "");
+                if (n.a >= 0) {
+                    this.part(n.a);
+                } else {
+                    this.w("auto");
+                }
+                this.w(" " + this.name(n.b));
+                if (n.c >= 0) {
+                    this.w(" = ");
+                    this.part(n.c);
+                }
+                this.semi();
+            }
+            nk.const_decl: this.const_decl(n);
+            nk.block: this.block(s);
+            nk.if_s: {
+                for (int i = 0; i < this.t.count(n.a); i++) {
+                    node b = this.at(n.a, i);
+                    this.guarded(i == 0 ? "if" : " elseif", b.a, b.b);
+                }
+                if (n.b >= 0) {
+                    this.w(" else ");
+                    this.block(n.b);
+                }
+            }
+            nk.while_s: this.guarded("while", n.a, n.b);
+            nk.do_s: {
+                this.w("do ");
+                this.block(n.a);
+                this.w(" while (");
+                this.part(n.b);
+                this.w(");");
+            }
+            nk.for_s: {
+                this.w("for (");
+                if (n.a >= 0) {
+                    this.header_stmt(n.a);
+                }
+                this.w("; ");
+                if (n.b >= 0) {
+                    this.part(n.b);
+                }
+                this.w("; ");
+                if (n.c >= 0) {
+                    this.header_stmt(n.c);
+                }
+                this.w(") ");
+                this.block(n.d);
+            }
+            nk.foreach_s: {
+                this.w("foreach (");
+                this.part(n.a);
+                this.w(" as ");
+                if (n.b >= 0) {
+                    this.w(this.name(n.b) + " => ");
+                }
+                this.w(this.name(n.c) + ") ");
+                this.block(n.d);
+            }
+            nk.return_s: {
+                this.w("return");
+                if (n.a >= 0) {
+                    this.w(" ");
+                    this.part(n.a);
+                }
+                this.semi();
+            }
+            nk.break_s, nk.continue_s: {
+                this.w(n.k == nk.break_s ? "break" : "continue");
+                if (n.f >= 0) {
+                    this.w(" " + string(n.f));
+                }
+                this.semi();
+            }
+            nk.echo_s: {
+                this.w("echo ");
+                this.sep(n.a);
+                this.semi();
+            }
+            nk.wait_s: {
+                this.w("wait ");
+                this.sep(n.a);
+                this.semi();
+            }
+            nk.discard_s: this.simple("discard ", n.a);
+            nk.close_s: this.simple("close ", n.a);
+            nk.assign, nk.discardassign: {
+                this.w(n.k == nk.assign ? "" : "discard ");
+                this.part(n.a);
+                this.w(" " + n.text + " ");
+                this.part(n.b);
+                this.semi();
+            }
+            nk.wrapping_s: {
+                this.w("@wrapping ");
+                this.stmt(n.a);
+            }
+            nk.sexpr: {
+                this.part(n.a);
+                if (!this.is_stmt_form(this.nd(n.a))) {
+                    this.semi();
+                }
+            }
+            nk.lock_s: {
+                this.lock_head(this.nd(n.a));
+                this.w(" ");
+                this.block(n.b);
+            }
+            nk.select_s: this.select(n);
+            nk.elided_s: this.w("…");
+            default: {}
+        }
+    }
+
+    fn select(node n) {
+        this.w("select \{");
+        int count = this.t.count(n.a);
+        this.indent++;
+        this.open_trail(n.lo, count == 0 ? n.hi : this.at(n.a, 0).lo);
+        this.open_body();
+        for (int i = 0; i < count; i++) {
+            node a = this.at(n.a, i);
+            this.gap(a.lo);
+            this.nl();
+            this.lead(a.lo);
+            node k = this.nd(a.a);
+            if (k.k == nk.default_arm) {
+                this.w("default");
+            } elseif (k.k == nk.timeout_arm) {
+                this.w("timeout ");
+                this.part(k.a);
+            } else {
+                if (k.a >= 0) {
+                    this.w("if (");
+                    this.part(k.a);
+                    this.w(") ");
+                }
+                if (k.b >= 0) {
+                    node b = this.nd(k.b);
+                    if (b.a >= 0) {
+                        this.part(b.a);
+                    } else {
+                        this.w("auto");
+                    }
+                    this.w(" " + this.name(b.b) + " = ");
+                }
+                this.part(k.c);
+            }
+            this.w(": ");
+            this.stmt(a.b);
+            discard this.trail(a.hi, n.hi);
+        }
+        this.close_body(n.hi);
+    }
+
+    // An `if (x ==)` or `if (x is)` whose arms are statements.
+    fn is_stmt_form(node e): bool {
+        if (e.k != nk.match_e && e.k != nk.check_e) {
+            return false;
+        }
+        int arms = e.k == nk.match_e ? e.b : e.c;
+        return this.t.count(arms) == 0 || is_stmt(this.nd(this.at(arms, 0).b).k);
+    }
+
+    fn lock_head(node h) {
+        this.w("lock ");
+        if ((h.f & 1) != 0) {
+            if (h.a >= 0) {
+                this.w("wait ");
+                this.part(h.a);
+                this.w(" ");
+            } else {
+                this.w("nowait ");
+            }
+        }
+        this.w((h.f & 2) != 0 ? "read " : "");
+        if ((h.f & 4) != 0) {
+            this.w("(");
+            this.sep(h.b);
+            this.w(")");
+        } else {
+            this.part(this.t.item(h.b, 0));
+        }
+    }
+
+    // ------------------------------------------------------------ expressions
+
+    fn captures(int l) {
+        if (this.t.count(l) > 0) {
+            this.w(" using (");
+            this.sep(l);
+            this.w(")");
+        }
+    }
+
+    // A `txt` block whose closing `:>` stands on its own line is written
+    // with its lines and the `:>` one level in from the code around it.
+    // The block's value stays the same, since that indentation is removed
+    // again (section 14.6). Gives false for any other block, which is
+    // written as it is.
+    fn txt_block(dsl_block d): bool {
+        ?int nl = d.text.find_last("\n");
+        if (d.name != "txt" || !d.modes.is_empty() || nl is null) {
+            return false;
+        }
+        if (d.text.slice(nl + 1).chars().any(fn(string c) => c != " " && c != "\t")) {
+            return false;
+        }
+        txtres v = txt_value(d);
+        if (!v.ok) {
+            return false;
+        }
+        string pad = "    ".repeat(this.indent + 1);
+        this.w(d.bare ? "<:" : "<:txt");
+        string end = ":>";
+        if (d.form == dsl_form.bracket) {
+            this.w(" [");
+            end = "]:>";
+        } elseif (d.form == dsl_form.brace) {
+            this.w(" \{\{");
+            end = "}}:>";
+        }
+        foreach (v.s.split("\n") as line) {
+            // A line of carriage returns only counts as empty.
+            this.w(line.replace("\r", "") == "" ? "\n" : "\n" + pad);
+            this.w(line);
+        }
+        this.w("\n" + pad + end);
+        return true;
+    }
+
+    fn dsl(token t) {
+        ?token_extra x = this.lx.extras.get(t.extra);
+        if (x is null) {
+            return;
+        }
+        ?dsl_block d = x.block;
+        if (d is null) {
+            return;
+        }
+        if (this.txt_block(d)) {
+            return;
+        }
+        this.w(d.bare ? "<:" : "<:" + d.name);
+        foreach (d.modes as m) {
+            this.w(":" + m);
+        }
+        this.w(d.sep);
+        if (d.form ==) {
+            dsl_form.plain: this.w(d.text + ":>");
+            dsl_form.bracket: this.w("[" + d.text + "]:>");
+            dsl_form.brace: this.w("\{\{" + d.text + "}}:>");
+        }
+    }
+
+    fn open() {
+        this.w(this.parens ? "(" : "");
+    }
+
+    fn close() {
+        this.w(this.parens ? ")" : "");
+    }
+
+    // A literal, in one spelling.
+    fn literal(node n) {
+        token t = this.tok(n.a);
+        token_extra x = this.lx.extras.get(t.extra) ?? new token_extra();
+        if (n.k ==) {
+            nk.int_e, nk.dur: this.w((x.big == "" ? string(t.value) : x.big) + t.suffix());
+            nk.float_e: this.w(t.text + t.suffix());
+            nk.raw: this.w("'" + t.text.replace("\\", "\\\\").replace("'", "\\'") + "'");
+            nk.bytes_e: {
+                this.w("b\"");
+                for (int i = 0; i < x.data.length; i++) {
+                    int c = x.data[i];
+                    if (c >= 32 && c < 127 && c != 34 && c != 92 && c != 123) {
+                        this.w(text_of(x.data.slice(i, i + 1)));
+                    } else {
+                        this.w("\\x" + (c < 16 ? "0" : "") + hex(c));
+                    }
+                }
+                this.w("\"");
+            }
+            default: {
+                this.w("\"");
+                foreach (x.parts as p) {
+                    if (p.is_text) {
+                        string q = quoted(p.text);
+                        this.w(q.slice(1, q.length - 1));
+                    } else {
+                        this.w("\{" + p.path.map(fn(path_name n) => n.name).join(".") + "}");
+                    }
+                }
+                this.w("\"");
+            }
+        }
+    }
+
+    fn unary(node n) {
+        this.open();
+        if (n.text == "postinc" || n.text == "postdec") {
+            this.part(n.a);
+            this.w(n.text == "postinc" ? "++" : "--");
+        } else {
+            if (n.text ==) {
+                "not": this.w("!");
+                "bitnot": this.w("~");
+                "neg": this.w("-");
+                "plus": this.w("+");
+                "preinc": this.w("++");
+                default: this.w("--");
+            }
+            // Keep `- -x` from printing as `--x`.
+            node x = this.nd(n.a);
+            if (x.k == nk.unary && !this.parens && (x.text == "neg" || x.text == "plus" || x.text == "preinc" || x.text == "predec")) {
+                this.w(" ");
+            }
+            this.part(n.a);
+        }
+        this.close();
+    }
+
+    // `word x`
+    fn prefixed(string word, int x) {
+        this.open();
+        this.w(word);
+        this.part(x);
+        this.close();
+    }
+
+    // A type, an expression, or a piece of one such as an argument.
+    // A slice's bound, or nothing for -1.
+    fn bound(int i) {
+        if (i < 0) {
+            return;
+        }
+        node b = this.nd(i);
+        if (b.f == 1) {
+            this.w("^");
+        }
+        this.part(b.a);
+    }
+
+    fn part(int i) {
+        node n = this.nd(i);
+        if (n.k ==) {
+            // Names and pieces of declarations.
+            nk.id, nk.ident: this.w(n.text);
+            nk.iname: {
+                this.w(this.name(n.a));
+                if (n.b >= 0) {
+                    this.w(" as " + this.name(n.b));
+                }
+            }
+            nk.tparam: {
+                this.w(this.name(n.a));
+                if (n.b >= 0) {
+                    this.w(" is ");
+                    this.part(n.b);
+                }
+            }
+            nk.param: {
+                this.modifiers(n.a);
+                this.part(n.b);
+                this.w(n.f == 1 ? " ..." : " ");
+                this.w(this.name(n.c));
+                if (n.d >= 0) {
+                    this.w(" = ");
+                    this.part(n.d);
+                }
+            }
+            nk.capture: this.w((n.f == 1 ? "move " : "") + this.name(n.a));
+            nk.finit: {
+                this.w(this.name(n.a) + ": ");
+                this.part(n.b);
+            }
+            nk.arg: {
+                if (n.a >= 0) {
+                    this.w(this.name(n.a) + ": ");
+                }
+                this.w(n.f == 1 ? "move " : (n.f == 2 ? "..." : ""));
+                this.part(n.b);
+            }
+            nk.pair: {
+                this.part(n.a);
+                this.w(" => ");
+                this.part(n.b);
+            }
+            // Types.
+            nk.named: {
+                this.w(this.qual(n.a));
+                this.type_params(n.b);
+            }
+            nk.fixed: {
+                this.part(n.a);
+                this.w("[" + (n.f == 1 ? this.qual(n.b) : n.text) + "]");
+            }
+            nk.union_t: {
+                for (int k = 0; k < this.t.count(n.a); k++) {
+                    this.w(k > 0 ? "|" : "");
+                    this.part(this.t.item(n.a, k));
+                }
+            }
+            nk.prefix: {
+                this.w(n.text == "shared" ? "shared " : n.text);
+                this.part(n.a);
+            }
+            nk.fnty: {
+                this.w("fn(");
+                this.sep(n.a);
+                this.w("): ");
+                this.part(n.b);
+            }
+            nk.tnull, nk.null_e: this.w("null");
+            nk.tundefined, nk.undefined_e: this.w("undefined");
+            nk.terror: this.w("error");
+            nk.tvoid: this.w("void");
+            nk.tparen, nk.paren: {
+                this.w("(");
+                this.part(n.a);
+                this.w(")");
+            }
+            nk.telided, nk.elided_e: this.w("…");
+            // Expressions.
+            nk.int_e, nk.float_e, nk.dur, nk.str_e, nk.raw, nk.bytes_e: {
+                ?layout f = this.fmt;
+                // When formatting, literals keep their spelling: `0xFF`
+                // stays `0xFF`.
+                if (f is layout) {
+                    this.w(text_of(f.src.slice(n.lo, n.hi)));
+                } else {
+                    this.literal(n);
+                }
+            }
+            nk.bool_e: this.w(n.f == 1 ? "true" : "false");
+            nk.this_e: this.w("this");
+            nk.parent_e: this.w("parent");
+            nk.array_e, nk.map_e: this.list("[", "]", n.a);
+            nk.unary: this.unary(n);
+            nk.binary: {
+                this.open();
+                this.part(n.a);
+                this.w(" " + n.text + " ");
+                this.part(n.b);
+                this.close();
+            }
+            nk.is_e: {
+                this.open();
+                this.part(n.a);
+                this.w(" is ");
+                this.part(n.b);
+                this.close();
+            }
+            nk.ternary: {
+                this.open();
+                this.part(n.a);
+                this.w(" ? ");
+                this.part(n.b);
+                this.w(" : ");
+                this.part(n.c);
+                this.close();
+            }
+            nk.member_e: {
+                if (this.nd(n.a).k == nk.chainhole) {
+                    int o = this.chain.pop() ?? -1;
+                    this.part(o);
+                    this.chain.push(o);
+                    this.w("?." + this.name(n.b));
+                } else {
+                    this.part(n.a);
+                    this.w("." + this.name(n.b));
+                }
+            }
+            nk.optchain: {
+                this.chain.push(n.a);
+                this.part(n.b);
+                discard this.chain.pop();
+            }
+            nk.chainhole: {}
+            nk.slice_e: {
+                this.part(n.a);
+                this.w("[");
+                this.bound(n.b);
+                this.w("..");
+                this.bound(n.c);
+                this.w("]");
+            }
+            nk.bound: this.bound(n.a);
+            nk.generic: {
+                this.part(n.a);
+                this.w("<");
+                this.sep(n.b);
+                this.w(">");
+            }
+            nk.call: {
+                this.part(n.a);
+                this.type_params(n.b);
+                this.list("(", ")", n.c);
+            }
+            nk.new_e: {
+                this.open();
+                this.w("new ");
+                this.part(n.a);
+                this.type_params(n.b);
+                this.list("(", ")", n.c);
+                this.close();
+            }
+            nk.index_e: {
+                this.part(n.a);
+                this.w("[");
+                this.part(n.b);
+                if (n.c >= 0) {
+                    this.w(", ");
+                    this.part(n.c);
+                }
+                this.w("]");
+            }
+            nk.with_e: {
+                this.open();
+                this.part(n.a);
+                this.w(" with \{ ");
+                this.sep(n.b);
+                this.w(" }");
+                this.close();
+            }
+            nk.try_e: {
+                this.open();
+                this.w("try ");
+                this.part(n.a);
+                if (n.b >= 0) {
+                    this.w(n.f == 2 ? " as " : " wrap ");
+                    this.part(n.b);
+                }
+                this.close();
+            }
+            nk.move_e: this.prefixed("move ", n.a);
+            nk.waitx: this.prefixed("wait ", n.a);
+            nk.spawn: this.prefixed("spawn ", n.a);
+            nk.spawnblock: {
+                this.w("spawn ");
+                this.block(n.a);
+                this.captures(n.b);
+            }
+            nk.closure: {
+                this.w("fn");
+                this.list("(", ")", n.a);
+                this.ret(n.b);
+                if (this.nd(n.c).k == nk.block) {
+                    this.w(" ");
+                    this.block(n.c);
+                    this.captures(n.d);
+                } else {
+                    this.w(" => ");
+                    this.part(n.c);
+                }
+            }
+            nk.match_e: {
+                node subject = this.nd(n.a);
+                if (subject.k == nk.bool_e && subject.f == 1) {
+                    this.w("if");
+                } else {
+                    this.w("if (");
+                    this.part(n.a);
+                    this.w(" ==)");
+                }
+                this.arms(n.b, subject.hi, n.hi);
+            }
+            nk.check_e: {
+                this.w("if (");
+                if (n.a >= 0) {
+                    this.w(this.name(n.a) + " = ");
+                }
+                this.part(n.b);
+                this.w(" is)");
+                this.arms(n.c, this.nd(n.b).hi, n.hi);
+            }
+            nk.lockx: {
+                this.lock_head(this.nd(n.a));
+                this.w(" ");
+                this.block(n.b);
+            }
+            nk.dsl_e: this.dsl(this.tok(n.a));
+            default: this.w("<error>");
+        }
+    }
+
+    fn arms(int l, int from, int hi) {
+        this.w(" \{");
+        int count = this.t.count(l);
+        bool gives = false;
+        this.indent++;
+        this.open_trail(from, count == 0 ? hi : this.at(l, 0).lo);
+        this.open_body();
+        for (int i = 0; i < count; i++) {
+            node a = this.at(l, i);
+            this.gap(a.lo);
+            this.nl();
+            this.lead(a.lo);
+            node k = this.nd(a.a);
+            if (k.k == nk.default_label) {
+                this.w("default");
+            } else {
+                this.sep(k.a);
+            }
+            this.w(": ");
+            if (is_stmt(this.nd(a.b).k)) {
+                this.stmt(a.b);
+            } else {
+                gives = true;
+                this.part(a.b);
+                this.semi();
+            }
+            discard this.trail(a.hi, hi);
+        }
+        this.close_body(hi);
+        if (gives) {
+            this.branch_end = this.out.length;
+        }
+    }
+}
+
+// The tree as source, for `pplc parse`, and with `parens` `pplc tree`.
+fn print_tree(tree t, lexed lx, bool parens): string {
+    printer p = new printer(t, lx, parens, null);
+    p.file();
+    return p.text();
+}
+
+// The file in the one `pplc fmt` style.
+fn format_tree(tree t, lexed lx, bytes src): string {
+    layout f = new layout(src, lx.comments);
+    printer p = new printer(t, lx, false, f);
+    p.formatted(f);
+    return p.text();
+}

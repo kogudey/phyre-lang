@@ -1,0 +1,270 @@
+// std.sql.definitions (section 19.23): what a database has, as the statements that make it.
+// `from-db` of the sql programs writes them to a file, and `std.sql.migrate` compares them with
+// the files of a project. Only definitions are read, no rows, and nothing is changed.
+@hosting_safe;
+
+import std.sql;
+import std.sql.tokens.{dialect};
+
+public enum piece_kind {
+    table;
+    index;
+    view;
+    trigger;
+    // Something that is only told; its text says what it is.
+    left_out;
+}
+
+// One definition, as the database has it.
+public record piece {
+    piece_kind kind;
+    string name;
+    string text;
+}
+
+// The table in which `std.sql.migrate` writes down what has run. It is none of the project's.
+const string LOG = "ppl_migrations";
+
+// Everything that the database has, in an order in which it can be made. In MySQL it is the
+// database of the connection, in PostgreSQL the first schema of its `search_path`.
+public fn read(sql.connection db): !array<piece> {
+    array<piece> all = if ((dialect.from(db.dialect()) ?? dialect.sqlite) ==) {
+        dialect.mysql: try of_mysql(db);
+        dialect.postgres: try of_postgres(db);
+        default: try of_sqlite(db);
+    }
+    return all.filter(fn(piece p) => p.name != LOG);
+}
+
+fn rows(sql.connection db, string q, array<sql.value> values = []): !array<sql.any_row> {
+    return try db.fetch_all(sql.raw(sql.any_row, q, values));
+}
+
+// ---- SQLite ----
+
+// What the full text search and the R-tree of SQLite add to the name of a virtual table.
+const array<string> INNER = ["data", "idx", "content", "docsize", "config", "segments", "segdir", "stat", "node", "parent", "rowid"];
+
+// The tables that a virtual table makes for itself. SQLite says which since 3.37; before,
+// their names do.
+fn made_by_virtual(sql.connection db): !set<string> {
+    set<string> out = set();
+    if (known = db.fetch_all(sql.raw(sql.any_row, "select name from pragma_table_list where schema = 'main' and type = 'shadow'")) is) {
+        error: {
+            foreach (try db.fetch_all(sql.raw(sql.any_row, "select name from main.sqlite_master where sql like 'create virtual table%'")) as r) {
+                foreach (INNER as end) {
+                    out.add(r.text("name") + "_" + end);
+                }
+            }
+        }
+        default: {
+            foreach (known as r) {
+                out.add(r.text("name"));
+            }
+        }
+    }
+    return out;
+}
+
+// Everything as it was written, in the order in which it was made. A
+// virtual table makes tables of its own, which are left out.
+fn of_sqlite(sql.connection db): !array<piece> {
+    array<piece> out = [];
+    set<string> inner = try made_by_virtual(db);
+    foreach (try db.fetch_all(sql.raw(sql.any_row, "select type, name, tbl_name, sql from main.sqlite_master where sql is not null and name not like 'sqlite^_%' escape '^' order by rowid")) as r) {
+        if (inner.has(r.text("tbl_name"))) {
+            continue;
+        }
+        piece_kind k = if (r.text("type") ==) {
+            "table": piece_kind.table;
+            "view": piece_kind.view;
+            "trigger": piece_kind.trigger;
+            default: piece_kind.index;
+        }
+        out.push(piece(kind: k, name: r.text("name"), text: r.text("sql")));
+    }
+    return out;
+}
+
+// ---- MySQL and MariaDB ----
+
+// The tables, each after those that it refers to, and then the views.
+// Triggers and routines need a `delimiter` of a client, so they are not
+// written.
+fn of_mysql(sql.connection db): !array<piece> {
+    if ((try db.fetch_one(sql.raw(sql.any_row, "select database() as d")))?.get("d") is null) {
+        return error("which database? Give its name as `database`");
+    }
+    array<piece> out = [];
+    array<string> views = [];
+    foreach (try db.fetch_all(sql.raw(sql.any_row, "select table_name as n, table_type as t from information_schema.tables where table_schema = database() order by table_name")) as r) {
+        string name = r.text("n");
+        string quoted = "`" + name.replace("`", "``") + "`";
+        if (r.text("t") == "BASE TABLE") {
+            string s = (try db.fetch_one(sql.raw(sql.any_row, "show create table " + quoted)))?.text("Create Table") ?? "";
+            out.push(piece(kind: piece_kind.table, name: name, text: without_count(s)));
+        } elseif (r.text("t") == "VIEW") {
+            string s = (try db.fetch_one(sql.raw(sql.any_row, "show create view " + quoted)))?.text("Create View") ?? "";
+            out.push(piece(kind: piece_kind.view, name: name, text: without_definer(s)));
+        }
+    }
+    foreach (try db.fetch_all(sql.raw(sql.any_row, "select trigger_name as n from information_schema.triggers where trigger_schema = database()")) as r) {
+        out.push(piece(kind: piece_kind.left_out, name: r.text("n"), text: "trigger"));
+    }
+    foreach (try db.fetch_all(sql.raw(sql.any_row, "select routine_name as n from information_schema.routines where routine_schema = database()")) as r) {
+        out.push(piece(kind: piece_kind.left_out, name: r.text("n"), text: "routine"));
+    }
+    return in_order(out);
+}
+
+// The next number of an `auto_increment` belongs to the rows. It stands
+// after the last `)` of the columns, before any comment of the table.
+fn without_count(string s): string {
+    ?int end = s.find_last("\n)");
+    if (end is null) {
+        return s;
+    }
+    string options = s.slice(end);
+    ?int at = options.find(" AUTO_INCREMENT=");
+    ?int comment = options.find(" COMMENT=");
+    if (at is null || comment is int && comment < at) {
+        return s;
+    }
+    int next = at + 16;
+    while (next < options.length && "0123456789".contains(options.slice(next, next + 1))) {
+        next++;
+    }
+    return s.slice(0, end) + options.slice(0, at) + options.slice(next);
+}
+
+// Who made a view is a user of that server.
+fn without_definer(string s): string {
+    ?int from = s.find(" DEFINER=");
+    ?int to = s.find(" SQL SECURITY ");
+    return from is int && to is int && from < to ? s.slice(0, from) + s.slice(to) : s;
+}
+
+// The pieces of MySQL in an order in which they can be made: a table after
+// those that its foreign keys refer to, then a view after the views in it.
+fn in_order(array<piece> all): array<piece> {
+    array<piece> out = sorted_by_need(all.filter(fn(piece p) => p.kind == piece_kind.table));
+    foreach (sorted_by_need(all.filter(fn(piece p) => p.kind == piece_kind.view)) as p) {
+        out.push(p);
+    }
+    foreach (all as p) {
+        if (p.kind == piece_kind.left_out) {
+            out.push(p);
+        }
+    }
+    return out;
+}
+
+fn sorted_by_need(array<piece> all): array<piece> {
+    array<piece> left = all;
+    array<piece> out = [];
+    while (!left.is_empty()) {
+        array<piece> now = left;
+        array<piece> rest = now.filter(fn(piece p) => now.any(fn(piece x) => x.name != p.name && needs(p, x.name)));
+        if (rest.length == left.length) {
+            // Tables that refer to one another.
+            out.push(piece(kind: piece_kind.index, name: "", text: "set foreign_key_checks = 0"));
+            foreach (rest as p) {
+                out.push(p);
+            }
+            out.push(piece(kind: piece_kind.index, name: "", text: "set foreign_key_checks = 1"));
+            return out;
+        }
+        foreach (left as p) {
+            if (!rest.any(fn(piece x) => x.name == p.name)) {
+                out.push(p);
+            }
+        }
+        left = rest;
+    }
+    return out;
+}
+
+// Whether a table refers to `name`, or a view reads it: there the name
+// stands alone, and not before the `.` of a column, after `as`, or after a
+// table as its other name.
+fn needs(piece p, string name): bool {
+    string quoted = "`" + name.replace("`", "``") + "`";
+    if (p.kind == piece_kind.table) {
+        return p.text.contains(" REFERENCES " + quoted);
+    }
+    array<string> parts = p.text.split(quoted);
+    foreach (parts as i => before) {
+        string after = parts.get(i + 1) ?? ".";
+        if (!after.starts_with(".") && !after.starts_with("`") && !before.ends_with(".") && !before.ends_with("`") && !before.ends_with("` ") && !before.lower().ends_with(" as ")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// ---- PostgreSQL ----
+
+// What the first schema of the connection's `search_path` has: the types that tables
+// need, the tables, their foreign keys, indexes and views. PostgreSQL keeps no text of a
+// table, so it is put together from the parts.
+fn of_postgres(sql.connection db): !array<piece> {
+    array<piece> out = [];
+    foreach (try rows(db, "select t.typname as n, quote_ident(t.typname) as q, string_agg(quote_literal(e.enumlabel), ', ' order by e.enumsortorder) as l from pg_type t join pg_enum e on e.enumtypid = t.oid where t.typnamespace = current_schema()::regnamespace group by t.typname order by t.typname") as r) {
+        out.push(piece(kind: piece_kind.index, name: r.text("n"), text: "create type " + r.text("q") + " as enum (" + r.text("l") + ")"));
+    }
+    foreach (try rows(db, "select c.oid::int8 as id, c.relname as n, quote_ident(c.relname) as q, case when c.relkind = 'p' then pg_get_partkeydef(c.oid) end as part from pg_class c where c.relnamespace = current_schema()::regnamespace and c.relkind in ('r', 'p') and not c.relispartition order by c.relname") as t) {
+        out.push(piece(kind: piece_kind.table, name: t.text("n"), text: try table_text(db, t)));
+    }
+    foreach (try rows(db, "select quote_ident(t.relname) as t, quote_ident(c.conname) as n, pg_get_constraintdef(c.oid) as d from pg_constraint c join pg_class t on t.oid = c.conrelid where t.relnamespace = current_schema()::regnamespace and c.contype = 'f' and not t.relispartition order by t.relname, c.conname") as r) {
+        out.push(piece(kind: piece_kind.index, name: r.text("n"), text: "alter table " + r.text("t") + " add constraint " + r.text("n") + " " + r.text("d")));
+    }
+    foreach (try rows(db, "select quote_ident(current_schema()) as s, i.relname as n, pg_get_indexdef(i.oid) as d from pg_index x join pg_class i on i.oid = x.indexrelid join pg_class t on t.oid = x.indrelid where t.relnamespace = current_schema()::regnamespace and t.relkind in ('r', 'p') and not t.relispartition and not exists (select 1 from pg_constraint c where c.conindid = i.oid and c.contype in ('p', 'u', 'x')) order by t.relname, i.relname") as r) {
+        // It says which schema the table is in, and the file does not.
+        array<string> parts = r.text("d").split(" ON " + r.text("s") + ".");
+        out.push(piece(kind: piece_kind.index, name: r.text("n"), text: parts.length == 2 ? parts.join(" ON ") : r.text("d")));
+    }
+    // Comments have what PPL needs to know, such as `label:E-mail` (section 14.15).
+    foreach (try rows(db, "select case when d.objsubid = 0 then 'table ' || quote_ident(t.relname) else 'column ' || quote_ident(t.relname) || '.' || quote_ident(a.attname) end as w, t.relname as n, quote_literal(d.description) as l from pg_description d join pg_class t on t.oid = d.objoid left join pg_attribute a on a.attrelid = t.oid and a.attnum = d.objsubid where d.classoid = 'pg_class'::regclass and t.relnamespace = current_schema()::regnamespace and t.relkind in ('r', 'p') and not t.relispartition order by t.relname, d.objsubid") as r) {
+        out.push(piece(kind: piece_kind.index, name: r.text("n"), text: "comment on " + r.text("w") + " is " + r.text("l")));
+    }
+    // A view is younger than those that it reads.
+    foreach (try rows(db, "select c.relname as n, quote_ident(c.relname) as q, pg_get_viewdef(c.oid) as d from pg_class c where c.relnamespace = current_schema()::regnamespace and c.relkind = 'v' order by c.oid") as r) {
+        string d = r.text("d").trim();
+        out.push(piece(kind: piece_kind.view, name: r.text("n"), text: "create view " + r.text("q") + " as\n" + (d.ends_with(";") ? d.slice(0, d.length - 1) : d)));
+    }
+    foreach (try rows(db, "select t.tgname as n from pg_trigger t join pg_class c on c.oid = t.tgrelid where c.relnamespace = current_schema()::regnamespace and not t.tgisinternal order by t.tgname") as r) {
+        out.push(piece(kind: piece_kind.left_out, name: r.text("n"), text: "trigger"));
+    }
+    foreach (try rows(db, "select p.proname as n from pg_proc p where p.pronamespace = current_schema()::regnamespace and not exists (select 1 from pg_depend d where d.objid = p.oid and d.deptype = 'e') order by p.proname") as r) {
+        out.push(piece(kind: piece_kind.left_out, name: r.text("n"), text: "routine"));
+    }
+    return out;
+}
+
+fn table_text(sql.connection db, sql.any_row t): !string {
+    array<string> lines = [];
+    foreach (try rows(db, "select a.attname as n, quote_ident(a.attname) as q, format_type(a.atttypid, a.atttypmod) as t, a.attnotnull as needed, a.attidentity::text as i, a.attgenerated::text as g, pg_get_expr(d.adbin, d.adrelid) as d, pg_get_serial_sequence(quote_ident(current_schema()) || '.' || ?, a.attname) as s from pg_attribute a left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum where a.attrelid = ?::oid and a.attnum > 0 and not a.attisdropped order by a.attnum", [t.text("q"), t.get("id")]) as c) {
+        string of = c.text("t");
+        string first = c.get("d") is null ? "" : c.text("d");
+        string how = c.text("i");
+        string end = first == "" ? "" : " default " + first;
+        if (how != "") {
+            end = " generated " + (how == "a" ? "always" : "by default") + " as identity";
+        } elseif (c.text("g") != "") {
+            end = " generated always as (" + first + ") stored";
+        } elseif (!(c.get("s") is null) && first.starts_with("nextval(") && ["smallint", "integer", "bigint"].contains(of)) {
+            // Its sequence is the column's own.
+            of = if (of ==) {
+                "smallint": "smallserial";
+                "bigint": "bigserial";
+                default: "serial";
+            }
+            end = "";
+        }
+        lines.push("    " + c.text("q") + " " + of + end + (c.text("needed") == "true" ? " not null" : ""));
+    }
+    foreach (try rows(db, "select quote_ident(conname) as n, pg_get_constraintdef(oid) as d from pg_constraint where conrelid = ?::oid and contype in ('p', 'u', 'c', 'x') order by position(contype in 'pucx'), conname", [t.get("id")]) as c) {
+        lines.push("    constraint " + c.text("n") + " " + c.text("d"));
+    }
+    return "create table " + t.text("q") + " (\n" + lines.join(",\n") + "\n)" + (t.get("part") is null ? "" : " partition by " + t.text("part"));
+}

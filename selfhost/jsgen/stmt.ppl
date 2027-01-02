@@ -1,0 +1,852 @@
+// Statements, functions and the program's entry point.
+import sema.items;
+import sema.types;
+import sema.types.{ty};
+import sema.checker.{constinfo, clsinfo, test_case};
+import sema.walk.{visitor};
+import sema.hir.{hx, sx, armx, fnbody, X_LOCAL, X_CONST, X_INCDEC, X_COLLMUT, X_INT, S_LET, S_ASSIGN, S_ASSIGNOP, S_EXPR, S_BLOCK, S_IF, S_LOOP, S_FORRANGE, S_FORSTRING, S_FORCOLL, S_BREAK, S_CONTINUE, S_RETURN, S_CLOSE, S_ECHO, S_MATCH, S_CHECK, S_LOCK, S_SELECT};
+import jsgen.gen;
+import jsgen.gen.{gen, obj_field_js, code, text, scope, loop, named, cleanup, conv, share, cow, eq, is_cond, fn_js, const_js, static_js, CL_LOCAL, CL_CODE, SAFE};
+import jsgen.count;
+import jsgen.names.{ident};
+import jsgen.expr.{expr, owned_to, expr_to, val, simple, quiet, core, root_of, joined, bound};
+import jsgen.place.{assign, assign_op, inc_dec};
+import jsgen.coll.{coll_change};
+
+// ------------------------------------------------------------- resources
+
+// Closes the resource in `c`, a value of type `t`, if it holds one.
+fn close_code(gen g, string c, int t): string {
+    if (g.t.is_handle(t)) {
+        return "";
+    }
+    if (g.t.is_union(g.t.based(t))) {
+        return "if ({c} instanceof $Obj) $close({c});";
+    }
+    return "$close({c});";
+}
+
+// Notes that variable `l` owns a resource until the block ends.
+fn own_local(gen g, int l) {
+    int t = g.local(l).ty;
+    if (g.lent.has(l) || !g.t.holds_resource(t) || g.t.is_handle(t)) {
+        return;
+    }
+    ?scope s = g.scopes.last();
+    if (s is scope) {
+        if (!s.xs.any(fn(cleanup c) => c.k == CL_LOCAL && c.l == l)) {
+            s.xs.push(cleanup(k: CL_LOCAL, l: l));
+        }
+    }
+}
+
+// What the blocks from `depth` inward do when they are left, innermost
+// first and each in reverse order.
+fn cleanup_from(gen g, int depth): string {
+    string s = "";
+    for (int i = g.scopes.length - 1; i >= depth; i--) {
+        ?scope sc = g.scopes.get(i);
+        if (sc is scope) {
+            foreach (sc.xs.reversed() as c) {
+                if (c.k == CL_CODE) {
+                    s += c.s + " ";
+                } else {
+                    named l = g.local(c.l);
+                    s += close_code(g, l.name, l.ty) + " {l.name} = null; ";
+                }
+            }
+        }
+    }
+    return s;
+}
+
+fn cleanup_now(gen g): string {
+    return cleanup_from(g, g.scopes.length - 1);
+}
+
+// What runs before leaving the function in the middle of a statement.
+fn exit_code(gen g): string {
+    string s = "";
+    foreach (g.after.reversed() as a) {
+        s += a + " ";
+    }
+    return s + cleanup_from(g, 0) + (g.is_main ? statics_cleanup(g) : "");
+}
+
+// Static resources close at exit, in the reverse of the order they are set
+// up in (section 13.2).
+fn statics_cleanup(gen g): string {
+    string s = "";
+    array<named> list = [];
+    foreach (g.c.as_read(g.c.classes.map(fn(clsinfo c) => c.file)) as ci) {
+        if (!g.r.static_classes.has(ci)) {
+            continue;
+        }
+        foreach (g.cls(ci).statics as i => f) {
+            if (g.t.holds_resource(f.ty)) {
+                list.push(named(name: static_js(g, ci, i), ty: f.ty));
+            }
+        }
+    }
+    foreach (list.reversed() as x) {
+        s += close_code(g, x.name, x.ty) + " {x.name} = null; ";
+    }
+    return s;
+}
+
+// ------------------------------------------------------------ statements
+
+fn block(gen g, int b) {
+    if (b < 0) {
+        return;
+    }
+    g.open_scope();
+    foreach (g.b.blk(b) as s) {
+        stmt(g, s);
+    }
+    close_scope(g);
+}
+
+fn close_scope(gen g) {
+    string c = cleanup_now(g).trim_end();
+    if (c != "") {
+        g.emit(c);
+    }
+    discard g.scopes.pop();
+}
+
+// Block `b`, which runs while the locks in `held` are taken.
+fn locked(gen g, int b, string held) {
+    g.open_scope();
+    g.until_end(cleanup(k: CL_CODE, s: "$unlock({held});"));
+    block_in(g, b);
+    g.emit("$unlock({held});");
+    discard g.scopes.pop();
+}
+
+fn block_in(gen g, int b) {
+    g.indent += 1;
+    block(g, b);
+    g.indent -= 1;
+}
+
+fn stmt(gen g, int i) {
+    array<string> was = g.after;
+    g.after = [];
+    stmt_kind(g, g.b.st(i));
+    foreach (g.after.reversed() as a) {
+        g.emit(a);
+    }
+    g.after = was;
+}
+
+fn stmt_kind(gen g, sx s) {
+    int k = s.k;
+    if (k == S_LET) {
+        let(g, s);
+    } elseif (k == S_ASSIGN) {
+        assign(g, s);
+    } elseif (k == S_ASSIGNOP) {
+        assign_op(g, s);
+    } elseif (k == S_EXPR) {
+        hx e = g.h(s.a);
+        if (e.k == X_INCDEC) {
+            discard inc_dec(g, e, false);
+            return;
+        } elseif (e.k == X_COLLMUT) {
+            coll_change(g, e);
+            return;
+        }
+        string c = expr(g, s.a);
+        if (!simple(c)) {
+            // A `(` at the start of a line goes on with the line before, but
+            // each line here ends with `;`.
+            g.emit("{c};");
+        }
+    } elseif (k == S_BLOCK) {
+        g.emit("\{");
+        block_in(g, s.a);
+        g.emit("}");
+    } elseif (k == S_IF) {
+        if_(g, s);
+    } elseif (k == S_LOOP) {
+        loop_(g, s);
+    } elseif (k == S_FORRANGE) {
+        for_range(g, s);
+    } elseif (k == S_FORSTRING) {
+        for_string(g, s);
+    } elseif (k == S_FORCOLL) {
+        for_coll(g, s);
+    } elseif (k == S_BREAK || k == S_CONTINUE) {
+        ?loop l = g.loops.get(g.loops.length - s.a);
+        if (l is loop) {
+            string c = cleanup_from(g, l.scopes);
+            if (k == S_BREAK) {
+                l.brk = true;
+                g.emit("{c}break L{l.n};");
+            } else {
+                l.cont = true;
+                g.emit(l.inner ? "{c}break C{l.n};" : "{c}continue L{l.n};");
+            }
+        }
+    } elseif (k == S_CLOSE) {
+        named l = g.local(s.a);
+        g.emit(close_code(g, l.name, l.ty) + " {l.name} = null;");
+    } elseif (k == S_RETURN) {
+        return_(g, s.a);
+    } elseif (k == S_ECHO) {
+        echo_(g, s);
+    } elseif (k == S_MATCH) {
+        match_code(g, g.h(s.a), "", 0);
+    } elseif (k == S_CHECK) {
+        check_code(g, g.h(s.a), "", 0);
+    } elseif (k == S_LOCK) {
+        string held = g.tmp();
+        g.emit("{held} = $lock([" + s.xs.map(fn(int l) => g.local(l).name).join(", ") + "], " + g.line(s.f, s.lo) + ");");
+        g.emit("\{");
+        locked(g, s.a, held);
+        g.emit("}");
+    } elseif (k == S_SELECT) {
+        g.refuse(s.f, s.lo, s.hi, "a program in a browser has no channels, so nothing to `select`");
+    }
+}
+
+fn let(gen g, sx s) {
+    named l = g.local(s.a);
+    int h = g.t.handle_kind(l.ty);
+    if (g.t.is_handle(l.ty) && (h == types.H_SHARED || h == types.H_ATOMIC) && !g.lent.has(s.a)) {
+        int inner = g.t.handle_inner(l.ty);
+        string v = s.b >= 0 ? owned_to(g, s.b, inner) : gen.zero_of(g, inner);
+        g.emit("{l.name} = \{ v: {v} };");
+        return;
+    }
+    if (g.lent.has(s.a)) {
+        g.emit("{l.name} = " + expr_to(g, s.b, l.ty) + ";");
+        if (items.is_items(g.c, l.ty)) {
+            // The list stays as it is until the loop over it ends.
+            string held = l.name + "." + obj_field_js(g, g.t.get(l.ty).a, 1);
+            g.emit("{held}++;");
+            ?scope sc = g.scopes.last();
+            if (sc is scope) {
+                sc.xs.push(cleanup(k: CL_CODE, s: "{held}--;"));
+            }
+        }
+        return;
+    }
+    if (s.b >= 0) {
+        if (only_names(g, s.a, s.b)) {
+            discard g.alias.add(s.a);
+            string c = expr_to(g, s.b, l.ty);
+            g.emit("{l.name} = {c};");
+            return;
+        }
+        string c = owned_to(g, s.b, l.ty);
+        g.emit("{l.name} = {c};");
+    }
+    ?scope here = g.scopes.last();
+    if (g.iters.has(s.a) && here is scope) {
+        // Only when it is a resource, which the loop closes.
+        here.xs.push(cleanup(k: CL_CODE, s: "if ({l.name} && {l.name}.$end) $close({l.name});"));
+    }
+    own_local(g, s.a);
+}
+
+// Whether variable `l`, which gets the value of `x`, can be another name
+// for a value that stays as it is while the function runs: then the value
+// is not marked as shared.
+fn only_names(gen g, int l, int x): bool {
+    int t = g.h(x).ty;
+    if (!cow(g, t) || g.written.has(l) || g.r.waits.has(g.now) || g.t.holds_resource(t)) {
+        return false;
+    }
+    int root = root_of(g, x);
+    if (root >= 0) {
+        if (g.written.has(root)) {
+            return false;
+        }
+        // The value has two names now, so the last read of one does not
+        // take it.
+        discard g.alias.add(root);
+        return true;
+    }
+    return root == -1 && !g.r.may_change(g.now, t);
+}
+
+// The condition `x`. The resources that it uses are let go before what it
+// decides on.
+fn cond_code(gen g, int x): string {
+    array<string> was = g.after;
+    g.after = [];
+    string c = expr(g, x);
+    if (!g.after.is_empty()) {
+        c = g.keep(c);
+        foreach (g.after.reversed() as a) {
+            g.emit(a);
+        }
+    }
+    g.after = was;
+    return bare(c);
+}
+
+fn if_(gen g, sx s) {
+    string c = cond_code(g, s.a);
+    g.emit("if ({c}) \{");
+    block_in(g, s.b);
+    if (s.c >= 0) {
+        g.emit("} else \{");
+        block_in(g, s.c);
+    }
+    g.emit("}");
+}
+
+// `c` without the parentheses around all of it.
+fn bare(string c): string {
+    if (!c.starts_with("(") || !c.ends_with(")") || c.contains("\"")) {
+        return c;
+    }
+    int depth = 0;
+    bytes b = c.bytes();
+    for (int i = 0; i < b.length; i++) {
+        int ch = int(b[i]);
+        depth += ch == 40 ? 1 : ch == 41 ? -1 : 0;
+        if (depth == 0 && i < b.length - 1) {
+            return c;
+        }
+    }
+    if (string.from_utf8(b.slice(1, b.length - 1)) is string) {
+        return c.slice(1, c.length - 1);
+    }
+    return c;
+}
+
+fn new_loop(gen g): loop {
+    g.label += 1;
+    loop l = new loop(g.label, g.scopes.length);
+    g.loops.push(l);
+    return l;
+}
+
+// Writes a loop: its head, and the body that was written into `body`.
+fn end_loop(gen g, loop l, string head, string body) {
+    discard g.loops.pop();
+    string label = l.brk || l.cont && !l.inner ? "L{l.n}: " : "";
+    g.emit("{label}{head} \{");
+    g.put(body);
+    g.emit("}");
+}
+
+// The statements that `write` writes, one level deeper.
+fn loop_(gen g, sx s) {
+    loop l = new_loop(g);
+    // The condition and the step, in case they are plain expressions.
+    text was = g.begin();
+    g.indent += 1;
+    string cond = s.a >= 0 ? cond_code(g, s.a) : "";
+    g.indent -= 1;
+    string cond_pre = g.end(was);
+    string step = "";
+    if (s.c >= 0) {
+        was = g.begin();
+        g.indent += 1;
+        block(g, s.c);
+        g.indent -= 1;
+        step = g.end(was);
+    }
+    string one = step.trim();
+    bool plain = cond_pre == "" && s.d == 1 && (step == "" || one.lines().length == 1 && one.ends_with(";") && !one.starts_with("if") && !one.starts_with("\{") && !one.slice(0, one.length - 1).contains(";"));
+    l.inner = !plain;
+    was = g.begin();
+    g.indent += 1;
+    if (plain) {
+        block(g, s.b);
+        g.indent -= 1;
+        string body = g.end(was);
+        if (step == "") {
+            end_loop(g, l, cond == "" ? "for (;;)" : "while ({cond})", body);
+        } else {
+            end_loop(g, l, "for (; {cond}; " + one.slice(0, one.length - 1) + ")", body);
+        }
+        return;
+    }
+    if (s.d == 1 && s.a >= 0) {
+        g.put(cond_pre);
+        g.emit("if (!({cond})) break;");
+    }
+    text body = g.begin();
+    block(g, s.b);
+    string inside = g.end(body);
+    if (l.cont) {
+        g.emit("C{l.n}: \{");
+        g.put(inside);
+        g.emit("}");
+    } else {
+        g.put(inside);
+    }
+    g.put(step);
+    if (s.d != 1 && s.a >= 0) {
+        g.put(cond_pre);
+        g.emit("if (!({cond})) break;");
+    }
+    g.indent -= 1;
+    end_loop(g, l, "for (;;)", g.end(was));
+}
+
+// Inclusive and counting up; empty when start > end.
+fn for_range(gen g, sx s) {
+    named v = g.local(s.a);
+    bool near = bound(g, s.b) <= SAFE && bound(g, s.c) <= SAFE;
+    string a = conv(g, expr(g, s.b), g.h(s.b).ty, v.ty);
+    string from = a;
+    string b = conv(g, expr(g, s.c), g.h(s.c).ty, v.ty);
+    string e = g.h(s.c).k == X_INT ? b : g.tmp();
+    string i = g.written.has(s.a) ? g.tmp() : v.name;
+    if (near && !g.written.has(s.a)) {
+        discard g.small.add(s.a);
+    }
+    loop l = new_loop(g);
+    text was = g.begin();
+    g.indent += 1;
+    if (i != v.name) {
+        g.emit("{v.name} = {i};");
+    }
+    block(g, s.d);
+    g.indent -= 1;
+    string body = g.end(was);
+    string start = "{i} = {from}" + (e == b ? "" : ", {e} = {b}");
+    end_loop(g, l, "for ({start}; {i} <= {e}; " + (near ? "{i}++" : "{i} = $next({i})") + ")", body);
+}
+
+// Character by character, a character being one code point.
+fn for_string(gen g, sx s) {
+    named v = g.local(s.a);
+    string str = expr(g, s.c);
+    string n = "";
+    if (s.b >= 0) {
+        n = g.tmp();
+        g.emit("{n} = 0;");
+    }
+    loop l = new_loop(g);
+    text was = g.begin();
+    g.indent += 1;
+    if (s.b >= 0) {
+        g.emit(g.local(s.b).name + " = {n}++;");
+        if (!g.written.has(s.b)) {
+            discard g.small.add(s.b);
+        }
+    }
+    block(g, s.d);
+    g.indent -= 1;
+    end_loop(g, l, "for ({v.name} of {str})", g.end(was));
+}
+
+// `foreach` over an array, fixed-size array, map or set. It walks the
+// collection as it was when the loop began (section 19.2), so the loop
+// holds one that something may change.
+fn for_coll(gen g, sx s) {
+    int t = g.h(s.c).ty;
+    ty x = g.t.get(g.t.based(t));
+    code c = val(g, s.c, true);
+    string v = c.c;
+    int root = root_of(g, s.c);
+    bool hold = !c.own && cow(g, t) && (root >= 0 ? g.written.has(root) : g.r.may_change(g.now, t) || g.r.waits.has(g.now));
+    g.open_scope();
+    if (!simple(v) || root >= 0 && g.written.has(root) || hold) {
+        v = g.keep(v);
+    }
+    if (hold) {
+        g.emit("$pin({v});");
+        g.until_end(cleanup(k: CL_CODE, s: "$unpin({v});"));
+    }
+    bool is_map = x.k == types.K_MAP;
+    int item_ty = is_map ? x.b : x.a;
+    named item = g.local(s.a);
+    // A variable that the body does not write only names the item.
+    bool names = !g.written.has(s.a);
+    if (names && cow(g, item.ty)) {
+        discard g.alias.add(s.a);
+    }
+    loop l = new_loop(g);
+    text was = g.begin();
+    g.indent += 1;
+    string head = "";
+    if (is_map || x.k == types.K_SET) {
+        string read = item.name;
+        bool direct = conv(g, "x", item_ty, item.ty) == "x" && (names || !cow(g, item_ty));
+        if (!direct) {
+            read = g.tmp();
+            g.emit("{item.name} = " + conv(g, names ? read : share(g, read, item_ty), item_ty, item.ty) + ";");
+        }
+        if (s.b >= 0) {
+            named key = g.local(s.b);
+            string kread = key.name;
+            bool kdirect = conv(g, "x", x.a, key.ty) == "x" && (!g.written.has(s.b) || !cow(g, x.a));
+            if (kdirect) {
+                if (cow(g, x.a)) {
+                    discard g.alias.add(s.b);
+                }
+            } else {
+                kread = g.tmp();
+                g.emit("{key.name} = " + conv(g, share(g, kread, x.a), x.a, key.ty) + ";");
+            }
+            head = "for ([{kread}, {read}] of {v}.entries())";
+        } else {
+            head = "for ({read} of {v}" + (is_map ? ".values()" : "") + ")";
+        }
+    } else {
+        string i = g.tmp();
+        if (s.b >= 0 && !g.written.has(s.b)) {
+            i = g.local(s.b).name;
+            discard g.small.add(s.b);
+        } elseif (s.b >= 0) {
+            g.emit(g.local(s.b).name + " = {i};");
+        }
+        string e = "{v}[{i}]";
+        g.emit("{item.name} = " + conv(g, names ? e : share(g, e, item_ty), item_ty, item.ty) + ";");
+        head = "for ({i} = 0; {i} < {v}.length; {i}++)";
+    }
+    block(g, s.d);
+    g.indent -= 1;
+    end_loop(g, l, head, g.end(was));
+    close_scope(g);
+}
+
+fn return_(gen g, int x) {
+    if (g.is_main) {
+        string v = x >= 0 ? expr(g, x) : "0";
+        string leave = exit_code(g);
+        if (leave != "" && !simple(v)) {
+            v = g.keep(v);
+        }
+        g.emit("{leave}return {v};");
+        return;
+    }
+    if (x < 0) {
+        g.emit(exit_code(g) + "return;");
+        return;
+    }
+    if (g.t.kind(g.ret) == types.K_VOID) {
+        string c = expr(g, x);
+        if (!simple(c)) {
+            g.emit("{c};");
+        }
+        g.emit(exit_code(g) + "return;");
+        return;
+    }
+    // A variable's value goes to the caller, since the variable ends here.
+    hx e = core(g, x);
+    bool gives = e.k == X_LOCAL && !g.alias.has(e.iv);
+    string v = gives ? expr_to(g, x, g.ret) : owned_to(g, x, g.ret);
+    string forget = "";
+    if (e.k == X_LOCAL && g.t.holds_resource(g.local(e.iv).ty)) {
+        forget = g.local(e.iv).name + " = null; ";
+    }
+    string leave = exit_code(g);
+    if (leave == "") {
+        g.emit("return {v};");
+        return;
+    }
+    if (!simple(v) || forget != "") {
+        v = g.keep(v);
+    }
+    g.emit("{forget}{leave}return {v};");
+}
+
+// Values that come one after the other are written in one go.
+fn echo_(gen g, sx s) {
+    int i = 0;
+    while (i < s.xs.length) {
+        array<int> ps = [s.xs.get(i) ?? -1];
+        i++;
+        while (i < s.xs.length && quiet(g, s.xs.get(i) ?? -1) && !is_bytes(g, s.xs.get(i) ?? -1) && !is_bytes(g, ps.first() ?? -1)) {
+            ps.push(s.xs.get(i) ?? -1);
+            i++;
+        }
+        if (is_bytes(g, ps.first() ?? -1)) {
+            string c = expr(g, ps.first() ?? -1);
+            g.emit("$echo_bytes({c});");
+        } else {
+            string c = bare(joined(g, ps));
+            g.emit("$echo({c});");
+        }
+    }
+}
+
+fn is_bytes(gen g, int x): bool {
+    return g.kind(g.t.based(g.h(x).ty)) == types.K_BYTES;
+}
+
+// An arm's body; one that gives a value stores it in `r`, unless that is
+// "".
+fn arm_body(gen g, armx a, string r, int rty) {
+    g.indent += 1;
+    if (a.b >= 0) {
+        block(g, a.b);
+    } elseif (r == "") {
+        hx e = g.h(a.x);
+        if (e.k == X_INCDEC) {
+            discard inc_dec(g, e, false);
+        } elseif (e.k == X_COLLMUT) {
+            coll_change(g, e);
+        } else {
+            string c = expr(g, a.x);
+            if (!simple(c)) {
+                g.emit("{c};");
+            }
+        }
+    } else {
+        string c = owned_to(g, a.x, rty);
+        g.emit("{r} = {c};");
+    }
+    g.indent -= 1;
+}
+
+// An `if (x ==)`; arms that give a value store it in `r` (section 6.6).
+fn match_code(gen g, hx m, string r, int rty) {
+    bool guards = m.iv == 1;
+    int st = g.h(m.a).ty;
+    string subject = "";
+    if (!guards) {
+        subject = expr(g, m.a);
+        if (!simple(subject) || subject.starts_with("s") || g.h(m.a).k == X_LOCAL && g.written.has(g.h(m.a).iv)) {
+            subject = g.keep(subject);
+        }
+    }
+    bool first = true;
+    int def = -1;
+    int open = 0;
+    foreach (m.xs as i) {
+        armx arm = g.b.ar(i);
+        if (arm.values.is_empty()) {
+            def = i;
+            continue;
+        }
+        array<string> conds = [];
+        text was = g.begin();
+        g.indent += 1;
+        string sofar = "";
+        foreach (arm.values as v) {
+            text one = g.begin();
+            string vc = expr(g, v);
+            string pre = g.end(one);
+            if (pre != "") {
+                // Its statements run only when no value before it matched.
+                string hit = sofar == "" ? g.tmp() : sofar;
+                if (!conds.is_empty()) {
+                    g.emit("{hit} = " + conds.join(" || ") + ";");
+                } else {
+                    g.emit("{hit} = false;");
+                }
+                g.emit("if (!{hit}) \{");
+                g.put(pre);
+                g.emit("  {hit} = " + (guards ? vc : eq(g, subject, conv(g, vc, g.h(v).ty, st), st)) + ";");
+                g.emit("}");
+                conds = [hit];
+                sofar = "";
+                continue;
+            }
+            conds.push(guards ? vc : eq(g, subject, conv(g, vc, g.h(v).ty, st), st));
+        }
+        g.indent -= 1;
+        string pre = g.end(was);
+        string cond = conds.length == 1 ? bare(conds.first() ?? "") : conds.join(" || ");
+        if (first) {
+            g.put(pre);
+            g.emit("if ({cond}) \{");
+        } elseif (pre == "") {
+            g.emit("} else if ({cond}) \{");
+        } else {
+            g.emit("} else \{");
+            g.put(pre);
+            g.emit("if ({cond}) \{");
+            open += 1;
+        }
+        first = false;
+        arm_body(g, arm, r, rty);
+    }
+    if (def >= 0) {
+        if (first) {
+            g.emit("\{");
+        } else {
+            g.emit("} else \{");
+        }
+        arm_body(g, g.b.ar(def), r, rty);
+        first = false;
+    }
+    if (!first) {
+        g.emit("}" + " }".repeat(open));
+    }
+}
+
+// An `if (x is)` (section 7.4). In an expression the last arm takes
+// whatever is left, since the checker proved the arms cover every member.
+fn check_code(gen g, hx c, string r, int rty) {
+    named l = g.local(c.b);
+    g.open_scope();
+    if (c.a >= 0) {
+        if (only_names(g, c.b, c.a)) {
+            discard g.alias.add(c.b);
+            string v = expr_to(g, c.a, l.ty);
+            g.emit("{l.name} = {v};");
+        } else {
+            string v = owned_to(g, c.a, l.ty);
+            g.emit("{l.name} = {v};");
+            own_local(g, c.b);
+        }
+    }
+    int n = c.xs.length;
+    foreach (c.xs as k => i) {
+        armx arm = g.b.ar(i);
+        if (k == n - 1 && r != "") {
+            g.emit(k == 0 ? "\{" : "} else \{");
+        } else {
+            string cond = bare(is_cond(g, l.name, l.ty, arm.ty));
+            g.emit((k == 0 ? "" : "} else ") + "if ({cond}) \{");
+        }
+        arm_body(g, arm, r, rty);
+    }
+    if (n > 0) {
+        g.emit("}");
+    }
+    close_scope(g);
+}
+
+// ------------------------------------------------------------- functions
+
+fn start_body(gen g, fnbody f, int id, string name, int ret, bool is_main) {
+    g.now = id;
+    g.fn_name = name;
+    g.ret = ret;
+    g.is_main = is_main;
+    array<named> ls = [];
+    g.lent = set();
+    g.iters = set();
+    bool closes = g.c.iters_close();
+    foreach (f.locals as i => l) {
+        if (l.lent) {
+            discard g.lent.add(i);
+        } elseif (l.iter && closes) {
+            discard g.iters.add(i);
+        }
+        ls.push(named(name: "v{i}_" + ident(l.name), ty: l.ty));
+    }
+    g.locals = ls;
+    g.alias = set();
+    g.small = set();
+    g.counts = set();
+    count.find(g, f.block);
+    g.written = is_main ? g.uses.w : g.uses.written.get(id, set());
+    g.loops = [];
+    g.scopes = [];
+    g.after = [];
+    g.temps = [];
+    g.tmp_n = 0;
+    g.label = 0;
+    g.indent = 1;
+}
+
+// The declarations of the variables that are not parameters.
+fn variables(gen g, set<int> params): string {
+    array<string> vs = [];
+    foreach (g.locals as i => l) {
+        if (!params.has(i) && g.kind(l.ty) != types.K_VOID && g.kind(l.ty) != types.K_NEVER) {
+            vs.push(g.t.holds_resource(l.ty) ? "{l.name} = null" : l.name);
+        }
+    }
+    foreach (g.temps as t) {
+        vs.push(t);
+    }
+    return vs.is_empty() ? "" : "  let " + vs.join(", ") + ";\n";
+}
+
+fn function(gen g, int id): string {
+    fnbody f = g.b.fun(id);
+    start_body(g, f, id, f.name, f.ret, false);
+    array<string> ps = [];
+    set<int> skip = set();
+    text was = g.begin();
+    g.open_scope();
+    foreach (f.params as p) {
+        ps.push(g.local(p.local).name);
+        discard skip.add(p.local);
+        if (p.moved) {
+            own_local(g, p.local);
+        }
+        if (!g.written.has(p.local)) {
+            discard g.alias.add(p.local);
+        }
+    }
+    block(g, f.block);
+    close_scope(g);
+    string body = g.end(was);
+    string star = g.r.waits.has(id) ? "*" : "";
+    return "function{star} " + fn_js(g, id) + "(" + ps.join(", ") + ") \{\n" + variables(g, skip) + body + "}\n";
+}
+
+// Constants ordered so each comes after those it reads.
+class const_walk extends visitor {
+    array<int> order = [];
+    set<int> seen = set();
+    construct(public gen g) {
+        parent.construct(g.b);
+    }
+
+    fn visit(int c) {
+        if (this.seen.add(c)) {
+            this.expr(this.g.b.const_value(c));
+            this.order.push(c);
+        }
+    }
+
+    fn on_expr(int x) {
+        hx e = this.b.h(x);
+        if (e.k == X_CONST) {
+            this.visit(e.iv);
+        }
+    }
+
+    fn on_place(int p, bool whole) {}
+}
+
+// `main`: sets the constants, runs the static setups, and then the start
+// file's statements.
+fn main_fn(gen g): string {
+    int id = g.c.sigs.length;
+    start_body(g, g.b.main, id, "main", types.INT, true);
+    text was = g.begin();
+    const_walk w = new const_walk(g);
+    for (int i = 0; i < g.c.consts.length; i++) {
+        if (g.r.consts.has(i)) {
+            w.visit(i);
+        }
+    }
+    foreach (w.order as c) {
+        int t = (g.c.consts.get(c) ?? new constinfo("", -1, -1)).ty;
+        string v = owned_to(g, g.b.const_value(c), t);
+        g.emit(const_js(g, c) + " = {v};");
+    }
+    foreach (g.c.static_inits as f) {
+        if (g.r.fns.has(f)) {
+            g.emit((g.r.waits.has(f) ? "yield* " : "") + fn_js(g, f) + "();");
+        }
+    }
+    g.open_scope();
+    if (g.c.test_mode) {
+        tests(g);
+    } else {
+        block(g, g.b.main.block);
+    }
+    close_scope(g);
+    string c = statics_cleanup(g).trim_end();
+    if (c != "") {
+        g.emit(c);
+    }
+    g.emit("return 0;");
+    string body = g.end(was);
+    string star = g.r.waits.has(id) ? "*" : "";
+    return "function{star} main() \{\n" + variables(g, set()) + body + "}\n";
+}
+
+fn tests(gen g) {
+    array<string> all = g.c.tests.map(fn(test_case t) => fn_js(g, t.func));
+    g.emit("return " + (g.r.waits.has(g.now) ? "yield* " : "") + "$tests([" + all.join(", ") + "]);");
+}

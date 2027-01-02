@@ -1,0 +1,712 @@
+// Counting (section 12, the `rc` memory manager).
+//
+// A value of a type that holds a counted block (a string with a block, an
+// error, an array, a map, a set, an object or a closure) is "managed". For
+// each managed type there are C functions that take a pointer to a value:
+// `ppl_rt_*` counts one more holder of each block the value holds,
+// `ppl_rl_*` lets go of them and empties the place, and `ppl_tr_*` visits
+// the objects the value holds, for the cycle check.
+//
+// The rules the generated code follows:
+// - Every place (a variable, a field, an element, a map value, a captured
+//   value) holds one count of what it holds.
+// - An expression gives either a value it holds (fresh, such as the result
+//   of a call or a new string) or a value it only borrows from a place. A
+//   fresh value used where it is not kept goes into a temporary, the
+//   "pool", released when the statement ends; a borrowed value that is kept
+//   is retained first.
+// - A parameter the function only reads is lent: the function body (`fN_b`)
+//   neither retains nor releases it, and the caller passes a value from a
+//   stable place as is, or holds a fresh value until the call returns.
+//   Function values lend their arguments too. The entry `fN`, for callers
+//   that hand over their counts, calls `fN_b` and then releases the lent
+//   parameters.
+// - Other parameters hold their arguments: the caller retains each
+//   argument, and the function releases its parameters when it returns.
+// - A function's result is fresh.
+// - Locals are released when their block ends, and on every `return`,
+//   `break`, `continue` or `try` that leaves the block.
+import sema.types;
+import sema.types.{ty};
+import sema.checker.{recinfo, fld};
+import cgen.gen.{gen, cleanup, scope, named, two, ct, c_text, CL_TEMP, CL_PIN, nil_object};
+import cgen.expr.{expr};
+import cgen.coll.{map_desc};
+import cgen.objects.{obj_field, obj_slot, shares, shared_fn};
+
+// Whether a value of `t` holds something counted.
+fn managed(gen g, int t): bool {
+    if (g.managed_memo.has(t)) {
+        return g.managed_memo.get(t, false);
+    }
+    bool r = managed_in(g, t, []);
+    g.managed_memo[t] = r;
+    return r;
+}
+
+fn managed_in(gen g, int t, array<int> seen): bool {
+    if (seen.contains(t)) {
+        return false;
+    }
+    ty x = g.t.get(t);
+    int k = x.k;
+    if (k == types.K_STRING || k == types.K_BYTES || k == types.K_ERROR || k == types.K_ARRAY || k == types.K_MAP || k == types.K_SET || k == types.K_FUNC) {
+        return true;
+    } elseif (k == types.K_HANDLE) {
+        // A running thread is waited for when its holder lets go.
+        return x.a == types.H_THREAD;
+    } elseif (k == types.K_IFACE) {
+        return !g.t.is_resource_iface(x.a);
+    } elseif (k == types.K_CLASS) {
+        return !g.t.is_resource_class(x.a);
+    }
+    array<int> inner = seen;
+    inner.push(t);
+    if (k == types.K_RECORD) {
+        recinfo r = g.rec(x.a);
+        if (r.is_error) {
+            return true;
+        }
+        foreach (r.fields as f) {
+            if (managed_in(g, f.ty, inner)) {
+                return true;
+            }
+        }
+    } elseif (k == types.K_UNION) {
+        foreach (x.list as m) {
+            if (g.t.is_error_member(m) || managed_in(g, m, inner)) {
+                return true;
+            }
+        }
+    } elseif (k == types.K_FIXED) {
+        return managed_in(g, x.a, inner);
+    }
+    return false;
+}
+
+// Whether a value of `t` can hold an object, for the cycle check.
+fn holds_obj(gen g, int t): bool {
+    if (g.holds_memo.has(t)) {
+        return g.holds_memo.get(t, false);
+    }
+    bool r = holds_obj_in(g, t, []);
+    g.holds_memo[t] = r;
+    return r;
+}
+
+fn holds_obj_in(gen g, int t, array<int> seen): bool {
+    if (seen.contains(t)) {
+        return false;
+    }
+    array<int> inner = seen;
+    inner.push(t);
+    ty x = g.t.get(t);
+    int k = x.k;
+    if (k == types.K_FUNC) {
+        return true;
+    } elseif (k == types.K_IFACE) {
+        return !g.t.is_resource_iface(x.a);
+    } elseif (k == types.K_CLASS) {
+        return !g.t.is_resource_class(x.a);
+    } elseif (k == types.K_ERROR) {
+        return error_records(g).any(fn(int rt) => holds_obj_in(g, rt, inner));
+    } elseif (k == types.K_RECORD) {
+        return g.rec(x.a).fields.any(fn(fld f) => holds_obj_in(g, f.ty, inner));
+    } elseif (k == types.K_UNION) {
+        return x.list.any(fn(int m) => (g.t.is_error_member(m) && holds_obj_in(g, types.ERROR, inner)) || holds_obj_in(g, m, inner));
+    } elseif (k == types.K_ARRAY || k == types.K_SET || k == types.K_FIXED) {
+        return holds_obj_in(g, x.a, inner);
+    } elseif (k == types.K_MAP) {
+        return holds_obj_in(g, x.a, inner) || holds_obj_in(g, x.b, inner);
+    }
+    return false;
+}
+
+// Whether freeing an array, map or set of type `t` can reach another block
+// of the same type without passing an object or a closure, which the
+// runtime frees one after another anyway.
+fn holds_itself(gen g, int t): bool {
+    return parts_reach(g, t, t, []);
+}
+
+fn parts_reach(gen g, int t, int goal, array<int> before): bool {
+    if (before.contains(t)) {
+        return false;
+    }
+    array<int> seen = before;
+    seen.push(t);
+    ty x = g.t.get(t);
+    int k = x.k;
+    array<int> ps = [];
+    if (k == types.K_RECORD) {
+        foreach (g.rec(x.a).fields as f) {
+            ps.push(f.ty);
+        }
+    } elseif (k == types.K_UNION) {
+        ps = x.list.filter(fn(int m) => !g.t.is_error_member(m));
+    } elseif (k == types.K_ARRAY || k == types.K_SET || k == types.K_FIXED) {
+        ps = [x.a];
+    } elseif (k == types.K_MAP) {
+        ps = [x.a, x.b];
+    }
+    return ps.any(fn(int p) => p == goal || parts_reach(g, p, goal, seen));
+}
+
+// The types of all error records, in a fixed order.
+fn error_records(gen g): array<int> {
+    array<int> v = [];
+    foreach (g.record_ty as r => t) {
+        if (g.rec(r).is_error) {
+            v.push(t);
+        }
+    }
+    v.sort();
+    return v;
+}
+
+// ---------------------------------------------------- generated functions
+
+// `void f(void *p)` that counts one more holder of the value at `p`, or
+// `NULL` when `t` holds nothing counted.
+fn rt_fn(gen g, int t): string {
+    return hold_fn(g, t, true);
+}
+
+// `void f(void *p)` that releases the value at `p` and empties the place,
+// or `NULL`.
+fn rl_fn(gen g, int t): string {
+    return hold_fn(g, t, false);
+}
+
+// The ending of the counting functions for objects of type `t`: those that
+// only one thread can reach are counted without atomic operations.
+fn one_thread(gen g, int t): string {
+    if (!g.plan.on() || !g.uses_threads()) {
+        return "";
+    }
+    if (!g.plain_memo.has(t)) {
+        ty x = g.t.get(t);
+        bool ok = true;
+        foreach (g.c.classes as i => c) {
+            bool one = x.k == types.K_CLASS ? g.t.is_subclass(i, x.a) : g.t.implements(i, x.a);
+            ok = ok && (!one || g.plan.plain.has(i));
+        }
+        g.plain_memo[t] = ok;
+    }
+    return g.plain_memo.get(t, false) ? "1" : "";
+}
+
+fn hold_fn(gen g, int t, bool rt): string {
+    if (!managed(g, t)) {
+        return "NULL";
+    }
+    string kind = rt ? "rt" : "rl";
+    ty x = g.t.get(t);
+    int k = x.k;
+    if (k == types.K_STRING || k == types.K_BYTES) {
+        return "ppl_{kind}_str";
+    } elseif (k == types.K_ERROR) {
+        return "ppl_{kind}_err";
+    } elseif (k == types.K_CLASS || k == types.K_IFACE) {
+        return "ppl_{kind}_obj" + one_thread(g, t);
+    } elseif (nil_object(g, t) >= 0) {
+        return "ppl_{kind}_obj" + one_thread(g, nil_object(g, t));
+    } elseif (k == types.K_FUNC) {
+        return "ppl_{kind}_fnv";
+    } elseif (k == types.K_HANDLE) {
+        return "ppl_{kind}_thr";
+    } elseif (k == types.K_ARRAY && rt) {
+        return "ppl_sh_vec";
+    } elseif ((k == types.K_MAP || k == types.K_SET) && rt) {
+        return "ppl_sh_map";
+    }
+    string name = "ppl_{kind}_" + g.tid(t);
+    string tn = string(g.tid(t));
+    if (!g.first(name)) {
+        return name;
+    }
+    string c = ct(g, t);
+    // Unions and records are small enough to inline, which lets the C
+    // compiler drop the work for a value it can see holds nothing counted,
+    // such as a union just set to an int.
+    string inl = k == types.K_UNION || k == types.K_RECORD ? "inline " : "";
+    g.proto("PPL_UNUSED static {inl}void {name}(void *p)");
+    string b = "PPL_UNUSED static {inl}void {name}(void *p) \{\n";
+    if (k == types.K_ARRAY) {
+        string ec = ct(g, x.a);
+        string f = rl_fn(g, x.a);
+        if (f == "NULL") {
+            b += "    ppl_vec_rl(p, sizeof({ec}), NULL);\n";
+        } else {
+            // The elements are released here rather than through a pointer
+            // to their function, so it can be inlined.
+            string drop = "    {ec} *d = ({ec} *)(h + 1);\n    for (int64_t i = 0; i < h->len; i++) {f}(&d[i]);\n    ppl_free(h);";
+            string last = drop;
+            if (holds_itself(g, t)) {
+                g.helper("static void ppl_free_{tn}(void *block) \{\n    ppl_vh *h = block;\n{drop}\n}\n\n");
+                last = "    ppl_free_deep(ppl_free_{tn}, h);";
+            }
+            b += "    ppl_vec *v = p;\n    ppl_vh *h = v->h;\n    v->h = NULL;\n    if (!h || PPL_DEC(h->rc) > 0) return;\n    if (h->base) \{\n        ppl_vec b = \{h->base};\n        ppl_free(h);\n        {name}(&b);\n        return;\n    }\n{last}\n";
+        }
+    } elseif (k == types.K_MAP || k == types.K_SET) {
+        string d = map_desc(g, t);
+        if (holds_itself(g, t)) {
+            g.helper("static void ppl_free_{tn}(void *block) \{ ppl_mh_drop(block, &{d}); }\n\n");
+            b += "    ppl_map *m = p;\n    ppl_mh *h = m->h;\n    m->h = NULL;\n    if (h && PPL_DEC(h->rc) == 0) ppl_free_deep(ppl_free_{tn}, h);\n";
+        } else {
+            b += "    ppl_map_rl(p, &{d});\n";
+        }
+    } elseif (k == types.K_RECORD) {
+        b += "    {c} *x = p;\n";
+        foreach (g.rec(x.a).fields as i => f) {
+            if (managed(g, f.ty)) {
+                string h = hold_fn(g, f.ty, rt);
+                b += "    {h}(&x->" + g.field_c(x.a, i) + ");\n";
+            }
+        }
+    } elseif (k == types.K_UNION) {
+        b += "    {c} *x = p;\n";
+        if (x.list.any(fn(int m) => g.t.is_error_member(m))) {
+            b += "    if (ppl_is_error_tag(x->tag)) \{ ppl_err_{kind}(x->u.err); " + (rt ? "" : "memset(x, 0, sizeof *x); ") + "return; }\n";
+        }
+        b += "    switch (x->tag) \{\n";
+        foreach (x.list as m) {
+            if (g.t.is_error_member(m) || !managed(g, m)) {
+                continue;
+            }
+            string h = hold_fn(g, m, rt);
+            b += "    case " + g.tid(m) + ": {h}(&x->u.m" + g.tid(m) + "); break;\n";
+        }
+        b += "    default: break;\n    }\n";
+        if (!rt) {
+            b += "    memset(x, 0, sizeof *x);\n";
+        }
+    } elseif (k == types.K_FIXED) {
+        b += "    {c} *x = p;\n";
+        string h = hold_fn(g, x.a, rt);
+        b += "    for (int64_t i = 0; i < {x.n}; i++) {h}(&x->a[i]);\n";
+    } else {
+        panic("no counting function for this type");
+    }
+    b += "}\n\n";
+    g.helper(b);
+    return name;
+}
+
+// `void f(void *p, ppl_visit v)` that visits the objects the value at `p`
+// holds; `NULL` when `t` can hold no object.
+fn tr_fn(gen g, int t): string {
+    if (!holds_obj(g, t)) {
+        return "NULL";
+    }
+    ty x = g.t.get(t);
+    int k = x.k;
+    if (k == types.K_CLASS || k == types.K_IFACE) {
+        return "ppl_tr_obj";
+    } elseif (nil_object(g, t) >= 0) {
+        return "ppl_tr_obj";
+    } elseif (k == types.K_FUNC) {
+        return "ppl_tr_fnv";
+    }
+    string name = "ppl_tr_" + g.tid(t) + "";
+    if (!g.first(name)) {
+        return name;
+    }
+    string c = ct(g, t);
+    g.proto("PPL_UNUSED static void {name}(void *p, ppl_visit v)");
+    string b = "PPL_UNUSED static void {name}(void *p, ppl_visit v) \{\n";
+    if (k == types.K_ERROR) {
+        b += "    ppl_err_head *e = *(ppl_err_head **)p;\n    if (e && PPL_BH(e)->rc == 1) ppl_err_trace(e, v);\n";
+    } elseif (k == types.K_ARRAY) {
+        string ec = ct(g, x.a);
+        string f = tr_fn(g, x.a);
+        g.proto("PPL_UNUSED static void {name}_in(void *block, ppl_visit v)");
+        b += tr_block(name, "ppl_vec", "ppl_vh");
+        b += "    for (int64_t i = 0; i < h->len; i++) {f}(({ec} *)(h + 1) + i, v);\n";
+    } elseif (k == types.K_MAP || k == types.K_SET) {
+        discard map_desc(g, t);
+        string kf = tr_fn(g, x.a);
+        string vf = k == types.K_MAP ? tr_fn(g, x.b) : "NULL";
+        g.proto("PPL_UNUSED static void {name}_in(void *block, ppl_visit v)");
+        b += tr_block(name, "ppl_map", "ppl_mh");
+        b += "    for (int64_t j = 0; j < h->used; j++) \{\n        ppl_me_" + g.tid(t) + " *e = &((ppl_me_" + g.tid(t) + " *)(h + 1))[j];\n        if (!e->e.alive) continue;\n";
+        if (kf != "NULL") {
+            b += "        {kf}(&e->k, v);\n";
+        }
+        if (vf != "NULL") {
+            b += "        {vf}(&e->v, v);\n";
+        }
+        b += "    }\n";
+    } elseif (k == types.K_RECORD) {
+        b += "    {c} *x = p;\n";
+        foreach (g.rec(x.a).fields as i => f) {
+            if (holds_obj(g, f.ty)) {
+                string h = tr_fn(g, f.ty);
+                b += "    {h}(&x->" + g.field_c(x.a, i) + ", v);\n";
+            }
+        }
+    } elseif (k == types.K_UNION) {
+        b += "    {c} *x = p;\n";
+        if (x.list.any(fn(int m) => g.t.is_error_member(m)) && holds_obj(g, types.ERROR)) {
+            string h = tr_fn(g, types.ERROR);
+            b += "    if (ppl_is_error_tag(x->tag)) \{ {h}(&x->u.err, v); return; }\n";
+        }
+        b += "    switch (x->tag) \{\n";
+        foreach (x.list as m) {
+            if (g.t.is_error_member(m) || !holds_obj(g, m)) {
+                continue;
+            }
+            string h = tr_fn(g, m);
+            b += "    case " + g.tid(m) + ": {h}(&x->u.m" + g.tid(m) + ", v); break;\n";
+        }
+        b += "    default: break;\n    }\n";
+    } elseif (k == types.K_FIXED) {
+        b += "    {c} *x = p;\n";
+        string h = tr_fn(g, x.a);
+        b += "    for (int64_t i = 0; i < {x.n}; i++) {h}(&x->a[i], v);\n";
+    } else {
+        panic("no trace function for this type");
+    }
+    b += "}\n\n";
+    g.helper(b);
+    return name;
+}
+
+// The start of the function that visits the objects in a collection: one
+// with more holders takes part in the check itself, and `name_in` visits
+// what is in it.
+fn tr_block(string name, string c, string h): string {
+    return "    {c} *a = p;\n    if (!a->h) return;\n    if (a->h->rc == 1) {name}_in(a->h, v);\n    else ppl_cc_block(a->h, a->h->rc, {name}_in, v);\n}\n\nPPL_UNUSED static void {name}_in(void *block, ppl_visit v) \{\n    {h} *h = block;\n";
+}
+
+// `c`, a borrowed value of type `t`, retained: a value the caller holds.
+fn rt_val(gen g, string c, int t): string {
+    if (!managed(g, t)) {
+        return c;
+    }
+    int k = g.kind(t);
+    if (k == types.K_STRING || k == types.K_BYTES) {
+        return "ppl_str_rt({c})";
+    } elseif (k == types.K_ERROR) {
+        return "ppl_err_rt({c})";
+    } elseif (k == types.K_CLASS || k == types.K_IFACE) {
+        return "ppl_obj_rt" + one_thread(g, t) + "({c})";
+    } elseif (nil_object(g, t) >= 0) {
+        return "ppl_obj_rt" + one_thread(g, nil_object(g, t)) + "({c})";
+    } elseif (k == types.K_FUNC) {
+        return "ppl_fn_rt({c})";
+    } elseif (k == types.K_ARRAY) {
+        return "ppl_vec_shared({c})";
+    } elseif (k == types.K_MAP || k == types.K_SET) {
+        return "ppl_map_shared({c})";
+    } elseif (k == types.K_HANDLE) {
+        return c;
+    }
+    string name = "ppl_rv_" + g.tid(t) + "";
+    if (g.first(name)) {
+        string tc = ct(g, t);
+        string f = rt_fn(g, t);
+        g.proto("PPL_UNUSED static {tc} {name}({tc} x)");
+        g.helper("PPL_UNUSED static {tc} {name}({tc} x) \{\n    {f}(&x);\n    return x;\n}\n\n");
+    }
+    return "{name}({c})";
+}
+
+// A statement that releases the value in the lvalue `lv` and empties it;
+// nothing when `t` holds nothing counted.
+fn rl_code(gen g, string lv, int t): string {
+    if (!managed(g, t)) {
+        return "";
+    }
+    return rl_fn(g, t) + "(&{lv}); ";
+}
+
+// --------------------------------------------------------------- the pool
+
+fn pool_name(gen g, int t): string {
+    g.pool_n += 1;
+    string name = "_p{g.pool_n}";
+    g.pool_decls.push(named(name: name, ty: t));
+    return name;
+}
+
+// A fresh value used where it is not kept: it goes into a pool temporary,
+// released when the statement ends.
+fn pool(gen g, string code, int t): string {
+    if (!managed(g, t) || g.scopes.is_empty()) {
+        return code;
+    }
+    string name = pool_name(g, t);
+    g.until_end(cleanup(k: CL_TEMP, s: name, t: t));
+    string c = ct(g, t);
+    string v = g.tmp();
+    string rl = rl_code(g, name, t);
+    return "(\{ {c} {v} = {code}; {rl}{name} = {v}; {v}; })";
+}
+
+// The resource in the field `code` of an object that refers to it: a panic
+// when it is closed, and it stays open until the statement ends.
+fn pin_code(gen g, string code, int t, string name, int line): string {
+    string txt = c_text(name);
+    string used = "ppl_res_use({code}, {line}, {txt})";
+    if (g.scopes.is_empty()) {
+        return used;
+    }
+    string pin = pool_name(g, t);
+    g.until_end(cleanup(k: CL_PIN, s: pin));
+    string v = g.tmp();
+    return "(\{ ppl_obj *{v} = {used}; ppl_res_pin(&{pin}, {v}); {v}; })";
+}
+
+// Code that ends the use that `pin_code` noted in the temporary `name`.
+fn unpin(string name): string {
+    return "ppl_res_pin(&{name}, NULL); ";
+}
+
+// Like `pool`, as a statement (a) that stores the value in a pool
+// temporary, and the temporary's name (b).
+fn pool_var(gen g, string code, int t): two {
+    string c = ct(g, t);
+    if (!managed(g, t)) {
+        string v = g.tmp();
+        return two(a: "{c} {v} = {code}", b: v);
+    }
+    string name = pool_name(g, t);
+    g.until_end(cleanup(k: CL_TEMP, s: name, t: t));
+    string v = g.tmp();
+    string rl = rl_code(g, name, t);
+    return two(a: "(\{ {c} {v} = {code}; {rl}{name} = {v}; })", b: name);
+}
+
+// The value in a pool temporary, taken out of it: the temporary no longer
+// holds it, so the code that takes it does.
+fn take(gen g, string name, int t): string {
+    if (!managed(g, t)) {
+        return name;
+    }
+    string c = ct(g, t);
+    string v = g.tmp();
+    return "(\{ {c} {v} = {name}; {name} = ({c})\{0}; {v}; })";
+}
+
+// The pool temporaries added to the innermost block since `mark`, taken
+// off it, as statements that release them.
+fn take_temps(gen g, int mark): string {
+    ?scope sc = g.scopes.last();
+    if (!(sc is scope)) {
+        return "";
+    }
+    array<cleanup> keep = [];
+    array<cleanup> temps = [];
+    foreach (sc.xs as i => c) {
+        if (i >= mark && (c.k == CL_TEMP || c.k == CL_PIN)) {
+            temps.push(c);
+        } else {
+            keep.push(c);
+        }
+    }
+    if (temps.is_empty()) {
+        return "";
+    }
+    sc.xs = keep;
+    string s = "";
+    foreach (temps.reversed() as c) {
+        s += c.k == CL_TEMP ? rl_code(g, c.s, c.t) : unpin(c.s);
+    }
+    return s;
+}
+
+// A condition, with the temporaries it made released right after it is
+// worked out.
+fn cond(gen g, int e): string {
+    int m = g.mark();
+    string c = expr(g, e);
+    string rl = take_temps(g, m);
+    if (rl == "") {
+        return c;
+    }
+    string v = g.tmp();
+    return "(\{ bool {v} = {c}; {rl}{v}; })";
+}
+
+// Declarations of the pool temporaries of the function just made.
+fn pool_decl_text(gen g): string {
+    array<named> ds = g.pool_decls;
+    g.pool_decls = [];
+    string s = "";
+    foreach (ds as d) {
+        s += "    " + ct(g, d.ty) + " {d.name} = \{0};\n";
+    }
+    foreach (g.scratch_decls as d) {
+        s += "    {d};\n";
+    }
+    g.scratch_decls = [];
+    return s;
+}
+
+// --------------------------------------------- errors, objects, closures
+
+// `ppl_err_fields` and `ppl_err_trace`: what the record in an error box
+// holds, by the record's type.
+fn err_fns(gen g): string {
+    string f = "PPL_TABLE void ppl_err_fields(ppl_err_head *e, int op) \{\n    ppl_share_fn s = op ? ppl_rt_str : ppl_rl_str;\n    s(&e->message);\n    if (ppl_cause_is_text(e->type)) s(&((ppl_plain_error *)e)->cause);\n    s(&e->file);\n    s(&e->function);\n    switch (e->type) \{\n";
+    string tr = "PPL_TABLE void ppl_err_trace(ppl_err_head *e, ppl_visit v) \{\n    (void)v;\n    switch (e->type) \{\n";
+    // A record may declare its own `cause` (section 8.1); it is counted
+    // with the record's other fields.
+    string own_cause = "";
+    string causes = "";
+    foreach (error_records(g) as rt) {
+        int r = g.t.get(rt).a;
+        string c = ct(g, rt);
+        string bd = "";
+        string tbody = "";
+        foreach (g.rec(r).fields as i => fl) {
+            if (i == 1 && fl.ty != types.STRING) {
+                own_cause += "type != " + g.tid(rt) + " && ";
+                string at = "((const {c} *)e)->" + g.field_c(r, i);
+                if (g.t.is_union(fl.ty) && g.t.has_error(fl.ty)) {
+                    causes += "    case " + g.tid(rt) + ": return ppl_is_error_tag({at}.tag) ? {at}.u.err : NULL;\n";
+                } elseif (fl.ty == types.ERROR) {
+                    causes += "    case " + g.tid(rt) + ": return {at};\n";
+                } elseif (g.t.is_error_record(fl.ty)) {
+                    causes += "    case " + g.tid(rt) + ": return &{at}.h;\n";
+                }
+            } elseif (i < 5) {
+                continue;
+            }
+            string fc = g.field_c(r, i);
+            if (managed(g, fl.ty)) {
+                string a = rt_fn(g, fl.ty);
+                string b = rl_fn(g, fl.ty);
+                bd += "(op ? {a} : {b})(&(({c} *)e)->{fc}); ";
+            }
+            if (holds_obj(g, fl.ty)) {
+                string h = tr_fn(g, fl.ty);
+                tbody += "{h}(&(({c} *)e)->{fc}, v); ";
+            }
+        }
+        if (bd != "") {
+            f += "    case " + g.tid(rt) + ": {bd}break;\n";
+        }
+        if (tbody != "") {
+            tr += "    case " + g.tid(rt) + ": {tbody}break;\n";
+        }
+    }
+    f += "    default: break;\n    }\n}\n\n";
+    tr += "    default: break;\n    }\n}\n\n";
+    f += "PPL_TABLE const ppl_err_head *ppl_err_cause(const ppl_err_head *e) \{\n    switch (e->type) \{\n{causes}    default: return NULL;\n    }\n}\n\n";
+    return "PPL_TABLE bool ppl_cause_is_text(uint32_t type) \{\n    (void)type;\n    return {own_cause}true;\n}\n\n" + f + tr;
+}
+
+// The classes whose objects other classes' objects can hold.
+class reach {
+    array<int> found = [];
+    array<int> seen = [];
+    construct(gen g) {}
+}
+
+// The classes an object of class `c` can hold, directly or through the
+// values in its fields.
+fn class_edges(gen g, int c): array<int> {
+    reach r = new reach(g);
+    int k = c;
+    while (k >= 0) {
+        foreach (g.cls(k).fields as f) {
+            classes_in(g, f.ty, r);
+        }
+        k = g.cls(k).parent;
+    }
+    return r.found;
+}
+
+// The classes whose objects a value of type `t` can hold.
+fn classes_in(gen g, int t, reach r) {
+    if (r.seen.contains(t)) {
+        return;
+    }
+    r.seen.push(t);
+    ty x = g.t.get(t);
+    int k = x.k;
+    if (k == types.K_CLASS || k == types.K_IFACE || k == types.K_FUNC) {
+        // A closure can capture anything.
+        for (int i = 0; i < g.c.classes.length; i++) {
+            bool keep = k == types.K_FUNC || (k == types.K_CLASS ? g.t.is_subclass(i, x.a) : g.t.implements(i, x.a));
+            if (keep && !g.t.is_resource_class(i) && !r.found.contains(i)) {
+                r.found.push(i);
+            }
+        }
+    } elseif (k == types.K_ERROR) {
+        foreach (error_records(g) as rt) {
+            classes_in(g, rt, r);
+        }
+    } elseif (k == types.K_RECORD) {
+        foreach (g.rec(x.a).fields as f) {
+            classes_in(g, f.ty, r);
+        }
+    } elseif (k == types.K_UNION) {
+        foreach (x.list as m) {
+            classes_in(g, g.t.is_error_member(m) ? types.ERROR : m, r);
+        }
+    } elseif (k == types.K_ARRAY || k == types.K_SET || k == types.K_FIXED) {
+        classes_in(g, x.a, r);
+    } elseif (k == types.K_MAP) {
+        classes_in(g, x.a, r);
+        classes_in(g, x.b, r);
+    }
+    discard r.seen.pop();
+}
+
+// Whether an object of class `c` can reach another object of class `c`
+// through fields (section 12.3): only these are checked for cycles.
+fn cyclic(gen g, int c): bool {
+    set<int> seen = set();
+    array<int> todo = class_edges(g, c);
+    while (!todo.is_empty()) {
+        int k = todo.pop() ?? -1;
+        if (k == c) {
+            return true;
+        }
+        if (!seen.add(k)) {
+            continue;
+        }
+        foreach (class_edges(g, k) as e) {
+            todo.push(e);
+        }
+    }
+    return false;
+}
+
+// The drop (a) and trace (b) functions of class `c`: release the fields of
+// an object, and visit the objects they hold.
+fn class_mem_fns(gen g, int c): two {
+    string drop = "ppl_drop_" + g.cls_number(c);
+    string trace = "ppl_trace_" + g.cls_number(c);
+    string d = "PPL_UNUSED static void {drop}(ppl_obj *o) \{\n    (void)o;\n";
+    string t = "PPL_UNUSED static void {trace}(ppl_obj *o, ppl_visit v) \{\n    (void)o;\n    (void)v;\n";
+    int k = c;
+    while (k >= 0) {
+        foreach (g.cls(k).fields as i => f) {
+            if (g.voidish(f.ty)) {
+                continue;
+            }
+            if (f.lent) {
+                string lv = obj_field(g, "o", k, i);
+                d += "    ppl_res_let({lv});\n";
+            }
+            if (shares(g, f.ty)) {
+                d += "    " + shared_fn(g, f.ty, "rl") + "(&" + obj_slot(g, "o", k, i) + ");\n";
+            } elseif (managed(g, f.ty)) {
+                string lv = obj_field(g, "o", k, i);
+                d += "    " + rl_code(g, lv, f.ty).trim_end() + "\n";
+            }
+            if (holds_obj(g, f.ty)) {
+                string lv = obj_field(g, "o", k, i);
+                string h = tr_fn(g, f.ty);
+                t += "    {h}(&{lv}, v);\n";
+            }
+        }
+        k = g.cls(k).parent;
+    }
+    g.helper(d + "}\n" + t + "}\n");
+    return two(a: drop, b: trace);
+}

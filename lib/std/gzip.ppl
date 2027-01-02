@@ -1,0 +1,140 @@
+unsafe;
+@hosting_safe;
+
+// std.gzip (section 19.32): makes bytes smaller, and as they were again: gzip (RFC
+// 1952), and the DEFLATE in it (RFC 1951), which zip files and PNG have as well.
+extern c library "gzip_sys.c" header "gzip_sys.h" {
+    noresource fn ppl_deflate(readonly bytes from, int64 from_n, int32 level, out int64 n): cpointer;
+    noresource fn ppl_inflate(readonly bytes from, int64 from_n, int64 most, out int64 n, out int64 used, out int32 why): cpointer;
+    noresource fn ppl_crc32(uint32 crc, readonly bytes from, int64 n): uint32;
+    noresource fn ppl_gzip_free(mutates cpointer p);
+}
+
+// The data is not what it should be, or a part of it is missing.
+public error record bad_data {}
+
+// More comes out than was allowed.
+public error record too_large {}
+
+// How much `unpack` and `inflate` give when nothing else is said: 256 MB. A few
+// bytes can stand for a thousand times as many.
+public const int MOST = 268435456;
+
+// `data` as a gzip file. `level` is from 1, the quickest, to 9, the smallest; 0 only wraps.
+public fn pack(bytes data, int level = 6): bytes {
+    return bytes.of([0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255]) + deflate(data, level) + four(crc32(data)) + four(data.length & 0xFFFFFFFF);
+}
+
+// What a gzip file has in it, at most `most` bytes. One that was put together from several
+// gives all of them.
+public fn unpack(bytes data, int most = MOST): !bytes {
+    array<bytes> out = [];
+    int length = 0;
+    int at = 0;
+    while (at < data.length) {
+        int from = try after_head(data, at);
+        raw r = try inflated(data.slice(from), most - length);
+        int end = from + r.used;
+        if (end + 8 > data.length || number(data, end) != crc32(r.data) || number(data, end + 4) != r.data.length & 0xFFFFFFFF) {
+            return bad_data(message: "the gzip data is cut or damaged: its checksum does not fit");
+        }
+        out.push(r.data);
+        length += r.data.length;
+        at = end + 8;
+    }
+    if (out.is_empty()) {
+        return bad_data(message: "this is no gzip data: it is empty");
+    }
+    return out.length == 1 ? out.first() ?? b"" : out.join(b"");
+}
+
+// Where the packed bytes start: behind the ten bytes of the head and what may follow, the
+// name of the file and such.
+fn after_head(bytes b, int start): !int {
+    if (start + 18 > b.length || byte_at(b, start) != 0x1f || byte_at(b, start + 1) != 0x8b || byte_at(b, start + 2) != 8 || byte_at(b, start + 3) >= 32) {
+        return bad_data(message: start == 0 ? "this is no gzip data" : "something else is behind the gzip data");
+    }
+    int flags = byte_at(b, start + 3);
+    int at = start + 10;
+    if (flags & 4 != 0) {
+        at += 2 + byte_at(b, at) + byte_at(b, at + 1) * 256;
+    }
+    // The name and a remark, each up to a zero byte.
+    foreach ([8, 16] as flag) {
+        if (flags & flag != 0) {
+            while (at < b.length && byte_at(b, at) != 0) {
+                at++;
+            }
+            at++;
+        }
+    }
+    at += flags & 2 != 0 ? 2 : 0;
+    if (at >= b.length) {
+        return bad_data(message: "the gzip data is cut");
+    }
+    return at;
+}
+
+fn byte_at(bytes b, int i): int {
+    return i >= 0 && i < b.length ? int(b[i]) : 0;
+}
+
+// Four bytes as a number, the lowest first, and the other way.
+fn number(bytes b, int at): int {
+    return byte_at(b, at) | byte_at(b, at + 1) << 8 | byte_at(b, at + 2) << 16 | byte_at(b, at + 3) << 24;
+}
+
+fn four(int n): bytes {
+    return bytes.of([byte(n & 255), byte(n >> 8 & 255), byte(n >> 16 & 255), byte(n >> 24 & 255)]);
+}
+
+// Only the packed bytes, with no head and no checksum.
+public fn deflate(bytes data, int level = 6): bytes {
+    if (level < 0 || level > 9) {
+        panic("std.gzip: the level is from 0 to 9");
+    }
+    int64 n = 0;
+    cpointer p = ppl_deflate(data, int64(data.length), int32(level), n);
+    if (p.is_null()) {
+        panic("std.gzip: there is no memory for the packed data");
+    }
+    bytes out = p.read_bytes(int(n));
+    ppl_gzip_free(p);
+    return out;
+}
+
+// What came out, and how many bytes went in.
+public record raw {
+    bytes data;
+    int used;
+}
+
+// The other way: what `deflate` packed, at most `most` bytes.
+public fn inflate(bytes data, int most = MOST): !bytes {
+    return (try inflated(data, most)).data;
+}
+
+// The same for data with something else behind it.
+public fn inflated(bytes data, int most = MOST): !raw {
+    int64 n = 0;
+    int64 used = 0;
+    int32 why = 0;
+    cpointer p = ppl_inflate(data, int64(data.length), int64(most.max(0)), n, used, why);
+    if (p.is_null()) {
+        if (int(why) == 2) {
+            return too_large(message: "more than {most} bytes come out of the packed data");
+        }
+        if (int(why) == 3) {
+            panic("std.gzip: there is no memory for the unpacked data");
+        }
+        return bad_data(message: "the packed data is cut or damaged");
+    }
+    bytes out = p.read_bytes(int(n));
+    ppl_gzip_free(p);
+    return raw(data: out, used: int(used));
+}
+
+// The checksum of gzip, zip and PNG. For more of the same data, `before` is that of what came first.
+public fn crc32(bytes data, int before = 0): int {
+    return int(ppl_crc32(uint32(before), data, int64(data.length)));
+}

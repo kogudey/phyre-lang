@@ -1,0 +1,289 @@
+@hosting_safe;
+
+// std.zip (section 19.35): archives with many files in one, each packed on its own.
+// Reading has the whole archive in memory, and unpacks a file when it is asked for.
+import std.encoding;
+import std.fs;
+import std.gzip;
+import std.io;
+import std.path as paths;
+import std.time;
+
+// This is no archive, or one that is damaged or of a kind that is not known here.
+public error record bad_zip {}
+
+// How much `extract` writes when nothing else is said: 1 GB, and as many files.
+public const int MOST = 1073741824;
+public const int MOST_FILES = 100000;
+
+// One file or folder in an archive.
+public record entry {
+    // With `/` between its parts; a folder ends with one.
+    string name;
+    // How long it is, and how long it is packed.
+    int size;
+    int packed;
+    // As a clock on the wall showed it: an archive says no time zone.
+    time.datetime modified;
+    // The permission bits, 0 when the archive does not say.
+    int mode = 0;
+    bool is_link = false;
+    // How it is packed, its checksum, where its head is, and whether it has a password.
+    int method = 0;
+    int crc = 0;
+    int at = 0;
+    bool locked = false;
+
+    public fn is_dir(): bool {
+        return this.name.ends_with("/");
+    }
+}
+
+fn u16(bytes b, int at): int {
+    return at >= 0 && at + 1 < b.length ? int(b[at]) | int(b[at + 1]) << 8 : 0;
+}
+
+fn u32(bytes b, int at): int {
+    return u16(b, at) | u16(b, at + 2) << 16;
+}
+
+public class archive {
+    private bytes b;
+    public readonly array<entry> entries;
+
+    construct(bytes b, array<entry> entries) {
+        this.b = b;
+        this.entries = entries;
+    }
+
+    // The entry with this name; null when there is none.
+    public fn find(string name): ?entry {
+        return this.entries.find(fn(entry e) => e.name == name);
+    }
+
+    // What is in the file `name`, at most `most` bytes.
+    public fn read(string name, int most = gzip.MOST): !bytes {
+        ?entry e = this.find(name);
+        if (e is null) {
+            return bad_zip(message: "there is no `{name}` in the archive");
+        }
+        return try this.data(e, most);
+    }
+
+    public fn data(entry e, int most = gzip.MOST): !bytes {
+        string name = e.name;
+        if (e.locked) {
+            return bad_zip(message: "`{name}` is locked with a password, which is not possible here");
+        }
+        // The head in front of the data has its own lengths of the name and of what is more.
+        if (u32(this.b, e.at) != 0x04034b50) {
+            return bad_zip(message: "the archive is damaged: `{name}` is not where it should be");
+        }
+        int from = e.at + 30 + u16(this.b, e.at + 26) + u16(this.b, e.at + 28);
+        if (from + e.packed > this.b.length) {
+            return bad_zip(message: "the archive is cut: `{name}` is not all there");
+        }
+        if (e.size > most) {
+            return gzip.too_large(message: "`{name}` has more than {most} bytes");
+        }
+        bytes part = this.b.slice(from, from + e.packed);
+        bytes out = b"";
+        if (e.method == 0) {
+            out = part;
+        } elseif (e.method == 8) {
+            out = try gzip.inflate(part, e.size);
+        } else {
+            int method = e.method;
+            return bad_zip(message: "`{name}` is packed in a way that is not known here, number {method}");
+        }
+        if (out.length != e.size || gzip.crc32(out) != e.crc) {
+            return bad_zip(message: "`{name}` is damaged: its checksum does not fit");
+        }
+        return out;
+    }
+
+    // Writes all files into the folder `dir`, which is made. A name that leads out of the
+    // folder, a link, and more than `most` bytes or files are errors, before anything is
+    // written.
+    public fn extract(string dir, int most = MOST, int most_files = MOST_FILES): !void {
+        int all = 0;
+        foreach (this.entries as e) {
+            string name = e.name;
+            all += e.size;
+            if (!stays_inside(name)) {
+                return bad_zip(message: "`{name}` in the archive leads out of the folder");
+            }
+            if (e.is_link) {
+                return bad_zip(message: "`{name}` in the archive is a link, which is not written");
+            }
+        }
+        if (all > most || this.entries.length > most_files) {
+            return gzip.too_large(message: "the archive has more than {most} bytes or {most_files} files in it");
+        }
+        try fs.make_dir(dir);
+        foreach (this.entries as e) {
+            string to = paths.join(dir, e.name);
+            if (e.is_dir()) {
+                try fs.make_dir(to);
+                continue;
+            }
+            try fs.make_dir(paths.dir_name(to));
+            try fs.write_bytes(to, try this.data(e, most));
+        }
+    }
+}
+
+// Whether a name from an archive is of something in the folder that it is unpacked into.
+public fn stays_inside(string name): bool {
+    return name != "" && !name.starts_with("/") && !name.contains("\\") && !name.contains("\0") && !name.contains(":") && !name.split("/").contains("..");
+}
+
+public fn open(string path): !archive {
+    return try read(try fs.read_bytes(path));
+}
+
+public fn read(bytes b): !archive {
+    // The list of the files is at the end, and behind it a remark of up to 65535 bytes.
+    int end = b.length - 22;
+    int stop = (b.length - 22 - 65535).max(0);
+    while (end >= stop && !(u32(b, end) == 0x06054b50 && end + 22 + u16(b, end + 20) <= b.length)) {
+        end--;
+    }
+    if (end < stop) {
+        return bad_zip(message: "this is no zip archive, or its end is missing");
+    }
+    int count = u16(b, end + 10);
+    int at = u32(b, end + 16);
+    if (count == 0xffff || at == 0xffffffff) {
+        return bad_zip(message: "the archive has more than 65534 files or 4 GB, which is not possible here");
+    }
+    array<entry> out = [];
+    for (int i = 0; i < count; i++) {
+        if (u32(b, at) != 0x02014b50 || at + 46 > end) {
+            return bad_zip(message: "the archive is damaged: its list of files ends too early");
+        }
+        int flags = u16(b, at + 8);
+        int name_n = u16(b, at + 28);
+        bytes raw = b.slice(at + 46, at + 46 + name_n);
+        int outside = u32(b, at + 38);
+        // Unix, or macOS, says the permissions and the kind.
+        int mode = [3, 19].contains(u16(b, at + 4) >> 8) ? outside >> 16 : 0;
+        out.push(entry(
+            name: text_of(raw).replace("\\", "/"),
+            size: u32(b, at + 24),
+            packed: u32(b, at + 20),
+            modified: from_dos(u16(b, at + 14), u16(b, at + 12)),
+            mode: mode & 0xfff,
+            is_link: mode & 0xf000 == 0xa000,
+            method: u16(b, at + 10),
+            crc: u32(b, at + 16),
+            at: u32(b, at + 42),
+            locked: flags & 1 != 0,
+        ));
+        at += 46 + name_n + u16(b, at + 30) + u16(b, at + 32);
+    }
+    return new archive(b, out);
+}
+
+fn text_of(bytes raw): string {
+    if (s = encoding.decode(raw, "utf-8", replace: true) is) {
+        string: return s;
+        error: return "";
+    }
+}
+
+fn from_dos(int day, int clock): time.datetime {
+    int year = 1980 + (day >> 9);
+    int month = (day >> 5 & 15).clamp(1, 12);
+    if (t = time.make_datetime(year, month, (day & 31).max(1), (clock >> 11).min(23), (clock >> 5 & 63).min(59), ((clock & 31) * 2).min(59)) is) {
+        error: return time.from_unix(315532800).in_zone(time.utc());
+        default: return t;
+    }
+}
+
+// Writes an archive a file at a time, into a file, a connection or whatever takes bytes.
+public resource writer {
+    private io.writer to;
+    private array<bytes> list = [];
+    private set<string> names = set();
+    private int at = 0;
+
+    construct(move io.writer to) {
+        this.to = move to;
+    }
+
+    destruct {}
+
+    // Adds a file, or with a name that ends with `/` a folder. `level` is that of std.gzip.
+    public fn add(string name, bytes data, int mode = 0o644, ?time.datetime modified = null, int level = 6): !void {
+        if (!stays_inside(name) || !this.names.add(name)) {
+            return bad_zip(message: "`{name}` cannot be the name of a file in the archive, or is there already");
+        }
+        if (this.list.length >= 65534 || data.length > 0xfffffffe || this.at + data.length > 0xfffffffe) {
+            return bad_zip(message: "an archive has at most 65534 files and 4 GB");
+        }
+        bool folder = name.ends_with("/");
+        bytes small = folder ? b"" : gzip.deflate(data, level);
+        bool packs = small.length < data.length;
+        bytes body = packs ? small : data;
+        time.datetime t = modified ?? time.now().in_zone(time.local_zone());
+        int day = (t.year - 1980).clamp(0, 127) << 9 | t.month << 5 | t.day;
+        int clock = t.hour << 11 | t.minute << 5 | t.second / 2;
+        bytes n = name.bytes();
+        // What both heads have: the version, UTF-8 names, the way, the time, the sums.
+        bytes same = two(20) + two(0x0800) + two(packs ? 8 : 0) + two(clock) + two(day) + four(gzip.crc32(data)) + four(body.length) + four(data.length) + two(n.length) + two(0);
+        int kind = folder ? 0o040000 | mode | 0o111 : 0o100000 | mode;
+        this.list.push(four(0x02014b50) + two(3 << 8 | 20) + same + two(0) + two(0) + two(0) + four(kind << 16 | (folder ? 16 : 0)) + four(this.at) + n);
+        bytes head = four(0x04034b50) + same + n;
+        try this.to.write_bytes(head);
+        try this.to.write_bytes(body);
+        this.at += head.length + body.length;
+    }
+
+    // Adds a folder of the disk with all that is in it, under `name`, or "" for the top.
+    public fn add_folder(string dir, string name = "", array<string> skip = []): !void {
+        foreach (try fs.walk(dir, skip) as e) {
+            if (e.is_link) {
+                continue;
+            }
+            string inside = e.path.slice(dir.length);
+            inside = inside.starts_with("/") ? inside.slice(1) : inside;
+            string full = name == "" ? inside : name + "/" + inside;
+            fs.file_info i = try fs.info(e.path);
+            time.datetime t = time.from_unix(i.modified / 1000000000).in_zone(time.local_zone());
+            if (e.is_dir) {
+                try this.add(full + "/", b"", i.mode, t);
+            } elseif (i.is_file) {
+                try this.add(full, try fs.read_bytes(e.path), i.mode, t);
+            }
+        }
+    }
+
+    // Writes the list of the files: without it, it is no archive.
+    public fn finish(): !void {
+        int size = 0;
+        foreach (this.list as l) {
+            try this.to.write_bytes(l);
+            size += l.length;
+        }
+        int n = this.list.length;
+        try this.to.write_bytes(four(0x06054b50) + two(0) + two(0) + two(n) + two(n) + four(size) + four(this.at) + two(0));
+        try this.to.flush();
+    }
+}
+
+fn two(int n): bytes {
+    return bytes.of([byte(n & 255), byte(n >> 8 & 255)]);
+}
+
+fn four(int n): bytes {
+    return two(n & 0xffff) + two(n >> 16 & 0xffff);
+}
+
+// Makes the archive `path` of a folder.
+public fn pack_folder(string dir, string path, array<string> skip = []): !void {
+    io.file f = try io.file.open(path, io.open_mode.write);
+    writer w = new writer(move f);
+    try w.add_folder(dir, "", skip);
+    try w.finish();
+}

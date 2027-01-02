@@ -1,0 +1,539 @@
+// std.ui.boxes: what the layout needs of an element's style, ready to use, and
+// the places that it gives. It is made when the layout first asks for it.
+//
+// The layout works along the lines of text: `line` is the way a line goes and
+// `block` the way that lines follow each other. A `way` says which sides of the
+// window those are; for most texts they are across and down.
+
+import std.ui.css;
+import std.ui.css.{computed, property, size, unit, value};
+import std.ui.css_math;
+import std.ui.css_sums;
+import std.ui.motion;
+import std.ui.platform;
+import std.ui.dom.{css_box, element, extent};
+import std.ui.tables.{cell_edges};
+
+public const float INF = 1.0e9;
+
+// The sides of a box.
+public const int TOP = 0;
+public const int RIGHT = 1;
+public const int BOTTOM = 2;
+public const int LEFT = 3;
+
+// Which sides the start and the end of a line and of the lines are.
+public class way {
+    // The sides where lines start and end, and where the first and the last
+    // line is.
+    public readonly int from;
+    public readonly int to;
+    public readonly int first;
+    public readonly int last;
+    public readonly bool vertical;
+    // Whether the text goes against the way that letters stand: from the
+    // right.
+    public readonly bool backward;
+    // The side that is at the left of a line, and the other one.
+    public readonly int left;
+    public readonly int right;
+
+    // Whether what is over the letters is where a line ends downwards.
+    public readonly bool over_last;
+
+    construct(public readonly string mode, bool rtl) {
+        this.over_last = mode == "vertical-lr";
+        this.vertical = mode != "horizontal-tb";
+        this.backward = rtl;
+        this.left = !this.vertical ? LEFT : (mode == "sideways-lr" ? BOTTOM : TOP);
+        this.right = !this.vertical ? RIGHT : (mode == "sideways-lr" ? TOP : BOTTOM);
+        this.from = rtl ? this.right : this.left;
+        this.to = rtl ? this.left : this.right;
+        this.first = !this.vertical ? TOP : (mode == "vertical-rl" || mode == "sideways-rl" ? RIGHT : LEFT);
+        this.last = !this.vertical ? BOTTOM : (this.first == RIGHT ? LEFT : RIGHT);
+    }
+}
+
+public static readonly way USUAL = new way("horizontal-tb", false);
+static readonly way USUAL_BACK = new way("horizontal-tb", true);
+static readonly map<string, way> WAYS = all_ways();
+
+fn all_ways(): map<string, way> {
+    map<string, way> out = [];
+    foreach (["horizontal-tb", "vertical-rl", "vertical-lr", "sideways-rl", "sideways-lr"] as mode) {
+        out[mode] = new way(mode, false);
+        out[mode + " rtl"] = new way(mode, true);
+    }
+    return out;
+}
+
+public fn way_of(element e): way {
+    ?css.passed_style p = e.css_box.passed;
+    if (p is null) {
+        return USUAL;
+    }
+    css.display d = e.computed.display;
+    if (e.tag == "html" && e.parent is null) {
+        // The page goes as its `body` does.
+        ?element body = e.children.find(fn(element k) => k.tag == "body");
+        if (body is element && !is_row_like(body.computed.display) && !is_contained(e) && !is_contained(body)) {
+            return way_of(body);
+        }
+    }
+    if (is_row_like(d)) {
+        // Rows and columns go as their table does.
+        ?element above = e.parent;
+        if (above is element) {
+            return way_of(above);
+        }
+    }
+    bool rtl = p.is(property.direction, "rtl");
+    if (!p.given.has(property.writing_mode.value) || platform.in_cells()) {
+        // The letters of a terminal stand in rows only.
+        return rtl ? USUAL_BACK : USUAL;
+    }
+    string mode = p.given.get(property.writing_mode.value, css.word("horizontal-tb")).word;
+    // Letters that stand upright always go down.
+    rtl = rtl && !(mode.starts_with("vertical") && p.is(property.text_orientation, "upright"));
+    return WAYS.get(rtl ? mode + " rtl" : mode, USUAL);
+}
+
+fn is_row_like(css.display d): bool {
+    return d == css.display.table_row || d == css.display.row_group || d == css.display.header_group || d == css.display.footer_group || d == css.display.column_group || d == css.display.table_column;
+}
+
+public fn is_contained(element e): bool {
+    ?css.own_style o = e.css_box.own;
+    return o is css.own_style && ((o.value_of(property.contain) ?? css.word("none")).word != "none" || (o.value_of(property.content_visibility) ?? css.word("visible")).word != "visible");
+}
+
+public enum place {
+    static;
+    relative;
+    absolute;
+    fixed;
+    sticky;
+}
+
+// How `justify-*` and `align-*` put something: `how` is a word such as
+// "center" or "space-between", and with `safe` it stays inside.
+public record putting {
+    string how = "normal";
+    bool safe = false;
+    bool spills = false;
+}
+
+fn putting_of(?value v, string otherwise): putting {
+    if (v is null) {
+        return putting(how: otherwise);
+    }
+    putting out = putting();
+    array<string> words = css.pieces(v).map(fn(value p) => p.word);
+    out.safe = words.contains("safe");
+    out.spills = words.contains("unsafe");
+    words = words.filter(fn(string w) => w != "safe" && w != "unsafe" && w != "legacy");
+    // `flow-start` is the later name of `flex-start`.
+    words = words.map(fn(string w) => w == "flow-start" ? "flex-start" : (w == "flow-end" ? "flex-end" : w));
+    out.how = words.is_empty() ? "normal" : (words.contains("baseline") ? (words.contains("last") ? "last baseline" : "baseline") : words.last() ?? "normal");
+    return out;
+}
+
+const size ZERO = size();
+const size AUTO = size(unit: unit.auto);
+
+// The parts of a table that are no boxes with content of their own.
+const array<css.display> ROWS = [css.display.row_group, css.display.header_group, css.display.footer_group, css.display.table_row, css.display.column_group, css.display.table_column];
+
+// The style of an element as the layout uses it.
+public class facts {
+    public readonly computed c;
+    public readonly ?css.own_style own;
+    // `--defaults: web`.
+    public bool web = false;
+    // Whether something in it is on its way, so that its sums are others each time.
+    bool moves = false;
+    public way way = USUAL;
+    public place place = place.static;
+    // 0 for none, 1 at the start of the line's left, 2 at its right.
+    public int floats = 0;
+    // 1 left, 2 right, 3 both.
+    public int clears = 0;
+    // Whether `width` includes the padding and the border.
+    public bool bordered = true;
+    public int order = 0;
+    // The width for a height of 1, or 0.
+    public float ratio = 0.0;
+    public bool ratio_auto = false;
+    // The size of a picture by itself, or below 0.
+    public float own_w = -1.0;
+    public float own_h = -1.0;
+    // Whether one of its sizes is worked out from what a word such as `auto` gives.
+    public bool mixes = false;
+    // Whether the height of what it is in counts for its own.
+    public bool by_height = false;
+    // What a cell has of borders that it shares.
+    public ?cell_edges edges = null;
+    // A table whose cells share theirs.
+    public ?element joins = null;
+    // `content-visibility: auto`: whether it is far from what the window shows, so
+    // that what is in it needs no layout.
+    public bool may_skip = false;
+    public bool skipped = false;
+    public string over_x = "visible";
+    public string over_y = "visible";
+
+    construct(element e) {
+        this.c = e.computed;
+        this.moves = e.css_box.rare?.moves is motion.moves;
+        ?css.passed_style p = e.css_box.passed;
+        if (p is css.passed_style) {
+            this.web = p.web;
+            this.way = way_of(e);
+            this.bordered = !p.web;
+            if ((this.c.display == css.display.table || this.c.display == css.display.inline_table) && p.is(property.border_collapse, "collapse")) {
+                this.joins = e;
+            }
+        }
+        ?css.own_style o = e.css_box.own;
+        this.own = o;
+        if (this.web && e.tag == "img") {
+            extent n = e.own_size();
+            if (n.w > 0.0 && n.h > 0.0) {
+                this.own_w = n.w * e.computed.zoom;
+                this.own_h = n.h * e.computed.zoom;
+                this.ratio = n.w / n.h;
+                this.ratio_auto = true;
+            }
+        }
+        this.over_x = this.c.overflow == css.overflow.visible ? "visible" : (this.c.overflow == css.overflow.hidden ? "hidden" : "auto");
+        this.over_y = this.over_x;
+        array<size> sizes = [this.c.height, this.c.min_height, this.c.max_height, this.c.width, this.c.min_width, this.c.max_width];
+        this.mixes = this.c.basis.is_mixed() || sizes.any(fn(size s) => s.is_mixed());
+        this.by_height = sizes.any(fn(size s) => s.has_percent() || s.unit == unit.stretch || s.unit.value >= unit.mixed_auto.value);
+        if (o is null) {
+            return;
+        }
+        this.may_skip = o.is(property.content_visibility, "auto") && ![css.display.inline, css.display.contents, css.display.none].contains(this.c.display);
+        this.skipped = this.may_skip && (e.css_box.rare?.view ?? 0) != 1;
+        ?value at = o.value_of(property.position);
+        if (at is value) {
+            this.place = at.word == "relative" ? place.relative : (at.word == "absolute" ? place.absolute : (at.word == "fixed" ? place.fixed : (at.word == "sticky" ? place.sticky : place.static)));
+        }
+        ?value f = o.value_of(property.float);
+        if (f is value && this.place != place.absolute && this.place != place.fixed) {
+            bool back = this.way.backward;
+            this.floats = f.word == "left" || f.word == (back ? "inline-end" : "inline-start") ? 1 : (f.word == "right" || f.word == (back ? "inline-start" : "inline-end") ? 2 : 0);
+        }
+        ?value cl = o.value_of(property.clear);
+        if (cl is value) {
+            bool back = this.way.backward;
+            this.clears = cl.word == "both" ? 3 : (cl.word == "left" || cl.word == (back ? "inline-end" : "inline-start") ? 1 : (cl.word == "right" || cl.word == (back ? "inline-start" : "inline-end") ? 2 : 0));
+        }
+        ?value b = o.value_of(property.box_sizing);
+        if (b is value) {
+            this.bordered = b.word == "border-box";
+        }
+        ?value n = o.value_of(property.order);
+        if (n is value) {
+            this.order = css.as_int(css_math.at(n, 0.0).round());
+        }
+        ?value r = o.value_of(property.aspect_ratio);
+        if (r is value) {
+            array<value> ps = css.pieces(r);
+            bool either = ps.any(fn(value v) => v.word == "auto");
+            if (either && this.own_w > 0.0) {
+                ps = [css.number(this.ratio)];
+            }
+            this.ratio_auto = either;
+            ps = ps.filter(fn(value v) => css_math.is_amount(v));
+            float up = css_math.at(ps.get(0) ?? css.number(0.0), 0.0);
+            float down = css_math.at(ps.get(1) ?? css.number(1.0), 0.0);
+            // Without a side it says nothing.
+            // Within what makes a side of the other one that is still a length.
+            this.ratio = down > 0.0 && up > 0.0 ? (up / down).clamp(0.000001, 1000000.0) : (this.own_w > 0.0 && this.own_h > 0.0 ? this.own_w / this.own_h : 0.0);
+        }
+        ?value x = o.value_of(property.overflow_x);
+        ?value y = o.value_of(property.overflow_y);
+        this.over_x = x is value ? x.word : this.over_x;
+        this.over_y = y is value ? y.word : this.over_y;
+        if (this.web && ROWS.contains(this.c.display)) {
+            // Only the table and its cells can cut what is in them.
+            this.over_x = "visible";
+            this.over_y = "visible";
+        }
+    }
+
+    fn value_of(property p): ?value {
+        ?css.own_style o = this.own;
+        return o is null ? null : o.value_of(p);
+    }
+
+    // The word that a property has, or `otherwise`.
+    fn word_of(property p, string otherwise): string {
+        ?value v = this.value_of(p);
+        return v is value ? v.word : otherwise;
+    }
+
+    fn size_of(property p, size otherwise): size {
+        ?value v = this.value_of(p);
+        if (v is null) {
+            return otherwise;
+        }
+        if (this.moves && v.kind == css.kind.call) {
+            css_sums.moving(true);
+            size s = css.size_of(v);
+            css_sums.moving(false);
+            return s;
+        }
+        return css.size_of(v);
+    }
+
+    fn margin(int side): size {
+        return side == TOP ? this.c.margin_top : (side == RIGHT ? this.c.margin_right : (side == BOTTOM ? this.c.margin_bottom : this.c.margin_left));
+    }
+
+    fn padding(int side, float of): float {
+        size s = side == TOP ? this.c.padding_top : (side == RIGHT ? this.c.padding_right : (side == BOTTOM ? this.c.padding_bottom : this.c.padding_left));
+        return s.px(of);
+    }
+
+    fn border(int side): float {
+        return side == TOP ? this.c.border_top : (side == RIGHT ? this.c.border_right : (side == BOTTOM ? this.c.border_bottom : this.c.border_left));
+    }
+
+    // `top` and the others; `auto` when it is not given.
+    fn inset(int side): size {
+        return this.size_of(side == TOP ? property.top : (side == RIGHT ? property.right : (side == BOTTOM ? property.bottom : property.left)), AUTO);
+    }
+
+    // The width, or the height with `tall`.
+    fn wide(bool tall): size {
+        size s = tall ? this.c.height : this.c.width;
+        return this.mixes ? s.base() : (s.unit == unit.stretch_part ? this.left_of(s, tall) : s);
+    }
+
+    fn basis(bool tall): size {
+        size s = this.c.basis;
+        return this.mixes ? s.base() : (s.unit == unit.stretch_part ? this.left_of(s, tall) : s);
+    }
+
+    fn least(bool tall): size {
+        size s = tall ? this.c.min_height : this.c.min_width;
+        return this.mixes ? s.base() : (s.unit == unit.stretch_part ? this.left_of(s, tall) : s);
+    }
+
+    fn most(bool tall): size {
+        size s = tall ? this.c.max_height : this.c.max_width;
+        return this.mixes ? s.base() : (s.unit == unit.stretch_part ? this.left_of(s, tall) : s);
+    }
+
+    // The size with the border of one that `given` cannot know, with `calc-size()` worked
+    // out: `s` is what the style says, and `own` what the word that it starts from gives.
+    fn mixed(size s, float own, float of, float around): float {
+        if (!s.is_mixed()) {
+            return own;
+        }
+        float inner = this.bordered ? 0.0 : around;
+        return css.mixed_px(s, own < inner ? 0.0 : own - inner, of) + inner;
+    }
+
+    // The same for `width`, `min-width` and `max-width`, or the heights with `tall`.
+    fn mixed_wide(bool tall, float own, float of, float around): float {
+        return this.mixes ? this.mixed(tall ? this.c.height : this.c.width, own, of, around) : own;
+    }
+
+    fn mixed_least(bool tall, float own, float of, float around): float {
+        return this.mixes ? this.mixed(tall ? this.c.min_height : this.c.min_width, own, of, around) : own;
+    }
+
+    fn mixed_most(bool tall, float own, float of, float around): float {
+        return this.mixes && own >= 0.0 ? this.mixed(tall ? this.c.max_height : this.c.max_width, own, of, around) : own;
+    }
+
+    // `stretch(…)` says how large it is with its margins.
+    private fn left_of(size s, bool tall): size {
+        size a = this.margin(tall ? TOP : LEFT);
+        size b = this.margin(tall ? BOTTOM : RIGHT);
+        float around = a.px(0.0) + b.px(0.0);
+        if (!this.bordered) {
+            around += tall ? this.border(TOP) + this.border(BOTTOM) + this.padding(TOP, 0.0) + this.padding(BOTTOM, 0.0) : this.border(LEFT) + this.border(RIGHT) + this.padding(LEFT, 0.0) + this.padding(RIGHT, 0.0);
+        }
+        float part = tall ? 0.0 : a.px(1.0) + b.px(1.0) - a.px(0.0) - b.px(0.0);
+        return css.stretched(s, around, part);
+    }
+
+    fn gap(bool tall): size {
+        ?css.own_style o = this.own;
+        // One of the two alone leaves the other at nothing.
+        bool other = o is css.own_style && o.given.has((tall ? property.column_gap : property.row_gap).value);
+        return this.size_of(tall ? property.row_gap : property.column_gap, size(value: other ? 0.0 : this.c.gap));
+    }
+
+    // Whether it says nothing of the room between its rows, or columns.
+    fn has_usual_gap(bool tall): bool {
+        ?value v = this.value_of(tall ? property.row_gap : property.column_gap);
+        return v is value ? v.word == "normal" : !this.c.gap_said;
+    }
+
+    fn justify_content(): putting {
+        ?value v = this.value_of(property.justify_content);
+        if (v is value) {
+            return putting_of(v, "normal");
+        }
+        css.justify j = this.c.justify;
+        return putting(how: j == css.justify.start ? "normal" : (j == css.justify.center ? "center" : (j == css.justify.end ? "flex-end" : (j == css.justify.space_between ? "space-between" : (j == css.justify.space_around ? "space-around" : "space-evenly")))));
+    }
+
+    fn align_content(): putting {
+        return putting_of(this.value_of(property.align_content), "normal");
+    }
+
+    fn align_items(): putting {
+        ?value v = this.value_of(property.align_items);
+        return v is value ? putting_of(v, "normal") : putting(how: word_of_align(this.c.align_items, "normal"));
+    }
+
+    fn align_self(): putting {
+        ?value v = this.value_of(property.align_self);
+        return v is value ? putting_of(v, "auto") : putting(how: word_of_align(this.c.align_self, "auto"));
+    }
+
+    fn justify_items(): putting {
+        return putting_of(this.value_of(property.justify_items), "normal");
+    }
+
+    fn justify_self(): putting {
+        return putting_of(this.value_of(property.justify_self), "auto");
+    }
+
+    // Whether it takes part in what is around it, or is laid out by itself.
+    fn is_out(): bool {
+        return this.place == place.absolute || this.place == place.fixed;
+    }
+
+    // Whether what is over its edge does not show.
+    fn cuts_off(): bool {
+        return this.over_x != "visible" && this.over_x != "clip" || this.over_y != "visible" && this.over_y != "clip";
+    }
+
+    fn scrolls(): bool {
+        return this.over_x == "auto" || this.over_x == "scroll" || this.over_y == "auto" || this.over_y == "scroll";
+    }
+
+    // Whether it keeps what floats inside and its margins apart.
+    // After how many lines its text ends, or 0: `line-clamp`.
+    fn clamp(): int {
+        ?css.own_style o = this.own;
+        ?value n = o is css.own_style ? o.value_of(property.line_clamp) : null;
+        return n is value && n.word != "none" ? css.as_int(css_math.at(n, 0.0)) : 0;
+    }
+
+    fn is_apart(): bool {
+        css.display d = this.c.display;
+        if (d != css.display.block && d != css.display.list_item) {
+            return true;
+        }
+        if (this.floats != 0 || this.is_out() || this.over_x != "visible" && this.over_x != "clip" || this.over_y != "visible" && this.over_y != "clip") {
+            return true;
+        }
+        ?css.own_style o = this.own;
+        if (o is null) {
+            return false;
+        }
+        if (o.given.has(property.column_count.value) && !o.is(property.column_count, "auto") || o.given.has(property.column_width.value) && !o.is(property.column_width, "auto") || o.is(property.column_span, "all")) {
+            return true;
+        }
+        ?value contain = o.value_of(property.contain);
+        if (contain is value && css.pieces(contain).any(fn(value v) => ["strict", "content", "layout", "paint"].contains(v.word))) {
+            return true;
+        }
+        if (this.clamp() > 0) {
+            return true;
+        }
+        ?value a = o.value_of(property.align_content);
+        return a is value && a.word != "normal" || o.given.has(property.container_type.value) && !o.is(property.container_type, "normal");
+    }
+
+    // `contain`, which does nothing for the parts of a table and for an element
+    // that is a part of a line.
+    fn contains(string what): bool {
+        if (!this.may_skip) {
+            // Most elements say nothing of it.
+            ?css.own_style o = this.own;
+            if (o is null || !o.given.has(property.contain.value) && !o.given.has(property.content_visibility.value) && !o.given.has(property.container_type.value)) {
+                return false;
+            }
+        }
+        if (what != "style") {
+            css.display d = this.c.display;
+            bool cell = d == css.display.table_cell || d == css.display.table || d == css.display.inline_table;
+            if (cell && (what == "size" || what == "inline-size") || [css.display.inline, css.display.contents, css.display.table_row, css.display.row_group, css.display.header_group, css.display.footer_group, css.display.column_group, css.display.table_column, css.display.ruby, css.display.ruby_base, css.display.ruby_text].contains(d)) {
+                return false;
+            }
+        }
+        if (this.may_skip && (what == "size" ? this.skipped : what != "inline-size") || what != "inline-size" && this.word_of(property.content_visibility, "") == "hidden") {
+            return true;
+        }
+        ?value v = this.value_of(property.contain);
+        if (v is null) {
+            return (what == "size" || what == "inline-size") && this.word_of(property.container_type, "") == what;
+        }
+        return css.pieces(v).any(fn(value p) => p.word == what || p.word == "strict" && what != "inline-size" || p.word == "content" && (what == "layout" || what == "paint" || what == "style"));
+    }
+
+    // Whether what is in it is not laid out and not shown.
+    fn is_empty_box(): bool {
+        return this.skipped || this.word_of(property.content_visibility, "") == "hidden";
+    }
+
+    // Whether what is `position: absolute` in it goes by it; `fixed` too.
+    fn holds(bool fixed): bool {
+        if (!fixed && this.place != place.static) {
+            return true;
+        }
+        ?css.own_style o = this.own;
+        if (o is null) {
+            return false;
+        }
+        foreach ([property.transform, property.translate, property.rotate, property.scale, property.perspective, property.filter, property.backdrop_filter, property.offset_path] as p) {
+            if (o.given.has(p.value) && !o.is(p, "none")) {
+                return true;
+            }
+        }
+        if (o.is(property.transform_style, "preserve-3d")) {
+            return true;
+        }
+        ?value w = o.value_of(property.will_change);
+        if (w is value && css.pieces(w).any(fn(value v) => ["transform", "translate", "rotate", "scale", "perspective", "filter", "backdrop-filter", "transform-style", "offset-path", "contain"].contains(v.word) || !fixed && v.word == "position")) {
+            return true;
+        }
+        return this.contains("layout") || this.contains("paint");
+    }
+}
+
+// How far out of its box `overflow: clip` shows what is in an element, by a length alone.
+public fn clip_margin(facts f): float {
+    ?value v = f.value_of(property.overflow_clip_margin);
+    float out = 0.0;
+    if (v is value) {
+        foreach (css.pieces(v) as q) {
+            out = q.kind == css.kind.word ? out : css_math.at(q, 0.0);
+        }
+    }
+    return out;
+}
+
+fn word_of_align(css.align a, string otherwise): string {
+    return a == css.align.auto || a == css.align.stretch && otherwise == "normal" ? otherwise : (a == css.align.stretch ? "stretch" : (a == css.align.start ? "flex-start" : (a == css.align.center ? "center" : "flex-end")));
+}
+
+public fn facts_of(element e): facts {
+    css_box b = e.css_box;
+    ?facts f = b.facts;
+    if (f is facts) {
+        return f;
+    }
+    facts made = new facts(e);
+    b.facts = made;
+    return made;
+}

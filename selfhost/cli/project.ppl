@@ -1,0 +1,196 @@
+// A project folder and what its `project.ini` says (section 15.5), as the
+// Rust compiler's `project.rs`.
+import std.fs;
+import cli.dsl;
+import cli.options;
+import cli.paths;
+import cli.edition;
+import cli.messages.{say};
+import sema.embed.{byte_count};
+import sema.load.{is_ident};
+
+// Where a project is: its folder, the start file and name from
+// project.ini, or "" where it gives none, and its DSL plugins.
+record dependency {
+    // What the project calls the library, and its folder.
+    string name;
+    string folder;
+    // The line of the project.ini.
+    string at;
+}
+
+record place {
+    string root;
+    string start = "";
+    string name = "";
+    dsl.config plugins = dsl.config();
+    // The memory manager (section 12.7), or -1 for the usual one.
+    int memory = -1;
+    // `kind`: "site" or "pages" for a site library (spec/ocak.md), "library"
+    // for one that other projects use (section 15.13), "" for a program.
+    string kind = "";
+    string version = "";
+    // The libraries under `[dependencies]`.
+    array<dependency> dependencies = [];
+    // The edition `language` names (section 1.4), or "".
+    string language = "";
+    // `screen` (section 15.5): where a program of std.ui shows itself, 1 in
+    // windows, 2 in a terminal, 3 in either; 0 when it does not say.
+    int screen = 0;
+}
+
+fn find_place(string arg): !place {
+    if (paths.is_dir(arg)) {
+        string ini = paths.joined(arg, "project.ini");
+        if (paths.is_file(ini)) {
+            return said_edition(try read_ini(arg, ini), ini);
+        }
+        return place(root: arg);
+    }
+    if (paths.file_name(arg) != "project.ini") {
+        return error("{arg} is neither a project folder nor a project.ini");
+    }
+    if (!paths.is_file(arg)) {
+        return error("cannot read {arg}");
+    }
+    return said_edition(try read_ini(paths.folder_of(arg), arg), arg);
+}
+
+// The place, after a warning when its project.ini names no edition.
+fn said_edition(place p, string ini): place {
+    if (p.language == "") {
+        say(edition.missing(ini));
+    }
+    return p;
+}
+
+// A letter or digit, also outside ASCII.
+fn is_word(string c): bool {
+    int b = c.bytes().get(0) ?? 0;
+    if (b < 128) {
+        return (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122);
+    }
+    // Letters with two cases, and scripts without cases from U+3000 on.
+    return c.lower() != c.upper() || (b >= 227 && c >= "\u{3041}");
+}
+
+fn plain_name(string s): bool {
+    foreach (s.chars() as c) {
+        if (!is_word(c) && c != "_" && c != "-" && c != "." && c != " ") {
+            return false;
+        }
+    }
+    return s != "" && !s.starts_with(".") && !s.ends_with(".ppl");
+}
+
+// The value of a setting without the comment after it, which starts with a
+// `;` that has a space before it.
+fn without_comment(string value): string {
+    int end = (value.find(" ;") ?? value.length).min(value.find("\t;") ?? value.length);
+    return value.slice(0, end);
+}
+
+// Reads the keys this compiler uses; what it cannot build yet is an error
+// rather than being left out quietly. A section that is not its own has the
+// settings of a plugin.
+fn read_ini(string root, string path): !place {
+    string text = "";
+    if (t = fs.read_text(path) is) {
+        error: return error("cannot read {path}: " + paths.os_text(t));
+        string: text = t;
+    }
+    // Some editors on Windows start a file with a byte order mark.
+    if (text.starts_with("\u{feff}")) {
+        text = text.slice(1);
+    }
+    place out = place(root: root);
+    string section = "";
+    foreach (text.lines() as i => raw) {
+        string line = raw.trim();
+        if (line == "" || line.starts_with(";") || line.starts_with("#")) {
+            continue;
+        }
+        string at = "{path}:" + (i + 1);
+        if (line.starts_with("[")) {
+            if (!line.ends_with("]")) {
+                return error("{at}: a section line looks like `[project]`");
+            }
+            section = line.slice(1, line.length - 1).trim();
+            continue;
+        }
+        ?int eq = line.find("=");
+        if (eq is null) {
+            return error("{at}: expected `key = value`");
+        }
+        string key = line.slice(0, eq).trim();
+        string value = without_comment(line.slice(eq + 1)).trim();
+        if (section == "project" && key == "name") {
+            // The name is also the name of the file the build makes.
+            if (!plain_name(value)) {
+                return error("{at}: `{value}` cannot be a project name; use letters, digits, `_`, `-` and `.`, without `.` at the start or `.ppl` at the end");
+            }
+            out.name = value;
+            out.plugins.project = value;
+        } elseif (section == "project" && key == "start") {
+            out.start = paths.joined(root, paths.typed(value));
+        } elseif (section == "project" && key == "language") {
+            if (!edition.EDITIONS.contains(value)) {
+                return error("{at}: " + edition.unknown(value));
+            }
+            out.language = value;
+        } elseif (section == "project" && key == "version") {
+            out.version = value;
+        } elseif (section == "project" && key == "kind") {
+            if (!["site", "pages", "program", "library"].contains(value)) {
+                return error("{at}: `kind` is `program`, `library`, `site` (controllers) or `pages`, found `{value}`");
+            }
+            out.kind = value == "program" ? "" : value;
+        } elseif (section == "project" && key == "screen") {
+            out.screen = (["desktop", "terminal", "both"].index_of(value) ?? -1) + 1;
+            if (out.screen == 0) {
+                return error("{at}: `screen` is `desktop`, `terminal` or `both`, found `{value}`");
+            }
+        } elseif (section == "dependencies") {
+            if (!is_ident(key) || key == "std") {
+                return error("{at}: `{key}` cannot be the name of a library, as `import {key}.…;` begins with it: letters, digits and `_`");
+            }
+            value = paths.typed(value);
+            if (!value.contains("/")) {
+                return error("{at}: a library is the path of its folder, with a `/` in it, as in `{key} = ../{key}`; versions are not there yet (section 15.13)");
+            }
+            if (out.dependencies.any(fn(dependency d) => d.name == key)) {
+                return error("{at}: `{key}` is there twice");
+            }
+            out.dependencies.push(dependency(name: key, folder: value, at: at));
+        } elseif (section == "dsl") {
+            if (c = dsl.ini_line(out.plugins, root, key, value) is) {
+                error: return error("{at}: " + c.message);
+                dsl.config: out.plugins = c;
+            }
+        } elseif (section == "build" && key == "overflow") {
+            return error("{at}: there is no setting `overflow`: integer overflow panics in every build, and `@wrapping` before a statement makes its numbers wrap around (section 5.4); remove this line");
+        } elseif (section == "build" && key == "embed_max") {
+            // The checker reads it when `@embed` reads files (section 13.1).
+            if (byte_count(value) is null) {
+                return error("{at}: `embed_max` is a number of bytes, or of `kb`, `mb` or `gb` as in `256mb`, found `{value}`");
+            }
+        } elseif (section == "build") {
+            int mode = key == "memory" ? options.memory_mode(value) : -1;
+            if (mode >= 0) {
+                out.memory = mode;
+            } elseif (key == "memory") {
+                return error("{at}: `memory` must be `rc`, `tiered` or `check`, found `{value}`");
+            } else {
+                return error("{at}: the build setting `{key} = {value}` is not supported by this compiler yet");
+            }
+        } elseif (section == "project" || section == "") {
+            return error("{at}: unknown setting `{key}` in section `[{section}]`");
+        } else {
+            if (c = dsl.setting_line(out.plugins, section, key, value) is) {
+                error: return error("{at}: " + c.message);
+                dsl.config: out.plugins = c;
+            }
+        }
+    }
+    return out;
+}

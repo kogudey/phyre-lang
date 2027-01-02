@@ -1,0 +1,2389 @@
+// Tests of the CSS of std.ui: selectors, rules, values, layouts and what is
+// drawn. A page is made from a few words, laid out in a window that no screen
+// shows, and asked for places and colors.
+import std.data;
+import std.fs;
+import std.process;
+import std.test;
+import std.time;
+import std.ui;
+import std.ui.boxes;
+import std.ui.css;
+import std.ui.dom;
+import std.ui.draw;
+import std.ui.dom.{element, events, extent, mouse_event, rect};
+import std.ui.hyphens;
+import std.ui.inks;
+import std.ui.letters;
+import std.ui.platform;
+import std.ui.code.{code_editor};
+import std.ui.pointers;
+import std.ui.scrolling;
+import std.ui.web_style;
+import std.ui.widget.{button, table, tree};
+
+// The elements of a text such as `a(b "words" b.big(c))`: a name is the tag,
+// the class and what the test calls it.
+class reader {
+    int at = 0;
+    readonly array<string> all;
+    public map<string, element> named = [];
+
+    construct(string tree) {
+        this.all = tree.chars();
+    }
+
+    fn peek(): string {
+        return this.all.get(this.at) ?? "";
+    }
+
+    fn into(element e) {
+        while (this.at < this.all.length && this.peek() != ")") {
+            string c = this.peek();
+            if (c == " ") {
+                this.at++;
+            } elseif (c == "'") {
+                string text = "";
+                this.at++;
+                while (this.peek() != "'") {
+                    text += this.peek();
+                    this.at++;
+                }
+                this.at++;
+                discard e.append_text(text);
+            } else {
+                string name = "";
+                while (this.at < this.all.length && !" ()".contains(this.peek())) {
+                    name += this.peek();
+                    this.at++;
+                }
+                element k = new element("div");
+                foreach (name.split(".") as part) {
+                    discard k.add_class(part);
+                }
+                this.named[name.split(".").first() ?? ""] = k;
+                discard e.append(k);
+                if (this.peek() == "(") {
+                    this.at++;
+                    this.into(k);
+                    this.at++;
+                }
+            }
+        }
+    }
+}
+
+class page {
+    public ui.app app = new ui.app();
+    public ui.window w;
+    map<string, element> named = [];
+    ?platform.pixels seen = null;
+    // What time the window takes it to be, when the test says that.
+    float at = 1000.0;
+
+    construct(ui.window w, ui.app app, map<string, element> named, bool timed = false) {
+        this.w = w;
+        this.app = app;
+        this.named = named;
+        if (timed) {
+            w.clock = fn(): float => this.at;
+        }
+        this.turn();
+    }
+
+    // Lets some time go by, in milliseconds.
+    fn pass(int ms) {
+        this.at += float(ms);
+        discard this.app.pass(0, false);
+        ?ui.frame f = this.w.take_frame();
+        ?platform.pixels had = this.seen;
+        if (!(f is ui.frame) || !(had is platform.pixels)) {
+            return;
+        }
+        // A part of the window, which goes over what was there.
+        array<bytes> out = [];
+        for (int y = 0; y < had.height; y++) {
+            int row = y * had.width * 4;
+            if (y < f.y || y >= f.y + f.picture.height) {
+                out.push(had.data.slice(row, row + had.width * 4));
+                continue;
+            }
+            int from = (y - f.y) * f.picture.width * 4;
+            out.push(had.data.slice(row, row + f.x * 4), f.picture.data.slice(from, from + f.picture.width * 4), had.data.slice(row + (f.x + f.picture.width) * 4, row + had.width * 4));
+        }
+        bytes all = b"";
+        foreach (out as b) {
+            all += b;
+        }
+        this.seen = platform.pixels(width: had.width, height: had.height, data: all);
+    }
+
+    fn turn() {
+        discard this.app.turn();
+        ?ui.frame f = this.w.take_frame();
+        if (f is ui.frame && f.x == 0 && f.y == 0 && (this.seen is null || f.picture.width == (this.seen?.width ?? 0) && f.picture.height == (this.seen?.height ?? 0))) {
+            this.seen = f.picture;
+        }
+    }
+
+    fn get(string name): element {
+        return this.named.get(name, this.w.body);
+    }
+
+    // The place of the element with this name, in whole pixels.
+    fn box(string name): array<int> {
+        rect r = this.get(name).frame;
+        return [int(r.x.round()), int(r.y.round()), int(r.w.round()), int(r.h.round())];
+    }
+
+    // The color of a pixel, as red, green and blue from 0 to 15.
+    fn color(int x, int y): array<int> {
+        ?platform.pixels p = this.seen;
+        int at = (y * (p?.width ?? 0) + x) * 4;
+        return [0, 1, 2].map(fn(int k): int {
+            return p is platform.pixels ? (int(p.data.get(at + k) ?? uint8(0)) + 9) / 17 : -1;
+        } using (p, at));
+    }
+}
+
+// A window with the elements of `tree` and these rules. The theme says little
+// about a `div`; with `web` the rules of a browser are there too.
+fn show(string rules, string tree, int width = 200, int height = 100, bool web = false, bool timed = false): !page {
+    ui.app a = new ui.app();
+    css.sheet base = web ? web_style.sheet() : css.sheet();
+    a.style = base;
+    ui.window w = try a.open_canvas("t", width, height, 1.0);
+    w.style = try css.parse("body \{ padding: 0; margin: 0; background: #fff; overflow: visible; } " + rules);
+    reader r = new reader(tree);
+    r.into(w.body);
+    return new page(w, a, r.named, timed);
+}
+
+fn refusal(string rules): string {
+    if (s = css.parse(rules) is) {
+        css.sheet: return "";
+        error: return s.message;
+    }
+}
+
+const array<int> RED = [15, 0, 0];
+const array<int> GREEN = [0, 8, 0];
+const array<int> BLUE = [0, 0, 15];
+const array<int> WHITE = [15, 15, 15];
+
+// ---- which elements a rule is for ----
+
+test "selectors: siblings, attributes, :not, :is, :has and :nth-child" {
+    page p = try show("div \{ height: 10px; width: 10px; } .a + .b \{ width: 20px; } .a ~ .c \{ width: 30px; } .d:not(.x) \{ width: 40px; } :is(.e, .q) \{ width: 50px; } .f:has(> .g) \{ width: 60px; } .h > :nth-child(2n+1 of .y) \{ width: 70px; } .n:empty \{ width: 80px; }", "a b c d e f(g) h(i.y j k.y l.y) n");
+    test.equal(["b", "c", "d", "e", "f", "i", "k", "l", "n"].map(fn(string n) => p.box(n).get(2) ?? 0), [20, 30, 40, 50, 60, 70, 10, 70, 80]);
+}
+
+test "selectors: rules in rules, and what is said last" {
+    page p = try show(".a \{ width: 10px; height: 10px; & .b \{ width: 5px; } > .c \{ width: 6px; } &.d \{ width: 7px; } }", "a.a(b c) d.a.d");
+    test.equal([p.box("b").get(2) ?? 0, p.box("c").get(2) ?? 0, p.box("d").get(2) ?? 0], [5, 6, 7]);
+}
+
+test "the cascade: !important, layers, scopes and revert" {
+    page p = try show("@layer low, high; @layer high \{ .a \{ width: 11px; } } @layer low \{ .a \{ width: 22px; height: 9px !important; } } .a \{ height: 5px; } .b \{ width: 33px !important; } .c .b \{ width: 44px; } .e \{ width: 55px; } @scope (.d) to (.f) \{ .e \{ width: 66px; } } .g \{ width: 77px; width: revert; }", "a c(b) d(e.e f(i.e)) g");
+    test.equal(p.box("a").slice(2), [11, 9]);
+    test.equal([p.box("b").get(2) ?? 0, p.box("e").get(2) ?? 0, p.box("i").get(2) ?? 0, p.box("g").get(2) ?? 0], [33, 66, 55, 200]);
+}
+
+test "rules that ask: @media, @supports and @container" {
+    page p = try show("div \{ width: 10px; height: 10px; } @media (width < 300px) and (orientation: landscape) \{ .a \{ width: 20px; } } @media (width >= 300px) \{ .a \{ width: 30px; } } @supports (display: grid) \{ .b \{ width: 40px; } } @supports not (display: grid) \{ .b \{ width: 50px; } } .box \{ container-type: inline-size; width: 120px; } @container (width > 100px) \{ .c \{ width: 60px; } } @container (width > 130px) \{ .c \{ width: 70px; } }", "a b box(c)");
+    test.equal([p.box("a").get(2) ?? 0, p.box("b").get(2) ?? 0, p.box("c").get(2) ?? 0], [20, 40, 60]);
+    // The container has another size, and so another rule holds.
+    p.get("box").style = <:css width: 140px; :>;
+    p.turn();
+    test.equal(p.box("c").get(2), 70);
+}
+
+// ---- values ----
+
+test "values: calc, min, max, clamp, round, the units of a window and var()" {
+    page p = try show("body \{ --w: 7px; font-size: 10px; } div \{ height: 5px; } .a \{ width: calc(50% - 2 * 10px); } .b \{ width: min(30px, 50%); } .c \{ width: clamp(10px, 80%, 90px); } .d \{ width: round(up, 43px, 10px); } .e \{ width: 10vw; height: 10vh; } .f \{ width: calc(var(--w) * 3 + var(--none, 4px)); } .g \{ width: 1in; } .h \{ width: calc(1px + max(10%, 30px)); } .i \{ width: calc(sqrt(16) * 2em); }", "a b c d e f g h i");
+    test.equal(["a", "b", "c", "d", "e", "f", "g", "h", "i"].map(fn(string n) => p.box(n).get(2) ?? 0), [80, 30, 90, 50, 20, 25, 96, 31, 80]);
+    test.equal(p.box("e").get(3), 10);
+}
+
+test "values: colors in every space" {
+    page p = try show("div \{ width: 10px; height: 10px; } .a \{ background: hsl(0 100% 50%); } .b \{ background: oklch(from blue l c h); } .c \{ background: color-mix(in srgb, white, black); } .d \{ color: #00f; background: currentColor; } .e \{ background: rgb(from #0f0 g r b / 50%); } .f \{ background: light-dark(red, blue); } .g \{ background: lab(100 0 0); }", "a b c d e f g");
+    test.equal([5, 15, 25, 35, 45, 55, 65].map(fn(int y) => p.color(5, y)), [RED, BLUE, [8, 8, 8], BLUE, [15, 8, 8], RED, WHITE]);
+}
+
+test "mistakes: what is unknown is refused, with its place" {
+    test.equal(refusal("a \{ colour: red; }").contains("colour"), true);
+    test.equal(refusal("a \{ display: gird; }") != "", true);
+    test.equal(refusal("a \{ animation-timeline: scroll(); }") != "", true);
+    test.equal(refusal("@view-transition \{ }") != "", true);
+    test.equal(refusal("a::nothing \{ color: red; }") != "", true);
+    if (s = css.parse("a \{\n  width: 1px;\n  widht: 2px;\n}") is) {
+        css.sheet: test.equal(true, false);
+        css.bad_css: test.equal([s.text_line, s.text_column, s.length], [3, 3, 5]);
+        error: test.equal(true, false);
+    }
+}
+
+// ---- layouts ----
+
+test "flex: lines, order, and the space between them" {
+    page p = try show(".f \{ display: flex; flex-wrap: wrap; gap: 5px 10px; width: 100px; } .f > div \{ width: 40px; height: 10px; } .c \{ order: -1; } .d \{ flex: 1; }", "f(a b c d)");
+    test.equal(["c", "a", "b", "d"].map(fn(string n) => p.box(n)), [[0, 0, 40, 10], [50, 0, 40, 10], [0, 15, 40, 10], [50, 15, 50, 10]]);
+    page q = try show(".f \{ display: flex; flex-flow: row-reverse wrap-reverse; width: 100px; height: 60px; align-content: space-between; } .f > div \{ width: 60px; height: 10px; }", "f(a b)");
+    test.equal([q.box("a"), q.box("b")], [[40, 50, 60, 10], [40, 0, 60, 10]]);
+}
+
+test "grid: tracks, areas, spans, auto-fill and subgrid" {
+    page p = try show(".g \{ display: grid; grid-template: 'top top' 20px 'side main' 1fr / 50px 1fr; width: 200px; height: 100px; gap: 10px; } .a \{ grid-area: top; } .b \{ grid-area: main; } .c \{ grid-area: side; }", "g(a b c)");
+    test.equal([p.box("a"), p.box("b"), p.box("c")], [[0, 0, 200, 20], [60, 30, 140, 70], [0, 30, 50, 70]]);
+    page q = try show(".g \{ display: grid; grid-template-columns: repeat(auto-fill, minmax(60px, 1fr)); grid-auto-rows: 10px; } .b \{ grid-column: span 2; }", "g(a b c)");
+    test.equal([q.box("a"), q.box("b"), q.box("c")], [[0, 0, 67, 10], [67, 0, 133, 10], [0, 10, 67, 10]]);
+    page r = try show(".g \{ display: grid; grid-template-columns: 30px 70px 100px; } .a \{ grid-column: 2 / 4; display: grid; grid-template-columns: subgrid; } .g div \{ height: 8px; }", "g(a(b c))");
+    test.equal([r.box("b").get(0) ?? 0, r.box("c").get(0) ?? 0, r.box("c").get(2) ?? 0], [30, 100, 100]);
+}
+
+test "grid: a box with aspect-ratio fills its column" {
+    page p = try show(".g \{ display: grid; grid-template-columns: 90px 90px; } .g > div \{ aspect-ratio: 3 / 2; }", "g(a b)");
+    test.equal(p.box("b"), [90, 0, 90, 60]);
+}
+
+test "position: absolute, relative, fixed and sticky" {
+    page p = try show(".r \{ position: relative; margin: 10px; width: 100px; height: 50px; } .a \{ position: absolute; right: 5px; bottom: 5px; width: 20px; height: 10px; } .b \{ position: absolute; inset: 0 auto 0 0; width: 25%; } .c \{ position: relative; left: 3px; top: 4px; width: 9px; height: 9px; } .f \{ position: fixed; right: 0; top: 0; width: 10px; height: 10px; }", "r(a b c f)");
+    test.equal([p.box("a"), p.box("b"), p.box("c"), p.box("f")], [[85, 45, 20, 10], [10, 10, 25, 50], [13, 14, 9, 9], [190, 0, 10, 10]]);
+    page s = try show(".s \{ overflow: auto; height: 50px; width: 100px; } .h \{ position: sticky; top: 0; height: 10px; } .m \{ height: 200px; }", "s(m1.m h m2.m)");
+    s.get("s").scroll_y = 230.0;
+    s.turn();
+    test.equal(s.box("h").get(1), 0);
+}
+
+test "floats, clear, columns and tables" {
+    page p = try show(".a \{ float: left; width: 30px; height: 30px; } .b \{ float: right; width: 20px; height: 40px; } .c \{ clear: left; height: 10px; } .d \{ clear: both; height: 5px; }", "w(a b c d)");
+    test.equal([p.box("a"), p.box("b")], [[0, 0, 30, 30], [180, 0, 20, 40]]);
+    test.equal([p.box("c").get(1) ?? 0, p.box("d").get(1) ?? 0], [30, 40]);
+    page q = try show(".c \{ columns: 2; column-gap: 20px; } .c > div \{ height: 30px; break-inside: avoid; }", "c(a b)");
+    test.equal([q.box("a"), q.box("b")], [[0, 0, 90, 30], [110, 0, 90, 30]]);
+    page r = try show(".t \{ display: table; border-spacing: 2px; } .r \{ display: table-row; } .r > div \{ display: table-cell; width: 30px; height: 10px; } .r > .d \{ height: 20px; }", "t(r1.r(a b) r2.r(c d))");
+    test.equal([r.box("a"), r.box("d")], [[2, 2, 30, 10], [34, 14, 30, 20]]);
+}
+
+test "the defaults of a browser, where a program asks for them" {
+    // Margins become one, a width is that of the content, and a div is a block.
+    page p = try show(".o \{ --defaults: web; display: block; } .a, .b \{ display: block; margin: 10px; padding: 5px; width: 50px; height: 10px; }", "o(a b)");
+    test.equal([p.box("a"), p.box("b")], [[10, 10, 60, 20], [10, 40, 60, 20]]);
+    page q = try show(".a, .b \{ margin: 10px; padding: 5px; width: 50px; height: 10px; }", "o(a b)");
+    test.equal([q.box("a"), q.box("b")], [[10, 10, 50, 10], [10, 40, 50, 10]]);
+}
+
+// ---- what is drawn ----
+
+test "drawing: backgrounds in layers, gradients and tiles" {
+    page p = try show("div \{ width: 40px; height: 40px; } .a \{ background: linear-gradient(red, red) 0 0 / 50% 100% no-repeat, blue; } .b \{ background: conic-gradient(red 25%, blue 0); } .c \{ display: none; }", "a b");
+    test.equal([p.color(10, 20), p.color(30, 20), p.color(30, 50), p.color(10, 50)], [RED, BLUE, RED, BLUE]);
+    page q = try show(".a \{ width: 40px; height: 40px; background: repeating-linear-gradient(90deg, red 0 10px, blue 10px 20px); }", "a");
+    test.equal([5, 15, 25, 35].map(fn(int x) => q.color(x, 5)), [RED, BLUE, RED, BLUE]);
+}
+
+test "drawing: borders with a pattern, outlines and round clips" {
+    page p = try show(".a \{ width: 60px; height: 60px; border: 9px double red; }", "a");
+    test.equal([p.color(1, 30), p.color(4, 30), p.color(7, 30)], [RED, WHITE, RED]);
+    page q = try show(".a \{ width: 60px; height: 60px; overflow: hidden; border-radius: 30px; } .b \{ height: 60px; background: blue; }", "a(b)");
+    test.equal([q.color(2, 2), q.color(30, 30)], [WHITE, BLUE]);
+    page r = try show(".a \{ margin: 20px; width: 20px; height: 20px; outline: 4px solid red; outline-offset: 5px; }", "a");
+    test.equal([r.color(13, 30), r.color(17, 30)], [RED, WHITE]);
+}
+
+test "drawing: what turns, blends, filters and cuts" {
+    page p = try show(".a \{ width: 40px; height: 10px; margin: 30px; background: red; transform: rotate(90deg); }", "a");
+    test.equal([p.color(50, 20), p.color(33, 35)], [RED, WHITE]);
+    page q = try show(".a \{ width: 40px; height: 40px; background: #ff0; } .b \{ width: 20px; height: 20px; background: #0ff; mix-blend-mode: multiply; }", "a(b)");
+    test.equal(q.color(10, 10), [0, 15, 0]);
+    page r = try show(".a \{ width: 40px; height: 40px; background: red; filter: hue-rotate(0deg) invert(1); } .b \{ width: 40px; height: 40px; background: red; clip-path: circle(10px); }", "a b");
+    test.equal([r.color(20, 20), r.color(20, 60), r.color(3, 43)], [[0, 15, 15], RED, WHITE]);
+    page s = try show(".a \{ width: 40px; height: 40px; background: red; mask: linear-gradient(90deg, #000 50%, transparent 0); }", "a");
+    test.equal([s.color(10, 10), s.color(30, 10)], [RED, WHITE]);
+}
+
+test "drawing: z-index and who is on top" {
+    page p = try show("div \{ position: absolute; width: 20px; height: 20px; } .a \{ background: red; z-index: 1; } .b \{ background: blue; } .c \{ background: #008000; z-index: -1; left: 30px; } .d \{ left: 30px; }", "a b c d");
+    test.equal([p.color(5, 5), p.color(35, 5)], [RED, GREEN]);
+}
+
+test "the mouse finds an element that is turned, and has its place in it" {
+    page p = try show(".a \{ width: 40px; height: 10px; margin: 30px; background: red; transform: rotate(90deg); }", "a");
+    element said = new element("div");
+    discard p.get("a").on(events.mousedown, fn(mouse_event e) {
+        said.text = [e.x, e.y, e.window_x, e.window_y].map(fn(float v) => string(int(v.round()))).join(" ");
+    } using (said));
+    // Its left end is at the top now.
+    p.w.render();
+    p.w.handle(platform.input(kind: platform.event_kind.mouse_down, x: 50.0, y: 18.0));
+    p.w.render();
+    p.w.handle(platform.input(kind: platform.event_kind.mouse_down, x: 33.0, y: 35.0));
+    test.equal(said.text, "33 35 50 18");
+}
+
+test "content that a style makes: ::before, counters and ::marker" {
+    page p = try show(".l \{ counter-reset: n; } .l > div \{ counter-increment: n; } .l > div::before \{ content: counters(n, '.', upper-roman) ') '; display: inline-block; width: 40px; height: 12px; background: blue; }", "l(a b)");
+    test.equal([p.color(38, 6), p.color(42, 6)], [BLUE, WHITE]);
+    test.equal((p.box("b").get(1) ?? 0) > 0, true);
+}
+
+// ---- scrolling ----
+
+fn roll(page p, float x, float y, float by) {
+    p.w.render();
+    p.w.handle(platform.input(kind: platform.event_kind.wheel, x: x, y: y, dy: by));
+    p.turn();
+    // It goes to its stop when the wheel rests.
+    time.sleep(250ms);
+    discard p.w.tick();
+    p.turn();
+}
+
+test "scrolling: stops where scroll-snap-align says, and keeps to the box" {
+    page p = try show(".o \{ --defaults: web; display: block; width: 100px; height: 40px; overflow: auto; scroll-snap-type: y mandatory; scrollbar-width: none; overscroll-behavior: contain; } .o > div \{ display: block; height: 40px; scroll-snap-align: start; }", "o(a b c)");
+    roll(p, 10.0, 10.0, -0.6);
+    test.equal(p.box("b").get(1) ?? -1, 0);
+    roll(p, 10.0, 10.0, 5.0);
+    test.equal(p.box("a").get(1) ?? -1, 0);
+}
+
+test "scrolling: the room and the colors of the bars" {
+    page p = try show(".o \{ --defaults: web; display: block; width: 100px; height: 40px; overflow-y: auto; scrollbar-gutter: stable; } .a \{ display: block; height: 10px; } .q \{ --defaults: web; display: block; width: 100px; height: 40px; overflow-y: scroll; scrollbar-color: red blue; } .b \{ display: block; height: 400px; }", "o(a) q(b)");
+    test.equal((p.box("a").get(2) ?? 0) < 100, true);
+    test.equal(p.box("a").get(2), p.box("b").get(2));
+    int middle = ((p.box("b").get(2) ?? 0) + 100) / 2;
+    test.equal([p.color(98, 70), p.color(middle, 78)], [BLUE, BLUE]);
+}
+
+// Where the first thing in a box is after each of these times.
+fn way(page p, string name, array<int> times): array<int> {
+    return times.map(fn(int ms): int {
+        p.pass(ms);
+        return p.box(name).get(1) ?? 0;
+    });
+}
+
+const string GLIDES = " .o \{ width: 100px; height: 40px; overflow: auto; scrollbar-width: none; scroll-behavior: smooth; } .o > div \{ height: 100px; } ";
+
+test "scroll-behavior: smooth goes there bit by bit, and stops there" {
+    foreach (["", ".o \{ --defaults: web; display: block; } .o > div \{ display: block; }"] as web) {
+        page p = try show(GLIDES + web, "o(a b c)", 200, 100, false, true);
+        test.equal(p.w.next_tick(), -1);
+        p.get("o").scroll_y = 100.0;
+        p.turn();
+        // It has not left yet.
+        test.equal([p.box("a").get(1) ?? 0, p.w.next_tick()], [0, 16]);
+        // 100 pixels take a sixth of a second, and half of the way is half of it.
+        array<int> at = way(p, "a", [17, 66, 40, 41, 10]);
+        test.equal([at.get(0) ?? 0, at.get(1) ?? 0, at.get(2) ?? 0, at.get(3) ?? 0, at.get(4) ?? 0], [-2, -50, -86, -100, -100]);
+        test.equal(p.w.next_tick(), -1);
+        // A place that is too far is the last one, and what is written while it glides is
+        // the new one.
+        p.get("o").scroll_y = 5000.0;
+        p.turn();
+        discard way(p, "a", [60, 60]);
+        test.equal(p.get("o").scroll_y > 105.0 && p.get("o").scroll_y < 250.0, true);
+        float was = p.get("o").scroll_y;
+        p.get("o").scroll_y = 0.0;
+        p.turn();
+        test.equal(p.get("o").scroll_y, was);
+        // It turns around without a jump.
+        p.pass(16);
+        test.equal(p.get("o").scroll_y > was, true);
+        test.equal(way(p, "a", [1000]), [0]);
+        // The user's own scrolling is as it was, and ends the way there.
+        p.get("o").scroll_y = 200.0;
+        p.turn();
+        p.pass(60);
+        float then = p.get("o").scroll_y;
+        p.w.handle(platform.input(kind: platform.event_kind.wheel, x: 10.0, y: 10.0, dy: -1.0));
+        p.turn();
+        test.equal(p.get("o").scroll_y, then + 40.0);
+        test.equal([way(p, "a", [100]).get(0) ?? 0, p.w.next_tick()], [-int((then + 40.0).round()), -1]);
+        // Without it, it is there at once.
+        p.get("o").style = try css.parse("scroll-behavior: auto;");
+        p.get("o").scroll_y = 20.0;
+        p.turn();
+        test.equal([p.box("a").get(1) ?? 0, p.w.next_tick()], [-20, -1]);
+    }
+}
+
+test "scrolling.show: boxes in boxes glide to an element together" {
+    page p = try show(GLIDES + ".i \{ width: 90px; height: 30px; overflow: auto; scrollbar-width: none; scroll-behavior: smooth; } .o > .i \{ height: 30px; } .i > div \{ height: 25px; }", "o(a i(c d e) b)", 200, 100, false, true);
+    scrolling.show(p.get("e"));
+    p.turn();
+    p.pass(60);
+    test.equal((p.box("e").get(1) ?? 0) > 20 && (p.box("e").get(1) ?? 0) < 150, true);
+    p.pass(1000);
+    p.pass(1000);
+    test.equal([p.box("e").get(1) ?? 0, p.box("i").get(1) ?? 0], [15, 10]);
+    test.equal(p.w.next_tick(), -1);
+}
+
+test "widgets that place their rows by themselves glide to the row that is asked for" {
+    ui.app a = new ui.app();
+    ui.window w = try a.open_canvas("t", 200, 200, 1.0);
+    float at = 1000.0;
+    w.clock = fn(): float => at;
+    w.style = try css.parse("tbody, code_editor, .code \{ scroll-behavior: smooth; } table, .code \{ height: 100px; }");
+    table t = new table(["A"]);
+    discard w.body.append(t);
+    array<data.row> all = [];
+    for (int i = 0; i < 1000; i++) {
+        all.push(new data.row(["A"], ["row {i}"]));
+    }
+    t.fill(all);
+    code_editor c = new code_editor("a line\n".repeat(1000));
+    discard c.add_class("code");
+    discard w.body.append(c);
+    discard a.turn();
+    ?element body = t.query("tbody");
+    t.scroll_to(500);
+    c.go_to(500);
+    discard a.turn();
+    test.equal([body?.scroll_y ?? -1.0, c.scroll_y], [0.0, 0.0]);
+    array<float> rows = [];
+    array<float> lines = [];
+    for (int i = 0; i < 60; i++) {
+        float now = 1016.0 + 16.0 * float(i);
+        w.clock = fn(): float => now;
+        discard a.pass(0, false);
+        rows.push(body?.scroll_y ?? -1.0);
+        lines.push(c.scroll_y);
+        // The rows that are made are those that show.
+        array<element> made = body?.children ?? [];
+        test.equal(made.any(fn(element r) => r.frame.y <= (body?.content.y ?? 0.0) + 1.0 && r.frame.y + r.frame.h > (body?.content.y ?? 0.0)), true);
+    }
+    foreach ([rows, lines] as went) {
+        test.equal(went.index_of(went.last() ?? 0.0) ?? 0, 44);
+        test.equal((went.last() ?? 0.0) > 5000.0, true);
+        for (int i = 1; i < went.length; i++) {
+            test.equal((went.get(i) ?? 0.0) >= (went.get(i - 1) ?? 0.0), true);
+        }
+    }
+    test.equal(w.next_tick(), -1);
+}
+
+test "scroll-behavior: smooth leaves the keys of a list and a text as fast as they are" {
+    ui.app a = new ui.app();
+    ui.window w = try a.open_canvas("t", 200, 330, 1.0);
+    float at = 1000.0;
+    w.clock = fn(): float => at;
+    w.style = try css.parse("tree, tbody, .code \{ scroll-behavior: smooth; } tree, table, .code \{ height: 100px; }");
+    tree l = new tree();
+    table t = new table(["A"]);
+    t.selectable = true;
+    code_editor c = new code_editor("a line\n".repeat(200));
+    discard c.add_class("code");
+    array<element> three = [l, t, c];
+    foreach (three as e) {
+        discard w.body.append(e);
+    }
+    array<data.row> all = [];
+    for (int i = 0; i < 200; i++) {
+        discard l.add("line {i}");
+        all.push(new data.row(["A"], ["row {i}"]));
+    }
+    t.fill(all);
+    discard a.turn();
+    element body = t.query("tbody") ?? t;
+    foreach (three as has) {
+        element moves = has == t ? body : has;
+        w.focus(has);
+        w.handle(platform.input(kind: platform.event_kind.key_down, key: "PageDown"));
+        w.handle(platform.input(kind: platform.event_kind.key_down, key: "PageDown"));
+        discard a.turn();
+        test.equal([moves.scroll_y > 5.0, w.next_tick() == -1 || moves == c], [true, true]);
+        float was = moves.scroll_y;
+        w.handle(platform.input(kind: platform.event_kind.key_down, key: "PageDown"));
+        discard a.turn();
+        test.equal(moves.scroll_y > was, true);
+    }
+    // What the program does after a key glides again.
+    float then = c.scroll_y;
+    c.go_to(150);
+    discard a.turn();
+    test.equal(c.scroll_y, then);
+}
+
+test "resize: the corner follows the mouse" {
+    page p = try show(".a \{ width: 60px; height: 40px; overflow: hidden; resize: both; max-width: 80px; background: #ddd; }", "a");
+    p.w.render();
+    p.w.handle(platform.input(kind: platform.event_kind.mouse_down, x: 57.0, y: 37.0));
+    p.w.render();
+    p.w.handle(platform.input(kind: platform.event_kind.mouse_move, x: 67.0, y: 57.0));
+    p.turn();
+    test.equal(p.box("a"), [0, 0, 70, 60]);
+    p.w.render();
+    p.w.handle(platform.input(kind: platform.event_kind.mouse_move, x: 157.0, y: 57.0));
+    p.w.render();
+    p.w.handle(platform.input(kind: platform.event_kind.mouse_up, x: 157.0, y: 57.0));
+    p.turn();
+    test.equal(p.box("a"), [0, 0, 80, 60]);
+}
+
+// ---- beside an anchor ----
+
+const string POPUP = ".o \{ position: relative; width: 200px; height: 100px; } .a \{ position: absolute; anchor-name: --a; width: 40px; height: 20px; } .b \{ position: absolute; position-anchor: --a; width: 30px; height: 10px; } ";
+
+test "anchors: anchor(), anchor-size() and position-area" {
+    page p = try show(POPUP + ".a \{ left: 50px; top: 30px; } .b \{ left: anchor(right); top: calc(anchor(bottom) + 5px); width: anchor-size(width); }", "o(a b)");
+    test.equal(p.box("b"), [90, 55, 40, 10]);
+    page q = try show(POPUP + ".a \{ left: 50px; top: 30px; } .b \{ position-area: top center; }", "o(a b)");
+    test.equal(q.box("b"), [55, 20, 30, 10]);
+    page r = try show(POPUP + ".a \{ left: 50px; top: 30px; } .b \{ top: anchor(bottom); justify-self: anchor-center; }", "o(a b)");
+    test.equal(r.box("b"), [55, 50, 30, 10]);
+}
+
+test "anchors: another side where there is no room" {
+    page p = try show(POPUP + ".a \{ left: 50px; top: 80px; } .b \{ position-area: bottom; position-try-fallbacks: flip-block; }", "o(a b)");
+    test.equal(p.box("b"), [55, 70, 30, 10]);
+    page q = try show(POPUP + "@position-try --side \{ position-area: right; width: 20px; } .a \{ left: 50px; top: 80px; } .b \{ position-area: bottom; position-try-fallbacks: --side; }", "o(a b)");
+    test.equal(q.box("b"), [90, 85, 20, 10]);
+    test.equal(refusal(".a \{ color: anchor(top); }") != "" && refusal(".a \{ padding: anchor(top); }") != "", true);
+}
+
+// ---- texts ----
+
+const string TEXT = ".o \{ --defaults: web; display: block; width: 100px; font-size: 10px; line-height: 20px; } ";
+
+test "texts: an element in a text holds what is placed in it" {
+    page p = try show(TEXT + ".a \{ position: relative; } .b \{ position: absolute; inset: 0; }", "o('one ' a('two' b))");
+    test.equal(p.box("b"), p.box("a"));
+    test.equal((p.box("b").get(0) ?? 0) > 10, true);
+}
+
+test "texts: the first line has a style of its own" {
+    page p = try show(TEXT + ".o::first-line \{ background: red; }", "o('one two three four five six seven')");
+    test.equal([p.color(1, 5), p.color(99, 25)], [RED, WHITE]);
+    test.equal(refusal(".a::first-line .b \{ color: red; }") != "", true);
+}
+
+test "texts: a large first letter, and lines from top to bottom" {
+    page p = try show(TEXT + ".o \{ writing-mode: vertical-rl; height: 60px; } .a \{ display: block; background: red; block-size: 20px; }", "o(a('one'))");
+    test.equal(p.box("a"), [80, 0, 20, 60]);
+    page q = try show(TEXT + ".o::first-letter \{ initial-letter: 2; background: red; }", "o('one two three four five six seven')");
+    test.equal([q.color(3, 30), q.color(80, 30)] != [WHITE, WHITE], true);
+}
+
+test "texts: only the lines that a large first letter is as high as stand beside it" {
+    page p = try show(TEXT + ".o::first-letter \{ initial-letter: 2; } .b, .c \{ background: red; } br \{ display: block; }", "o('A' b('one two') ' three four five six seven' c('eight'))");
+    test.equal((p.box("b").get(0) ?? 0) > 20 && (p.box("b").get(1) ?? 99) < 20, true);
+    test.equal((p.box("c").get(1) ?? 0) >= 40, true);
+    // The third line starts under the letter.
+    int inked = 0;
+    for (int x = 0; x < 12; x++) {
+        for (int y = 42; y < 58; y++) {
+            inked += p.color(x, y) != WHITE ? 1 : 0;
+        }
+    }
+    test.equal(inked > 5, true);
+}
+
+test "texts: each line of plaintext goes as its first letter does" {
+    page p = try show(TEXT + ".o \{ unicode-bidi: plaintext; white-space: pre; } .a, .b \{ background: red; }", "o(a('one') '\n' b('\u{5D0}\u{5D1}'))");
+    test.equal((p.box("a").get(0) ?? 99) == 0 && (p.box("b").get(0) ?? 0) > 60, true);
+}
+
+test "tables: from top to bottom, with a row of another way" {
+    page p = try show(".o \{ display: table; writing-mode: vertical-rl; border-spacing: 0; } .a \{ display: table-row; writing-mode: horizontal-tb; } .b, .c \{ display: table-cell; width: 20px; height: 30px; padding: 0; }", "o(a(b c))");
+    test.equal([p.box("b").slice(1, 2), p.box("c").slice(1, 2)], [[0], [30]]);
+}
+
+test "layers: an element of a page that only has opacity" {
+    page p = try show(".o \{ --defaults: web; display: block; } .a \{ display: block; height: 20px; background: red; opacity: 0.5; }", "o(a)");
+    test.equal(p.color(50, 10) != WHITE && p.color(50, 10) != RED, true);
+}
+
+test "floats: an empty block that clears them makes its parent high enough" {
+    page p = try show(".o \{ background: red; } .a \{ float: left; width: 20px; height: 30px; } .b \{ clear: both; }", "o(a b)");
+    test.equal(p.box("o").get(3) ?? 0, 30);
+}
+
+test "columns: the text of a box that is cut" {
+    page p = try show(".o \{ width: 200px; height: 60px; columns: 2; column-gap: 0; column-fill: auto; } .a \{ background: red; color: blue; font-size: 10px; line-height: 20px; }", "o(a('one two three four five six seven eight nine ten eleven twelve thirteen fourteen'))");
+    // The box goes on in the second column, with its text there.
+    test.equal([p.color(98, 2), p.color(98, 58), p.color(198, 2)], [RED, RED, RED]);
+    int others = 0;
+    for (int x = 101; x < 160; x++) {
+        others += p.color(x, 10) != RED ? 1 : 0;
+    }
+    test.equal(others > 3, true);
+}
+
+test "columns: a text without an element around it" {
+    page p = try show(".o \{ width: 200px; columns: 2; column-gap: 0; font-size: 10px; line-height: 20px; }", "o");
+    p.get("o").text = "one two three four five six seven eight nine ten eleven twelve";
+    p.turn();
+    test.equal((p.box("o").get(3) ?? 0) <= 60, true);
+}
+
+test "texts: lines go around the shape of a float" {
+    page p = try show(TEXT + ".a \{ float: left; width: 40px; height: 40px; shape-outside: inset(0 20px 0 0); } .b \{ background: red; }", "o(a b('one two'))");
+    test.equal(p.box("b").get(0), 20);
+}
+
+test "texts: ruby stands over its base" {
+    page p = try show(TEXT + ".r \{ display: ruby; } .t \{ display: ruby-text; font-size: 5px; }", "o(r(b('base') t('top')))");
+    test.equal((p.box("t").get(1) ?? 99) < (p.box("b").get(1) ?? 0), true);
+}
+
+test "values: attr() in any property" {
+    page p = try show(".a \{ width: attr(data-w px, 5px); height: 10px; }", "a");
+    test.equal(p.box("a").get(2), 5);
+    p.get("a").set_attribute("data-w", "70");
+    p.turn();
+    test.equal(p.box("a").get(2), 70);
+}
+
+// ---- fonts ----
+
+// A small font of our own, packed as WOFF2: `A` is a bar as high as the font, 0.2 em
+// wide at weight 100 and 1 em at 900; `B` is a square, its left half red and its right
+// half blue, and the other way round in its second palette.
+const string TINY = "@font-face \{ font-family: tiny; src: url(data:font/woff2;base64,d09GMgABAAAAAAGIAA4AAAAAA9wAAAE5AAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIhwjIAZgADwvJAp8ZjA2ATYCJAMOCw4ABCAFgQEHIBvAAkAvCmxj6tAND7KMUcAidzasf3E5DPE8td/v3N39KlgTLQGfTkmETtWQOm86Er+6bWIITYRHEX7+gxhEg4aQTFG6KQmJ3h4oh8HyPxzAbKfbgw1oMh8A1MiCOABOMLA4wDzQ7gKi9GQE5gKyKCT7DARzbBUVRUNPUBQNSxR2RBI2rLVLeprSgO+7OPZUO0gFHP9GQcVWFWw11+hrojj2tBPHHnfsAgiWithi+Ko2weAF6hcE6IMpetjiCNBAEBFpWjKY9MErmfVnVcczXDz6+BkGQcCpPjgFjOO6txgbvnmA98d6XI8/Iwj/sCxufoepHXyT04drV0dVQKgd7gPEhcUBBH1NQAEAQN+zAKIhoBhoAqFvokobiaHVtmLuqAlTV6+EwYmVOaveHJnrtkSopakGIpwyUzQ=); } .o \{ --defaults: web; font: 100px/1 tiny; width: 200px; } ";
+
+test "fonts: WOFF2, and every weight of one font" {
+    page p = try show(TINY + ".o \{ font-weight: 100; }", "o('A')");
+    test.equal([p.color(10, 50), p.color(30, 50)], [[0, 0, 0], WHITE]);
+    page q = try show(TINY + ".o \{ font-weight: 500; }", "o('A')");
+    test.equal([q.color(50, 50), q.color(70, 50)], [[0, 0, 0], WHITE]);
+    page r = try show(TINY + ".o \{ font-weight: 100; font-variation-settings: \"wght\" 900; }", "o('A')");
+    test.equal(r.color(90, 50), [0, 0, 0]);
+}
+
+test "fonts: letters with colors, and their palettes" {
+    page p = try show(TINY, "o('B')");
+    test.equal([p.color(25, 50), p.color(75, 50)], [RED, BLUE]);
+    page q = try show(TINY + "@font-palette-values --x \{ font-family: tiny; base-palette: 1; override-colors: 1 lime; } .o \{ font-palette: --x; }", "o('B')");
+    test.equal([q.color(25, 50), q.color(75, 50)], [BLUE, [0, 15, 0]]);
+}
+
+test "fonts: size-adjust and unicode-range" {
+    string half = TINY.replace("src:", "size-adjust: 50%; src:");
+    page p = try show(half, "o('B')");
+    test.equal([p.color(10, 50), p.color(60, 50)], [RED, WHITE]);
+    page q = try show(TINY.replace("src:", "unicode-range: U+41, U+5?; src:"), "o('B')");
+    test.equal(q.color(25, 50) == RED, false);
+    test.equal(refusal("@font-face \{ font-family: a; src: url(b); unicode-range: 41; }") != "", true);
+}
+
+// ---- columns ----
+
+const string COLUMNS = ".o \{ display: block; width: 200px; height: 50px; columns: 2; column-gap: 0; column-fill: auto; } ";
+
+test "columns: a grid, a flex box and what is placed go on in the next one" {
+    page p = try show(COLUMNS + ".g \{ display: grid; } .a, .b, .c \{ height: 30px; background: red; }", "o(g(a b c))");
+    test.equal([p.box("a"), p.box("b"), p.box("c")].map(fn(array<int> x) => x.slice(0, 2)), [[0, 0], [0, 30], [100, 10]]);
+    page q = try show(COLUMNS + ".g \{ display: flex; flex-direction: column; } .a, .b, .c \{ height: 25px; flex: none; }", "o(g(a b c))");
+    test.equal([q.box("a"), q.box("b"), q.box("c")].map(fn(array<int> x) => x.slice(0, 2)), [[0, 0], [0, 25], [100, 0]]);
+    page r = try show(COLUMNS + ".g \{ position: relative; height: 80px; } .a \{ position: absolute; top: 60px; left: 5px; width: 10px; height: 10px; }", "o(g(a))");
+    test.equal(r.box("a"), [105, 10, 10, 10]);
+}
+
+test "columns: columns in columns, and an element over all of them" {
+    // Two of the inner ones, 45 wide, in each outer one.
+    page p = try show(COLUMNS + ".i \{ columns: 2; column-gap: 10px; column-fill: auto; height: 100px; } .a, .b, .c \{ height: 50px; }", "o(i(a b c))");
+    test.equal([p.box("a"), p.box("b"), p.box("c")].map(fn(array<int> x) => x.slice(0, 2)), [[0, 0], [55, 0], [100, 0]]);
+    page q = try show(".o \{ width: 200px; columns: 2; column-gap: 0; } .s \{ column-span: all; height: 20px; } .a, .b, .c, .d \{ height: 30px; }", "o(a b s c d)");
+    test.equal([q.box("a"), q.box("b"), q.box("s"), q.box("c"), q.box("d")].map(fn(array<int> x) => x.slice(0, 2)), [[0, 0], [100, 0], [0, 30], [0, 50], [100, 50]]);
+}
+
+test "columns: a break that should be avoided, and one that is forced" {
+    page p = try show(COLUMNS + ".a, .b, .c \{ height: 20px; break-inside: avoid; } .b \{ break-after: avoid; }", "o(a b c)");
+    test.equal([p.box("b"), p.box("c")].map(fn(array<int> x) => x.slice(0, 2)), [[100, 0], [100, 20]]);
+    page q = try show(COLUMNS + ".a, .b \{ height: 10px; } .b \{ break-before: column; }", "o(a b)");
+    test.equal(q.box("b").slice(0, 2), [100, 0]);
+}
+
+test "floats: the margin of what clears one, less and more than the way down" {
+    // It stands right below the float, whether its margin is less or more than
+    // the way down.
+    page p = try show(".o \{ --defaults: web; width: 100px; } .f \{ float: left; width: 20px; height: 40px; } .a \{ clear: left; margin-top: 10px; height: 10px; }", "o(f a)", web: true);
+    test.equal(p.box("a").get(1), 40);
+    page q = try show(".o \{ --defaults: web; width: 100px; } .f \{ float: left; width: 20px; height: 40px; } .a \{ clear: left; margin-top: 60px; height: 10px; }", "o(f a)", web: true);
+    test.equal([q.box("a").get(1) ?? 0, q.box("o").get(1) ?? 0], [40, 0]);
+}
+
+test "sizes: fit-content() and stretch()" {
+    page p = try show(".o, .a, .b, .c, .d \{ --defaults: web; } .o \{ width: 200px; } .a, .c \{ width: fit-content(80px); height: 10px; } .b \{ width: 300px; height: 10px; } .d \{ width: 30px; height: 10px; }", "o(a(b) c(d))", web: true);
+    test.equal([p.box("a").get(2) ?? 0, p.box("c").get(2) ?? 0], [300, 30]);
+    page q = try show(".o, .a \{ --defaults: web; } .o \{ width: 200px; } .a \{ width: stretch(50%); height: 10px; margin: 0 5px; }", "o(a)", web: true);
+    test.equal(q.box("a").get(2), 90);
+}
+
+test "sheets with mistakes: what is open at the end is closed, and a faulty rule goes alone" {
+    css.loose_sheet all = css.parse_loose(".o \{ width: 20px; height: 20px; } ; .o \{ background: red; } .o \{ background: blue; } .x \{ color: red; } .o \{ height: 30px");
+    page p = try show("", "o");
+    p.w.style = all.sheet;
+    p.turn();
+    test.equal(p.color(10, 10), BLUE);
+    test.equal(p.box("o").get(3), 30);
+}
+
+test "gradients: marks far outside of what shows" {
+    page p = try show(".o \{ width: 20px; height: 20px; background: linear-gradient(rgb(0, 0, 0) -65535000px, rgb(0, 0, 254) 65535000px); }", "o");
+    test.equal(p.color(10, 10), [0, 0, 8]);
+}
+
+test "border-image: no color of the middle gets into the edges" {
+    // 3 by 3 pixels, blue around a red one.
+    string file = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAMAAAADCAIAAADZSiLoAAAAFElEQVR4nGNgYPgPQwz/QQSEBUEAf54I+MNUmOAAAAAASUVORK5CYII=";
+    page p = try show(".o \{ width: 40px; height: 40px; border: 20px solid; border-image: url({file}) 1 / 20px stretch; --defaults: web; }", "o", web: true);
+    foreach ([[19, 40], [40, 19], [60, 40], [40, 60]] as at) {
+        test.equal(p.color(at.get(0) ?? 0, at.get(1) ?? 0), BLUE);
+    }
+}
+
+// ---- controls ----
+
+test "scrolling: what is in view stays when something before it grows" {
+    page p = try show(".o \{ --defaults: web; display: block; width: 100px; height: 50px; overflow: scroll; } .a, .b, .c \{ height: 40px; }", "o(a b c)", web: true);
+    p.get("o").scroll_y = 45.0;
+    p.turn();
+    int before = p.box("b").get(1) ?? 0;
+    p.get("a").style = try css.parse("height: 70px;");
+    p.turn();
+    test.equal(p.box("b").get(1), before);
+    test.equal(p.get("o").scroll_y, 75.0);
+}
+
+// ---- what the third round found ----
+
+test "grid: a row alone, and the names of gap from before" {
+    page p = try show(".o \{ display: grid; grid-template: 20px 20px / 30px 30px; grid-column-gap: 10px; } .a \{ grid-row: 2; } .b \{ grid-row: 1; }", "o(a b)");
+    test.equal([p.box("a").slice(0, 2), p.box("b").slice(0, 2)], [[0, 20], [0, 0]]);
+    page q = try show(".o \{ display: grid; grid-template: 20px 20px / 30px 30px; grid-gap: 5px 10px; }", "o(a b c d)");
+    test.equal(q.box("d").slice(0, 2), [40, 25]);
+}
+
+test "grid: aspect-ratio by the height of a row" {
+    page p = try show(".o \{ --defaults: web; display: inline-grid; grid-template-rows: 40px; } .a \{ aspect-ratio: 2; height: 100%; }", "o(a)", web: true);
+    test.equal(p.box("a").slice(2), [80, 40]);
+}
+
+test "outline: of a block and of a box in a table on a web page" {
+    page p = try show(".o \{ --defaults: web; display: block; } .a \{ width: 20px; height: 20px; margin: 20px; outline: 4px solid red; }", "o(a)", web: true);
+    test.equal([p.color(18, 30), p.color(14, 30)], [RED, WHITE]);
+    page q = try show(".o \{ --defaults: web; display: table-cell; } .a \{ width: 20px; height: 20px; margin: 20px; outline: auto blue; }", "o(a)", web: true);
+    test.equal(q.color(19, 30), BLUE);
+}
+
+test "tables: a row is painted behind its cells and not between them" {
+    page p = try show(".o \{ --defaults: web; display: table; border-spacing: 10px; } .r \{ display: table-row; background: red; } .a, .b \{ display: table-cell; width: 20px; height: 20px; }", "o(r(a b))", web: true);
+    test.equal([p.color(15, 15), p.color(35, 15), p.color(45, 15)], [RED, WHITE, RED]);
+}
+
+test "tables: the padding of a table whose cells share borders does not count" {
+    page p = try show(".o \{ --defaults: web; display: table; border-collapse: collapse; padding: 30px; border: 2px solid; } .r \{ display: table-row; } .a \{ display: table-cell; width: 20px; height: 20px; border: 10px solid blue; }", "o(r(a))", web: true);
+    test.equal(p.box("o").slice(2), [40, 40]);
+}
+
+test "flex: right, and what is collapsed" {
+    page p = try show(".o \{ --defaults: web; display: flex; justify-content: right; width: 100px; } .a, .b \{ width: 10px; height: 30px; } .a \{ visibility: collapse; height: 50px; }", "o(a b)", web: true);
+    test.equal(p.box("b").slice(0, 2), [90, 0]);
+    test.equal(p.box("o").get(3), 50);
+}
+
+test "colors: a border that is taken over goes by its own color, and newer colors mix in oklab" {
+    page p = try show(".o \{ --defaults: web; display: block; color: red; border-color: currentcolor; } .a \{ color: blue; border: 5px solid; border-color: inherit; width: 20px; height: 20px; }", "o(a)", web: true);
+    test.equal(p.color(2, 10), BLUE);
+    page q = try show(".o \{ width: 100px; height: 20px; background: linear-gradient(to right, rgb(255, 0, 0), color(srgb 0 1 0)); }", "o");
+    page r = try show(".o \{ width: 100px; height: 20px; background: linear-gradient(to right in oklab, red, lime); }", "o");
+    test.equal(q.color(50, 10), r.color(50, 10));
+}
+
+// ---- the fourth round ----
+
+test "hyphens: auto cuts words of English and Turkish" {
+    hyphens.kept all = new hyphens.kept();
+    fn(string, string): string cut = fn(string s, string l): string {
+        return all.cut(s, l, []).replace("\u{AD}", "-");
+    } using (all);
+    test.equal(cut("The hyphenation of algorithms", "en-US"), "The hy-phen-ation of al-go-rithms");
+    test.equal(cut("İstanbul bilgisayarlar saat", "tr"), "İs-tan-bul bil-gi-sa-yar-lar saat");
+    test.equal(cut("hyphenation", ""), "hyphenation");
+    test.equal(all.cut("algorithms", "en", [0, 4, 0]).replace("\u{AD}", "-"), "algo-rithms");
+    page p = try show(".o \{ --defaults: web; font: 20px monospace; width: 80px; hyphens: auto; } .a \{ display: block; }", "o(a('regulation'))", web: true);
+    int one = p.box("a").get(3) ?? 0;
+    p.get("o").attributes["lang"] = "en";
+    p.get("o").style = try css.parse("width: 81px;");
+    p.turn();
+    test.equal((p.box("a").get(3) ?? 0) > one, true);
+}
+
+test "cursor: words, pictures and none" {
+    fn(string): string lines = fn(string rule): string {
+        if (p = show(".o \{ {rule} width: 20px; height: 20px; }", "o") is) {
+            error: return "no";
+            default: return p.get("o").computed.cursor;
+        }
+    };
+    test.equal(lines("cursor: zoom-in;"), "zoom-in");
+    test.equal(lines("cursor: url(a.png) 4 5, url(b.png), pointer;").split("\n").length, 3);
+    test.equal(lines("cursor: url(a.png) 4 5, url(b.png), pointer;").split("\n").last(), "pointer");
+    foreach (pointers.PICTURES as name => _all) {
+        ?platform.pixels p = pointers.picture_of(name);
+        test.equal(p is platform.pixels ? p.data.length : 0, 24 * 24 * 4);
+        test.equal((pointers.point_of(name).get(0) ?? 0) > 0, true);
+    }
+    page p = try show(".o \{ cursor: url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAGUlEQVR4nGP4z8DwnxLMMGrAqAGjBgwXAwAwxP4QHCfkAAAAAABJRU5ErkJggg==) 3 3, text; width: 20px; height: 20px; }", "o");
+    p.w.render();
+    p.w.handle(platform.input(kind: platform.event_kind.mouse_move, x: 5.0, y: 5.0, clicks: 1));
+    p.w.render();
+    test.equal(p.w.pointer, "text");
+}
+
+test "grid: empty tracks of auto-fit leave their room, and less than 1fr takes a part" {
+    page p = try show(".o \{ --defaults: web; display: grid; grid-template-columns: repeat(auto-fit, minmax(40px, 1fr)); width: 200px; } .a, .b \{ height: 10px; }", "o(a b)", web: true);
+    test.equal(p.box("a").get(2), 100);
+    test.equal(p.box("b").slice(0, 3), [100, 0, 100]);
+    page q = try show(".o \{ --defaults: web; display: grid; grid-template-columns: 0.25fr 0.25fr; width: 200px; } .a, .b \{ height: 10px; }", "o(a b)", web: true);
+    test.equal(q.box("b").slice(0, 3), [50, 0, 50]);
+}
+
+test "line-clamp: counts the lines of the blocks inside, also with its old name" {
+    foreach (["line-clamp: 3", "display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden"] as rule) {
+        page p = try show(".o \{ --defaults: web; font-size: 10px; line-height: 20px; {rule} } .a, .b, .c, .d \{ display: block; }", "o(a('one') b('two') c('three') d('four'))", web: true);
+        test.equal(p.box("o").get(3), 60);
+        test.equal(p.box("d").get(3), 0);
+        page q = try show(".o \{ --defaults: web; font-size: 10px; line-height: 20px; {rule} } .a, .b \{ display: block; }", "o(a('one') b('two'))", web: true);
+        test.equal(q.box("o").get(3), 40);
+    }
+    page r = try show(".o \{ --defaults: web; display: -webkit-box; width: 50px; } .a, .b \{ width: 10px; height: 10px; }", "o(a b)", web: true);
+    test.equal(r.box("b").slice(0, 2), [10, 0]);
+    test.equal(refusal(".o \{ -webkit-border-radius: 3px; -webkit-user-select: none; }"), "");
+    test.equal(refusal(".o \{ -webkit-nothing: 3px; }"), "`-webkit-nothing` is not a supported property");
+}
+
+test "lines: a word that just fits stays when an element starts after it, and a margin takes its word along" {
+    string i = ".x, .y, .z, .w \{ display: inline-block; width: 40px; height: 10px; vertical-align: top; }";
+    page p = try show(".o \{ --defaults: web; font-size: 0; width: 80px; } .s \{ display: inline; } " + i, "o(x ' ' y ' ' s(z ' ' w))", web: true);
+    test.equal(p.box("y").slice(0, 2), [40, 0]);
+    test.equal(p.box("z").slice(0, 2), [0, 10]);
+    page q = try show(".o \{ --defaults: web; font-size: 0; width: 80px; } .s \{ display: inline; margin-right: 20px; } " + i, "o(s(x ' ' y))", web: true);
+    test.equal(q.box("y").slice(0, 2), [0, 10]);
+}
+
+test "flex: a percentage as the gap, and pictures no wider than what is around them" {
+    page p = try show(".o \{ --defaults: web; display: flex; flex-direction: column; row-gap: 10%; height: 100px; } .a, .b \{ height: 10px; }", "o(a b)", web: true);
+    test.equal(p.box("b").get(1), 20);
+}
+
+test "counters: reversed() counts down to 1" {
+    page p = try show(".o \{ --defaults: web; counter-reset: reversed(n); } .a \{ counter-increment: n -1; } .a::before \{ content: counter(n); }", "o(x.a y.a z.a)", web: true);
+    test.equal([p.get("x"), p.get("y"), p.get("z")].map(fn(element e) => e.css_box.rare?.first?.text ?? ""), ["3", "2", "1"]);
+    page q = try show(".o \{ --defaults: web; counter-reset: reversed(n) 10; } .a \{ counter-increment: n -1; } .a::before \{ content: counter(n); }", "o(x.a y.a)", web: true);
+    test.equal(q.get("y").css_box.rare?.first?.text ?? "", "8");
+}
+
+test "colors: image() of one, color-mix() of three, and attr() as a color" {
+    page p = try show(".o \{ width: 20px; height: 20px; background-image: image(blue); }", "o");
+    test.equal(p.color(10, 10), BLUE);
+    page q = try show(".o \{ width: 20px; height: 20px; background: color-mix(in srgb, red 0%, lime 0%, blue); }", "o");
+    test.equal(q.color(10, 10), BLUE);
+    page r = try show(".o \{ --defaults: web; width: attr(data-w type(<length>), 7px); height: 20px; background: attr(data-c type(<color>), red); }", "o", web: true);
+    test.equal(r.box("o").get(2), 7);
+    r.get("o").attributes["data-w"] = "30px";
+    r.get("o").attributes["data-c"] = "blue";
+    r.get("o").style = try css.parse("opacity: 1;");
+    r.turn();
+    test.equal(r.box("o").get(2), 30);
+    test.equal(r.get("o").computed.background & 0xFFFFFF, 0x0000FF);
+}
+
+test "variables: those that need each other have no value" {
+    page p = try show(".o \{ --a: var(--b, red); --b: var(--a, red); width: 20px; height: 20px; background: var(--a, blue); }", "o");
+    test.equal(p.color(10, 10), BLUE);
+}
+
+test "content: a picture in place of an element, and what is far away is left out of the layout" {
+    page p = try show(".o \{ --defaults: web; width: 20px; height: 20px; content: linear-gradient(blue, blue); }", "o('words')", web: true);
+    test.equal(p.color(10, 10), BLUE);
+    page q = try show(".a \{ --defaults: web; height: 500px; } .b \{ --defaults: web; content-visibility: auto; contain-intrinsic-height: auto 30px; } .c \{ height: 70px; }", "a b(c)", web: true);
+    test.equal(q.box("b").get(3), 30);
+    page r = try show(".b \{ --defaults: web; content-visibility: auto; contain-intrinsic-height: auto 30px; } .c \{ height: 70px; }", "b(c)", web: true);
+    test.equal(r.box("b").get(3), 70);
+}
+
+test "mix-blend-mode: blends only with what is in the same layer" {
+    page p = try show(".o \{ --defaults: web; position: absolute; z-index: 1; width: 20px; height: 20px; } .a \{ width: 40px; height: 20px; background: blue; mix-blend-mode: difference; }", "o(a)", web: true);
+    test.equal(p.color(30, 10), BLUE);
+}
+
+test "tables: a height of 100% in a cell" {
+    page p = try show(".o \{ --defaults: web; display: table; } .r \{ display: table-row; } .c \{ display: table-cell; width: 50px; height: 60px; } .a \{ height: 100%; background: blue; }", "o(r(c(a)))", web: true);
+    test.equal(p.box("a"), [0, 0, 50, 60]);
+}
+
+test "painting only what changed: under a filter of what is behind, also a turned one" {
+    foreach (["", "transform: rotate(30deg);", "filter: drop-shadow(4px 4px 3px red);"] as more) {
+        page p = try show(".u \{ width: 30px; height: 30px; background: red; } .g \{ position: absolute; left: 10px; top: 10px; width: 90px; height: 60px; backdrop-filter: invert(1) blur(4px); }", "u g.g");
+        p.get("g").style = try css.parse(more == "" ? "opacity: 1;" : more);
+        p.turn();
+        array<draw.command> before = p.w.shown;
+        p.get("u").style = try css.parse("background: lime;");
+        p.w.render();
+        // All of the filtered part, not only the square.
+        bool whole = draw.changed_parts(before, p.w.shown).any(fn(rect r) => r.x <= 10.0 && r.y <= 10.0 && r.x + r.w >= 100.0 && r.y + r.h >= 70.0);
+        test.equal(whole, true);
+    }
+}
+
+test "an element that was on a line is laid out as a new one when it is a box" {
+    foreach (["columns: 2 60px;", "writing-mode: vertical-rl;", ""] as around) {
+        foreach (["columns: 2 60px;", "transform: rotate(13deg);"] as then) {
+            page p = try show("body \{ display: grid; grid-template-columns: repeat(2, 1fr); }", "p(c('inner'))");
+            p.get("p").style = try css.parse(around);
+            p.get("c").style = try css.parse("--defaults: web;");
+            p.turn();
+            p.get("c").style = try css.parse(then);
+            p.turn();
+            page q = try show("body \{ display: grid; grid-template-columns: repeat(2, 1fr); }", "p(c('inner'))");
+            q.get("p").style = try css.parse(around);
+            q.get("c").style = try css.parse(then);
+            q.turn();
+            test.equal(p.box("c"), q.box("c"));
+        }
+    }
+}
+
+test "flex: balance breaks a line as evenly as it can, and flow-start is flex-start" {
+    string four = "f(a.i b.i c.i d.i)";
+    page p = try show(".f \{ --defaults: web; display: flex; flex-wrap: balance; width: 100px; } .i \{ width: 30px; height: 10px; }", four, web: true);
+    test.equal(p.box("b"), [30, 0, 30, 10]);
+    test.equal(p.box("c"), [0, 10, 30, 10]);
+    page q = try show(".f \{ --defaults: web; display: flex; flex-direction: row-reverse; justify-content: flow-start; width: 100px; } .a \{ width: 30px; height: 10px; }", "f(a)", web: true);
+    test.equal(q.box("a"), [70, 0, 30, 10]);
+}
+
+test "flex: a column takes the width of a shape, and a table its height with the caption" {
+    page p = try show(".f \{ --defaults: web; display: inline-flex; flex-direction: column; flex-wrap: wrap; height: 100px; } .a \{ aspect-ratio: 1; min-height: 0; height: 50px; flex: 1; }", "f(a)", web: true);
+    test.equal(p.box("a"), [0, 0, 100, 100]);
+    test.equal(p.box("f").get(2), 100);
+    page q = try show(".f \{ --defaults: web; display: flex; flex-direction: column; width: 100px; } .t \{ display: table; width: 80px; flex: 0 0 50px; } .c \{ display: table-caption; height: 10px; } .b \{ height: 5px; }", "f(t(c) b)", web: true);
+    test.equal(q.box("b").get(1), 60);
+}
+
+test "flex: what is placed freely is drawn in its order" {
+    page p = try show(".f \{ --defaults: web; display: flex; position: relative; } .a \{ position: absolute; width: 20px; height: 20px; background: red; } .b \{ position: relative; width: 20px; height: 20px; background: blue; }", "f(a b)", web: true);
+    test.equal(p.color(10, 10), BLUE);
+    page q = try show(".f \{ --defaults: web; display: grid; position: relative; } .a \{ position: absolute; width: 20px; height: 20px; background: red; } .b \{ position: relative; width: 20px; height: 20px; background: blue; }", "f(a b)", web: true);
+    test.equal(q.color(10, 10), BLUE);
+}
+
+test "grid: fit-content() stops growing, and the other column takes the rest" {
+    page p = try show(".g \{ --defaults: web; display: grid; justify-content: start; width: 100px; column-gap: 5px; grid-template-columns: repeat(2, fit-content(40px)); } .a \{ grid-column: 1; } .x \{ float: left; width: 35px; height: 10px; } .s \{ grid-column: 1 / 3; } .m \{ grid-row: 1; grid-column: 2; }", "g(a(x1.x x2.x) s(x3.x x4.x) m)", web: true);
+    test.equal(p.box("a").get(2), 40);
+    test.equal(p.box("m").get(2), 25);
+}
+
+test "subgrid: takes the columns of the grid around it, with a gap of its own" {
+    page p = try show(".g \{ --defaults: web; display: grid; width: 220px; column-gap: 20px; grid-template-columns: 100px 100px; } .s \{ display: grid; grid-column: 1 / 3; grid-template-columns: subgrid; column-gap: 40px; } .i \{ height: 10px; }", "g(s(a.i b.i))", web: true);
+    test.equal(p.box("a"), [0, 0, 90, 10]);
+    test.equal(p.box("b"), [130, 0, 90, 10]);
+}
+
+test "grid: things in one row of two subgrids stand on one baseline" {
+    page p = try show(".g \{ --defaults: web; display: grid; width: 200px; grid-template-columns: 100px 100px; } .s \{ display: grid; grid-template-rows: subgrid; align-items: baseline; } .a \{ height: 30px; } .b \{ height: 10px; }", "g(s1.s(a) s2.s(b))", web: true);
+    test.equal(p.box("a").get(1), 0);
+    test.equal(p.box("b").get(1), 20);
+}
+
+// A page that lays out and draws its own text, as the one of mdview.
+class scroll_page extends element {
+    int laid = 0;
+    float wide = 0.0;
+
+    construct() {
+        parent.construct("roll");
+    }
+
+    fn arrange() {
+        this.laid++;
+        this.wide = this.content.w;
+        this.scroll_h = 500.0;
+        if (this.scroll_y > 450.0) {
+            this.scroll_y = 450.0;
+        }
+    }
+
+    fn paint_content(draw.painter p) {
+        p.fill(this.content.x, this.content.y - this.scroll_y, this.content.w, 500.0, 0xFF0000FF);
+    }
+}
+
+// One that only says how large it is.
+class stamp extends element {
+    construct() {
+        parent.construct("stamp");
+    }
+
+    fn measure(float max): extent {
+        extent out = parent.measure(max);
+        out.w += 30.0;
+        out.h += 20.0;
+        return out;
+    }
+
+    fn min_content(): float {
+        return 30.0;
+    }
+}
+
+test "an element that draws itself gets its place whatever its style says" {
+    foreach (["", "overflow: auto;", "overflow: hidden;", "aspect-ratio: auto;", "position: relative;", "--defaults: web; overflow: auto;"] as more) {
+        page p = try show("body \{ display: flex; flex-direction: column; height: 100px; } roll \{ flex: 1; min-height: 0; width: 200px; {more} }", "");
+        scroll_page r = new scroll_page();
+        p.w.body.append(r);
+        p.turn();
+        test.equal(r.laid > 0, true);
+        test.equal(r.content.h, 100.0);
+        test.equal(p.color(20, 90), BLUE);
+        if (more.contains("auto;") && more.contains("overflow")) {
+            // It says how far it goes, and there is a bar.
+            test.equal(r.scroll_h, 500.0);
+            test.equal(r.bar_v, true);
+            test.equal(r.wide < 200.0, true);
+            r.scroll_y = 60.0;
+            p.turn();
+            test.equal(r.scroll_y, 60.0);
+        }
+    }
+    foreach (["", "position: relative;", "float: left;", "--defaults: web; display: inline-block;"] as more) {
+        page p = try show("body \{ display: block; } .f \{ display: flex; align-items: flex-start; } stamp \{ {more} }", "f");
+        stamp s = new stamp();
+        p.get("f").append(s);
+        p.turn();
+        test.equal(s.frame.w, 30.0);
+        test.equal(s.frame.h, 20.0);
+    }
+}
+
+// ---- transition ----
+
+// A page whose clock the test turns.
+fn going(string rules, string tree, bool web = false): !page {
+    return show(rules, tree, 200, 100, web, true);
+}
+
+test "a transition goes from one value to the other" {
+    page t = try going(".a \{ width: 100px; height: 20px; transition: width 1s linear; } .b \{ width: 200px; }", "a");
+    element a = t.get("a");
+    test.equal(a.frame.w, 100.0);
+    discard a.add_class("b");
+    t.turn();
+    test.equal(a.frame.w, 100.0);
+    t.pass(250);
+    test.equal(a.frame.w, 125.0);
+    t.pass(500);
+    test.equal(a.frame.w, 175.0);
+    t.pass(300);
+    test.equal(a.frame.w, 200.0);
+    test.equal(t.w.next_tick(), -1);
+    discard a.remove_class("b");
+    t.turn();
+    t.pass(400);
+    test.equal(a.frame.w, 160.0);
+    // Turned around, it takes as long as it went.
+    discard a.add_class("b");
+    t.turn();
+    t.pass(200);
+    test.equal(a.frame.w, 180.0);
+    t.pass(200);
+    test.equal(a.frame.w, 200.0);
+    test.equal(t.w.next_tick(), -1);
+}
+
+test "a transition may start later, before, in steps and along a curve" {
+    foreach ([["1s linear 500ms", "500", "100"], ["1s linear 500ms", "750", "125"], ["1s linear -500ms", "0", "150"], ["1s steps(4)", "499", "125"], ["1s steps(4, start)", "0", "125"], ["1s ease", "500", "180"], ["1s ease-in", "500", "132"], ["1s cubic-bezier(0.5, -1, 0.5, 2)", "250", "82"], ["1s linear(0, 0.9 20%, 1)", "200", "190"], ["0s linear", "0", "200"], ["0s 1s", "999", "100"], ["0s 1s", "1000", "200"]] as c) {
+        string how = c.get(0) ?? "";
+        page t = try going(".a \{ width: 100px; height: 20px; transition: width {how}; } .b \{ width: 200px; }", "a");
+        discard t.get("a").add_class("b");
+        t.turn();
+        t.pass(try int.parse(c.get(1) ?? ""));
+        test.equal(int(t.get("a").frame.w.round()), try int.parse(c.get(2) ?? ""));
+    }
+}
+
+test "what a transition names: all, shorthands, sides, own names" {
+    foreach ([["all", "true"], ["margin", "true"], ["margin-left", "true"], ["margin-inline-start", "true"], ["margin-inline", "true"], ["margin-right", "false"], ["none", "false"], ["width, margin-left", "true"], ["margin-left, color", "true"]] as c) {
+        string what = c.get(0) ?? "";
+        page t = try going(".a \{ margin-left: 0; width: 50px; height: 20px; transition-property: {what}; transition-duration: 1s; transition-timing-function: linear; } .b \{ margin-left: 100px; }", "a");
+        discard t.get("a").add_class("b");
+        t.turn();
+        t.pass(500);
+        test.equal(t.get("a").frame.x, (c.get(1) ?? "") == "true" ? 50.0 : 100.0);
+    }
+    page t = try going("@property --far \{ syntax: '<length>'; inherits: true; initial-value: 0px; } .a \{ --far: 10px; transition: --far 1s linear; width: var(--far); height: 20px; } .b \{ --far: 110px; }", "a");
+    discard t.get("a").add_class("b");
+    t.turn();
+    t.pass(500);
+    test.equal(t.get("a").frame.w, 60.0);
+}
+
+test "a step that only paints makes no new layout, and shows" {
+    page t = try going(".a \{ background: #f00; width: 50px; height: 20px; transition: background-color 1s linear, transform 1s linear, opacity 1s linear; } .b \{ background: #00f; transform: translateX(100px); } .c \{ opacity: 0; }", "a(c)");
+    element a = t.get("a");
+    discard a.add_class("b");
+    t.turn();
+    test.equal(t.color(10, 10), [15, 0, 0]);
+    t.pass(100);
+    int frames = dom.tree_of(t.w.body).frame;
+    t.pass(400);
+    test.equal(dom.tree_of(t.w.body).frame, frames);
+    test.equal(t.color(10, 10), [15, 15, 15]);
+    test.equal(t.color(60, 10), [8, 0, 8]);
+    t.pass(600);
+    test.equal(t.color(110, 10), [0, 0, 15]);
+    test.equal(dom.tree_of(t.w.body).frame, frames + 1);
+    discard a.add_class("c");
+    t.turn();
+    t.pass(100);
+    t.pass(400);
+    test.equal(t.color(110, 10), [8, 8, 15]);
+    t.pass(600);
+    test.equal(t.color(110, 10), [15, 15, 15]);
+}
+
+test "color goes to what is inside, and one inside with its own goes with it" {
+    page t = try going(".a \{ color: #000; transition: color 1s linear; } .b \{ color: #fff; } .k \{ background: currentcolor; width: 20px; height: 20px; } .own \{ transition: color 1s linear; }", "a(k k2.k.own)");
+    discard t.get("a").add_class("b");
+    t.turn();
+    t.pass(500);
+    test.equal(t.get("k").computed.color, 0xFF808080);
+    test.equal(t.get("k2").computed.color, 0xFF808080);
+    t.pass(600);
+    test.equal(t.get("k2").computed.color, 0xFFFFFFFF);
+    test.equal(t.w.next_tick(), -1);
+}
+
+test "@starting-style does not show what is hidden" {
+    page t = try going(".a \{ height: 20px; border-top: 5px solid red; transition: height 1s linear, display 1s allow-discrete; @starting-style \{ height: 0; } }", "a u", true);
+    t.get("a").hidden = true;
+    t.turn();
+    t.pass(2000);
+    t.pass(100);
+    test.equal(t.w.next_tick(), -1);
+    // Another style, while it is away.
+    t.w.style = try css.parse(".a \{ height: 30px; border-top: 5px solid red; transition: height 1s linear, display 1s allow-discrete; @starting-style \{ height: 0; } }");
+    t.turn();
+    t.pass(300);
+    array<int> there = t.box("u");
+    test.equal(t.w.next_tick(), -1);
+    t.get("a").remove();
+    t.turn();
+    test.equal(t.box("u"), there);
+}
+
+test "what is new or hidden starts where @starting-style says" {
+    page t = try going(".a \{ width: 100px; height: 20px; transition: width 1s linear, display 1s allow-discrete; @starting-style \{ width: 0; } } .off \{ display: none; width: 0; }", "a");
+    test.equal(t.get("a").frame.w, 0.0);
+    t.pass(500);
+    test.equal(t.get("a").frame.w, 50.0);
+    t.pass(600);
+    test.equal(t.get("a").frame.w, 100.0);
+    discard t.get("a").add_class("off");
+    t.turn();
+    t.pass(500);
+    test.equal(t.get("a").frame.w, 50.0);
+    test.equal(t.get("a").computed.display == css.display.none, false);
+    t.pass(600);
+    test.equal(t.get("a").computed.display == css.display.none, true);
+    test.equal(t.w.next_tick(), -1);
+    discard t.get("a").remove_class("off");
+    t.turn();
+    t.pass(500);
+    test.equal(t.get("a").frame.w, 50.0);
+    // One that comes back is new again.
+    element a = t.get("a");
+    a.remove();
+    t.turn();
+    discard t.w.body.append(a);
+    t.turn();
+    test.equal(a.frame.w, 0.0);
+    t.pass(1000);
+    test.equal(a.frame.w, 100.0);
+    // `hidden` is the same as a style that says so.
+    t.pass(600);
+    t.get("a").hidden = true;
+    t.turn();
+    t.pass(500);
+    test.equal(t.get("a").computed.display == css.display.none, false);
+    t.pass(600);
+    test.equal(t.get("a").computed.display == css.display.none, true);
+}
+
+test "::before has transitions too, and sheets of elements" {
+    page t = try going(".a \{ position: relative; height: 50px; } .a::before \{ content: ''; position: absolute; left: 0; top: 0; width: 20px; height: 20px; background: #00f; transition: left 1s linear; } .b::before \{ left: 100px; }", "a", true);
+    test.equal(t.color(10, 10), [0, 0, 15]);
+    discard t.get("a").add_class("b");
+    t.turn();
+    t.pass(500);
+    test.equal(t.color(10, 10), [15, 15, 15]);
+    test.equal(t.color(60, 10), [0, 0, 15]);
+    t.pass(600);
+    test.equal(t.color(110, 10), [0, 0, 15]);
+    test.equal(t.w.next_tick(), -1);
+}
+
+test "transitions that are written in a wrong way are refused" {
+    foreach (["transition: width -1s", "transition: none, width 1s", "transition: width 1s 2s 3s", "transition-duration: 1px", "transition-timing-function: cubic-bezier(2, 0, 0, 0)", "transition-timing-function: steps(0)", "transition-behavior: discrete"] as d) {
+        test.equal(refusal("a \{ {d}; }") != "", true);
+    }
+    test.equal(refusal("a \{ transition: opacity .3s cubic-bezier(0.1, 0.7, 1, 0.1) 2s allow-discrete, width 1s; }"), "");
+    test.equal(refusal("@starting-style \{ a \{ opacity: 0; } }"), "");
+}
+
+// ---- animation ----
+
+const string GROWS = "@keyframes x \{ from \{ width: 100px; } to \{ width: 200px; } } @keyframes y \{ 50% \{ width: 150px; } } @keyframes z \{ to \{ width: 100px; animation-timing-function: linear; } from \{ width: 0; animation-timing-function: step-end; } 50% \{ width: 60px; animation-timing-function: steps(2); } } .a \{ width: 50px; height: 20px; }";
+
+fn wears(element e, string names) {
+    foreach (["on", "wait", "more", "off", "s", "p"] as n) {
+        if (names.split(" ").contains(n)) {
+            discard e.add_class(n);
+        } else {
+            discard e.remove_class(n);
+        }
+    }
+}
+
+test "an animation: how long, when, how often, which way and what it leaves" {
+    foreach ([
+        ["x 1s linear", "0 250 999 1000", "100 125 200 50"],
+        ["x 1s linear 500ms", "0 499 500 750 1500", "50 50 100 125 50"],
+        ["x 1s linear 500ms both", "0 750 1500 9000", "100 125 200 200"],
+        ["x 1s linear 500ms forwards", "0 750 1500", "50 125 200"],
+        ["x 1s linear 500ms backwards", "0 1500", "100 50"],
+        ["x 1s linear -250ms", "0 500 750", "125 175 50"],
+        ["x 1s linear 2 reverse", "0 250 999 1250 2000", "200 175 100 175 50"],
+        ["x 1s linear infinite alternate", "250 1250 2250 100250", "125 175 125 125"],
+        ["x 1s linear infinite alternate-reverse", "250 1250", "175 125"],
+        ["x 1s linear 2.5 forwards", "2250 2500 9000", "125 150 150"],
+        ["x 1s linear 0.5 both", "250 500 800", "125 150 150"],
+        ["x 1s linear 2 alternate both", "3000", "100"],
+        ["x 1s linear 0 both", "0 100", "100 100"],
+        ["x 0s linear both", "0 100", "200 200"],
+        ["x 0s linear 100ms both", "50 100", "100 200"],
+        ["x 1s steps(4) both", "249 250 999", "100 125 175"],
+        ["x 1s step-start 100ms both", "50 100 500", "100 200 200"],
+        ["x 1s ease-in", "500", "132"],
+        ["y 1s linear", "0 250 500 750", "50 100 150 100"],
+        ["z 1s ease", "0 499 500 749 750 999", "0 0 60 60 80 80"],
+        ["x 1s linear, y 1s linear", "0 500", "100 150"],
+        ["y 1s linear, x 1s linear", "0 250", "100 125"],
+        ["none, x 1s linear", "500", "150"],
+        ["not-there 1s, x 1s linear", "500", "150"],
+        ["x 1s linear paused", "0 500 5000", "100 100 100"],
+        ["x 1s linear -500ms paused", "0 500 5000", "150 150 150"],
+    ] as c) {
+        page t = try going(GROWS + " .a \{ animation: " + (c.get(0) ?? "") + "; }", "a");
+        array<string> got = [];
+        int now = 0;
+        foreach ((c.get(1) ?? "").split(" ") as when) {
+            int to = try int.parse(when);
+            t.pass(to - now);
+            now = to;
+            got.push("" + int(t.get("a").frame.w.round()));
+        }
+        test.equal((c.get(0) ?? "") + ": " + got.join(" "), (c.get(0) ?? "") + ": " + (c.get(2) ?? ""));
+    }
+}
+
+test "an animation waits only as long as it looks the same" {
+    page t = try going(GROWS + " .a \{ animation: y 1s linear 500ms; } .s \{ animation: x 1s steps(4) infinite; } .p \{ animation: x 1s linear paused; }", "a");
+    element a = t.get("a");
+    test.equal(t.w.next_tick(), 500);
+    t.pass(500);
+    test.equal(t.w.next_tick(), 16);
+    t.pass(1000);
+    test.equal(a.frame.w, 50.0);
+    test.equal(t.w.next_tick(), -1);
+    wears(a, "a s");
+    t.turn();
+    test.equal(t.w.next_tick(), 250);
+    t.pass(250);
+    test.equal([int(a.frame.w), t.w.next_tick()], [125, 250]);
+    wears(a, "a p");
+    t.turn();
+    test.equal([int(a.frame.w), t.w.next_tick()], [125, -1]);
+}
+
+test "an animation goes on, stops and starts as the style says" {
+    page t = try going(GROWS + " .on \{ animation: x 1s linear both; } .wait \{ animation-play-state: paused; } .more \{ animation: y 1s linear, x 1s linear both; } .off \{ display: none; }", "a");
+    element a = t.get("a");
+    wears(a, "a on");
+    t.turn();
+    t.pass(400);
+    test.equal(a.frame.w, 140.0);
+    wears(a, "a on wait");
+    t.turn();
+    t.pass(300);
+    test.equal(a.frame.w, 140.0);
+    wears(a, "a on");
+    t.turn();
+    t.pass(100);
+    test.equal(a.frame.w, 150.0);
+    // The same one goes on when there are more.
+    wears(a, "a more");
+    t.turn();
+    t.pass(100);
+    test.equal(a.frame.w, 160.0);
+    wears(a, "a");
+    t.turn();
+    test.equal(a.frame.w, 50.0);
+    // One that was shown again starts again.
+    wears(a, "a on");
+    t.turn();
+    t.pass(2000);
+    test.equal([int(a.frame.w), t.w.next_tick()], [200, -1]);
+    wears(a, "a on off");
+    t.turn();
+    wears(a, "a on");
+    t.turn();
+    test.equal(a.frame.w, 100.0);
+    a.hidden = true;
+    t.turn();
+    test.equal(t.w.next_tick(), -1);
+    a.hidden = false;
+    t.turn();
+    t.pass(500);
+    test.equal(a.frame.w, 150.0);
+}
+
+test "an animation goes over other rules, but not over !important, and a transition over it" {
+    page t = try going(GROWS + " .a \{ animation: x 1s linear infinite; } .firm \{ width: 70px !important; } .soft \{ width: 70px; }", "a.a.firm b.a.soft");
+    t.get("b").style = <:css width: 80px; :>;
+    t.turn();
+    t.pass(500);
+    test.equal([int(t.get("a").frame.w), int(t.get("b").frame.w)], [70, 150]);
+    // It starts none by itself; when it goes, the width goes on from where it was.
+    page u = try going(GROWS + " .a \{ transition: width 1s linear; } .on \{ animation: x 1s linear infinite; }", "a.a.on");
+    element a = u.get("a");
+    u.pass(500);
+    test.equal([int(a.frame.w), a.css_box.rare?.moves?.trips.length ?? -1], [150, 0]);
+    discard a.remove_class("on");
+    u.turn();
+    test.equal(a.frame.w, 150.0);
+    u.pass(500);
+    test.equal(a.frame.w, 100.0);
+}
+
+test "keyframes: variables, em, inherit, own names, layers, questions and strings" {
+    page t = try going("@property --far \{ syntax: '<length>'; inherits: true; initial-value: 0px; } @keyframes v \{ to \{ width: var(--w); } } @keyframes e \{ from \{ width: 1em; } to \{ width: 3em; } } @keyframes i \{ from \{ width: 0; } to \{ width: inherit; } } @keyframes c \{ from \{ --far: 0px; } to \{ --far: 100px; } } @keyframes 'a name' \{ to \{ width: 50px; } } @layer b \{ @keyframes l \{ to \{ width: 10px; } } } @keyframes l \{ to \{ width: 30px; } } @layer b \{ @keyframes l \{ to \{ width: 90px; } } } @media (width > 100px) \{ @keyframes m \{ to \{ width: 40px; } } } @media (width > 1000px) \{ @keyframes m \{ to \{ width: 140px; } } } @-webkit-keyframes w \{ to \{ width: 40px; } } div \{ width: 0; height: 5px; animation: v 1s linear infinite; font-size: 10px; --w: 100px; } .p \{ width: 160px; animation: none; } .e \{ animation-name: e; } .i \{ animation-name: i; } .c \{ animation-name: c; width: calc(var(--far) * 2); } .q \{ animation-name: 'a name'; } .l \{ animation-name: l; } .m \{ animation-name: m; } .w \{ -webkit-animation-name: w; }", "p(v e i c q l m w)");
+    t.pass(500);
+    test.equal(["v", "e", "i", "c", "q", "l", "m", "w"].map(fn(string n) => int(t.get(n).frame.w)), [50, 20, 80, 100, 25, 15, 20, 20]);
+}
+
+test "animation-composition adds to what is there" {
+    page t = try going("@keyframes x \{ from \{ width: 10px; margin-left: 10px; } to \{ width: 30px; animation-composition: replace; margin-left: 10px; } } @keyframes t \{ from, to \{ transform: translateX(20px); } } div \{ width: 100px; height: 20px; background: #f00; } .a \{ animation: x 1s linear infinite; animation-composition: add; } .b \{ transform: translateX(100px); width: 10px; animation: t 1s infinite, t 1s infinite; animation-composition: add, accumulate; }", "a b");
+    test.equal(t.box("a"), [10, 0, 110, 20]);
+    t.pass(500);
+    test.equal(t.box("a"), [10, 0, 70, 20]);
+    test.equal([t.color(135, 30), t.color(145, 30), t.color(155, 30)], [WHITE, RED, WHITE]);
+}
+
+test "an animation that only paints makes no new layout" {
+    page t = try going("@keyframes x \{ from \{ transform: none; background: #f00; } to \{ transform: translateX(100px); background: #00f; } } .a \{ width: 50px; height: 20px; animation: x 1s linear infinite alternate; }", "a");
+    test.equal(t.color(10, 10), RED);
+    t.pass(100);
+    int frames = dom.tree_of(t.w.body).frame;
+    t.pass(400);
+    test.equal(t.color(60, 10), [8, 0, 8]);
+    t.pass(1000);
+    test.equal(t.color(60, 10), [8, 0, 8]);
+    test.equal(dom.tree_of(t.w.body).frame, frames);
+}
+
+test "::before is animated too, and what a color goes to" {
+    page t = try going("@keyframes x \{ from \{ left: 0; } to \{ left: 100px; } } @keyframes c \{ to \{ color: #fff; } } .a \{ position: relative; height: 50px; } .a::before \{ content: ''; position: absolute; left: 0; top: 0; width: 20px; height: 20px; background: #00f; animation: x 1s linear both; } .c \{ color: #000; animation: c 1s linear both; } .k \{ background: currentcolor; width: 20px; height: 20px; }", "a c(k)", true);
+    test.equal(t.color(10, 10), BLUE);
+    t.pass(500);
+    test.equal([t.color(10, 10), t.color(60, 10)], [WHITE, BLUE]);
+    test.equal(t.get("k").computed.color, 0xFF808080);
+    t.pass(600);
+    test.equal(t.color(110, 10), BLUE);
+    test.equal(t.w.next_tick(), -1);
+}
+
+// Whether each of these steps shows what a window does that paints all of itself, and how
+// many of them styled and laid out all.
+fn alike(string rules, string tree, array<int> times): !string {
+    page a = try going(rules, tree);
+    page b = try going(rules, tree);
+    int whole = 0;
+    foreach (times as i => ms) {
+        int had = dom.tree_of(a.w.body).whole;
+        a.pass(ms);
+        whole += dom.tree_of(a.w.body).whole != had ? 1 : 0;
+        b.at = a.at;
+        b.w.dirty = true;
+        b.w.render(false);
+        if ((b.w.take_frame()?.picture.data ?? b"") != (a.seen?.data ?? b"x")) {
+            return "step {i} differs";
+        }
+    }
+    return "{whole}";
+}
+
+test "a step of an animation makes only what moves again, and shows the same as all of it" {
+    const string BOX = " body \{ position: relative; } .a \{ position: absolute; left: 10px; top: 10px; width: 60px; height: 30px; background: #ccc; animation: x 1s linear infinite; } .k \{ border: 2px solid currentcolor; padding: 3px; }";
+    foreach (["left: 80.5px", "top: 50%", "right: 40px; left: 50px", "width: 140px", "height: 70px; width: 20%", "color: #f00", "margin-left: 40px", "transform: rotate(80deg)", "opacity: 0.1", "background: #00f", "opacity: 0.5; left: 60px; color: #0a0"] as says) {
+        foreach (["", " .a \{ overflow: hidden; border-radius: 9px; box-shadow: 2px 3px 6px #333; }", " .a \{ z-index: 2; opacity: 0.9; } .k \{ position: absolute; right: -10px; }"] as more) {
+            test.equal(says + more + try alike("@keyframes x \{ to \{ " + says + "; } }" + BOX + more, "a('ab' k('cd')) b('under it')", [17, 17, 40, 17, 90, 17]), says + more + "0");
+        }
+    }
+    // What stands in the order of the page moves others, so that all is laid out again, though
+    // nothing is styled for that.
+    test.equal(try alike("@keyframes x \{ to \{ height: 60px; } } .a \{ height: 10px; background: #0a0; animation: x 1s linear infinite; }", "a b('below')", [17, 17, 40]), "0");
+    // Where a child takes a value from it, all is styled.
+    test.equal(try alike("@keyframes x \{ to \{ width: 60px; } } .a \{ width: 10px; height: 20px; animation: x 1s linear infinite; } .k \{ width: inherit; height: 5px; background: #00f; }", "a(k)", [17, 17, 40]), "3");
+}
+
+// ---- interpolate-size and calc-size() ----
+
+test "a size goes to and from auto where interpolate-size says so" {
+    const string BOX = " .in \{ height: 60px; width: 80px; }";
+    foreach ([false, true] as web) {
+        foreach (["", "display: flex; align-items: flex-start", "display: flex; flex-direction: column", "padding: 5px"] as c) {
+            string more = c + (web ? " web" : "");
+            page t = try going("body \{ interpolate-size: allow-keywords; {c}; } .a \{ overflow: hidden; height: 0; flex: none; transition: height 1s linear; } .b \{ height: auto; }" + BOX, "a(in)", web);
+            element a = t.get("a");
+            array<float> highs = [];
+            discard a.add_class("b");
+            t.turn();
+            highs.push(a.frame.h);
+            foreach ([250, 250, 250, 250] as ms) {
+                t.pass(ms);
+                highs.push(a.frame.h);
+            }
+            discard a.remove_class("b");
+            t.turn();
+            foreach ([500, 500] as ms) {
+                t.pass(ms);
+                highs.push(a.frame.h);
+            }
+            test.equal(more + " " + highs.map(fn(float h) => "" + h).join(" "), more + " 0.0 15.0 30.0 45.0 60.0 30.0 0.0");
+            test.equal(t.w.next_tick(), -1);
+        }
+        // Without it there is nothing between.
+        page u = try going(".a \{ overflow: hidden; height: 0; transition: height 1s linear; } .b \{ height: auto; }" + BOX, "a(in)", web);
+        discard u.get("a").add_class("b");
+        u.turn();
+        test.equal(u.get("a").frame.h, 60.0);
+        test.equal(u.w.next_tick(), -1);
+    }
+}
+
+test "widths, limits and flex-basis go to words too, but not from one word to another" {
+    foreach ([["width", "20px", "max-content", "50.0"], ["width", "auto", "0px", "100.0"], ["max-width", "0px", "min-content", "40.0"], ["min-width", "400px", "min-content", "240.0"], ["width", "auto", "min-content", "80.0"], ["width", "10px", "calc-size(max-content, size * 2)", "85.0"]] as c) {
+        string name = c.get(0) ?? "";
+        page t = try going(".a \{ interpolate-size: allow-keywords; {name}: " + (c.get(1) ?? "") + "; transition: {name} 1s linear; } .b \{ {name}: " + (c.get(2) ?? "") + "; } .in \{ height: 10px; width: 80px; }", "a(in)", true);
+        discard t.get("a").add_class("b");
+        t.turn();
+        t.pass(500);
+        test.equal(name + " " + (c.get(1) ?? "") + " " + t.get("a").frame.w, name + " " + (c.get(1) ?? "") + " " + (c.get(3) ?? ""));
+    }
+    page f = try going("body \{ display: flex; interpolate-size: allow-keywords; } .a \{ flex: none; flex-basis: 20px; min-width: 0; transition: flex-basis 1s linear; } .b \{ flex-basis: auto; } .in \{ height: 10px; width: 80px; }", "a(in)", true);
+    discard f.get("a").add_class("b");
+    f.turn();
+    f.pass(500);
+    test.equal(f.get("a").frame.w, 50.0);
+}
+
+test "what comes into the page grows to its full height, and @keyframes know auto" {
+    page t = try going("body \{ interpolate-size: allow-keywords; } .a \{ overflow: hidden; height: 0; display: none; transition: height 1s linear, display 1s allow-discrete; } .b \{ display: block; height: auto; @starting-style \{ height: 0; } } .in \{ height: 60px; }", "a(in) u", true);
+    element a = t.get("a");
+    discard a.add_class("b");
+    t.turn();
+    test.equal(a.frame.h, 0.0);
+    t.pass(500);
+    test.equal(a.frame.h, 30.0);
+    t.pass(500);
+    test.equal(a.frame.h, 60.0);
+    discard a.remove_class("b");
+    t.turn();
+    t.pass(500);
+    test.equal(a.frame.h, 30.0);
+    test.equal(a.computed.display, css.display.block);
+    t.pass(500);
+    test.equal(a.computed.display, css.display.none);
+    page k = try going("@keyframes x \{ from \{ height: 0; } } body \{ interpolate-size: allow-keywords; } .a \{ animation: x 1s linear; } .in \{ height: 60px; }", "a(in)");
+    k.pass(250);
+    test.equal(k.get("a").frame.h, 15.0);
+    k.pass(750);
+    test.equal(k.get("a").frame.h, 60.0);
+}
+
+test "a panel that opens lays out only what it is in, and shows the same as all of it" {
+    foreach (["height", "min-height", "max-height", "width"] as name) {
+        string rules = "@keyframes x \{ from \{ {name}: 0; } } body \{ interpolate-size: allow-keywords; } .a \{ overflow: hidden; background: #cde; {name}: max-content; animation: x 1s linear; } .in \{ width: 90px; }";
+        test.equal(name + try alike(rules, "a(in('some words here')) b('below')", [17, 17, 40, 90, 17]), name + "0");
+    }
+}
+
+test "an animation that goes back leaves a part where nothing changes in time" {
+    // At 100 it is just where 50% is, and goes on to what is before.
+    page t = try going("@keyframes x \{ 0% \{ width: 20px; } 50% \{ width: 40px; } 100% \{ width: 40px; } } .a \{ height: 5px; animation: x 200ms linear infinite reverse; }", "a");
+    t.pass(100);
+    test.equal(t.get("a").frame.w, 40.0);
+    t.pass(50);
+    test.equal(t.get("a").frame.w, 30.0);
+}
+
+test "a word that a size gets on the way changes how it is laid out" {
+    test.equal((try alike("@keyframes x \{ 50% \{ max-width: calc-size(min-content, size + 10px); } } .a \{ background: #f00; animation: x 200ms linear infinite; }", "a('ab c')", [17, 40, 40, 40, 40, 17])).contains("differs"), false);
+}
+
+test "calc-size() gives the size that it works out from another" {
+    foreach ([["height: calc-size(auto, size * 2)", "120.0"], ["height: calc-size(min-content, size + 10px)", "70.0"], ["height: calc-size(any, 33px)", "33.0"], ["height: calc-size(calc-size(auto, size / 2), size + 5px)", "35.0"], ["height: calc-size(20px, size * 3)", "60.0"], ["height: calc-size(auto, min(size, 25px))", "25.0"], ["height: calc-size(auto, size - 100px)", "0.0"], ["min-height: calc-size(min-content, size + 7px)", "67.0"], ["max-height: calc-size(max-content, round(size, 25px) - 10px)", "40.0"]] as c) {
+        foreach ([false, true] as web) {
+            page t = try going(".a \{ " + (c.get(0) ?? "") + "; } .in \{ height: 60px; }", "a(in)", web);
+            test.equal((c.get(0) ?? "") + " " + t.get("a").frame.h, (c.get(0) ?? "") + " " + (c.get(1) ?? ""));
+        }
+    }
+    foreach (["width: calc-size(none, size)", "max-width: calc-size(auto, size)", "width: calc-size(any, size)", "width: calc-size(auto)", "width: calc-size(auto, 5)", "width: calc(calc-size(auto, size) + 1px)", "width: calc(size + 1px)", "margin: calc-size(auto, size)", "interpolate-size: auto"] as d) {
+        test.equal(d + (refusal("a \{ {d}; }") != "" ? "" : " is taken"), d);
+    }
+}
+
+test "what begins to fade or to turn in a placed box does not vanish" {
+    foreach (["position: absolute", "position: relative", "float: left", "color: #00f"] as says) {
+        foreach (["opacity: 0.5", "rotate: 10deg", "transform: scale(1.5)", "filter: blur(1px)"] as to) {
+            string got = try alike("@keyframes x \{ to \{ {to}; } } .a \{ {says}; } .b \{ animation: x 1s linear infinite; }", "a(b('ab c'))", [17, 17, 40]);
+            test.equal(says + to + (got.contains("differs") ? got : ""), says + to);
+        }
+    }
+}
+
+test "an animation that is out of sight waits until it can be seen" {
+    foreach ([["rotate: 1turn", "-50px", "yes"], ["rotate: 1turn", "-18px", "no"], ["opacity: 0", "-50px", "yes"], ["translate: 100px", "-50px", "no"], ["left: 20px", "-50px", "no"], ["rotate: 1turn", "20px", "no"]] as c) {
+        string says = c.get(0) ?? "";
+        string at = c.get(1) ?? "";
+        page t = try going("@keyframes x \{ to \{ {says}; } } .a \{ position: absolute; left: {at}; top: 20px; width: 20px; height: 10px; background: #f00; animation: x 1s linear infinite; } .in \{ left: 30px; }", "a");
+        bool sleeps = t.get("a").css_box.rare?.moves?.asleep ?? false;
+        test.equal(says + at + (sleeps ? "yes" : "no"), says + at + (c.get(2) ?? ""));
+        // It is where it would be when it comes into sight.
+        t.pass(250);
+        t.get("a").add_class("in");
+        t.w.dirty = true;
+        t.turn();
+        if (says.starts_with("rotate")) {
+            test.equal(t.box("a"), [30, 20, 20, 10]);
+            test.equal(t.color(40, 17), [15, 0, 0]);
+        }
+    }
+}
+
+test "steps() on its way back, a text that changes its color, and a clip without height" {
+    test.equal((try alike("@keyframes x \{ to \{ width: 100px; } } .a \{ width: 10px; height: 20px; background: #0a0; animation: x 1s steps(4) infinite reverse; }", "a", [17, 100, 200, 17, 300])).contains("differs"), false);
+    page t = try going(".a \{ color: #000; } .b \{ color: #f00; font-size: 30px; }", "a('words')", true);
+    int high = t.box("a").get(3) ?? 0;
+    t.get("a").add_class("b");
+    t.turn();
+    test.equal((t.get("a").children.first()?.css_box.look?.color ?? 0) & 0xFFFFFF, 0xFF0000);
+    test.equal((t.box("a").get(3) ?? 0) > high, true);
+    page u = try show(".a \{ position: absolute; top: 20.6px; width: 50px; height: 0; overflow: hidden; } .b \{ font-size: 30px; margin-top: -12px; }", "a(b('xxx'))");
+    test.equal([10, 20, 30].map(fn(int x) => u.color(x, 20)), [[15, 15, 15], [15, 15, 15], [15, 15, 15]]);
+}
+
+test "animations that are written in a wrong way are refused" {
+    foreach (["animation: x -1s", "animation: x 1s 2s 3s", "animation-duration: 1px", "animation-iteration-count: -1", "animation-direction: back", "animation-fill-mode: all", "animation-play-state: stopped", "animation-composition: sum", "animation: x y 1s", "animation-name: initial, x"] as d) {
+        test.equal(d + (refusal("a \{ {d}; }") != "" ? "" : " is taken"), d);
+    }
+    foreach (["@keyframes \{ }", "@keyframes none \{ }", "@keyframes a b \{ }", "@keyframes x \{ 120% \{ width: 0; } }", "@keyframes x \{ 50 \{ width: 0; } }", "@keyframes x \{ to \{ widht: 0; } }", "@keyframes x \{ to \{ width: 0; }"] as d) {
+        test.equal(d + (refusal(d) != "" ? "" : " is taken"), d);
+    }
+    test.equal(refusal("a \{ animation: 3s ease-in 1s 2 reverse both paused slide, 'two words' 1s infinite, none; animation: inherit; } @keyframes slide \{ from, 20.5% \{ opacity: 0; } to \{ opacity: 1; } }"), "");
+}
+
+// ---- the events at the end of transitions and animations ----
+
+// Writes down what reaches the body: the kind, the target, what it is about, and how
+// many milliseconds it took.
+class heard {
+    array<string> all = [];
+
+    construct(readonly page of) {
+        element top = this.of.w.body;
+        discard top.on(ui.event.transitionend, fn(ui.transition_event e) => this.moved("end", e));
+        discard top.on(ui.event.transitioncancel, fn(ui.transition_event e) => this.moved("cancel", e));
+        discard top.on(ui.event.animationend, fn(ui.animation_event e) => this.played("end", e));
+        discard top.on(ui.event.animationcancel, fn(ui.animation_event e) => this.played("cancel", e));
+    }
+
+    private fn moved(string kind, ui.transition_event e) {
+        this.all.push("{kind} " + this.name(e.target) + e.pseudo_element + " {e.property_name} " + e.elapsed_time.to_millis());
+    }
+
+    private fn played(string kind, ui.animation_event e) {
+        this.all.push("{kind} " + this.name(e.target) + e.pseudo_element + " @{e.animation_name} " + e.elapsed_time.to_millis());
+    }
+
+    private fn name(?element e): string {
+        foreach (this.of.named as name => x) {
+            if (e is element && x == e) {
+                return name;
+            }
+        }
+        return "?";
+    }
+
+    // What came since the last time that this was asked.
+    fn next(): string {
+        string out = this.all.join(", ");
+        this.all = [];
+        return out;
+    }
+}
+
+test "transitionend comes for each property when it is there" {
+    page t = try going(".a \{ width: 100px; height: 20px; margin-left: 0; --x: 1; transition: width 1s linear, margin 500ms, background-color 200ms 100ms; } .b \{ width: 200px; margin-left: 10px; margin-top: 5px; background: #f00; }", "a");
+    heard h = new heard(t);
+    t.get("a").add_class("b");
+    t.turn();
+    t.pass(250);
+    test.equal(h.next(), "");
+    t.pass(100);
+    test.equal(h.next(), "end a background-color 200");
+    t.pass(200);
+    test.equal(h.next(), "end a margin-top 500, end a margin-left 500");
+    t.pass(449);
+    test.equal(h.next(), "");
+    t.pass(1);
+    test.equal(h.next(), "end a width 1000");
+    t.pass(2000);
+    test.equal(h.next(), "");
+    test.equal(t.w.next_tick(), -1);
+    // No transition, no event.
+    t.get("a").add_class("c");
+    t.get("a").style = <:css height: 30px; :>;
+    t.turn();
+    t.pass(100);
+    test.equal(h.next(), "");
+}
+
+test "a transition that turns around or goes away sends transitioncancel" {
+    string rules = ".a \{ width: 100px; height: 20px; transition: width 1s linear; } .b \{ width: 200px; } .c \{ width: 300px; } .off \{ transition: none; } .gone \{ display: none; }";
+    page t = try going(rules, "a");
+    heard h = new heard(t);
+    element a = t.get("a");
+    a.add_class("b");
+    t.turn();
+    t.pass(400);
+    // Back: the first one is cancelled, and the second takes as long as it went.
+    a.remove_class("b");
+    t.turn();
+    t.pass(100);
+    test.equal(h.next(), "cancel a width 400");
+    t.pass(300);
+    test.equal(h.next(), "end a width 400");
+    // To another place.
+    a.add_class("b");
+    t.turn();
+    t.pass(300);
+    a.add_class("c");
+    t.turn();
+    t.turn();
+    test.equal(h.next(), "cancel a width 300");
+    // No transition any more.
+    t.pass(200);
+    a.add_class("off");
+    t.turn();
+    t.turn();
+    test.equal(h.next(), "cancel a width 200");
+    a.remove_class("off");
+    a.remove_class("c");
+    t.turn();
+    t.pass(150);
+    // Out of the page.
+    a.add_class("gone");
+    t.turn();
+    t.turn();
+    test.equal(h.next(), "cancel a width 150");
+    t.pass(2000);
+    test.equal(h.next(), "");
+    test.equal(t.w.next_tick(), -1);
+}
+
+test "what is in something that goes away is cancelled too, and what is removed" {
+    foreach (["hidden", "gone", "removed"] as how) {
+        page t = try going("@keyframes x \{ to \{ opacity: 0; } } .a \{ height: 40px; } .gone \{ display: none; } .in \{ height: 20px; transition: width 1s 100ms; width: 10px; animation: x 1s; } .on \{ width: 30px; }", "a(in)");
+        heard h = new heard(t);
+        // Out of the tree its parents do not hear it.
+        t.get("in").on(ui.event.transitioncancel, fn(ui.transition_event e) {
+            h.all.push("self {e.property_name}");
+        } using (h));
+        t.get("in").add_class("on");
+        t.turn();
+        t.pass(50);
+        if (how == "hidden") {
+            t.get("a").hidden = true;
+        } elseif (how == "gone") {
+            t.get("a").add_class("gone");
+        } else {
+            t.get("in").remove();
+        }
+        t.turn();
+        t.turn();
+        test.equal(how + " " + h.next(), how + (how == "removed" ? " self width" : " self width, cancel in width 0, cancel in @x 50"));
+        test.equal(t.w.next_tick(), -1);
+    }
+}
+
+test "animationend tells how long it played, with its delay left out" {
+    foreach ([["x 1s", "end a @x 1000", "1000"], ["x 1s 500ms", "end a @x 1000", "1500"], ["x 1s -400ms", "end a @x 1000", "600"], ["x 200ms 3", "end a @x 600", "600"], ["x 200ms 2.5 both reverse", "end a @x 500", "500"], ["x 0s", "end a @x 0", "0"], ["x 0s infinite", "end a @x 0", "0"], ["x 1s -2s", "end a @x 1000", "0"], ["x 1s 0", "end a @x 0", "0"], ["x 1s infinite", "", "9000"], ["x 1s paused", "", "9000"], ["none", "", "9000"], ["y 1s", "", "9000"]] as c) {
+        string how = c.get(0) ?? "";
+        int until = try int.parse(c.get(2) ?? "");
+        page t = try going("@keyframes x \{ to \{ width: 100px; } } .a \{ width: 10px; height: 20px; } .b \{ animation: {how}; }", "a");
+        heard h = new heard(t);
+        t.get("a").add_class("b");
+        t.turn();
+        if (until > 0) {
+            t.pass(until - 1);
+            test.equal(how + ": " + h.next(), how + ": ");
+        }
+        t.pass(1);
+        test.equal(how + ": " + h.next(), how + ": " + (c.get(1) ?? ""));
+        t.pass(3000);
+        test.equal(how + ": " + h.next(), how + ": ");
+    }
+}
+
+test "an animation that is paused, restarted or taken away" {
+    page t = try going("@keyframes x \{ to \{ width: 100px; } } @keyframes y \{ to \{ height: 100px; } } .a \{ width: 10px; height: 20px; } .b \{ animation: x 1s; } .c \{ animation: x 1s, y 2s; } .stop \{ animation-play-state: paused; }", "a");
+    heard h = new heard(t);
+    element a = t.get("a");
+    a.add_class("b");
+    t.turn();
+    t.pass(300);
+    a.add_class("stop");
+    t.turn();
+    t.pass(5000);
+    // Taken away while it stands still.
+    a.remove_class("b");
+    t.turn();
+    t.turn();
+    test.equal(h.next(), "cancel a @x 300");
+    a.remove_class("stop");
+    a.add_class("b");
+    t.turn();
+    t.pass(200);
+    // One goes on when another one comes beside it.
+    a.add_class("c");
+    t.turn();
+    t.pass(800);
+    test.equal(h.next(), "end a @x 1000");
+    a.remove_class("c");
+    a.remove_class("b");
+    t.turn();
+    t.turn();
+    test.equal(h.next(), "cancel a @y 800");
+    a.add_class("b");
+    t.turn();
+    t.pass(1000);
+    test.equal(h.next(), "end a @x 1000");
+    // One that ended is not cancelled any more.
+    a.remove_class("b");
+    t.turn();
+    t.turn();
+    test.equal(h.next(), "");
+    test.equal(t.w.next_tick(), -1);
+}
+
+test "the events of ::before and ::after come to their element, in the order of the page" {
+    page t = try going("@keyframes x \{ to \{ opacity: 0; } } .a, .one, .two, .a::before, .a::after \{ animation: x 500ms; } .a::before, .a::after \{ content: 'x'; } .one, .two \{ height: 10px; } .fast \{ animation-duration: 499ms; }", "a(one two.fast)", true);
+    heard h = new heard(t);
+    t.pass(600);
+    test.equal(h.next(), "end two @x 499, end a @x 500, end a::before @x 500, end a::after @x 500, end one @x 500");
+    page u = try going("@keyframes x \{ to \{ opacity: 0; } } .a::before \{ content: 'x'; animation: x 500ms; } .off::before \{ content: none; }", "a", true);
+    heard g = new heard(u);
+    u.pass(100);
+    u.get("a").add_class("off");
+    u.turn();
+    u.turn();
+    test.equal(g.next(), "cancel a::before @x 100");
+}
+
+test "what the handler of an end does is in the frame that shows the end" {
+    // Without `fill` the box would be red again for one frame.
+    page t = try going("@keyframes x \{ to \{ background-color: #00f; } } .a \{ width: 50px; height: 50px; background: #f00; animation: x 1s steps(1, start); } .done \{ background: #00f; }", "a");
+    test.equal(t.color(20, 20), [0, 0, 15]);
+    t.get("a").on(ui.event.animationend, fn(ui.animation_event e) {
+        t.get("a").add_class("done");
+    } using (t));
+    t.pass(1000);
+    test.equal(t.color(20, 20), [0, 0, 15]);
+    // One after the other: each end starts the next.
+    page u = try going(".a \{ margin-left: 0; width: 20px; height: 20px; transition: margin-left 100ms linear; } .m1 \{ margin-left: 20px; } .m2 \{ margin-left: 40px; } .m3 \{ margin-left: 60px; }", "a");
+    element a = u.get("a");
+    a.on(ui.event.transitionend, fn(ui.transition_event e) {
+        a.add_class(a.has_class("m2") ? "m3" : "m2");
+    } using (a));
+    a.add_class("m1");
+    u.turn();
+    u.pass(100);
+    test.equal(a.frame.x, 20.0);
+    u.pass(50);
+    test.equal(a.frame.x, 30.0);
+    u.pass(50);
+    u.pass(100);
+    test.equal(a.frame.x, 60.0);
+}
+
+test "a program hears the end of what is out of sight, and needs no frames until then" {
+    page t = try going("@keyframes x \{ to \{ rotate: 1turn; } } .a \{ position: absolute; left: -90px; top: 20px; width: 20px; height: 10px; background: #f00; animation: x 1s linear; }", "a");
+    test.equal(t.get("a").css_box.rare?.moves?.asleep ?? false, true);
+    test.equal(t.w.next_tick(), -1);
+    heard h = new heard(t);
+    test.equal(t.w.next_tick(), 1000);
+    t.pass(1000);
+    test.equal(h.next(), "end a @x 1000");
+    test.equal(t.w.next_tick(), -1);
+}
+
+test "what fades away and leaves the page says so, and is not cancelled" {
+    foreach (["off", "hidden"] as how) {
+        page t = try going(".a \{ height: 20px; transition: opacity 500ms, display 500ms allow-discrete; } .off, .a[hidden] \{ opacity: 0; display: none; } @starting-style \{ .a \{ opacity: 0; } }", "a");
+        heard h = new heard(t);
+        t.pass(500);
+        test.equal(h.next(), "end a opacity 500");
+        if (how == "off") {
+            t.get("a").add_class("off");
+        } else {
+            t.get("a").hidden = true;
+        }
+        t.turn();
+        t.pass(499);
+        test.equal(h.next(), "");
+        test.equal(t.get("a").computed.display == css.display.none, false);
+        t.pass(1);
+        test.equal(how + " " + h.next(), how + " end a opacity 500, end a display 500");
+        t.pass(1000);
+        test.equal(h.next(), "");
+        test.equal(t.w.next_tick(), -1);
+    }
+}
+
+// ---- what the browser found ----
+
+// A page with something in a high cell, or in a block.
+fn cell_page(string rules, string tree, string how): !page {
+    return show("body \{ --defaults: web; font-size: 12px; } .t \{ display: table; border-spacing: 0; } .r \{ display: table-row; } .h, .c \{ display: table-cell; vertical-align: top; padding: 0; } .h \{ height: 80px; width: 10px; } " + rules + " .c \{ " + how + " }", tree, web: true);
+}
+
+// How many bytes of two pictures are others, or -1 without two pictures.
+fn unlike(page a, page b): int {
+    ?platform.pixels x = a.seen;
+    ?platform.pixels y = b.seen;
+    if (!(x is platform.pixels) || !(y is platform.pixels) || x.data.length != y.data.length) {
+        return -1;
+    }
+    int out = 0;
+    foreach (x.data as i => v) {
+        out += v == (y.data.get(i) ?? uint8(0)) ? 0 : 1;
+    }
+    return out;
+}
+
+test "what is on the lines of a cell goes down with them: raised, moved and nested texts" {
+    // A line of 20 in a row of 80.
+    string rules = ".c \{ line-height: 20px; } .s \{ display: inline; vertical-align: super; font-size: 7px; line-height: 0; background: red; } .m \{ display: inline; position: relative; left: 3px; color: blue; } .k \{ display: inline-block; vertical-align: middle; width: 5px; height: 5px; background: green; } .u \{ position: absolute; width: 4px; height: 4px; background: blue; }";
+    string tree = "t(r(h c('x' s('2' m('ab' k) 'c') 'y' m2.m('z' u) 'q')))";
+    page want = try cell_page(rules, tree, "padding-top: 30px;");
+    page got = try cell_page(rules, tree, "vertical-align: middle;");
+    foreach (["s", "m", "k", "m2", "u"] as n) {
+        test.equal(got.box(n), want.box(n));
+    }
+    test.equal(unlike(want, got), 0);
+}
+
+record move_case {
+    string rules;
+    string tree;
+    string how;
+    int by;
+}
+
+test "blocks and columns in a cell, a cut line and a first line go down too" {
+    foreach ([
+        // A block in a text, in two elements.
+        move_case(rules: ".c \{ line-height: 10px; } .i, .n \{ display: inline; } .d \{ width: 9px; height: 10px; background: red; }", tree: "t(r(h c('a' i('b' n(d) 'c') 'e')))", how: "vertical-align: middle;", by: 25),
+        move_case(rules: ".c \{ line-height: 20px; } .w \{ columns: 2; column-gap: 10px; column-rule: 2px solid red; width: 90px; } .i \{ display: inline; background: blue; }", tree: "t(r(h c(w('one two ' i('three four') ' five six seven'))))", how: "vertical-align: bottom;", by: 20),
+        // `align-content` of a block does the same.
+        move_case(rules: ".c \{ display: block; box-sizing: border-box; height: 60px; width: 60px; line-height: 20px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; } .i \{ display: inline; background: red; }", tree: "c('a long ' i('text that') ' is cut')", how: "align-content: end;", by: 40),
+        move_case(rules: ".c \{ display: block; box-sizing: border-box; height: 60px; width: 60px; line-height: 20px; } .c::first-line \{ background: red; }", tree: "c('a text')", how: "align-content: center;", by: 20),
+    ] as c) {
+        page want = try cell_page(c.rules, c.tree, "padding-top: {c.by}px;");
+        page got = try cell_page(c.rules, c.tree, c.how);
+        test.equal(c.tree + unlike(want, got), c.tree + "0");
+    }
+}
+
+test "a cell with a text of its own stays in its row" {
+    page p = try show(".t \{ --defaults: web; display: table; border-spacing: 0; } .r \{ display: table-row; } .h, .c \{ display: table-cell; } .h \{ height: 80px; width: 10px; } .c \{ vertical-align: middle; }", "t(r(h c))", web: true);
+    p.get("c").text = "one";
+    p.turn();
+    test.equal([p.box("c").get(1) ?? -1, p.box("c").get(3) ?? -1], [0, 80]);
+}
+
+// Elements, each in the one before, or beside each other.
+fn many(string tag, int n, bool deep, string text): element {
+    element root = new element("div");
+    element at = root;
+    for (int i = 0; i < n; i++) {
+        element k = new element(tag);
+        discard at.append(k);
+        if (deep) {
+            at = k;
+        } else {
+            discard k.append_text(text);
+        }
+    }
+    if (deep) {
+        discard at.append_text(text);
+    }
+    return root;
+}
+
+test "elements deep inside each other and many beside each other are laid out in time" {
+    // With time by the cube or the square of them, each of these takes minutes.
+    duration began = time.monotonic();
+    ui.app a = new ui.app();
+    ui.window w = try a.open_canvas("t", 200, 100, 1.0);
+    w.style = try css.parse("body \{ --defaults: web; padding: 0; margin: 0; } div \{ display: block; } b \{ display: inline; } .t \{ display: table; border-spacing: 0; } .t > div \{ display: table-row-group; } .r \{ display: table-row; } .r > div \{ display: table-cell; padding: 0; }");
+    for (int i = 0; i < 20; i++) {
+        discard w.body.append(many("div", 200, true, "x"));
+        discard w.body.append(many("b", 150, true, "x"));
+        discard w.body.append(many("div", 200, true, ""));
+    }
+    element rows = new element("div");
+    discard rows.add_class("t");
+    for (int i = 0; i < 1500; i++) {
+        element g = new element("div");
+        element r = new element("div");
+        discard r.add_class("r");
+        for (int k = 0; k < 2; k++) {
+            element c = new element("div");
+            discard c.append_text("cell");
+            discard r.append(c);
+        }
+        discard g.append(r);
+        discard rows.append(g);
+    }
+    discard w.body.append(rows);
+    discard a.turn();
+    // One line for each of 20 times two, and the rows.
+    float line = (w.body.children.get(0) ?? rows).frame.h;
+    test.equal((w.body.children.get(59) ?? rows).frame.h, 0.0);
+    test.equal((rows.frame.y / line).round(), 40.0);
+    test.equal((rows.frame.h / line).round(), 1500.0);
+    test.equal((time.monotonic() - began).to_seconds() < 60.0, true);
+}
+
+test "a long sheet with many mistakes is read in time, and each has its place" {
+    array<string> parts = [];
+    for (int i = 0; i < 8000; i++) {
+        parts.push(".a{i} \{\n    width: {i}px;\n    widht: 2px;\n}\n");
+    }
+    duration began = time.monotonic();
+    css.loose_sheet s = css.parse_loose(parts.join(""));
+    test.equal([s.sheet.rules.length, s.dropped.length], [8000, 8000]);
+    test.equal((time.monotonic() - began).to_seconds() < 60.0, true);
+    // The first line, the middle of one, an empty one, and the last without an end.
+    foreach (["b" => "1:2", "\n\n  }" => "3:3", "a \{ width: 1px; }\r\nb \{\r\n  c: 1px;\r\n}" => "3:3", "a \{\n  width: 1px;\n\n" => "1:3", "\n/* never closed" => "2:1"] as text => place) {
+        if (r = css.parse(text) is) {
+            css.sheet: test.fail(text);
+            css.bad_css: test.equal(text + r.text_line + ":" + r.text_column, text + place);
+            error: test.fail(text);
+        }
+    }
+}
+
+// The tags of the rules in a sheet that is read as in a browser, each with the values of
+// its declarations.
+fn left(string text): string {
+    return css.parse_loose(text).sheet.rules.map(fn(css.rule r) => r.selectors.map(fn(css.selector s) => (s.parts.last() ?? css.compound()).tag).join(",") + r.declarations.map(fn(css.declaration d) => " " + css.written(d.value)).join("")).join("; ");
+}
+
+test "a backslash before the end of a line is no part of a name" {
+    // CSS Syntax, 4.3.8: it is a sign that no value has, so its declaration is left out,
+    // and what comes after that counts. Each of these went on for ever, or could have.
+    foreach ([
+        "a \{ width: 1px\\\n}" => "a",
+        "a \{ width: 1px\\\n; height: 2px } b \{ width: 3px }" => "a 2px; b 3px",
+        "a \{ width\\\n: 1px; height: 2px }" => "a 2px",
+        "a \{ \\\nwidth: 1px; height: 2px }" => "a 2px",
+        "a \{ width: calc(1px + \\\n2px); height: 2px }" => "a 2px",
+        "a \{ width: \\\r\n1px; height: 2px }" => "a 2px",
+        "a \{ color: #\\\nfff; height: 2px }" => "a 2px",
+        "a \{ grid-column-start: [\\\n]; height: 2px }" => "a 2px",
+        "a \{ background-image: url(x\\\ny); height: 2px }" => "a 2px",
+        "a\\\n \{ width: 1px } b \{ width: 3px }" => "b 3px",
+        "a[b=\\\n] \{ width: 1px } b \{ width: 3px }" => "b 3px",
+        "@media \\\n \{ a \{ width: 1px } } b \{ width: 3px }" => "b 3px",
+        "\\\n" => "",
+        // In a string the line goes on.
+        "a \{ content: \"x\\\ny\" }" => "a \"xy\"",
+    ] as text => want) {
+        test.equal(text + " " + left(text), text + " " + want);
+    }
+    // At the end of the text it stands for U+FFFD, and for nothing in a string.
+    test.equal(left("a \{ --y: x\\"), "a x\u{FFFD}");
+    test.equal(left("a \{ content: \"x\\"), "a \"x\"");
+    test.equal(left("a \{ width: 1px } \\"), "a 1px");
+    test.equal([refusal("a \{ width: 1px\\\n}"), refusal("a\\\n\{}"), refusal("a \{ width: 1px\\")], ["unexpected `\\` in a value", "unexpected `\\` in a selector", "unexpected `\\` in a value"]);
+    test.equal([css.parse_value("red\\") is error, css.parse_value("\\") is error, css.parse_selectors("a\\\n") is error], [true, true, true]);
+    // With an address the `)` may have one before it.
+    test.equal(left("a \{ background-image: url(x\\)y); height: 2px }"), "a url(\"x)y\") 2px");
+}
+
+test "what is in too many others is left out, and the rest counts" {
+    // Each of these ended the program.
+    int n = 20000;
+    foreach (["calc(", "(", "color-mix(in srgb, red, ", "x("] as open) {
+        test.equal(open + left("a \{ height: 1px; width: " + open.repeat(n) + "1px" + ")".repeat(n) + "; height: 2px }"), open + "a 1px 2px");
+        test.equal(open + left("a \{ height: 1px; width: " + open.repeat(n)), open + "a 1px");
+    }
+    foreach ([":not(", ":is(", ":has(", ":nth-child(1 of ", "@media (", "@supports ("] as open) {
+        string many = open.starts_with("@") ? open + "(".repeat(n) : open.repeat(n);
+        test.equal(open + left(many + "a" + ")".repeat(n + 1) + " \{ a \{ height: 2px } } b \{ width: 3px }"), open + "b 3px");
+    }
+    test.equal(left("a \{ ".repeat(n) + "width: 1px" + "}".repeat(n) + " b \{ width: 3px }").contains("b 3px"), true);
+    // A hundred are not too many.
+    test.equal(left("a \{ width: " + "calc(".repeat(99) + "1px" + ")".repeat(99) + " }"), "a 1px");
+    test.equal(refusal(":not(".repeat(99) + "a" + ")".repeat(99) + " \{ width: 1px }"), "");
+    test.equal(refusal("a \{ ".repeat(99) + "width: 1px" + "}".repeat(99)), "");
+    test.equal(refusal("a \{ width: " + "calc(".repeat(101) + "1px" + ")".repeat(101) + " }"), "more than 100 brackets in each other");
+}
+
+test "selectors and variables that double at each step have a limit" {
+    duration began = time.monotonic();
+    // Forty rules with two selectors would be a million million.
+    test.equal(left("a, b \{ ".repeat(40) + "width: 9px; " + "}".repeat(40) + " i \{ width: 3px }").ends_with("i 3px"), true);
+    page p = try show(".a, .b \{ ".repeat(12) + "width: 9px; " + "}".repeat(12) + " .a \{ .b \{ width: 50px; height: 5px; } }", "a(b)");
+    test.equal(p.box("b"), [0, 0, 50, 5]);
+    // In a sheet with so many that they are not written out, each still finds its elements
+    // and counts as much.
+    string many = ".x, ".repeat(299) + ".x" + " \{ " + ("& .y, " + "&, ".repeat(98) + "&" + " \{ width: 1px }").repeat(20) + " }";
+    page q = try show(many + " .a, .q \{ .b, .c \{ width: 50px; height: 5px; } & > .d \{ width: 20px; height: 5px } } .d \{ width: 80px; }", "a(b d(c))");
+    test.equal([q.box("b"), q.box("d"), q.box("c")], [[0, 0, 50, 5], [0, 5, 20, 5], [0, 5, 50, 5]]);
+    // A variable that has the one before it twice. The first way fills the memory, the
+    // second one only takes for ever.
+    foreach (["1px", ""] as first) {
+        string s = ".a \{ --v0:" + first + "; --w: 30px; ";
+        for (int i = 0; i < 50; i++) {
+            int next = i + 1;
+            s += "--v{next}: var(--v{i}) var(--v{i}); ";
+        }
+        page r = try show(s + "height: 5px; width: var(--v50); min-width: var(--w); }", "a");
+        test.equal(r.box("a"), [0, 0, 200, 5]);
+    }
+    string deep = ".a \{ --v0: 1px; ";
+    for (int i = 0; i < 1000; i++) {
+        int next = i + 1;
+        deep += "--v{next}: " + "x(".repeat(50) + "var(--v{i})" + ")".repeat(50) + "; ";
+    }
+    test.equal((try show(deep + "height: 5px; width: var(--v1000); }", "a")).box("a"), [0, 0, 200, 5]);
+    test.equal((time.monotonic() - began).to_seconds() < 60.0, true);
+}
+
+test "a syntax in a sheet that is none is a mistake" {
+    // `>` was read for ever when a value was compared with it.
+    foreach ([">", "", "<length", "]", "<length>#+", "a b", "a |", "<'width'>"] as bad) {
+        test.equal(bad + refusal("@property --x \{ syntax: \"" + bad + "\"; inherits: true; initial-value: 1px }").contains("`syntax`"), bad + true);
+        test.equal(bad + refusal(".a \{ width: attr(data-w type(" + bad + "), 1px) }").contains("type()"), bad + true);
+    }
+    foreach (["*", "<length>", "<length># | auto", "<color>+|none"] as good) {
+        test.equal(good + refusal("@property --x \{ syntax: \"" + good + "\"; inherits: true; initial-value: auto }"), good);
+    }
+}
+
+test "a sheet that takes itself in is a mistake" {
+    string path = "/tmp/ppl-css-" + process.id() + ".css";
+    try fs.write_text(path, "@import \"" + (path.split("/").last() ?? "") + "\"; a \{ width: 1px }");
+    string says = "";
+    if (s = css.load(path) is) {
+        error: says = s.message;
+        css.sheet: {}
+    }
+    try fs.remove(path);
+    test.equal(says.contains("takes itself in"), true);
+}
+
+test "many layers and many rules for one class are read in time" {
+    duration began = time.monotonic();
+    array<string> names = [];
+    for (int i = 0; i < 20000; i++) {
+        names.push("l{i}");
+    }
+    page p = try show("@layer " + names.join(", ") + "; @layer l3 \{ .a \{ height: 7px } } @layer l2 \{ .a \{ height: 5px } } " + ".a \{ width: 9px }".repeat(20000) + " .a \{ width: 40px }", "a");
+    test.equal(p.box("a"), [0, 0, 40, 7]);
+    test.equal((time.monotonic() - began).to_seconds() < 60.0, true);
+}
+
+test "huge lengths, letters and zooms end at a limit" {
+    page p = try show(".a, .b, .c, .d \{ height: 5px; } .a \{ width: 1e30px; } .b \{ width: calc(1e30px * 1e30); } .c \{ width: 50%; margin-left: -1e30px; } .d \{ width: 30px; } .e \{ font-size: 1e30px; height: 5px } .f \{ zoom: 1e9; height: 1px } .g \{ font-size: 1e30rem; zoom: 1000 }", "a b c d e f(g)");
+    test.equal([p.box("a").get(2) ?? 0, p.box("b").get(2) ?? 0, p.box("c").get(0) ?? 0], [33554428, 33554428, -33554428]);
+    test.equal(p.box("d"), [0, 15, 30, 5]);
+    test.equal([p.get("e").computed.font_size, p.get("g").computed.font_size], [10000.0, 10000.0]);
+    page q = try show(".a \{ transform: scale(1e9); background: #f00; width: 10px; height: 10px; transform-origin: 0 0; } .b \{ rotate: 1e30deg; height: 5px }", "a b");
+    test.equal([q.color(0, 0), q.color(199, 99)], [RED, RED]);
+}
+
+test "a grid has at most 10000 lines on each side of the first one" {
+    duration began = time.monotonic();
+    page p = try show(".g \{ display: grid; grid-auto-rows: 1px; grid-auto-columns: 1px; } .a \{ grid-row: 1000000000; } .b \{ grid-area: 1 / 1 / span 1000000000 / span 1000000000; } .c \{ grid-column: 3 }", "g(a b c)");
+    // The second one is in 10000 columns of all rows, so the first one goes beside it.
+    test.equal([p.box("a"), p.box("b")], [[10000, 9999, 1, 1], [0, 0, 10000, 10000]]);
+    page q = try show(".g \{ display: grid; grid-template-columns: repeat(1000000000, 1px 2px); grid-auto-rows: 5px } .b \{ grid-column: -1000000000 / 1000000000; }", "g(a b)");
+    test.equal([q.box("a").get(2) ?? 0, (q.box("b").get(2) ?? 0) > 10000 ? 1 : 0], [1, 1]);
+    // Items beside a large one still find the places that are free.
+    page r = try show(".g \{ display: grid; grid-template-columns: repeat(10, 10px); grid-auto-rows: 1px; } .a \{ grid-row: span 200; grid-column: span 9 }", "g(a b c d)");
+    test.equal([r.box("a"), r.box("b"), r.box("c"), r.box("d")], [[0, 0, 90, 200], [90, 0, 10, 1], [90, 1, 10, 1], [90, 2, 10, 1]]);
+    page s = try show(".t \{ display: grid; grid-template-columns: repeat(auto-fill, 0.0001px); }", "t(a b)");
+    test.equal(s.box("t").get(2), 200);
+    test.equal((time.monotonic() - began).to_seconds() < 60.0, true);
+}
+
+test "columns, and what is higher than all of them, have a limit" {
+    duration began = time.monotonic();
+    page p = try show(".c \{ column-count: 1000000000; column-gap: 0; } .a \{ height: 10px; }", "c(a b.a)");
+    test.equal(p.box("c"), [0, 0, 200, 1]);
+    foreach ([".c \{ columns: 3; height: 1px } .a \{ height: 1e9px; border: 1px dotted red; }", ".c \{ columns: 2; height: 0 } .a \{ font-size: 1e9px; border: 1e9px dashed red; overflow: hidden }", ".c \{ columns: 2 } .a \{ line-height: 1e9; box-shadow: 0 0 1e30px 1e30px red }", ".c \{ column-width: 1e-30px; column-gap: 0 }"] as sheet) {
+        page q = try show(sheet + " .d \{ height: 7px; }", "d c(a(b) e.a)");
+        test.equal(q.box("d"), [0, 0, 200, 7]);
+    }
+    test.equal((time.monotonic() - began).to_seconds() < 90.0, true);
+}
+
+test "tiny pictures of a background, thin dashes and very soft shadows are painted in time" {
+    duration began = time.monotonic();
+    string sheet = "div \{ width: 40px; height: 20px; } ";
+    foreach (["0.001px 0.001px", "0.0001%", "1e-30px 5px", "0.1px"] as size) {
+        page p = try show(sheet + ".a \{ background: linear-gradient(#f00, #f00); background-size: " + size + " } .b \{ background: #00f; mask: linear-gradient(red, red); mask-size: " + size + " }", "a b");
+        test.equal([size => [p.color(10, 10), p.color(10, 30)]], [size => [RED, BLUE]]);
+    }
+    // One that is far larger than the window: what is seen of it is where it was.
+    page large = try show(".a \{ width: 200px; height: 100px; background: linear-gradient(#f00 0 50%, #00f 50%); background-size: 200000px 200000px; background-position: 0 -99950px; }", "a");
+    test.equal([large.color(100, 10), large.color(100, 90)], [RED, BLUE]);
+    foreach (["border: 0.001px dotted red; width: 1e9px; height: 1e9px; border-radius: 50%", "outline: 1e30px dashed red", "box-shadow: 0 0 1e30px 1e30px red, inset 0 0 1e30px red", "filter: blur(1e30px) drop-shadow(1e30px 0 1e30px red)", "border: 1e30px solid; border-image: linear-gradient(red, blue) 1 round", "text-decoration: underline wavy; font-size: 1e9px; -webkit-text-stroke: 1e9px red", "shape-outside: inset(0); shape-margin: 1e30px; float: left; height: 1e30px", "backdrop-filter: blur(1e9px); opacity: 0.5; width: 1e9px; height: 1e9px"] as how) {
+        page p = try show(sheet + ".a \{ " + how + " } .b \{ position: absolute; top: 60px; left: 0; background: #008000; }", "a b");
+        test.equal([how => p.color(10, 70)], [how => GREEN]);
+    }
+    test.equal((time.monotonic() - began).to_seconds() < 90.0, true);
+}
+
+test "counters and the cells of a table have a limit" {
+    duration began = time.monotonic();
+    // As long as a number that is written with digits.
+    string sheet = "@counter-style long \{ system: extends decimal; pad: 1000000000 '0'; } @counter-style one \{ system: additive; additive-symbols: 1 'I'; } div \{ float: left; clear: left; height: 5px; counter-reset: n 1000 } ";
+    page p = try show(sheet + ".a::before \{ content: counter(n, long) } .b::before \{ content: counter(n, one) } .c::before \{ content: counter(n) }", "a b c");
+    test.equal([p.box("a").get(2) ?? 0, p.box("b").get(2) ?? 0], [p.box("c").get(2) ?? 0, p.box("c").get(2) ?? 0]);
+    page q = try show(".a \{ counter-reset: n 1e30; counter-increment: n 99999999999999999999 } .a::before \{ content: counter(n) } .b \{ height: 5px }", "a b");
+    test.equal(q.box("b").get(3), 5);
+    ui.app a = new ui.app();
+    ui.window w = try a.open_canvas("t", 200, 100, 1.0);
+    w.style = try css.parse("body \{ padding: 0 } .t \{ display: table; border-spacing: 0 } .r \{ display: table-row } .c \{ display: table-cell; width: 10px; height: 5px; padding: 0 }");
+    element t = new element("div");
+    discard t.add_class("t");
+    array<element> all = [];
+    for (int i = 0; i < 40; i++) {
+        element r = new element("div");
+        discard r.add_class("r");
+        for (int k = 0; k < 3; k++) {
+            element c = new element("div");
+            discard c.add_class("c");
+            if (i == 0) {
+                discard c.set_attribute(k == 1 ? "rowspan" : "colspan", "1000000000");
+            }
+            discard r.append(c);
+            all.push(c);
+        }
+        discard t.append(r);
+    }
+    discard w.body.append(t);
+    discard a.turn();
+    // The second one of the first row is beside all of the rows.
+    test.equal([all.get(1)?.frame.h ?? 0.0, all.get(3)?.frame.y ?? 0.0], [200.0, 5.0]);
+    test.equal((time.monotonic() - began).to_seconds() < 60.0, true);
+}
+
+// The weight of the last selector of a sheet.
+fn weight(string text): !int {
+    css.sheet s = try css.parse(text);
+    return s.rules.last()?.selectors.last()?.specificity ?? -1;
+}
+
+test "selectors: an id counts more than any number of classes" {
+    string many = ".c".repeat(300);
+    test.equal((try weight("#a \{ top: 0 }")) > (try weight(many + " \{ top: 0 }")), true);
+    test.equal((try weight(".a \{ top: 0 }")) > (try weight("b ".repeat(300) + "\{ top: 0 }")), true);
+    // The parts are added up each by itself.
+    test.equal(try weight("#a .b.c p \{ top: 0 }"), css.ONE_ID + 2 * css.ONE_CLASS + css.ONE_TAG);
+    test.equal(try weight("#a \{ .b &:is(.c, p) \{ top: 0 } }"), css.ONE_ID + 2 * css.ONE_CLASS);
+    test.equal(try weight(":where(#a) p:not(.b, #c) \{ top: 0 }"), css.ONE_ID + css.ONE_TAG);
+    test.equal(try weight("#a, .b \{ p:is(&, i) \{ top: 0 } }"), css.ONE_ID + css.ONE_TAG);
+    // However long it is, it does not overflow.
+    test.equal(try weight("#a".repeat(3000) + ".b".repeat(3000) + " \{ top: 0 }"), 1023 * css.ONE_ID + 1023 * css.ONE_CLASS);
+    // And so on a page: what `:is()` counts is the id in it.
+    page p = try show(".x \{ height: 10px } :is(#one, .x) \{ background: #008000 } " + ".x".repeat(150) + " \{ background: #ff0000 }", "x");
+    test.equal(p.color(5, 5), GREEN);
+}
+
+const string WEB = ':root { --defaults: web; } body { margin: 0; padding: 0; } * { display: block; } #text { display: inline; } .s { width: 100px; height: 100px; overflow: auto; } ';
+
+test "what stands out of a box in one that scrolls can be scrolled to" {
+    fn(string, string): !element scroller = fn(string rules, string tree): !element {
+        return (try show(WEB + rules, tree)).get("s");
+    };
+    element s = try scroller('.a { height: 50px; } .b { height: 300px; width: 20px; }', "s(a(b))");
+    test.equal([s.bar_v, s.bar_h], [true, false]);
+    test.equal(s.scroll_h, 300.0);
+    // Through more boxes, and to the side.
+    s = try scroller('.a, .c { height: 50px; } .b { height: 10px; width: 400px; }', "s(a(c(b)))");
+    test.equal([s.bar_v, s.bar_h], [false, true]);
+    // Not what is hidden, cut, or kept apart in the box between.
+    foreach (["overflow: hidden", "overflow: clip", "contain: paint", "contain: layout"] as how) {
+        s = try scroller('.a { height: 50px; HOW; } .b { height: 300px; }'.replace("HOW", how), "s(a(b))");
+        test.equal(how + (s.bar_v ? ": a bar" : ""), how);
+    }
+    // Cut further out.
+    s = try scroller('.a { height: 50px; overflow: clip; overflow-clip-margin: 70px; } .b { height: 300px; }', "s(a(b))");
+    test.equal([s.bar_v, s.scroll_h == 120.0], [true, true]);
+    // A margin below 0 at the end takes its room back.
+    s = try scroller('.s { box-sizing: border-box; padding-bottom: 10px; } .b { height: 100px; margin-bottom: -10px; }', "s(b)");
+    test.equal(s.bar_v, false);
+    s = try scroller('.s { overflow: overlay; } .b { height: 101px; }', "s(b)");
+    test.equal(s.bar_v, true);
+}
+
+test "a box as wide as its content has room for the bar in it" {
+    page p = try show(WEB + '.o { float: left; } .s { width: auto; height: 79px; } .b { width: 10px; height: 80px; }', "o(s(b))");
+    test.equal([p.get("s").bar_v, p.get("s").bar_h], [true, false]);
+    test.equal([p.get("b").frame.w, p.get("s").content.w, p.get("o").frame.w > 20.0 ? 1.0 : 0.0], [10.0, 10.0, 1.0]);
+    // Without one it stays as narrow as it was.
+    p = try show(WEB + '.o { float: left; } .s { width: auto; height: 80px; } .b { width: 10px; height: 80px; }', "o(s(b))");
+    test.equal([p.get("o").frame.w, p.get("s").bar_v ? 1.0 : 0.0], [10.0, 0.0]);
+}
+
+test "an empty element makes a line only by what it has along it" {
+    foreach (["padding-top: 5px", "border-bottom: 1px solid red", "margin-top: 3px"] as how) {
+        page p = try show(WEB + '.i { display: inline; } .i { ' + how + "; }", "a(i)");
+        test.equal(how + ": " + p.get("a").frame.h, how + ": 0.0");
+    }
+    foreach (["padding-left: 5px", "border-right: 1px solid red", "margin-left: -3px", "padding-left: 1px; margin-left: -1px"] as how) {
+        page p = try show(WEB + '.i { display: inline; } .i { ' + how + "; }", "a(i)");
+        assert(p.get("a").frame.h > 10.0, how);
+    }
+}
+
+test "letters join with those in the elements beside them" {
+    test.equal(letters.joined("ع"), "\u{FEC9}");
+    test.equal(letters.joined("ع", "ع", "ع"), "\u{FECC}");
+    test.equal(letters.joined("ع", "", "ع"), "\u{FECB}");
+    test.equal(letters.joined("ع", "xع", ""), "\u{FECA}");
+    // Marks between them do not count, and one that joins only backwards ends it.
+    test.equal(letters.joined("ع", "ع\u{64E}", ""), "\u{FECA}");
+    test.equal(letters.joined("ع", "ا", ""), "\u{FEC9}");
+    test.equal(letters.joined("ع", "x", " "), "\u{FEC9}");
+    test.equal(letters.joined("", "ع", "ع"), "");
+}
+
+test "capitals of signs with two letters, and breaks at signs with break-all" {
+    test.equal(letters.capitalized("\u{1C6}a \u{1C9}", false), "\u{1C5}a \u{1C8}");
+    fn(string, string): bool may = fn(string a, string b) => letters.may_break(a, b, "break-all", "auto");
+    test.equal([may("X", "X"), may("X", "\\"), may("/", "X"), may("X", "(")], [true, true, true, true]);
+    test.equal([may("X", "/"), may("\\", "X"), may("X", ")"), letters.may_break("X", "\\", "normal", "auto")], [false, false, false, false]);
+}
+
+test "what is placed on an empty line starts after its indent" {
+    page p = try show(WEB + '.o { text-indent: 20px; width: 100px; height: 20px; } .a { display: inline; position: absolute; width: 10px; height: 10px; } .b { direction: rtl; }', "o(a) o.b(a.c)");
+    test.equal(p.box("a").get(0) ?? -1, 70);
+    p = try show(WEB + '.o { text-indent: 20px; width: 100px; height: 20px; } .a { display: inline; position: absolute; width: 10px; height: 10px; }', "o(a)");
+    test.equal(p.box("a").get(0) ?? -1, 20);
+}
+
+// Words of 30 pixels, in lines of 100.
+const string LINES = '.o { width: 100px; font-size: 10px; line-height: 20px; } .i, .j { display: inline; } .w { display: inline-block; width: 30px; height: 10px; } ';
+
+test "box-decoration-break: clone keeps the edges of an element on each line" {
+    const string TREE = "o(i(a.w ' ' b.w ' ' c.w ' ' d.w))";
+    fn(string, string): !array<array<int>> places = fn(string rules, string tree): !array<array<int>> {
+        page p = try show(WEB + LINES + rules, tree);
+        return ["a", "b", "c", "d"].map(fn(string n) => [p.box(n).get(0) ?? -1, (p.box(n).get(1) ?? -1) / 20]);
+    };
+    fn(array<array<int>>): array<int> rows = fn(array<array<int>> all) => all.map(fn(array<int> a) => a.get(1) ?? -1);
+    // Only the first line has the padding at its start, or each of them.
+    array<array<int>> cut = try places('.i { padding: 0 12px; }', TREE);
+    test.equal([cut.get(0)?.get(0) ?? -1, cut.get(2)?.get(0) ?? -1], [12, 0]);
+    array<array<int>> each = try places('.i { padding: 0 12px; box-decoration-break: clone; }', TREE);
+    test.equal([each.get(0)?.get(0) ?? -1, each.get(2)?.get(0) ?? -1], [12, 12]);
+    test.equal(rows(each), [0, 0, 1, 1]);
+    // What has no room beside the padding at the end goes to the next line.
+    test.equal(rows(try places('.i { padding: 0 20px; box-decoration-break: clone; }', TREE)), [0, 1, 2, 3]);
+    // One in the other, and from right to left.
+    each = try places('.i { padding: 0 5px; -webkit-box-decoration-break: clone; } .j { padding: 0 7px; box-decoration-break: clone; }', "o(i(j(a.w ' ' b.w ' ' c.w ' ' d.w)))");
+    test.equal([each.get(0)?.get(0) ?? -1, each.get(2)?.get(0) ?? -1], [12, 12]);
+    each = try places('.o { direction: rtl; } .i { padding: 0 12px; box-decoration-break: clone; }', TREE);
+    test.equal([each.get(0)?.get(0) ?? -1, each.get(2)?.get(0) ?? -1], [58, 58]);
+}
+
+test "lines at text go by the font of the block that it is in" {
+    page p = try show(WEB + '.o { text-decoration: underline; font-size: 80px; } .a { font-size: 16px; } .i { display: inline; font-size: 48px; } .c { display: contents; text-decoration: underline; font-size: 16px; } .t { text-decoration: underline; text-decoration-thickness: 2.7px; }', "o(a('x' i('y'))) q(c('z')) t('v')");
+    fn(string): array<int> widths = fn(string n) => inks.lines_of(p.get(n)).map(fn(draw.text_line l) => int(l.width));
+    test.equal([widths("o"), widths("a"), widths("i")], [[5], [1], [1]]);
+    test.equal([widths("c"), widths("t")], [[], [2]]);
+}
+
+test "the edges of text that goes the other way than its line are at its own sides" {
+    fn(string): !array<int> places = fn(string rules): !array<int> {
+        page p = try show(WEB + '.o { width: 200px; font-size: 10px; } .i { display: inline; margin-left: 5px; margin-right: 20px; } .w { display: inline-block; width: 30px; height: 10px; } ' + rules, "o(a.w i(b.w) c.w)");
+        return ["a", "b", "c"].map(fn(string n) => p.box(n).get(0) ?? -1);
+    };
+    test.equal(try places(""), [0, 35, 85]);
+    // In a line from the right too the left margin is at the left.
+    test.equal(try places('.o { direction: rtl; }'), [170, 120, 85]);
+}
+
+test "a margin in parts of a width goes by the block that it is in" {
+    page p = try show(WEB + '.o { width: 400px; } .a { width: 200px; } .b { margin-top: 10%; height: 10px; }', "o(a(b))");
+    test.equal(p.box("b").get(1) ?? -1, 20);
+}
+
+test "rows of a table do not cut what is in them" {
+    page p = try show(WEB + '.t { display: table; } .g { display: table-row-group; overflow: hidden; } .r { display: table-row; overflow: hidden; } .c { display: table-cell; overflow: hidden; }', "t(g(r(c('x'))))");
+    test.equal(["g", "r", "c"].map(fn(string n) => boxes.facts_of(p.get(n)).over_x), ["visible", "visible", "hidden"]);
+}
+
+test "beside a float a block takes the room that is left, however wide its content is" {
+    const string CSS = '.o { width: 200px; } .f { float: left; width: 80px; height: 30px; } .w { width: 150px; height: 10px; } ';
+    fn(string): !array<int> place = fn(string rules): !array<int> {
+        page p = try show(WEB + CSS + rules, "o(f m(w))");
+        return p.box("m").slice(0, 3);
+    } using (CSS);
+    test.equal(try place('.m { overflow: hidden; }'), [80, 0, 120]);
+    test.equal(try place('.m { display: flex; }'), [80, 0, 120]);
+    // A table is as wide as what is in it.
+    test.equal((try place('.m { display: table; }')).slice(0, 2), [0, 30]);
+}
+
+test "a block in text is behind what floats, and moves with the text as a float does" {
+    const string CSS = '.o { width: 100px; } .i { display: inline; } .f { float: left; width: 20px; height: 20px; background: #ff0000; } .b { height: 40px; background: #0000ff; } ';
+    page p = try show(WEB + CSS, "o(f i(b))");
+    test.equal([p.color(10, 10), p.color(50, 10)], [[15, 0, 0], [0, 0, 15]]);
+    p = try show(WEB + CSS, "o(i(f b))");
+    test.equal([p.color(10, 10), p.color(50, 10)], [[15, 0, 0], [0, 0, 15]]);
+    p = try show(WEB + CSS + '.i { position: relative; left: 30px; }', "o(i(f b))");
+    test.equal([p.box("f").get(0) ?? -1, p.box("b").get(0) ?? -1], [30, 30]);
+    test.equal([p.color(40, 10), p.color(80, 10)], [[15, 0, 0], [0, 0, 15]]);
+}
+
+test "only the side that is there makes a line before a block in text" {
+    page p = try show(WEB + '.i { display: inline; padding-right: 10px; } .b { height: 10px; }', "o(i(b))");
+    test.equal(p.box("b").get(1) ?? -1, 0);
+    p = try show(WEB + '.i { display: inline; padding-left: 10px; font-size: 10px; line-height: 20px; } .b { height: 10px; }', "o(i(b))");
+    test.equal(p.box("b").get(1) ?? -1, 20);
+}

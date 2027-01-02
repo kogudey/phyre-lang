@@ -1,0 +1,1021 @@
+// The questions an editor asks: hover, go to definition, references,
+// rename, completion and the outline of a file.
+import std.env;
+import std.fs;
+import sema.types;
+import sema.types.{ty};
+import sema.body;
+import sema.matrix;
+import sema.checker;
+import sema.index;
+import sema.index.{def, link, sp};
+import sema.load;
+import syntax.ast.{node};
+import syntax.format;
+import cli.host;
+import cli.paths;
+import lsp.analysis;
+import lsp.blocks;
+import lsp.analysis.{analysis as checked, doc};
+import lsp.json;
+import lsp.json.{jv};
+import lsp.pos;
+import lsp.server.{server};
+
+// A request the server cannot carry out: the protocol's error code and why.
+error record refusal {
+    int code;
+}
+
+fn refuse(string why): refusal {
+    return refusal(code: -32803, message: why);
+}
+
+// The file and the byte a request is about, with the checked program.
+class spot {
+    body.bodyck program;
+    index.index names;
+    construct(public server s, public checked a, body.bodyck program, index.index names, public int file, public int off) {
+        this.program = program;
+        this.names = names;
+    }
+
+    // Whether the place holds the byte the request is about.
+    fn inside(sp x): bool {
+        return x.f == this.file && x.lo <= this.off && this.off <= x.hi;
+    }
+}
+
+fn int_at(jv params, string path): int {
+    return params.at(path).int_of() ?? -1;
+}
+
+// `everywhere` is for what asks about other files too, such as every use of a
+// name.
+fn spot_of(server s, jv params, bool everywhere = false): ?spot {
+    ?string path = pos.uri_path(params.at("textDocument.uri").str() ?? "");
+    if (path is null || params.at("position.line").int_of() is null || params.at("position.character").int_of() is null) {
+        return null;
+    }
+    string k = paths.file_key(path);
+    checked a = s.analysis_for(k);
+    int file = a.file_of(k);
+    ?body.bodyck b = a.program;
+    ?index.index names = everywhere ? a.all_names() : a.names_in(file);
+    if (file < 0 || b is null || names is null) {
+        return null;
+    }
+    int off = (new pos.lines(a.text(file))).offset(int_at(params, "position.line"), int_at(params, "position.character"), s.utf8);
+    return new spot(s, a, b, names, file, off);
+}
+
+// The name under the cursor and its declaration.
+fn name_at(spot at): ?link {
+    ?link best = null;
+    foreach (at.names.refs as r) {
+        if (at.inside(r.from) && (best is null || r.from.hi - r.from.lo < best.from.hi - best.from.lo)) {
+            best = r;
+        }
+    }
+    if (best is link) {
+        return best;
+    }
+    foreach (at.names.defs as d) {
+        if (at.inside(d.at) && (best is null || d.at.hi - d.at.lo < best.from.hi - best.from.lo)) {
+            best = link(from: d.at, decl: d.at);
+        }
+    }
+    return best;
+}
+
+fn def_of(index.index names, sp place): ?def {
+    return names.defs.find(fn(def d) => d.at == place);
+}
+
+fn source(checked a, sp s): string {
+    return host.text_of(a.text(s.f).slice(s.lo, s.hi));
+}
+
+fn range_at(spot at, sp s): jv {
+    return (new pos.lines(at.a.text(s.f))).range(s.lo, s.hi, at.s.utf8);
+}
+
+// Where a name is, or nothing in the standard library, which is not on disk
+// for an editor to open.
+fn location(spot at, sp s): ?jv {
+    if (at.a.is_std(s.f)) {
+        return null;
+    }
+    return json.obj().set("uri", json.text(at.s.uri_of(at.a.keys.get(s.f) ?? ""))).set("range", range_at(at, s));
+}
+
+// The words of a text, whatever spaces are between them.
+fn words(string s): array<string> {
+    string one = s.replace("\n", " ").replace("\r", " ").replace("\t", " ");
+    return one.split(" ").filter(fn(string w) => w != "");
+}
+
+// The text without any of the characters `ends` at its end.
+fn cut_end(string s, string ends): string {
+    string out = s;
+    while (out != "" && ends.contains(out.slice(out.length - 1))) {
+        out = out.slice(0, out.length - 1);
+    }
+    return out;
+}
+
+// A declaration as the hover shows it; `used` is the place whose type it has
+// there after narrowing, or none.
+fn describe(spot at, def d, ?sp used): string {
+    string code = "";
+    if (d.kind == index.D_LOCAL || d.kind == index.D_PARAM) {
+        int t = used is sp ? at.names.typed.get(used.f, used.lo, used.hi, d.ty) : d.ty;
+        code = t >= 0 ? "{d.name}: " + at.program.show(t) : source(at.a, d.head);
+    } elseif (d.from_block) {
+        code = "{d.name}: " + written_type(at.names, d.ty);
+    } else {
+        // One line per line of the head, without the body's indentation.
+        array<string> lines = source(at.a, d.head).split("\n").map(fn(string l) => l.trim());
+        code = cut_end(lines.filter(fn(string l) => l != "").join("\n"), "\{ ");
+    }
+    string out = "```ppl\n{code}\n```";
+    if (d.kind == index.D_LOCAL) {
+        out += "\nlocal";
+    } elseif (d.kind == index.D_PARAM) {
+        out += "\nparameter";
+    } elseif (d.kind == index.D_TPARAM) {
+        out += "\ntype parameter";
+    } elseif (d.from_block) {
+        out += "\nin the DSL block";
+    } elseif (d.container != "") {
+        out += "\nin `{d.container}`";
+    }
+    if (d.has_doc) {
+        out += "\n\n" + d.doc.trim();
+    }
+    return out;
+}
+
+// The type of a field that a plugin declares. For a class that only the
+// plugin knows, as one that it makes for a component with others in it, this
+// is the class that one extends.
+fn written_type(index.index names, int t): string {
+    body.bodyck b = names.b;
+    ty x = b.c.t.get(t);
+    int k = x.k == types.K_CLASS ? x.a : -1;
+    while (k >= 0 && b.c.cls(k).parent >= 0 && names.is_made(k)) {
+        k = b.c.cls(k).parent;
+    }
+    return k >= 0 ? b.c.cls(k).name : (t >= 0 ? b.show(t) : "?");
+}
+
+// The places of the typed expressions in file `f`.
+fn typed_in(index.index names, int f): array<sp> {
+    return names.typed.file(f).places().keys().map(fn(int k) => sp(f: f, lo: k >> 32, hi: k & 0xffffffff));
+}
+
+fn type_at(index.index names, sp x): int {
+    return names.typed.get(x.f, x.lo, x.hi, 0);
+}
+
+fn markdown(string s): jv {
+    return json.obj().set("kind", json.text("markdown")).set("value", json.text(s));
+}
+
+fn hover(server s, jv params): !jv {
+    ?jv told = blocks.tip(s, params);
+    if (told is jv) {
+        return told;
+    }
+    ?spot at = spot_of(s, params);
+    if (at is null) {
+        return json.null_value();
+    }
+    ?link hit = name_at(at);
+    ?def d = hit is link ? def_of(at.names, hit.decl) : null;
+    if (hit is link && d is def) {
+        bool is_use = hit.from != hit.decl;
+        // A use's place is the name; a member's type is that of `a.b`.
+        ?sp typed = null;
+        int width = -1;
+        if (is_use) {
+            foreach (typed_in(at.names, hit.from.f) as x) {
+                if (x.hi == hit.from.hi && x.lo <= hit.from.lo && (width < 0 || x.hi - x.lo < width)) {
+                    typed = x;
+                    width = x.hi - x.lo;
+                }
+            }
+        }
+        string text = describe(at, d, typed);
+        if (typed is sp && !d.from_block && (d.kind == index.D_FIELD || d.kind == index.D_CONST)) {
+            string shown = at.program.show(type_at(at.names, typed));
+            if (!says(source(at.a, d.head), shown)) {
+                text += "\n\nhere: `{shown}`";
+            }
+        }
+        return json.obj().set("contents", markdown(text)).set("range", range_at(at, hit.from));
+    }
+    // Not a name: the type of the smallest expression here.
+    ?sp best = null;
+    int width = -1;
+    foreach (typed_in(at.names, at.file) as x) {
+        if (at.inside(x) && x.hi > x.lo && (width < 0 || x.hi - x.lo < width)) {
+            best = x;
+            width = x.hi - x.lo;
+        }
+    }
+    if (best is null) {
+        return json.null_value();
+    }
+    string shown = at.program.show(type_at(at.names, best));
+    return json.obj().set("contents", markdown("```ppl\n{shown}\n```")).set("range", range_at(at, best));
+}
+
+// Whether the declaration `head` writes the type `shown` already.
+fn says(string head, string shown): bool {
+    bytes b = head.bytes();
+    int run = 0;
+    for (int i = 0; i <= b.length; i++) {
+        int c = b.get(i) ?? 32;
+        bool word = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c >= 128 || c == 95 || c == 60 || c == 62 || c == 63 || c == 33 || c == 124 || c == 44;
+        if (!word) {
+            if (host.text_of(b.slice(run, i)) == shown) {
+                return true;
+            }
+            run = i + 1;
+        }
+    }
+    return false;
+}
+
+fn definition(server s, jv params): !jv {
+    ?spot at = spot_of(s, params);
+    ?link hit = at is spot ? name_at(at) : null;
+    if (at is null || hit is null) {
+        return json.null_value();
+    }
+    return location(at, hit.decl) ?? json.null_value();
+}
+
+// The places in order, each once.
+fn in_order(array<sp> places): array<sp> {
+    array<sp> all = places.sorted(fn(sp a, sp b) => a.f != b.f ? a.f <=> b.f : a.lo <=> b.lo);
+    array<sp> out = [];
+    foreach (all as x) {
+        sp last = out.last() ?? index.nowhere;
+        if (x != last) {
+            out.push(x);
+        }
+    }
+    return out;
+}
+
+// Every place that names the declaration at `decl`, the declaration too.
+fn uses(index.index names, sp decl): array<sp> {
+    array<sp> out = [decl];
+    foreach (names.refs as r) {
+        if (r.decl == decl) {
+            out.push(r.from);
+        }
+    }
+    return in_order(out);
+}
+
+fn references(server s, jv params): !jv {
+    ?spot at = spot_of(s, params, true);
+    ?link hit = at is spot ? name_at(at) : null;
+    if (at is null || hit is null) {
+        return json.null_value();
+    }
+    jv want = params.at("context.includeDeclaration");
+    bool with_decl = want.k != json.J_BOOL || want.flag;
+    array<jv> out = [];
+    foreach (uses(at.names, hit.decl) as x) {
+        ?jv place = location(at, x);
+        if (place is jv && (with_decl || x != hit.decl)) {
+            out.push(place);
+        }
+    }
+    return json.list(out);
+}
+
+fn highlight(server s, jv params): !jv {
+    ?spot at = spot_of(s, params);
+    ?link hit = at is spot ? name_at(at) : null;
+    if (at is null || hit is null) {
+        return json.null_value();
+    }
+    array<jv> out = [];
+    foreach (uses(at.names, hit.decl) as x) {
+        if (x.f == at.file) {
+            out.push(json.obj().set("range", range_at(at, x)).set("kind", json.num(x == hit.decl ? 3 : 2)));
+        }
+    }
+    return json.list(out);
+}
+
+// ------------------------------------------------------------ rename
+
+fn prepare_rename(server s, jv params): !jv {
+    ?spot at = spot_of(s, params);
+    if (at is null) {
+        return json.null_value();
+    }
+    ?link hit = name_at(at);
+    if (hit is null || def_of(at.names, hit.decl) is null) {
+        return refuse("there is no name here that can be renamed");
+    }
+    return json.obj().set("range", range_at(at, hit.from)).set("placeholder", json.text(source(at.a, hit.from)));
+}
+
+// The declarations that must be renamed together with `decl`: the methods
+// it overrides, those that override it, and their interfaces' methods.
+fn family(index.index names, sp decl): array<sp> {
+    array<sp> all = [decl];
+    int before = 0;
+    while (all.length != before) {
+        before = all.length;
+        foreach (names.same as p) {
+            bool one = all.contains(p.from);
+            bool other = all.contains(p.decl);
+            if (one && !other) {
+                all.push(p.decl);
+            } elseif (other && !one) {
+                all.push(p.from);
+            }
+        }
+    }
+    return all;
+}
+
+// Where the places of one file are after its names `at` are written with
+// `grown` more bytes each.
+class moves {
+    map<int, array<sp>> at = [];
+    construct(public int grown) {}
+
+    fn moved(int f, int off): int {
+        int n = 0;
+        foreach (this.at.get(f, []) as e) {
+            if (e.hi <= off) {
+                n++;
+            }
+        }
+        return off + n * this.grown;
+    }
+
+    fn place(checked a, sp s): string {
+        // `/` sorts before every other character of a path.
+        string path = (a.file(s.f).path == "" ? a.file(s.f).shown : a.file(s.f).path).replace("/", "\u{1}");
+        return path + "\u{0}" + body.pad(this.moved(s.f, s.lo), 10) + body.pad(this.moved(s.f, s.hi), 10);
+    }
+}
+
+// What every name of a program means: each use with its declaration, and
+// the pairs of methods that override one another, as text. `m` gives the
+// places they have in the text the result is to be compared with.
+//
+// What a standard library module names is left out: no rename changes it,
+// and the code the compiler adds to `std.json`, `std.sql` and `std.reflect`
+// for the program's types moves with the length of a name.
+fn meanings(checked a, moves m): set<string> {
+    set<string> out = set();
+    ?index.index names = a.all_names();
+    if (names is null) {
+        return out;
+    }
+    foreach (names.refs as p) {
+        if (!a.is_std(p.from.f)) {
+            out.add(m.place(a, p.from) + "\u{0}" + m.place(a, p.decl));
+        }
+    }
+    // A method of the program may override one of the library.
+    foreach (names.same as p) {
+        if (!a.is_std(p.from.f) || !a.is_std(p.decl.f)) {
+            out.add(m.place(a, p.from) + "\u{0}" + m.place(a, p.decl));
+        }
+    }
+    return out;
+}
+
+fn is_name(string s): bool {
+    bytes b = s.bytes();
+    for (int i = 0; i < b.length; i++) {
+        int c = b[i];
+        bool letter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+        if (!letter && !(i > 0 && c >= 48 && c <= 57)) {
+            return false;
+        }
+    }
+    return !b.is_empty();
+}
+
+fn error_count(checked a): int {
+    return a.diags.filter(fn(checker.cdiag d) => !d.warning).length + a.errors.length;
+}
+
+// Renames a declaration and its uses, then checks the program with the new
+// names. A rename that would add errors, or after which some name would
+// mean something else than before, is refused.
+fn rename(server s, jv params): !jv {
+    // Files that are not open may have changed, and new ones been added.
+    ?string path = pos.uri_path(params.at("textDocument.uri").str() ?? "");
+    if (path is string) {
+        discard s.check(s.unit_for(paths.file_key(path)).u);
+    }
+    ?spot at = spot_of(s, params, true);
+    if (at is null) {
+        return json.null_value();
+    }
+    string new_name = params.get("newName").str() ?? "";
+    if (!is_name(new_name)) {
+        return refuse("`{new_name}` is not a PPL name");
+    }
+    ?link hit = name_at(at);
+    if (hit is null) {
+        return refuse("there is no name here that can be renamed");
+    }
+    if (def_of(at.names, hit.decl) is null) {
+        return refuse("this name is built in and cannot be renamed");
+    }
+    checked a = at.a;
+    string old = source(a, hit.decl);
+    if (source(a, hit.from) != old) {
+        return refuse("this is another name for `{old}`, given by an import; rename `{old}` where it is declared");
+    }
+    if (new_name == old) {
+        return json.obj().set("changes", json.obj());
+    }
+    array<sp> decls = family(at.names, hit.decl);
+    if (decls.any(fn(sp d) => a.is_std(d.f))) {
+        return refuse("`{old}` is declared in the standard library, so it cannot be renamed");
+    }
+    array<sp> spans = [];
+    foreach (decls as d) {
+        foreach (uses(at.names, d) as x) {
+            // An `import … as` name stays as it is.
+            if (source(a, x) == old) {
+                spans.push(x);
+            }
+        }
+    }
+    moves m = new moves(new_name.length - old.length);
+    foreach (in_order(spans) as x) {
+        array<sp> here = m.at.get(x.f, []);
+        here.push(x);
+        m.at[x.f] = here;
+    }
+    // The new texts of every file touched.
+    map<string, doc> docs = s.docs;
+    jv changes = json.obj();
+    foreach (m.at as f => here) {
+        string k = a.keys.get(f) ?? "";
+        bytes src = a.text(f);
+        pos.lines lines = new pos.lines(src);
+        array<jv> edits = [];
+        array<string> parts = [];
+        int from = 0;
+        foreach (here as x) {
+            edits.push(json.obj().set("range", lines.range(x.lo, x.hi, s.utf8)).set("newText", json.text(new_name)));
+            parts.push(host.text_of(src.slice(from, x.lo)));
+            parts.push(new_name);
+            from = x.hi;
+        }
+        parts.push(host.text_of(src.slice(from)));
+        string uri = s.uri_of(k);
+        docs[k] = doc(uri: uri, text: parts.join(""), version: docs.get(k, analysis.no_doc).version);
+        changes = changes.set(uri, json.list(edits));
+    }
+    checked after = s.try_out(a.u, docs);
+    if (error_count(after) > error_count(a)) {
+        string first = after.errors.first() ?? "";
+        foreach (after.diags as d) {
+            string told = d.message;
+            if (!d.warning && !a.diags.any(fn(checker.cdiag o) => o.message == told)) {
+                first = told;
+                break;
+            }
+        }
+        return refuse("renaming to `{new_name}` would make the program wrong: {first}");
+    }
+    set<string> was = meanings(a, m);
+    set<string> now = meanings(after, new moves(0));
+    if (was != now) {
+        array<string> odd = now.difference(was).to_array();
+        foreach (was.difference(now) as x) {
+            odd.push(x);
+        }
+        array<string> p = (odd.sorted().first() ?? "").split("\u{0}");
+        string file = (p.get(0) ?? "").replace("\u{1}", "/");
+        int i = after.files.map(fn(load.file f) => f.path == "" ? f.shown : f.path).index_of(file) ?? 0;
+        int line = (new pos.lines(after.text(i))).line_of(body.num((p.get(1) ?? "").slice(0, 10))) + 1;
+        return refuse("renaming to `{new_name}` would change what the program does: a name would mean something else (at {file}:{line})");
+    }
+    return json.obj().set("changes", changes);
+}
+
+// ------------------------------------------------------------ the outline
+
+static readonly array<int> symbol_kinds = [12, 6, 9, 8, 13, 13, 23, 5, 11, 10, 22, 14, 5, 26];
+
+// Whether `outer` holds the name `x`.
+fn holds(sp outer, sp x): bool {
+    return outer.lo <= x.lo && x.hi <= outer.hi;
+}
+
+fn is_inner(def d): bool {
+    return d.kind == index.D_LOCAL || d.kind == index.D_PARAM || d.kind == index.D_TPARAM;
+}
+
+fn symbol(server s, checked a, index.index names, pos.lines lines, def d, array<jv> children): jv {
+    sp full = holds(d.full, d.at) ? d.full : d.at;
+    return json.obj().set("name", json.text(d.name)).set("detail", json.text(d.from_block ? written_type(names, d.ty) : (d.ty >= 0 ? names.b.show(d.ty) : ""))).set("kind", json.num(symbol_kinds.get(d.kind) ?? 0)).set("range", lines.range(full.lo, full.hi, s.utf8)).set("selectionRange", lines.range(d.at.lo, d.at.hi, s.utf8)).set("children", json.list(children));
+}
+
+// The kinds of tokens that plugins send, and what the protocol calls them.
+static readonly array<string> token_kinds = ["keyword", "string", "number", "comment", "identifier", "operator", "type", "variable"];
+static readonly array<string> token_names = ["keyword", "string", "number", "comment", "property", "operator", "type", "variable"];
+
+// `textDocument/semanticTokens/full`: what the parts of the file's DSL
+// blocks are, as their plugins say (section 14.10). The rest of the file is
+// for the editor, which reads PPL's words by itself.
+fn semantic_tokens(server s, jv params): !jv {
+    ?string path = pos.uri_path(params.at("textDocument.uri").str() ?? "");
+    if (path is null) {
+        return json.null_value();
+    }
+    string k = paths.file_key(path);
+    checked a = s.analysis_for(k);
+    int file = a.file_of(k);
+    array<jv> out = [];
+    if (file >= 0) {
+        pos.lines lines = new pos.lines(a.text(file));
+        int row = 0;
+        int col = 0;
+        foreach (a.file(file).tokens as t) {
+            ?int kind = token_kinds.index_of(t.kind);
+            jv lo = lines.pos(t.lo, s.utf8);
+            int r = lo.get("line").int_of() ?? 0;
+            int c = lo.get("character").int_of() ?? 0;
+            int length = (lines.pos(t.hi, s.utf8).get("character").int_of() ?? 0) - c;
+            if (kind is int && length > 0) {
+                // Each counts from the one before it.
+                foreach ([r - row, r == row ? c - col : c, length, kind, 0] as n) {
+                    out.push(json.num(n));
+                }
+                row = r;
+                col = c;
+            }
+        }
+    }
+    return json.obj().set("data", json.list(out));
+}
+
+fn document_symbols(server s, jv params): !jv {
+    ?string path = pos.uri_path(params.at("textDocument.uri").str() ?? "");
+    if (path is null) {
+        return json.null_value();
+    }
+    string k = paths.file_key(path);
+    checked a = s.analysis_for(k);
+    int file = a.file_of(k);
+    ?body.bodyck b = a.program;
+    ?index.index names = a.names_in(file);
+    if (file < 0 || b is null || names is null) {
+        return json.list([]);
+    }
+    pos.lines lines = new pos.lines(a.text(file));
+    array<def> mine = names.defs.filter(fn(def d) => d.at.f == file && !is_inner(d));
+    array<def> tops = mine.filter(fn(def d) => !d.member);
+    array<jv> out = [];
+    foreach (tops as top) {
+        array<jv> kids = [];
+        foreach (mine as d) {
+            if (d.member && d.container == top.name && holds(top.full, d.at)) {
+                kids.push(symbol(s, a, names, lines, d, []));
+            }
+        }
+        out.push(symbol(s, a, names, lines, top, kids));
+    }
+    // Members of `extend` blocks.
+    foreach (mine as d) {
+        sp place = d.at;
+        if (d.member && !tops.any(fn(def t) => holds(t.full, place))) {
+            out.push(symbol(s, a, names, lines, d, []));
+        }
+    }
+    return json.list(out);
+}
+
+// ------------------------------------------------------------ completion
+
+static readonly array<string> keywords = ["fn", "return", "if", "else", "while", "do", "for", "foreach", "as", "break", "continue", "echo", "record", "class", "resource", "shared", "lock", "interface", "enum", "extends", "implements", "new", "this", "parent", "static", "public", "protected", "private", "readonly", "abstract", "final", "const", "import", "namespace", "try", "default", "is", "null", "true", "false", "discard", "with", "move", "construct", "destruct", "test", "type", "using", "panic"];
+
+static readonly array<string> type_names = ["int", "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "int128", "uint128", "float", "float32", "bool", "string", "bytes", "duration", "decimal", "complex", "complex32", "matrix", "void", "error", "array", "map", "set"];
+
+static readonly array<string> error_fields = ["message", "cause", "file", "line", "function"];
+
+static readonly array<string> array_methods = ["is_empty", "first", "last", "get", "contains", "index_of", "slice", "sorted", "reversed", "join", "map", "filter", "reduce", "find", "any", "all", "push", "pop", "insert", "remove", "clear", "truncate", "sort", "sort_by", "reverse", "sorted_by", "unique", "unique_by", "group_by", "chunk", "zip", "sum", "product", "min", "max", "dot"];
+
+static readonly array<string> map_methods = ["is_empty", "get", "has", "keys", "values", "filter", "remove", "clear"];
+
+static readonly array<string> set_methods = ["is_empty", "has", "add", "remove", "clear", "to_array", "union", "intersect", "difference"];
+
+static readonly array<int> completion_kinds = [3, 2, 4, 5, 6, 6, 22, 7, 8, 13, 20, 21, 7, 25];
+
+// The names an editor offers, each once.
+class offers {
+    array<jv> items = [];
+    set<string> seen = set();
+    construct(public checked a, public body.bodyck b, public index.index names) {}
+
+    fn add(string label, int kind, string detail) {
+        if (this.seen.add(label)) {
+            this.items.push(json.obj().set("label", json.text(label)).set("kind", json.num(kind)).set("detail", json.text(detail)));
+        }
+    }
+
+    fn all(array<string> labels, int kind) {
+        foreach (labels as l) {
+            this.add(l, kind, "");
+        }
+    }
+
+    fn add_def(def d) {
+        string detail = "";
+        if ((d.kind == index.D_LOCAL || d.kind == index.D_PARAM) && d.ty >= 0) {
+            detail = this.b.show(d.ty);
+        } elseif (d.from_block) {
+            detail = written_type(this.names, d.ty);
+        } else {
+            detail = cut_end(words(source(this.a, d.head)).join(" "), "\{ ;");
+        }
+        this.add(d.name, completion_kinds.get(d.kind) ?? 0, detail);
+    }
+
+    // Members of a type, by the name of its declaration: all of them, or
+    // only those with or without an object.
+    fn members(string owner, bool pick = false, bool statics = false) {
+        // `box<int>` is declared as `box`.
+        string name = owner.split("<").first() ?? owner;
+        foreach (this.names.defs as d) {
+            if ((d.makes_field_of == "" || d.makes_field_of != name) && (!d.member || d.container != name)) {
+                continue;
+            }
+            bool is_static = d.kind == index.D_CONST || d.kind == index.D_CASE || words(source(this.a, d.head)).contains("static");
+            if (!pick || is_static == statics) {
+                this.add_def(d);
+            }
+        }
+    }
+
+    // What may follow a value of type `t` and a dot.
+    fn of_type(int t) {
+        checker.checker c = this.b.c;
+        ty x = c.t.get(t);
+        if (x.k == types.K_CLASS) {
+            for (int k = x.a; k >= 0; k = c.cls(k).parent) {
+                this.members(c.cls(k).name, true, false);
+            }
+        } elseif (x.k == types.K_RECORD) {
+            if (matrix.held(c, t) >= 0) {
+                this.all(["rows", "cols"], 10);
+                this.all(matrix.METHODS, 2);
+                return;
+            }
+            this.members(c.rec(x.a).name);
+            if (c.rec(x.a).is_error) {
+                this.all(error_fields, 5);
+            }
+        } elseif (x.k == types.K_ERROR) {
+            this.all(error_fields, 5);
+        } elseif (x.k == types.K_IFACE) {
+            this.members(c.ifc(x.a).name);
+        } elseif (x.k == types.K_ENUM) {
+            this.members(c.rec_enum(x.a).name);
+        } elseif (x.k == types.K_ARRAY || x.k == types.K_FIXED) {
+            this.all(["length"], 10);
+            this.all(array_methods, 2);
+        } elseif (x.k == types.K_MAP) {
+            this.all(["length"], 10);
+            this.all(map_methods, 2);
+        } elseif (x.k == types.K_SET) {
+            this.all(["length"], 10);
+            this.all(set_methods, 2);
+        } elseif (x.k == types.K_STRING) {
+            this.all(["length"], 10);
+        }
+    }
+
+    // The declarations of the module named `module`.
+    fn module_file(string name): int {
+        return this.a.files.map(fn(load.file f) => f.module).index_of(name) ?? -1;
+    }
+
+    // After `role.` or `util.`: the cases, statics and constants of a type,
+    // or the declarations of an imported module.
+    fn after_name(int file, string word) {
+        load.file f = this.a.file(file);
+        foreach (imports_of(f) as im) {
+            if (im.names < 0 && im.alias == word) {
+                int target = this.module_file(im.module);
+                foreach (this.names.defs as d) {
+                    if (target >= 0 && d.at.f == target && !d.member && !is_inner(d)) {
+                        this.add_def(d);
+                    }
+                }
+                return;
+            }
+        }
+        if (this.names.defs.any(fn(def d) => d.name == word && (d.kind == index.D_CLASS || d.kind == index.D_ENUM || d.kind == index.D_RECORD))) {
+            this.members(word, true, true);
+        }
+    }
+
+    // Every name that can be used at `at`.
+    fn in_scope(spot at) {
+        int file = at.file;
+        array<def> funcs = this.names.defs.filter(fn(def d) => d.at.f == file && (d.kind == index.D_FN || d.kind == index.D_METHOD || d.kind == index.D_CTOR));
+        ?def around = null;
+        foreach (funcs as d) {
+            if (at.inside(d.full) && (around is null || d.full.hi - d.full.lo < around.full.hi - around.full.lo)) {
+                around = d;
+            }
+        }
+        // Locals and parameters declared before the cursor in the same
+        // function, or at the top level of the start file.
+        foreach (this.names.defs as d) {
+            if (!is_inner(d) || d.at.f != file || d.at.hi > at.off) {
+                continue;
+            }
+            sp place = d.at;
+            if (around is def ? holds(around.full, place) : !funcs.any(fn(def f) => holds(f.full, place))) {
+                this.add_def(d);
+            }
+        }
+        // Top-level declarations of this file and the names it imports.
+        foreach (this.names.defs as d) {
+            if (!d.member && d.at.f == file && !is_inner(d)) {
+                this.add_def(d);
+            }
+        }
+        load.file f = this.a.file(file);
+        foreach (imports_of(f) as im) {
+            if (im.names < 0) {
+                this.add(im.alias, 9, "module {im.module}");
+                continue;
+            }
+            int target = this.module_file(im.module);
+            for (int i = 0; i < f.t.count(im.names); i++) {
+                node n = f.t.get(f.t.item(im.names, i));
+                string name = f.t.get(n.a).text;
+                ?def d = this.names.defs.find(fn(def x) => x.at.f == target && x.name == name && !x.member);
+                if (d is def && n.b < 0) {
+                    this.add_def(d);
+                } else {
+                    this.add(f.t.get(n.b >= 0 ? n.b : n.a).text, 6, "");
+                }
+            }
+        }
+        this.all(type_names, 7);
+        this.all(keywords, 14);
+    }
+}
+
+// An `import`: the module, the name it has in the file, and the list of the
+// names taken from it, or -1.
+record import_line {
+    string module;
+    string alias;
+    int names;
+}
+
+fn imports_of(load.file f): array<import_line> {
+    array<import_line> out = [];
+    int l = f.t.get(f.t.root).c;
+    for (int i = 0; i < f.t.count(l); i++) {
+        node n = f.t.get(f.t.item(l, i));
+        string module = load.qual_text(f.t, n.a);
+        string last = module.split(".").last() ?? "";
+        out.push(import_line(module: module, alias: n.c >= 0 ? f.t.get(n.c).text : last, names: n.b));
+    }
+    return out;
+}
+
+// Where the word that ends at `off` starts.
+fn word_start(bytes text, int off): int {
+    int i = off;
+    while (i > 0) {
+        int c = text.get(i - 1) ?? 0;
+        if (!((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95)) {
+            break;
+        }
+        i--;
+    }
+    return i;
+}
+
+// What asks for a list when it is typed. All but the `.` mean something only
+// in a DSL block, whose plugin says what.
+static readonly array<string> signs = [".", "$", " ", "\\", "<", "(", "?", "-", "/", ":", "#", "\"", "=", "|", "[", "\{", "%"];
+
+fn completion(server s, jv params): !jv {
+    string sign = params.at("context.triggerCharacter").str() ?? "";
+    ?blocks.where w = blocks.where_at(s, params);
+    if (w is blocks.where) {
+        ?jv got = blocks.words(s, w, sign);
+        if (got is jv) {
+            return got;
+        }
+    }
+    if (sign != "" && sign != ".") {
+        // These begin something only in a block.
+        return json.list([]);
+    }
+    // One quick check of the text as it is answers this (analysis.analyze
+    // with `only`): the whole program was checked for every list before,
+    // and twice after a dot, which took a second and more in a large one.
+    ?string path = pos.uri_path(params.at("textDocument.uri").str() ?? "");
+    if (path is null || params.at("position.line").int_of() is null || params.at("position.character").int_of() is null) {
+        return json.null_value();
+    }
+    string k = paths.file_key(path);
+    if (!s.docs.has(k)) {
+        return completion_checked(s, params);
+    }
+    analysis.unit u = s.unit_for(k).u;
+    map<string, doc> docs = s.docs;
+    bytes text = docs.get(k, analysis.no_doc).text.bytes();
+    int off = (new pos.lines(text)).offset(int_at(params, "position.line"), int_at(params, "position.character"), s.utf8);
+    int start = word_start(text, off);
+    bool dotted = start > 0 && (text.get(start - 1) ?? 0) == 46;
+    if (dotted) {
+        // The text may not parse with nothing after the dot: check it with
+        // a stand-in name there, and read the type before the dot.
+        docs[k] = doc(uri: "", text: host.text_of(text.slice(0, start)) + "__ppl_complete__" + host.text_of(text.slice(off)), version: -1);
+    }
+    checked b = s.try_out(u, docs, k);
+    int file = b.file_of(k);
+    ?body.bodyck program = b.program;
+    ?index.index names = b.all_names();
+    if (file < 0 || program is null || names is null) {
+        return dotted ? json.list([]) : json.null_value();
+    }
+    offers out = new offers(b, program, names);
+    if (dotted) {
+        int dot = start - 1;
+        int lo = -1;
+        int t = -1;
+        foreach (typed_in(names, file) as x) {
+            if (x.hi == dot && (lo < 0 || x.lo < lo)) {
+                lo = x.lo;
+                t = type_at(names, x);
+            }
+        }
+        if (t >= 0) {
+            out.of_type(t);
+        } else {
+            // `name.` where the name is a type or a module.
+            out.after_name(file, host.text_of(text.slice(word_start(text, dot), dot)));
+        }
+    } else {
+        out.in_scope(new spot(s, b, program, names, file, off));
+    }
+    return json.obj().set("isIncomplete", json.flag(false)).set("items", json.list(out.items));
+}
+
+// The same for a file that the editor has not opened: from the whole check.
+fn completion_checked(server s, jv params): !jv {
+    ?spot at = spot_of(s, params);
+    if (at is null) {
+        return json.null_value();
+    }
+    offers out = new offers(at.a, at.program, at.names);
+    out.in_scope(at);
+    return json.obj().set("isIncomplete", json.flag(false)).set("items", json.list(out.items));
+}
+
+// `textDocument/formatting`: the file in the `pplc fmt` style, sent as one
+// edit over the part that changes, so the cursor stays where it was.
+fn formatting(server s, jv params): !jv {
+    ?string path = pos.uri_path(params.at("textDocument.uri").str() ?? "");
+    if (path is null) {
+        return json.null_value();
+    }
+    string k = paths.file_key(path);
+    string text = s.docs.get(k, analysis.no_doc).text;
+    if (!s.docs.has(k)) {
+        if (t = fs.read_text(path) is) {
+            error: return json.null_value();
+            string: text = t;
+        }
+    }
+    format.result r = format.format(text, env.get("PPL_ALLOW_ELLIPSIS") is string);
+    if (!r.errors.is_empty()) {
+        // The problems are already shown as diagnostics.
+        return json.null_value();
+    }
+    if (r.reason != "") {
+        return refuse("pplc fmt left the file as it was, because {r.reason}");
+    }
+    if (r.text == text) {
+        return json.list([]);
+    }
+    bytes a = text.bytes();
+    bytes b = r.text.bytes();
+    int pre = 0;
+    while (pre < a.length && pre < b.length && a[pre] == b[pre]) {
+        pre++;
+    }
+    while (pre > 0 && pre < a.length && pos.is_inner(a.get(pre) ?? 0)) {
+        pre--;
+    }
+    int most = (a.length - pre).min(b.length - pre);
+    int suf = 0;
+    while (suf < most && (a.get(a.length - 1 - suf) ?? 0) == (b.get(b.length - 1 - suf) ?? 0)) {
+        suf++;
+    }
+    while (suf > 0 && pos.is_inner(a.get(a.length - suf) ?? 0)) {
+        suf--;
+    }
+    jv edit = json.obj().set("range", (new pos.lines(a)).range(pre, a.length - suf, s.utf8));
+    return json.list([edit.set("newText", json.text(host.text_of(b.slice(pre, b.length - suf))))]);
+}
+
+// The changes that put right what is wrong in a range, each as one that an
+// editor can offer.
+fn fixes(server s, jv params): !jv {
+    ?string path = pos.uri_path(params.at("textDocument.uri").str() ?? "");
+    if (path is null) {
+        return json.null_value();
+    }
+    string k = paths.file_key(path);
+    checked a = s.analysis_for(k);
+    int file = a.file_of(k);
+    if (file < 0) {
+        return json.list([]);
+    }
+    bytes text = a.text(file);
+    pos.lines lines = new pos.lines(text);
+    int from = lines.offset(int_at(params, "range.start.line"), int_at(params, "range.start.character"), s.utf8);
+    int to = lines.offset(int_at(params, "range.end.line"), int_at(params, "range.end.character"), s.utf8);
+    array<jv> out = [];
+    set<string> seen = set();
+    foreach (a.diags as d) {
+        if (d.file != file || d.lo > to || d.hi < from) {
+            continue;
+        }
+        foreach (d.fixes as x) {
+            int lo = x.lo;
+            int hi = x.hi;
+            string put = x.text;
+            if (lo < 0) {
+                import_place at = place_for_import(text, x.text);
+                lo = at.at;
+                hi = at.at;
+                put = at.text;
+            }
+            if (!seen.add("{lo} {hi} {put}")) {
+                continue;
+            }
+            jv edit = json.obj().set("range", lines.range(lo, hi, s.utf8)).set("newText", json.text(put));
+            jv said = json.obj().set("range", lines.range(d.lo, d.hi, s.utf8)).set("severity", json.num(d.warning ? 2 : 1)).set("source", json.text("pplc")).set("message", json.text(d.message));
+            out.push(json.obj().set("title", json.text(x.title)).set("kind", json.text("quickfix")).set("diagnostics", json.list([said])).set("edit", json.obj().set("changes", json.obj().set(s.uri_of(k), json.list([edit])))));
+        }
+    }
+    return json.list(out);
+}
+
+record import_place {
+    int at;
+    string text;
+}
+
+// Where `import module;` goes: after the last import of the file, or else
+// after its namespace, or before all but the comments at its top.
+fn place_for_import(bytes text, string module): import_place {
+    string line = "import " + module + ";\n";
+    int at = 0;
+    int top = -1;
+    int after = -1;
+    bool last = false;
+    foreach (host.text_of(text).split("\n") as l) {
+        int next = at + l.bytes().length + 1;
+        if (l.starts_with("import ")) {
+            after = next;
+            last = true;
+        } elseif (l.starts_with("namespace ") || l.starts_with("unsafe;")) {
+            after = after < 0 || !last ? next : after;
+        } elseif (top < 0 && l.trim() != "" && !l.starts_with("//")) {
+            top = at;
+        }
+        at = next;
+    }
+    if (after > text.length) {
+        return import_place(at: text.length, text: "\n" + line);
+    }
+    if (after >= 0) {
+        return import_place(at: after, text: last ? line : "\n" + line);
+    }
+    return import_place(at: top.max(0), text: line + "\n");
+}

@@ -1,0 +1,432 @@
+// `pplc doc`: what there is to use, from the library, the types of the language and a project:
+// a search in the terminal, or with `--json` all of it for an editor.
+//
+//   pplc doc random number          what fits all of these words
+//   pplc doc --json [<project dir>]
+//   pplc doc --source std.fs       a module of the library as it is written
+//
+// The description of a declaration is the comment above it.
+import std.fs;
+import embed;
+import lsp.json;
+import lsp.json.{jv};
+import syntax.ast.{nk, node};
+import sema.load;
+import cli.messages.{say};
+import cli.libraries;
+import cli.paths;
+
+// One thing: a module, a declaration, or a member of a class or a type.
+record entry {
+    // As `std.fs`; "" for the types of the language.
+    string module;
+    string name;
+    // The class or the type that it is in, or "".
+    string of = "";
+    // `module`, `function`, `class`, `record`, `error`, `interface`, `enum`, `resource`, `type`,
+    // `constant`, `method` or `field`.
+    string kind;
+    // How it is declared, on one line.
+    string sig = "";
+    string about = "";
+    int line = 0;
+    string file = "";
+}
+
+class reader {
+    array<entry> out = [];
+    load.file f;
+    array<string> lines;
+    string module;
+    // Whether only what is public counts.
+    bool strict;
+
+    construct(load.file f, string module, bool strict) {
+        this.f = f;
+        this.module = module;
+        this.strict = strict;
+        this.lines = text_of(f.src).split("\n");
+    }
+
+    fn nd(int i): node {
+        return this.f.t.get(i);
+    }
+
+    fn items(int list): array<int> {
+        node l = this.nd(list);
+        array<int> out = [];
+        for (int i = l.a; list > 0 && i < l.a + l.b; i++) {
+            out.push(this.f.t.kids.get(i) ?? 0);
+        }
+        return out;
+    }
+
+    fn line_of(int lo): int {
+        return this.f.line_at(lo);
+    }
+
+    // The comment on the lines above, without marks and rulers.
+    fn above(int lo): string {
+        int row = this.line_of(lo) - 1;
+        while (row >= 0 && (this.lines.get(row) ?? "").trim().starts_with("@")) {
+            row--;
+        }
+        array<string> said = [];
+        while (row >= 0 && (this.lines.get(row) ?? "").trim().starts_with("//")) {
+            string l = (this.lines.get(row) ?? "").trim();
+            l = l.slice(l.starts_with("///") ? 3 : 2);
+            if (l.trim().starts_with("--")) {
+                break;
+            }
+            said.insert(0, l.starts_with(" ") ? l.slice(1) : l);
+            row--;
+        }
+        return joined(said);
+    }
+
+    // The text from one byte to another as one line.
+    fn flat(int lo, int hi): string {
+        array<string> words = text_of(this.f.src.slice(lo, hi)).replace("\n", " ").replace("\t", " ").split(" ").filter(fn(string w) => w != "");
+        string s = words.join(" ").trim();
+        return s.ends_with(";") || s.ends_with("\{") ? s.slice(0, s.length - 1).trim() : s;
+    }
+
+    fn add(string name, string of, string kind, int lo, int hi) {
+        string sig = this.flat(lo, hi);
+        // Of `@rule.range(1, 9) public type …` the rule stays.
+        sig = sig.replace("public ", "").replace("@hosting_refused ", "").replace("@not_on_windows ", "");
+        this.out.push(entry(module: this.module, name: name, of: of, kind: kind, sig: sig, about: this.above(lo), line: this.line_of(lo) + 1, file: this.f.path));
+    }
+
+    fn all() {
+        // What the module says of itself is at its start.
+        array<string> head = [];
+        foreach (this.lines as l) {
+            if (head.is_empty() && (l == "" || l.starts_with("@hosting") || l.starts_with("unsafe;"))) {
+                continue;
+            }
+            if (!l.starts_with("//")) {
+                break;
+            }
+            head.push(l.starts_with("// ") ? l.slice(3) : l.slice(2));
+        }
+        string about = joined(head);
+        int close = about.find("): ") ?? -1;
+        int cut = close > 0 && close < 90 ? close + 1 : about.find(": ") ?? -1;
+        if (about.starts_with("std.") && cut > 0 && cut < 90) {
+            about = about.slice(cut + 2);
+            about = about.slice(0, 1).upper() + about.slice(1);
+        }
+        if (this.module != "") {
+            this.out.push(entry(module: this.module, name: this.module, kind: "module", about: about, line: 1, file: this.f.path));
+        }
+        foreach (this.items(this.nd(this.f.t.root).d) as i) {
+            node item = this.nd(i);
+            if (item.k != nk.item || this.strict && item.f % 2 == 0) {
+                continue;
+            }
+            this.declared(item);
+        }
+    }
+
+    fn declared(node item) {
+        node d = this.nd(item.c);
+        string name = this.nd(d.a).text;
+        if (d.k == nk.fn_decl) {
+            this.add(name, "", "function", item.lo, d.e < 0 ? item.hi : this.nd(d.e).lo);
+        } elseif (d.k == nk.const_decl) {
+            this.add(this.nd(d.b).text, "", "constant", item.lo, item.hi);
+        } elseif (d.k == nk.alias || d.k == nk.fninterface) {
+            this.add(name, "", "type", item.lo, item.hi);
+        } elseif (d.k == nk.record_decl) {
+            this.open(name, ["record", "error", "record"].get(d.f) ?? "record", item, d.c);
+        } elseif (d.k == nk.class_decl) {
+            this.open(name, d.f % 2 == 1 ? "resource" : "class", item, d.e);
+        } elseif (d.k == nk.interface_decl) {
+            this.open(name, this.module == "" ? "type" : "interface", item, d.c);
+        } elseif (d.k == nk.enum_decl) {
+            this.add(name, "", "enum", item.lo, item.hi);
+        } elseif (d.k == nk.extern_block) {
+            foreach (this.items(d.c) as x) {
+                node g = this.nd(this.nd(x).a);
+                this.add(this.nd(g.a).text, "", "function", g.lo, g.hi);
+            }
+        }
+    }
+
+    // A declaration with members, up to its brace.
+    fn open(string name, string kind, node item, int members) {
+        int brace = item.lo;
+        while (brace < item.hi && (this.f.src.get(brace) ?? 123) != 123) {
+            brace++;
+        }
+        this.add(name, "", kind, item.lo, brace);
+        foreach (this.items(members) as i) {
+            node m = this.nd(i);
+            array<string> mods = this.items(m.b).map(fn(int w) => this.nd(w).text);
+            if (mods.contains("private") || mods.contains("protected")) {
+                continue;
+            }
+            node k = this.nd(m.c);
+            if (k.k == nk.fn_decl) {
+                this.add(this.nd(k.a).text, name, "method", m.lo, k.e < 0 ? m.hi : this.nd(k.e).lo);
+            } elseif (k.k == nk.field) {
+                this.add(this.nd(k.b).text, name, "field", m.lo, m.hi);
+            } elseif (k.k == nk.construct_m) {
+                this.add("construct", name, "method", m.lo, this.nd(k.b).lo);
+            }
+        }
+    }
+}
+
+// Lines as paragraphs: an empty one, a list and what is set in stay on lines of their own.
+fn joined(array<string> lines): string {
+    array<string> out = [];
+    foreach (lines as l) {
+        string last = out.last() ?? "";
+        bool own = l.trim() == "" || l.starts_with(" ") || l.starts_with("- ") || last.trim() == "" || last.starts_with("  ");
+        if (own || out.is_empty()) {
+            out.push(l.trim_end());
+        } else {
+            discard out.pop();
+            out.push(last + " " + l.trim());
+        }
+    }
+    return out.join("\n").trim();
+}
+
+fn text_of(bytes b): string {
+    if (s = string.from_utf8(b) is) {
+        string: return s;
+        error: return "";
+    }
+}
+
+// Modules that programs seldom need: the parts that others are made of. They come last.
+static readonly set<string> inner = inner_modules();
+
+fn inner_modules(): set<string> {
+    set<string> out = set();
+    foreach (embed.doc_inner().split("\n") as l) {
+        if (l != "" && !l.starts_with("#")) {
+            discard out.add(l);
+        }
+    }
+    return out;
+}
+
+fn read(string text, string shown, string module, bool strict): array<entry> {
+    reader r = new reader(load.parse_one(shown, module, text.bytes(), false), module, strict);
+    r.all();
+    return r.out;
+}
+
+// The library and the types of the language.
+fn library(): array<entry> {
+    array<entry> out = read(embed.doc_builtin(), "", "", false);
+    foreach (embed.std_modules() as m) {
+        if (m.ends_with("_windows") || m.ends_with("tables") || m.ends_with(".table") || m.ends_with("_table") || m == "ui.hyphens_en" || m == "resources" || m == "matrix") {
+            continue;
+        }
+        foreach (read(embed.std_source("std." + m) ?? "", "", "std." + m, true) as e) {
+            out.push(e);
+        }
+    }
+    return out;
+}
+
+// The modules of a project; of a library `lib`, what is public in them, by
+// the names that they have outside.
+fn project(string root, string under, int depth, string lib = ""): array<entry> {
+    array<entry> out = [];
+    if (names = fs.list(root + "/" + under) is) {
+        error: return out;
+        default: {
+            if (depth > 0 && names.contains("project.ini")) {
+                return out;
+            }
+            foreach (names.sorted() as n) {
+                string p = under + n;
+                if (n.ends_with(".ppl") && !n.ends_with("_test.ppl")) {
+                    if (text = fs.read_text(root + "/" + p) is) {
+                        string: {
+                            foreach (read(text, root + "/" + p, (lib == "" ? "" : lib + ".") + p.slice(0, p.length - 4).replace("/", "."), lib != "") as e) {
+                                out.push(e);
+                            }
+                        }
+                        error: {}
+                    }
+                } elseif (!n.contains(".") && n != "generated" && !(depth == 0 && n == "public") && depth < 6 && paths.is_dir(root + "/" + p)) {
+                    foreach (project(root, p + "/", depth + 1, lib) as e) {
+                        out.push(e);
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// What a thing is called in other languages, by the place that PPL has it at.
+fn elsewhere(): map<string, array<string>> {
+    map<string, array<string>> out = [];
+    foreach (embed.doc_names().split("\n") as l) {
+        array<string> words = l.split(" ").filter(fn(string w) => w != "");
+        if (words.length > 1 && !l.starts_with("#")) {
+            foreach (words.slice(1) as place) {
+                array<string> had = out.get(place, []);
+                had.push(words.first() ?? "");
+                out[place] = had;
+            }
+        }
+    }
+    return out;
+}
+
+// The whole name, as `std.fs.read_text` or `string.trim`.
+fn full(entry e): string {
+    string name = e.of == "" ? e.name : e.of + "." + e.name;
+    return e.module == "" || e.kind == "module" ? name : e.module + "." + name;
+}
+
+// How well an entry fits: every word has to be somewhere in it, and the less the better. -1
+// when one is not. The library in pide does the same.
+fn fits(entry e, array<string> also, array<string> words): int {
+    int out = 0;
+    string name = e.name.lower();
+    foreach (words as w) {
+        int best = -1;
+        if (name == w) {
+            best = 0;
+        } elseif (also.contains(w)) {
+            best = 1;
+        } elseif (name.starts_with(w)) {
+            best = 2;
+        } elseif (name.contains(w)) {
+            best = 3;
+        } elseif (also.any(fn(string a) => a.contains(w))) {
+            best = 5;
+        } elseif (full(e).lower().contains(w)) {
+            best = 6;
+        } elseif (e.about.lower().contains(w)) {
+            best = 9;
+        } elseif (e.sig.lower().contains(w)) {
+            best = 12;
+        }
+        if (best < 0) {
+            return -1;
+        }
+        out += best;
+    }
+    return out + (e.of == "" ? 0 : (e.kind == "field" ? 4 : 3)) + (inner.has(e.module) ? 20 : 0);
+}
+
+record found {
+    entry e;
+    int cost;
+}
+
+const int MOST = 30;
+
+fn command(array<string> args): int {
+    if ((args.first() ?? "") == "--source") {
+        string module = args.get(1) ?? "";
+        ?string source = embed.std_source(module);
+        if (source is null) {
+            say("pplc: the library has no module `{module}`");
+            return 1;
+        }
+        echo source;
+        return 0;
+    }
+    array<string> words = args.filter(fn(string a) => a != "--json");
+    if (words.length < args.length) {
+        array<entry> all = library();
+        string root = words.first() ?? "";
+        if (root != "") {
+            if (!paths.is_dir(root)) {
+                say("pplc: there is no folder {root}");
+                return 1;
+            }
+            foreach (project(root, "", 0) as e) {
+                all.push(e);
+            }
+            // What the libraries have for other projects.
+            if (found_libs = libraries.find(root) is) {
+                error: {}
+                default: {
+                    foreach (found_libs.all as l) {
+                        foreach (project(l.root, "", 0, l.name) as e) {
+                            all.push(e);
+                        }
+                    }
+                }
+            }
+        }
+        map<string, array<string>> names = elsewhere();
+        array<jv> list = [];
+        foreach (all as e) {
+            jv x = json.obj().set("module", json.text(e.module)).set("name", json.text(e.name)).set("kind", json.text(e.kind)).set("line", json.num(e.line));
+            if (e.of != "") {
+                x = x.set("of", json.text(e.of));
+            }
+            if (inner.has(e.module)) {
+                x = x.set("inner", json.flag(true));
+            }
+            if (e.sig != "") {
+                x = x.set("sig", json.text(e.sig));
+            }
+            if (e.about != "") {
+                x = x.set("about", json.text(e.about));
+            }
+            if (e.file != "") {
+                x = x.set("file", json.text(e.file));
+            }
+            array<string> also = names.get(full(e), []);
+            if (!also.is_empty()) {
+                x = x.set("also", json.list(also.map(fn(string a) => json.text(a))));
+            }
+            list.push(x);
+        }
+        echo json.obj().set("all", json.list(list)).write(), "\n";
+        return 0;
+    }
+    words = words.map(fn(string w) => w.lower());
+    if (words.is_empty()) {
+        foreach (library() as e) {
+            if (e.kind == "module") {
+                echo e.name.pad_end(24), first_line(e.about), "\n";
+            }
+        }
+        return 0;
+    }
+    map<string, array<string>> names = elsewhere();
+    array<found> out = [];
+    foreach (library() as e) {
+        int cost = fits(e, names.get(full(e), []), words);
+        if (cost >= 0) {
+            out.push(found(e: e, cost: cost));
+        }
+    }
+    out.sort(fn(found a, found b) => a.cost <=> b.cost);
+    foreach (out.slice(0, MOST) as x) {
+        echo full(x.e), x.e.sig == "" ? "" : "\n    " + x.e.sig, "\n";
+        string about = first_line(x.e.about);
+        if (about != "") {
+            echo "    ", about, "\n";
+        }
+    }
+    if (out.length > MOST) {
+        echo "… and ", out.length - MOST, " more\n";
+    }
+    if (out.is_empty()) {
+        echo "nothing has all of these words\n";
+    }
+    return out.is_empty() ? 1 : 0;
+}
+
+fn first_line(string s): string {
+    string l = s.split("\n").first() ?? "";
+    int cut = l.find(". ") ?? -1;
+    return cut > 0 ? l.slice(0, cut + 1) : l;
+}

@@ -1,0 +1,189 @@
+// std.shm: blocks shared with forked children, links that
+// carry blocks between processes, read-only views, sealing, and the
+// panics for a position outside a block, a write to a read-only block
+// and overflow.
+
+unsafe;
+
+import std.os.unix;
+import std.shm;
+import std.process;
+import std.io;
+
+extern c header "unistd.h" {
+    noresource fn fork(): cint;
+    noresource fn dup(cint fd): cint;
+}
+extern c header "sys/wait.h" {
+    noresource fn waitpid(cint pid, out cint status, cint options): cint;
+}
+
+// Forks after flushing what this process wrote: 0 in the child.
+fn fork_now(): int {
+    discard io.stdout.flush();
+    return int(fork());
+}
+
+// The exit code of the child.
+fn exit_code(int pid): int {
+    cint st;
+    discard waitpid(cint(pid), st, cint(0));
+    return (int(st) / 256) % 256;
+}
+
+fn child_hand_off(unix.link l) {
+    if (b = shm.create(11) is) {
+        error: process.exit(3);
+        shm.block: {
+            b.write(0, b"hello world");
+            if (s = b.seal() is) {
+                error: process.exit(4);
+                void: {}
+            }
+            if (r = l.send(b) is) {
+                error: process.exit(5);
+                void: {}
+            }
+        }
+    }
+}
+
+fn run(): !void {
+    // 1. A child writes a response into a block, seals it and sends it.
+    unix.pair p = try unix.link_pair();
+    unix.link mine = p.take_first();
+    int kid = fork_now();
+    if (kid == 0) {
+        unix.link theirs = p.take_second();
+        child_hand_off(theirs);
+        process.exit(0);
+    }
+    close p;
+    shm.block got;
+    if (g = mine.receive() is) {
+        shm.block: got = move g;
+        error: {
+            echo "first receive: ", g.message, " child exit ", exit_code(kid), "\n";
+            return g;
+        }
+    }
+    echo "got ", got.size(), " bytes: ", try string.from_utf8(got.read(0, got.size())), "\n";
+    echo "writable ", got.is_writable(), " sealed ", got.is_sealed(), "\n";
+    echo "child exit ", exit_code(kid), "\n";
+    if (e = mine.receive() is) {
+        unix.closed: echo "closed: ", e.message, "\n";
+        error: echo "other error: ", e.message, "\n";
+        shm.block: echo "unexpected block\n";
+    }
+
+    // 2. A writable block sent to a child: the child counts into it.
+    unix.pair q = try unix.link_pair();
+    unix.link a = q.take_first();
+    shm.block stats = try shm.create(16);
+    stats.store(0, 5);
+    int kid2 = fork_now();
+    if (kid2 == 0) {
+        unix.link b = q.take_second();
+        if (r = b.receive() is) {
+            shm.block: {
+                discard r.add(0, 37);
+                r.store(1, 1);
+            }
+            error: process.exit(6);
+        }
+        process.exit(0);
+    }
+    try a.send(stats);
+    echo "child exit ", exit_code(kid2), "\n";
+    echo "counted ", stats.load(0), " flag ", stats.load(1), "\n";
+
+    // 3. A read-only view sent on cannot be written by the receiver.
+    shm.block view = try stats.read_only();
+    echo "view writable ", view.is_writable(), " reads ", view.load(0), "\n";
+    stats.store(0, 100);
+    echo "view sees ", view.load(0), "\n";
+    try a.send(view);
+    int kid3 = fork_now();
+    if (kid3 == 0) {
+        unix.link b = q.take_second();
+        if (r = b.receive() is) {
+            shm.block: {
+                echo "child sees ", r.load(0), " writable ", r.is_writable(), "\n";
+                discard io.stdout.flush();
+                r.store(0, 1);
+            }
+            error: process.exit(6);
+        }
+        process.exit(0);
+    }
+    echo "child exit ", exit_code(kid3), "\n";
+    echo "still ", stats.load(0), "\n";
+
+    // 4. Sealing fails while another process can still write, and works
+    // once it has gone.
+    shm.block two = try shm.create(8);
+    unix.pair w = try unix.link_pair();
+    int kid4 = fork_now();
+    if (kid4 == 0) {
+        unix.link c = w.take_second();
+        close w;
+        discard two.add(0, 1);
+        if (r = c.receive() is) {
+            shm.block: {}
+            error: {}
+        }
+        process.exit(0);
+    } else {
+        unix.link hold = w.take_first();
+        close w;
+        while (two.load(0) == 0) {}
+        if (s = two.seal() is) {
+            error: echo "seal: ", s.message, " writable ", two.is_writable(), "\n";
+            void: echo "sealed early\n";
+        }
+        close hold;
+        echo "child exit ", exit_code(kid4), "\n";
+    }
+    if (s = two.seal() is) {
+        error: echo "seal: ", s.message, "\n";
+        void: echo "sealed, slot ", two.load(0), " writable ", two.is_writable(), "\n";
+    }
+    if (s = two.seal() is) {
+        error: echo "seal again: ", s.message, "\n";
+        void: echo "sealed again\n";
+    }
+
+    // A link taken over from a descriptor C code opened.
+    unix.pair z = try unix.link_pair();
+    unix.link z1 = z.take_first();
+    unix.link z2_orig = z.take_second();
+    unix.link z2 = unix.adopt_link(int(dup(cint(z2_orig.fd()))));
+    close z2_orig;
+    try z1.send(two);
+    shm.block back = try z2.receive();
+    echo "adopted link carried ", back.load(0), "\n";
+
+    // 5. Out of range and overflow panic.
+    int kid5 = fork_now();
+    if (kid5 == 0) {
+        discard stats.read(10, 7);
+        process.exit(0);
+    }
+    echo "range exit ", exit_code(kid5), "\n";
+    int kid6 = fork_now();
+    if (kid6 == 0) {
+        stats.store(1, 9223372036854775807);
+        discard stats.add(1, 1);
+        process.exit(0);
+    }
+    echo "overflow exit ", exit_code(kid6), " slot ", stats.load(1), "\n";
+    if (zero = shm.create(0) is) {
+        error: echo "create 0: ", zero.message, "\n";
+        shm.block: echo "made\n";
+    }
+}
+
+if (r = run() is) {
+    error: echo "error: ", r.message, "\n";
+    void: {}
+}

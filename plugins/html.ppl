@@ -1,0 +1,2142 @@
+// The plugin of the `html` DSL (section 14.17): a block of plain HTML in
+// which elements marked with `prop` and values written `{name}` are the
+// parts that a program can change.
+//
+//   pplc build plugins/html.ppl -o html
+//   pplc run -dsl:html html program.ppl
+//
+// The parts of this file, in order: the HTML reader, the members of a
+// block, and the code for each mode (dom, string, js).
+import protocol;
+import protocol.{insert, inserted, member_maker, own_member, view, viewed, answer, colored, dsl, helpful, names, offered, tip, word, literal, marks, mode, place, position, problem, serve, token};
+import std.html;
+import std.html.markup.{open_tag};
+import std.html.tags.{ABOUT, BARE, EMPTY, ENTITIES, OF_TAG, TAGS, VALUES, is_own};
+
+class html_dsl implements dsl, member_maker, colored, helpful, inserted, viewed {
+    fn inserts(): array<insert> {
+        return [insert(title: "HTML", shortcut: "Shift+Alt+H")];
+    }
+
+    // The HTML designer and the pictures of blocks. Their program draws with the engine of the
+    // browser, so it comes with that and not with the compiler; without it an editor shows none.
+    fn views(): array<view> {
+        array<string> all = ["", "string", "js"];
+        return [
+            view(name: "designer", title: "HTML designer", program: "html-view", modes: all, file: true, files: true),
+            view(kind: "preview", name: "picture", title: "Picture", program: "html-view", modes: all, file: true, files: true),
+        ];
+    }
+
+    fn modes(): array<mode> {
+        return [
+            mode(name: "", gives: "std.html.dom"),
+            mode(name: "string", gives: "string"),
+            mode(name: "js", gives: "string"),
+            mode(name: "ce", combine: true),
+        ];
+    }
+
+    fn tokens(string mode, string text): array<token> {
+        reader r = new reader(text.chars(), true);
+        discard r.read();
+        return r.colors.tokens();
+    }
+
+    fn expand(string mode, string text): answer {
+        // `ce` may stand before or after the mode it goes with.
+        array<string> all = mode.split(":");
+        string main = all.find(fn(string m) => m != "ce") ?? "";
+        bool element = all.contains("ce");
+        reader r = new reader(text.chars(), main == "");
+        node root = r.read();
+        if (protocol.translates) {
+            mark_texts(root, true);
+        }
+        if (element && main != "js") {
+            r.wrong(0, 1, "`ce` goes with `js`, as in `<:html:js:ce`");
+        }
+        bool flat = main == "string";
+        shape s = new shape(r, flat);
+        s.scan(root, s.top);
+        s.finish();
+        if (r.failed()) {
+            return answer(problems: r.problems);
+        }
+        if (main == "") {
+            return dom_code(r, s, root);
+        }
+        if (flat) {
+            return answer(code: (new string_code(r)).run(root), problems: r.problems);
+        }
+        return js_code(r, s, root, element);
+    }
+
+    // After `use`: the members of an element of the program, whose content the block is.
+    fn members(string mode, string text, string of, array<own_member> has): answer {
+        reader r = new reader(text.chars(), true);
+        r.of = of;
+        node root = r.read();
+        if (protocol.translates) {
+            mark_texts(root, true);
+        }
+        if (mode != "") {
+            r.wrong(0, 1, "after `use` a block has no mode, as in `use <:html`");
+        }
+        // It may be shown within a line, so the blanks around it are not of it.
+        trim_ends(root);
+        shape s = new shape(r, false);
+        s.top.has = has;
+        s.scan(root, s.top);
+        s.finish();
+        if (r.failed()) {
+            return answer(problems: r.problems);
+        }
+        array<string> classes = [];
+        string code = "";
+        foreach (s.owners as o) {
+            if (o.path == "") {
+                code = (new dom_class(o, root, r)).members();
+            } else {
+                classes.push(...written_classes(o, o.element, r));
+            }
+        }
+        return answer(code: code, declares: classes.join("\n"), problems: r.problems);
+    }
+
+    fn offer(protocol.spot p): offered {
+        if (p.typed == "/") {
+            // `</`: the end of what is open.
+            array<string> before = p.text.chars().slice(0, p.at);
+            string open = before.slice(before.length - 2).join("") == "</" ? open_tag(before.slice(0, before.length - 2).join("")) : "";
+            if (open != "") {
+                string next = p.text.chars().get(p.at) ?? "";
+                return offered(words: [word(label: open, insert: open + (next == ">" ? "" : ">"), detail: "ends it", kind: "component")], back: 0, at_once: true);
+            }
+        }
+        html_place s = new html_place(p.text.chars(), p.at);
+        array<word> out = [];
+        if (s.kind == "value") {
+            // `{name}`: a value is one plain name.
+            return offered(names: s.word.contains(".") ? [] : [names(what: "fields", after: s.next == "}" ? "" : "}")]);
+        }
+        if (s.kind == "tag" && (p.typed == "" || p.typed == "<" || p.typed == "/" || p.typed == "-")) {
+            if (s.ends) {
+                if (s.open != "") {
+                    out.push(word(label: s.open, insert: s.open + (s.next == ">" ? "" : ">"), detail: "ends it", kind: "component"));
+                }
+                return offered(words: out, back: s.word.length);
+            }
+            foreach (TAGS as tag => about) {
+                out.push(word(label: tag, detail: about, kind: "component"));
+            }
+            // And the elements of the program.
+            return offered(words: out, back: s.word.length, names: [names(what: "classes", of: "std.html.custom_element")]);
+        }
+        if (s.kind == "attribute" && is_own(s.tag) && (p.typed == "" || p.typed == " ")) {
+            return offered(words: s.given.contains("prop") ? [] : [word(label: "prop", detail: "a part to change")], names: [names(what: "fields", of: s.written, after: "=")]);
+        }
+        if (s.kind == "attribute" && (p.typed == "" || p.typed == " " || p.typed == "-")) {
+            foreach ([OF_TAG.get(s.tag, ""), "prop id class style title hidden lang dir tabindex role aria-label data-"] as all) {
+                foreach (all.split(" ") as a) {
+                    if (a != "" && !s.given.contains(a) && !out.any(fn(word w) => w.label == a)) {
+                        bool alone = BARE.contains(a) || s.next == "=" || a == "data-";
+                        out.push(word(label: a, insert: a + (alone ? "" : "="), detail: a == "prop" ? "a part to change" : ""));
+                    }
+                }
+            }
+            return offered(words: out, back: s.word.length);
+        }
+        if (s.kind == "text of attribute" && (p.typed == "" || p.typed == "=" || p.typed == "\"" || p.typed == "/" && s.attr == "type")) {
+            if (s.attr == "prop") {
+                out.push(word(label: "*", detail: "repeated: one for each item", kind: "value"));
+                out.push(word(label: "?", detail: "only when it is not null", kind: "value"));
+                out.push(word(label: "!", detail: "only when the other one is empty", kind: "value"));
+                return offered(words: s.word == "" ? out : [], back: 0);
+            }
+            foreach ((VALUES.get(s.tag + "." + s.attr, VALUES.get(s.attr, ""))).split(" ") as v) {
+                if (v != "") {
+                    out.push(word(label: v, kind: "value"));
+                }
+            }
+            return offered(words: out, back: s.word.length);
+        }
+        if (s.kind == "text" && p.typed == "" && s.word.starts_with("&")) {
+            foreach (ENTITIES as e => about) {
+                out.push(word(label: e, detail: about, kind: "value"));
+            }
+            return offered(words: out, back: s.word.length);
+        }
+        return offered();
+    }
+
+    fn tip(protocol.spot p): ?tip {
+        array<string> chars = p.text.chars();
+        int to = p.at;
+        while (in_word(chars.get(to) ?? "")) {
+            to++;
+        }
+        html_place s = new html_place(chars, to);
+        int from = to - s.word.length;
+        if (s.kind == "tag" && TAGS.has(s.word)) {
+            return tip(head: "<" + s.word + ">", about: TAGS.get(s.word, ""), from: from, to: to);
+        }
+        if (s.kind == "attribute" && ABOUT.has(s.word)) {
+            return tip(head: s.word, about: ABOUT.get(s.word, ""), from: from, to: to);
+        }
+        return null;
+    }
+}
+
+// ---------------------------------------------------------- for editors
+
+fn in_word(string c): bool {
+    return c >= "a" && c <= "z" || c >= "A" && c <= "Z" || c >= "0" && c <= "9" || c == "-" || c == "_";
+}
+
+// What stands at a place of a block: a `tag`, an `attribute`, the `text of
+// attribute`, a `text`, the name of a `value` in braces, or "" for a
+// comment, a script and the like.
+class html_place {
+    string kind = "text";
+    // The word up to the place, and the sign after it.
+    string word = "";
+    string next = "";
+    string tag = "";
+    // The same as it is written.
+    string written = "";
+    // After a `</`: the element that is still open.
+    bool ends = false;
+    string open = "";
+    string attr = "";
+    // The attributes that the tag has.
+    array<string> given = [];
+
+    construct(array<string> chars, int at) {
+        array<string> above = [];
+        this.next = chars.get(at) ?? "";
+        int i = 0;
+        while (i < at) {
+            string c = chars.get(i) ?? "";
+            if (c == "\{" && chars.slice(i, i + 2).join("") != "\{\{") {
+                int end = i + 1;
+                while (end < at && (in_word(chars.get(end) ?? "") || (chars.get(end) ?? "") == ".")) {
+                    end++;
+                }
+                if (end >= at) {
+                    this.kind = "value";
+                    this.word = chars.slice(i + 1, at).join("");
+                    return;
+                }
+                i = end;
+                continue;
+            }
+            if (c != "<") {
+                i++;
+                continue;
+            }
+            if (chars.slice(i, i + 4).join("") == "<!--") {
+                i = after(chars, i + 4, "-->");
+                if (i > at) {
+                    this.kind = "";
+                    return;
+                }
+                continue;
+            }
+            i++;
+            bool ends = (chars.get(i) ?? "") == "/";
+            i += ends ? 1 : 0;
+            int from = i;
+            while (i < at && in_word(chars.get(i) ?? "")) {
+                i++;
+            }
+            string tag = chars.slice(from, i).join("").lower();
+            if (i >= at) {
+                this.kind = "tag";
+                this.word = chars.slice(from, at).join("");
+                this.ends = ends;
+                this.open = above.last() ?? "";
+                return;
+            }
+            this.tag = tag;
+            this.written = chars.slice(from, i).join("");
+            this.given = [];
+            i = this.attributes(chars, i, at);
+            if (i < 0) {
+                return;
+            }
+            bool closed = (chars.get(i - 2) ?? "") == "/";
+            if (ends) {
+                while (above.contains(tag) && (above.pop() ?? tag) != tag) {}
+            } elseif (!closed && !EMPTY.contains(tag)) {
+                above.push(tag);
+            }
+            if (!ends && !closed && (tag == "script" || tag == "style")) {
+                i = after(chars, i, "</" + tag);
+                if (i > at) {
+                    this.kind = "";
+                    return;
+                }
+                i -= tag.length + 2;
+            }
+            this.tag = "";
+        }
+        int from = at;
+        while (from > 0 && in_word(chars.get(from - 1) ?? "")) {
+            from--;
+        }
+        if ((chars.get(from - 1) ?? "") == "&") {
+            from--;
+        }
+        this.word = chars.slice(from, at).join("");
+    }
+
+    // Goes over the attributes up to the `>`; -1 when the place is in them.
+    fn attributes(array<string> chars, int start, int at): int {
+        int i = start;
+        while (true) {
+            while (i < at && " \t\r\n/".contains(chars.get(i) ?? "x")) {
+                i++;
+            }
+            if (i >= at) {
+                this.kind = "attribute";
+                return -1;
+            }
+            if ((chars.get(i) ?? "") == ">") {
+                return i + 1;
+            }
+            int from = i;
+            while (i < at && in_word(chars.get(i) ?? "")) {
+                i++;
+            }
+            string name = chars.slice(from, i).join("");
+            if (i >= at) {
+                this.kind = "attribute";
+                this.word = name;
+                return -1;
+            }
+            this.given.push(name.lower());
+            if ((chars.get(i) ?? "") != "=") {
+                i += i == from ? 1 : 0;
+                continue;
+            }
+            i++;
+            string quote = chars.get(i) ?? "";
+            bool quoted = i < at && (quote == "\"" || quote == "'");
+            i += quoted ? 1 : 0;
+            from = i;
+            while (i < at && (quoted ? (chars.get(i) ?? "") != quote : !" \t\r\n>".contains(chars.get(i) ?? "x"))) {
+                i++;
+            }
+            if (i >= at) {
+                this.kind = "text of attribute";
+                this.attr = name.lower();
+                this.word = chars.slice(from, at).join("");
+                ?int brace = this.word.find_last("\{");
+                if (brace is int && !this.word.slice(brace).contains("}")) {
+                    this.kind = "value";
+                    this.word = this.word.slice(brace + 1);
+                }
+                return -1;
+            }
+            i += quoted ? 1 : 0;
+        }
+    }
+}
+
+fn after(array<string> chars, int from, string end): int {
+    int n = end.length;
+    int i = from;
+    while (i < chars.length && chars.slice(i, i + n).join("").lower() != end) {
+        i++;
+    }
+    return i + n;
+}
+
+// ------------------------------------------------------------ the reader
+
+const int ELEMENT = 0;
+const int TEXT = 1;
+// A comment, a `<!…>` or what is in a `script` or `style`: written as it is.
+const int RAW = 2;
+
+// A piece of a text or of an attribute's value: HTML as it is written, or
+// the name of a value. `at` is where it starts in the block.
+record piece {
+    string text;
+    bool value = false;
+    int at = 0;
+}
+
+record attribute {
+    string name;
+    array<piece> pieces = [];
+    // Written without a value, and between quotes.
+    bool bare = false;
+    bool quoted = false;
+    int at = 0;
+}
+
+class node {
+    int kind = ELEMENT;
+    string tag = "";
+    array<attribute> attrs = [];
+    array<node> kids = [];
+    array<piece> pieces = [];
+    string text = "";
+    int at = 0;
+    // The mark and the name of its `prop`; "" for the name without one.
+    string mark = "";
+    string name = "";
+    int name_at = 0;
+    // The class that the plugin writes for it, or "".
+    string cls = "";
+    // For a `!` prop: whether the member it names is a list.
+    bool of_list = false;
+    // Ended with `/>`.
+    bool closed = false;
+    // Whether it is an element of the program, whose class the tag names.
+    bool own = false;
+    // Whether what it says is for translators (`mark_texts`).
+    bool translated = false;
+}
+
+// The attributes whose text the user reads or hears, as HTML has them for `translate`.
+const array<string> SAID = ["alt", "title", "placeholder", "abbr", "aria-label", "aria-description", "aria-placeholder", "aria-roledescription", "aria-valuetext", "label"];
+
+// Marks the nodes of a block whose texts are for translators: all of them, but for those in an
+// element with `translate="no"`, as browsers and translation services read that too.
+fn mark_texts(node n, bool on) {
+    bool here = on;
+    foreach (n.attrs as a) {
+        if (a.name.lower() == "translate") {
+            string v = a.pieces.map(fn(piece p) => p.text).join("").trim().lower();
+            here = v == "no" ? false : (v == "yes" || v == "" ? true : here);
+        }
+    }
+    n.translated = here;
+    foreach (n.kids as k) {
+        mark_texts(k, here);
+    }
+}
+
+fn is_said(node e, string name): bool {
+    string n = name.lower();
+    if (n == "value" && e.tag.lower() == "input") {
+        // That of a button is what it says.
+        return e.attrs.any(fn(attribute a) => a.name.lower() == "type" && ["submit", "button", "reset"].contains(a.pieces.map(fn(piece p) => p.text).join("").lower()));
+    }
+    return SAID.contains(n);
+}
+
+// A text for the translators: one sentence with its values as `\{name}`, and the blanks around it,
+// which are not part of it. In the middle a line break and its indentation are one blank, unless
+// `exact`.
+record saying {
+    string before = "";
+    string text = "";
+    string after = "";
+    array<piece> values = [];
+}
+
+// The pieces as one text, or null when they have no word to translate.
+fn said_by(array<piece> all, bool exact = false): ?saying {
+    string text = "";
+    bool word = false;
+    array<piece> values = [];
+    foreach (all as p) {
+        if (p.value) {
+            text += "\{" + p.text + "}";
+            values.push(p);
+            continue;
+        }
+        text += p.text;
+        // A letter in `&nbsp;` is none.
+        bool name = false;
+        foreach (p.text.chars() as c) {
+            name = c == "&" || name && c != ";" && !is_blank(c);
+            word = word || !name && c.is_letter();
+        }
+    }
+    if (!word) {
+        return null;
+    }
+    string inner = text.trim();
+    int at = text.find(inner) ?? 0;
+    string before = text[..at];
+    string after = text[at + inner.length..];
+    if (!exact) {
+        inner = inner.split("\n").map(fn(string l) => l.trim()).filter(fn(string l) => l != "").join(" ");
+    }
+    return saying(before: before, text: inner, after: after, values: values);
+}
+
+// Whether blanks in an element are as they are written.
+fn keeps_blanks(node e): bool {
+    return e.tag.lower() == "pre" || e.tag.lower() == "textarea";
+}
+
+static readonly array<string> keywords = [
+    "abstract",
+    "as",
+    "async",
+    "auto",
+    "await",
+    "break",
+    "class",
+    "const",
+    "construct",
+    "continue",
+    "default",
+    "destruct",
+    "discard",
+    "do",
+    "echo",
+    "else",
+    "elseif",
+    "enum",
+    "error",
+    "export",
+    "extend",
+    "extends",
+    "extern",
+    "false",
+    "final",
+    "fn",
+    "for",
+    "foreach",
+    "if",
+    "implements",
+    "import",
+    "init",
+    "interface",
+    "is",
+    "lock",
+    "move",
+    "namespace",
+    "new",
+    "null",
+    "private",
+    "protected",
+    "public",
+    "readonly",
+    "record",
+    "resource",
+    "return",
+    "select",
+    "shared",
+    "spawn",
+    "static",
+    "test",
+    "this",
+    "true",
+    "try",
+    "type",
+    "undefined",
+    "unsafe",
+    "use",
+    "using",
+    "wait",
+    "weak",
+    "while",
+    "with",
+    "parent",
+];
+
+// The members of `std.html.dom`, which a prop or a value cannot be called.
+static readonly array<string> taken = [
+    "tag",
+    "set",
+    "get",
+    "append",
+    "attr",
+    "attr_of",
+    "to_string",
+    "add_raw",
+    "add_value",
+    "add_attr",
+    "owns",
+    "show_when",
+    "show_unless",
+    "clear_nodes",
+    "value_of",
+    "optional_of",
+    "none_of",
+    "attribute_text",
+    "read",
+    "write",
+    "attr_value",
+    "kind",
+    "content",
+    "attributes",
+    "nodes",
+    "owner",
+    "when",
+    "unless",
+    "chosen",
+    "add_slot",
+    "inside",
+    "given",
+    "outside",
+    "shown",
+    "give",
+    "take",
+    "has_content",
+    "write_content",
+    "is_hidden",
+];
+
+fn is_letter(string c): bool {
+    return (c >= "a" && c <= "z") || (c >= "A" && c <= "Z");
+}
+
+fn starts_name(string c): bool {
+    return is_letter(c) || c == "_";
+}
+
+fn in_name(string c): bool {
+    return starts_name(c) || (c >= "0" && c <= "9");
+}
+
+// The items of `a` and then those of `b`.
+fn both(array<string> a, array<string> b): array<string> {
+    array<string> out = a;
+    foreach (b as x) {
+        out.push(x);
+    }
+    return out;
+}
+
+fn is_blank(string c): bool {
+    return c == " " || c == "\t" || c == "\n" || c == "\r";
+}
+
+// Reads a block into a tree; the root holds the nodes of the block.
+class reader {
+    array<problem> problems = [];
+    int i = 0;
+    // The class that the block is the content of, after `use`.
+    string of = "";
+    // `dom` in dom mode, where a member cannot have the name of one that
+    // every element has.
+    construct(public readonly array<string> chars, public readonly bool dom) {
+        this.colors = new marks(chars);
+    }
+
+    marks colors;
+
+    fn failed(): bool {
+        return this.problems.any(fn(problem p) => !p.warning);
+    }
+
+    fn wrong(int at, int length, string message) {
+        position p = place(this.chars, at);
+        this.problems.push(problem(line: p.line, column: p.column, length: length.max(1), message: message));
+    }
+
+    fn warn(int at, int length, string message) {
+        position p = place(this.chars, at);
+        this.problems.push(problem(line: p.line, column: p.column, length: length.max(1), message: message, warning: true));
+    }
+
+    fn peek(int n): string {
+        return this.chars.get(this.i + n) ?? "";
+    }
+
+    fn ahead(string text): bool {
+        return this.chars.slice(this.i, this.i + text.length).join("").lower() == text;
+    }
+
+    fn text_from(int from): string {
+        return this.chars.slice(from, this.i).join("");
+    }
+
+    fn read(): node {
+        node root = new node();
+        array<node> open = [root];
+        int from = 0;
+        while (this.i < this.chars.length) {
+            node top = open.last() ?? root;
+            string next = this.peek(1);
+            if (this.peek(0) != "<" || !(is_letter(next) || next == "/" || next == "!")) {
+                this.i++;
+                continue;
+            }
+            this.text(top, from);
+            int at = this.i;
+            if (this.ahead("<!--")) {
+                this.until("-->", "this comment has no `-->`");
+                this.colors.add(at, this.i, "comment");
+                top.kids.push(this.raw(at));
+            } elseif (next == "!") {
+                this.until(">", "this `<!` has no `>`");
+                this.colors.add(at, this.i, "comment");
+                top.kids.push(this.raw(at));
+            } elseif (next == "/") {
+                this.i += 2;
+                int name_at = this.i;
+                while (this.i < this.chars.length && this.peek(0) != ">") {
+                    this.i++;
+                }
+                string name = this.text_from(name_at).trim();
+                this.i++;
+                this.colors.add(at, this.i, "keyword");
+                // The innermost open element of that name; those inside
+                // it were left open.
+                int match = -1;
+                foreach (open as n => e) {
+                    if (n > 0 && e.tag.lower() == name.lower()) {
+                        match = n;
+                    }
+                }
+                if (match < 0) {
+                    this.wrong(at, this.i - at, "there is no open `<{name}>` for this `</{name}>`");
+                }
+                while (match > 0 && open.length > match) {
+                    node e = open.pop() ?? root;
+                    if (open.length > match) {
+                        this.not_closed(e);
+                    }
+                }
+            } else {
+                node e = this.element();
+                e.own = is_own(e.tag) && !open.any(fn(node o) => o.tag.lower() == "svg" || o.tag.lower() == "math");
+                if (e.own && e.tag == this.of) {
+                    this.wrong(e.at, e.tag.length + 1, "`{e.tag}` cannot be in itself");
+                }
+                top.kids.push(e);
+                string tag = e.tag.lower();
+                if (tag == "script" || tag == "style") {
+                    this.plain_content(e);
+                } elseif (!e.closed && !html.is_void(tag)) {
+                    open.push(e);
+                }
+            }
+            from = this.i;
+        }
+        this.text(open.last() ?? root, from);
+        foreach (open as n => e) {
+            if (n > 0) {
+                this.not_closed(e);
+            }
+        }
+        return root;
+    }
+
+    fn not_closed(node e) {
+        this.wrong(e.at, e.tag.length + 1, "`<{e.tag}>` is not closed; only elements such as `<input>` and `<br>` need no `</…>`");
+    }
+
+    // Goes on to after `end`.
+    fn until(string end, string message) {
+        int at = this.i;
+        while (this.i < this.chars.length && !this.ahead(end)) {
+            this.i++;
+        }
+        if (this.i >= this.chars.length) {
+            this.wrong(at, 2, message);
+        } else {
+            this.i += end.length;
+        }
+    }
+
+    fn raw(int from): node {
+        node n = new node();
+        n.kind = RAW;
+        n.at = from;
+        n.text = this.text_from(from);
+        return n;
+    }
+
+    // The text from `from` up to here, as a child of `to`.
+    fn text(node to, int from) {
+        if (from >= this.i) {
+            return;
+        }
+        node n = new node();
+        n.kind = TEXT;
+        n.at = from;
+        n.pieces = this.pieces(from, this.i);
+        to.kids.push(n);
+    }
+
+    // What is in a `script` or a `style`, up to its closing tag: braces
+    // are plain text there.
+    fn plain_content(node e) {
+        int from = this.i;
+        string end = "</" + e.tag.lower();
+        while (this.i < this.chars.length && !this.ahead(end)) {
+            if (this.peek(0) == "\{" && starts_name(this.peek(1))) {
+                int j = this.i + 1;
+                while (in_name(this.chars.get(j) ?? "")) {
+                    j++;
+                }
+                if ((this.chars.get(j) ?? "") == "}") {
+                    this.warn(this.i, j + 1 - this.i, "a value is not filled in inside `<{e.tag}>`; this stays as it is written");
+                }
+            }
+            this.i++;
+        }
+        if (this.i > from) {
+            e.kids.push(this.raw(from));
+        }
+        if (this.i >= this.chars.length) {
+            this.wrong(e.at, e.tag.length + 1, "`<{e.tag}>` is not closed");
+            return;
+        }
+        int end_at = this.i;
+        this.until(">", "this closing tag has no `>`");
+        this.colors.add(end_at, this.i, "keyword");
+    }
+
+    // The text between `from` and `to` as pieces: `\{name}` is a value.
+    fn pieces(int from, int to): array<piece> {
+        array<piece> out = [];
+        int start = from;
+        int j = from;
+        while (j < to) {
+            if ((this.chars.get(j) ?? "") != "\{" || !starts_name(this.chars.get(j + 1) ?? "")) {
+                j++;
+                continue;
+            }
+            int k = j + 1;
+            while (k < to && in_name(this.chars.get(k) ?? "")) {
+                k++;
+            }
+            string after = k < to ? (this.chars.get(k) ?? "") : "";
+            if (after == "}") {
+                this.colors.add(j, k + 1, "variable");
+                if (j > start) {
+                    out.push(piece(text: this.chars.slice(start, j).join(""), at: start));
+                }
+                out.push(piece(text: this.chars.slice(j + 1, k).join(""), value: true, at: j + 1));
+                start = k + 1;
+                j = k + 1;
+                continue;
+            }
+            if (after == "." || after == "(" || after == "[") {
+                this.wrong(j, k + 1 - j, "a value is one plain name, as in `\{name}`; work the value out in the program and give it a name");
+            }
+            j = k;
+        }
+        if (to > start) {
+            out.push(piece(text: this.chars.slice(start, to).join(""), at: start));
+        }
+        return out;
+    }
+
+    fn blanks() {
+        while (is_blank(this.peek(0))) {
+            this.i++;
+        }
+    }
+
+    // An opening tag, from its `<` to after its `>`.
+    fn element(): node {
+        node e = new node();
+        e.at = this.i;
+        this.i++;
+        int from = this.i;
+        while (in_name(this.peek(0)) || this.peek(0) == "-" || this.peek(0) == ":" || this.peek(0) == ".") {
+            this.i++;
+        }
+        e.tag = this.text_from(from);
+        this.colors.add(e.at, this.i, "keyword");
+        ?attribute prop = null;
+        while (true) {
+            this.blanks();
+            string c = this.peek(0);
+            if (c == "") {
+                this.wrong(e.at, e.tag.length + 1, "this tag has no `>`");
+                e.closed = true;
+                break;
+            }
+            if (c == ">") {
+                this.i++;
+                this.colors.add(this.i - 1, this.i, "keyword");
+                break;
+            }
+            if (c == "/" && this.peek(1) == ">") {
+                this.i += 2;
+                this.colors.add(this.i - 2, this.i, "keyword");
+                e.closed = true;
+                break;
+            }
+            attribute a = this.attribute();
+            if (a.name == "prop") {
+                if (prop is attribute) {
+                    this.wrong(a.at, 4, "an element has one `prop`");
+                } else {
+                    prop = a;
+                }
+            } elseif (e.attrs.any(fn(attribute b) => b.name.lower() == a.name.lower())) {
+                this.wrong(a.at, a.name.length, "`{a.name}` is written twice in this tag");
+            } else {
+                e.attrs.push(a);
+            }
+        }
+        if (prop is attribute) {
+            this.prop(e, prop);
+        }
+        return e;
+    }
+
+    fn attribute(): attribute {
+        int at = this.i;
+        while (this.i < this.chars.length && !is_blank(this.peek(0)) && !"=>".contains(this.peek(0)) && !(this.peek(0) == "/" && this.peek(1) == ">")) {
+            this.i++;
+        }
+        string name = this.text_from(at);
+        if (name == "") {
+            // A `=` or a `/` where a name goes.
+            this.wrong(at, 1, "an attribute's name goes here");
+            this.i++;
+            return attribute(name: "", bare: true, at: at);
+        }
+        this.colors.add(at, this.i, name == "prop" ? "variable" : "type");
+        this.blanks();
+        if (this.peek(0) != "=") {
+            return attribute(name: name, bare: true, at: at);
+        }
+        this.i++;
+        this.blanks();
+        string quote = this.peek(0);
+        int from = this.i;
+        if (quote == "\"" || quote == "'") {
+            this.i++;
+            from = this.i;
+            while (this.i < this.chars.length && this.peek(0) != quote) {
+                this.i++;
+            }
+            if (this.i >= this.chars.length) {
+                this.wrong(from - 1, 1, "this quote is not closed");
+            }
+            this.colors.add(from - 1, this.i + 1, "string");
+            attribute a = attribute(name: name, pieces: this.quoted(from, this.i), at: at, quoted: true);
+            this.i++;
+            return a;
+        }
+        while (this.i < this.chars.length && !is_blank(this.peek(0)) && this.peek(0) != ">" && !(this.peek(0) == "/" && this.peek(1) == ">")) {
+            this.i++;
+        }
+        this.colors.add(from, this.i, "string");
+        return attribute(name: name, pieces: this.quoted(from, this.i), at: at);
+    }
+
+    // The pieces of an attribute's value, for between double quotes.
+    fn quoted(int from, int to): array<piece> {
+        return this.pieces(from, to).map(fn(piece p) => p.value ? p : piece(text: p.text.replace("\"", "&quot;"), at: p.at));
+    }
+
+    // Takes the mark and the name of an element from its `prop`.
+    fn prop(node e, attribute a) {
+        if (a.pieces.any(fn(piece p) => p.value)) {
+            this.wrong(a.at, 4, "the name of a prop is written out; it cannot be a value");
+            return;
+        }
+        string text = a.pieces.map(fn(piece p) => p.text).join("");
+        e.name_at = a.pieces.is_empty() ? a.at : (a.pieces.first() ?? piece(text: "")).at;
+        string first = text.slice(0, 1);
+        if (first == "*" || first == "?" || first == "!") {
+            e.mark = first;
+            text = text.slice(1);
+            e.name_at++;
+        }
+        if (text == "" && e.mark == "") {
+            foreach (["id", "name"] as from) {
+                ?attribute named = e.attrs.find(fn(attribute b) => b.name.lower() == from);
+                if (text == "" && named is attribute && !named.pieces.any(fn(piece p) => p.value)) {
+                    text = named.pieces.map(fn(piece p) => p.text).join("");
+                    e.name_at = (named.pieces.first() ?? piece(text: "", at: named.at)).at;
+                }
+            }
+            if (text == "") {
+                this.wrong(a.at, 4, "this prop has no name; give it one, as in `prop=title`, or give the element an `id` or a `name`");
+                return;
+            }
+        }
+        string trouble = name_trouble(text, this.dom);
+        if (trouble != "") {
+            this.wrong(e.name_at, text.length, trouble + "; give the prop a name of its own, as in `prop=title`");
+            return;
+        }
+        e.name = text;
+    }
+}
+
+// Why `name` cannot be a member, or "".
+fn name_trouble(string name, bool dom): string {
+    array<string> chars = name.chars();
+    if (name == "" || !starts_name(chars.first() ?? "") || !chars.all(fn(string c) => in_name(c))) {
+        return "`{name}` is not a name in PPL, which has letters, digits and `_`";
+    }
+    if (keywords.contains(name)) {
+        return "`{name}` is a word of the language and cannot be a name";
+    }
+    if ((dom && taken.contains(name)) || name.starts_with("__")) {
+        return "`{name}` is a member of every element already";
+    }
+    return "";
+}
+
+// ------------------------------------------------------------ the members
+
+const int M_VALUE = 0;
+// A prop without members of its own: a plain `std.html.dom`.
+const int M_LEAF = 1;
+const int M_OBJECT = 2;
+const int M_LIST = 3;
+const int M_OPTIONAL = 4;
+// An element of the program, whose class is `cls`, and a list of such.
+const int M_OWN = 5;
+const int M_OWN_LIST = 6;
+
+record member {
+    string name;
+    int kind;
+    string cls = "";
+    int at = 0;
+    // The type of a value that the class around the block has itself, or "".
+    string ty = "";
+}
+
+// A class that the plugin writes: for the block, for a prop with members
+// or for the items of a list.
+class owner {
+    array<member> members = [];
+    // The `!` props directly under it: the node and what it names.
+    array<node> empties = [];
+    // After `use`: what the class has beside the block.
+    array<own_member> has = [];
+    construct(public readonly string path, public readonly node element, public readonly bool item) {}
+
+    fn cls(): string {
+        return this.path == "" ? "_" : this.path;
+    }
+
+    fn find(string name): ?member {
+        return this.members.find(fn(member m) => m.name == name);
+    }
+}
+
+// Finds the members of every class. In string mode (`flat`) a plain prop
+// has no effect, and names are variables, so one may come twice.
+class shape {
+    owner top;
+    // Every class, the block's first.
+    array<owner> owners = [];
+    // Every value's name, with the place where it comes first.
+    array<piece> values = [];
+    construct(reader r, bool flat) {
+        this.r = r;
+        this.flat = flat;
+        this.top = new owner("", new node(), false);
+        this.owners.push(this.top);
+    }
+
+    reader r;
+    bool flat;
+
+    fn add(owner o, member m, int at) {
+        ?member old = o.find(m.name);
+        if (old is null) {
+            o.members.push(m);
+        } elseif (!this.flat && !(old.kind == M_VALUE && m.kind == M_VALUE)) {
+            this.r.wrong(at, m.name.length, "there are two members called `{m.name}` here; give one of them another name");
+        }
+    }
+
+    fn value(owner o, piece p) {
+        string trouble = this.flat ? "" : name_trouble(p.text, this.r.dom);
+        if (trouble != "") {
+            this.r.wrong(p.at, p.text.length, trouble);
+            return;
+        }
+        own_member|null written = o.has.find(fn(own_member m) => m.name == p.text);
+        if (written is own_member && written.ty == "fn") {
+            this.r.wrong(p.at, p.text.length, "`{p.text}` is a method of the class; a value is a field");
+            return;
+        }
+        this.add(o, member(name: p.text, kind: M_VALUE, at: p.at, ty: written is own_member ? written.ty : ""), p.at);
+        if (!this.values.any(fn(piece v) => v.text == p.text)) {
+            this.values.push(p);
+        }
+    }
+
+    fn attr_values(owner o, node e) {
+        foreach (e.attrs as a) {
+            foreach (a.pieces as p) {
+                if (p.value) {
+                    this.value(o, p);
+                }
+            }
+        }
+    }
+
+    fn scan(node n, owner o) {
+        foreach (n.kids as k) {
+            if (k.kind == TEXT) {
+                foreach (k.pieces as p) {
+                    if (p.value) {
+                        this.value(o, p);
+                    }
+                }
+            }
+            if (k.kind != ELEMENT) {
+                continue;
+            }
+            if (k.own && this.own(k, o)) {
+                continue;
+            }
+            if (k.name == "" || (this.flat && k.mark == "")) {
+                k.name = "";
+                this.attr_values(o, k);
+                this.scan(k, o);
+            } elseif (k.mark == "?") {
+                this.attr_values(o, k);
+                this.add(o, member(name: k.name, kind: M_OPTIONAL), k.name_at);
+                if (k.kids.any(fn(node x) => x.kind != TEXT || x.pieces.any(fn(piece p) => p.value || p.text.trim() != ""))) {
+                    this.r.wrong(k.at, k.tag.length + 1, "the value of `{k.name}` goes into this element, so it is written empty, as in `<{k.tag} prop=?{k.name}></{k.tag}>`");
+                }
+            } elseif (k.mark == "!") {
+                this.attr_values(o, k);
+                o.empties.push(k);
+                this.scan(k, o);
+            } else {
+                owner own = new owner(o.path + "_" + k.name, k, k.mark == "*");
+                int before = this.owners.length;
+                this.owners.push(own);
+                this.attr_values(own, k);
+                this.scan(k, own);
+                if (k.mark == "*") {
+                    k.cls = own.cls();
+                    this.add(o, member(name: k.name, kind: M_LIST, cls: own.cls()), k.name_at);
+                } elseif (own.members.is_empty()) {
+                    discard this.owners.remove(before);
+                    this.add(o, member(name: k.name, kind: M_LEAF), k.name_at);
+                } else {
+                    k.cls = own.cls();
+                    this.add(o, member(name: k.name, kind: M_OBJECT, cls: own.cls()), k.name_at);
+                }
+            }
+        }
+    }
+
+    // An element of the program. True when nothing more is to be done with it.
+    fn own(node k, owner o): bool {
+        if (k.mark == "?") {
+            this.r.wrong(k.name_at, k.name.length, "a `?` prop puts its value into the element, which one of the program does not take; put it into an element with the prop");
+            return true;
+        }
+        if (this.flat && k.mark != "") {
+            return false;
+        }
+        if (k.mark != "*") {
+            this.attr_values(o, k);
+            this.scan(k, o);
+            if (k.mark == "!") {
+                o.empties.push(k);
+            } elseif (k.name != "" && !this.flat) {
+                this.add(o, member(name: k.name, kind: M_OWN, cls: k.tag, at: k.name_at), k.name_at);
+            }
+            return true;
+        }
+        // Each one is made by the program, which gives it its values.
+        foreach (k.attrs as a) {
+            if (a.pieces.any(fn(piece p) => p.value)) {
+                this.r.wrong(a.at, a.name.length, "`add()` of `{k.name}` gives a new `{k.tag}`: set its `{a.name}` there, or put it into an element with the prop");
+            }
+        }
+        if (k.kids.any(fn(node x) => x.kind != TEXT || x.pieces.any(fn(piece p) => p.value || p.text.trim() != ""))) {
+            this.r.wrong(k.at, k.tag.length + 1, "each `{k.tag}` of `{k.name}` is made by the program, so it has no content here; put it into an element with the prop");
+        }
+        this.add(o, member(name: k.name, kind: M_OWN_LIST, cls: o.path + "_" + k.name, at: k.name_at), k.name_at);
+        this.lists.push(k);
+        return true;
+    }
+
+    // The repeated elements of the program.
+    array<node> lists = [];
+
+    // Looks at what each `!` prop names.
+    fn finish() {
+        foreach (this.owners as o) {
+            foreach (o.empties as e) {
+                ?member m = o.find(e.name);
+                if (m is member && (m.kind == M_LIST || m.kind == M_OWN_LIST || m.kind == M_OPTIONAL)) {
+                    e.of_list = m.kind != M_OPTIONAL;
+                } else {
+                    this.r.wrong(e.name_at, e.name.length, "`!{e.name}` shows this element while `{e.name}` is empty, so there must be a `prop=*{e.name}` or a `prop=?{e.name}` beside it");
+                }
+            }
+        }
+    }
+}
+
+// An attribute without values as it is written out.
+fn plain_attr(attribute a): string {
+    return " " + a.name + (a.bare ? "" : "=\"" + a.pieces.map(fn(piece p) => p.text).join("") + "\"");
+}
+
+// The code that reads the variable `name`, written at `at` in the block.
+// `before` are the places to look first. The line with the name is a copy
+// of the block, so the compiler can say exactly where a mistake is.
+fn variable(reader r, string name, int at, array<string> before, string otherwise): array<string> {
+    position p = place(r.chars, at);
+    array<string> out = [];
+    if (before.is_empty() && otherwise == "") {
+        out.push("#line {p.line} {p.column}");
+        out.push(name);
+        return out;
+    }
+    out.push("__first(" + before.map(fn(string b) => b + "." + name + ", ").join(""));
+    out.push("#line {p.line} {p.column}");
+    out.push(name);
+    out.push((otherwise == "" ? "" : ", " + otherwise) + ")");
+    return out;
+}
+
+// Takes the blanks at the start and at the end of a block out.
+fn trim_ends(node root) {
+    foreach ([true, false] as at_start) {
+        ?node n = at_start ? root.kids.first() : root.kids.last();
+        if (n is null || n.kind != TEXT) {
+            continue;
+        }
+        int i = at_start ? 0 : n.pieces.length - 1;
+        ?piece p = n.pieces.get(i);
+        if (p is piece && !p.value) {
+            string left = at_start ? p.text.trim_start() : p.text.trim_end();
+            // Its place moves along with the text.
+            discard n.pieces[i] = p with { text: left, at: at_start ? p.at + p.text.length - left.length : p.at };
+        }
+    }
+}
+
+// Whether there is more in an element than blanks.
+fn has_content(node k): bool {
+    return k.kids.any(fn(node x) => x.kind != TEXT || x.pieces.any(fn(piece p) => p.value || p.text.trim() != ""));
+}
+
+// The code that gives the field of an attribute its value: a number and `true` or `false`
+// are what they are; between quotes they are a text for a field with texts, and what the
+// text says for another. All else is a text.
+fn given_value(reader r, string v, attribute a): array<string> {
+    array<string> out = ["{v}.", mark(r, a.at), a.name];
+    string s = a.pieces.map(fn(piece p) => p.text).join("");
+    bool special = s == "true" || s == "false" || is_number(s);
+    if (a.bare || special && !a.quoted) {
+        out.push("=");
+        if (!a.bare) {
+            out.push(mark(r, a.pieces.first()?.at ?? a.at));
+        }
+        out.push(a.bare ? "true" : s, ";");
+        return out;
+    }
+    if (special) {
+        return ["discard std.html.takes_text({v}.", mark(r, a.at), a.name, ");", "{v}.take(" + literal(a.name) + ", " + literal(s) + ");"];
+    }
+    string text = literal(html.decode(s));
+    int from = (a.pieces.first()?.at ?? a.at) - (a.quoted ? 1 : 0);
+    out.push("=");
+    if (r.chars.slice(from, from + text.length).join("") == text) {
+        out.push(mark(r, from));
+    }
+    out.push(text, ";");
+    return out;
+}
+
+// Marks the next line as a copy of the block, from character `at` on.
+fn mark(reader r, int at): string {
+    position p = place(r.chars, at);
+    return "#line {p.line} {p.column}";
+}
+
+fn is_number(string s): bool {
+    string digits = s.starts_with("-") ? s.slice(1) : s;
+    array<string> parts = digits.split(".");
+    return parts.length <= 2 && parts.all(fn(string p) => p != "" && p.length < 16 && p.chars().all(fn(string c) => c >= "0" && c <= "9")) && (parts.length == 2 || digits == "0" || !digits.starts_with("0"));
+}
+
+// ------------------------------------------------------------ dom mode
+
+// The value that each `{name}` starts with: that of the variable of that
+// name, if there is one.
+fn first_values(reader r, shape s): array<string> {
+    array<string> out = ["["];
+    foreach (s.values as v) {
+        out.push(literal(v.text) + " => std.html.text(");
+        foreach (variable(r, v.text, v.at, [], "\"\"") as line) {
+            out.push(line);
+        }
+        out.push("),");
+    }
+    out.push("]");
+    return out;
+}
+
+fn dom_code(reader r, shape s, node root): answer {
+    array<string> classes = [];
+    foreach (s.owners as o) {
+        classes.push(...written_classes(o, o.path == "" ? root : o.element, r));
+    }
+    array<string> code = ["new _("];
+    foreach (first_values(r, s) as line) {
+        code.push(line);
+    }
+    code.push(")");
+    return answer(code: code.join("\n"), declares: classes.join("\n"), gives: "_", problems: r.problems);
+}
+
+// The classes of an owner: its own, that of its list, and those of the lists of elements of
+// the program in it.
+fn written_classes(owner o, node element, reader r): array<string> {
+    dom_class c = new dom_class(o, element, r);
+    array<string> out = [c.text()];
+    if (o.item) {
+        string cls = o.cls();
+        out.push(list_class(cls, cls, ["{cls} x = new {cls}(this.start);"]));
+    }
+    out.push(...c.lists);
+    return out;
+}
+
+// The class `name` with `_list` added; `made` are the lines that make an item.
+fn list_class(string name, string item, array<string> made): string {
+    return [
+        "public class {name}_list extends std.html.dom \{",
+        "    public int length = 0;",
+        "    map<string, string> start;",
+        "    construct(map<string, string> start) \{",
+        "        parent.construct(\"\");",
+        "        this.start = start;",
+        "    }",
+        "    fn add(): {item} \{",
+        made.join("\n"),
+        "        this.append(x);",
+        "        this.length++;",
+        "        return x;",
+        "    }",
+        "    fn clear() \{",
+        "        this.clear_nodes();",
+        "        this.length = 0;",
+        "    }",
+        "}",
+    ].join("\n");
+}
+
+// Writes the class of one owner.
+class dom_class {
+    array<string> fields = [];
+    // The nodes are made first, then the fields are set, then the nodes
+    // are put under this one: no method of this object runs before all its
+    // fields have a value.
+    array<string> early = [];
+    array<string> assigns = [];
+    array<string> late = [];
+    int count = 0;
+    // The classes of the lists of elements of the program in it.
+    array<string> lists = [];
+    construct(public readonly owner o, public readonly node element, public readonly reader r) {}
+
+    fn line(int at): string {
+        return mark(this.r, at);
+    }
+
+    // How a member of a type gets a value from a text, or "".
+    fn taken(string name, string ty): string {
+        string to = "if (name == " + literal(name) + ") \{ this.{name} = ";
+        if (["string", "?string", "std.html.value", "html.value", "value"].contains(ty)) {
+            return to + "v; return; }";
+        }
+        if (ty == "int" || ty == "float") {
+            return to + "std.html.{ty}_in(v, this.{name}); return; }";
+        }
+        return ty == "bool" ? to + "std.html.bool_in(v); return; }" : "";
+    }
+
+    // The members of the class around the block, which is its content.
+    fn members(): string {
+        array<string> out = [];
+        // Every field that a text can be given to, also one that the block does not show.
+        array<string> takes = this.o.has.map(fn(own_member h) => this.taken(h.name, h.ty)).filter(fn(string t) => t != "");
+        foreach (this.o.members as m) {
+            string kind = "std.html.dom";
+            string start = "";
+            if (m.kind == M_VALUE) {
+                if (m.ty != "") {
+                    continue;
+                }
+                kind = "std.html.value";
+                takes.push(this.taken(m.name, kind));
+                start = " = \"\"";
+            } elseif (m.kind == M_OPTIONAL) {
+                kind = "?string";
+                start = " = null";
+            } elseif (m.kind == M_LIST || m.kind == M_OWN_LIST) {
+                kind = m.cls + "_list";
+            } elseif (m.kind != M_LEAF) {
+                kind = m.cls;
+            }
+            out.push("public " + kind);
+            out.push(this.line(m.at));
+            out.push(m.name);
+            out.push(start + ";");
+        }
+        this.build(this.element, "this");
+        out.push("init \{");
+        out.push("map<string, string> start = [];");
+        foreach ([this.early, this.assigns, this.late] as part) {
+            foreach (part as line) {
+                out.push(line);
+            }
+        }
+        out.push("this.owns();");
+        out.push("}");
+        foreach (this.lookups(true) as line) {
+            out.push(line);
+        }
+        foreach (this.lookup("take", "void", takes, "string name, string v", "parent.take(name, v);") as line) {
+            out.push(line);
+        }
+        return out.join("\n");
+    }
+
+    fn text(): string {
+        foreach (this.o.members as m) {
+            if (m.kind == M_VALUE) {
+                this.fields.push("@warn.unset public string {m.name};");
+                this.assigns.push("this.{m.name} = start.get(" + literal(m.name) + ", \"\");");
+            } elseif (m.kind == M_OPTIONAL) {
+                this.fields.push("@warn.unset public ?string {m.name} = null;");
+            } elseif (m.kind == M_LEAF) {
+                this.fields.push("public std.html.dom {m.name};");
+            } elseif (m.kind == M_LIST || m.kind == M_OWN_LIST) {
+                this.fields.push("public {m.cls}_list {m.name};");
+            } else {
+                this.fields.push("public {m.cls} {m.name};");
+            }
+        }
+        this.attrs(this.element, "this");
+        this.build(this.element, "this");
+        array<string> out = ["public class " + this.o.cls() + " extends std.html.dom \{"];
+        foreach (this.fields as f) {
+            out.push("    " + f);
+        }
+        out.push("    construct(map<string, string> start) \{");
+        out.push("        parent.construct(" + literal(this.element.tag) + ");");
+        foreach ([this.early, this.assigns, this.late] as part) {
+            foreach (part as line) {
+                out.push("        " + line);
+            }
+        }
+        out.push("        this.owns();");
+        out.push("    }");
+        foreach (this.lookups() as line) {
+            out.push(line);
+        }
+        out.push("}");
+        return out.join("\n");
+    }
+
+    // The methods that give `std.html.dom` the members by name.
+    fn lookups(bool own = false): array<string> {
+        array<string> values = [];
+        array<string> optionals = [];
+        array<string> nones = [];
+        foreach (this.o.members as m) {
+            string head = "        if (name == " + literal(m.name) + ") \{ return ";
+            if (m.kind == M_VALUE) {
+                values.push(head + (own ? "std.html.text(this.{m.name}); }" : "this.{m.name}; }"));
+            } elseif (m.kind == M_OPTIONAL) {
+                optionals.push(head + "this.{m.name}; }");
+                nones.push(head + "this.{m.name} is null; }");
+            } elseif (m.kind == M_LIST || m.kind == M_OWN_LIST) {
+                nones.push(head + "this.{m.name}.length == 0; }");
+            }
+        }
+        // A class of the program may extend another one with a block of its own.
+        fn(string, string): string rest = fn(string name, string otherwise): string => own ? "return parent.{name}(name);" : "return {otherwise};";
+        string takes = "string name";
+        return both(both(this.lookup("value_of", "string", values, takes, rest("value_of", "\"\"")), this.lookup("optional_of", "?string", optionals, takes, rest("optional_of", "null"))), this.lookup("none_of", "bool", nones, takes, rest("none_of", "false")));
+    }
+
+    fn lookup(string name, string gives, array<string> tests, string takes, string last): array<string> {
+        array<string> out = [];
+        if (tests.is_empty()) {
+            return out;
+        }
+        out.push("    fn {name}({takes}): {gives} \{");
+        foreach (tests as t) {
+            out.push(t);
+        }
+        out.push("        " + last);
+        out.push("    }");
+        return out;
+    }
+
+    // A statement about the node in `on`.
+    fn say(string on, string statement) {
+        if (on == "this") {
+            this.late.push(statement);
+        } else {
+            this.early.push(statement);
+        }
+    }
+
+    fn attrs(node e, string on) {
+        foreach (e.attrs as a) {
+            ?saying said = e.translated && is_said(e, a.name) ? said_by(a.pieces) : null;
+            if (said is saying) {
+                this.say(on, "{on}.add_attr(" + literal(a.name) + ", std.html.said_attr(\n" + this.line(a.at) + "\n__(" + literal(said.text) + "), " + names_of(said) + "));");
+                continue;
+            }
+            array<string> parts = [];
+            foreach (a.pieces as p) {
+                // The even ones are HTML, the odd ones names.
+                if (p.value == (parts.length % 2 == 0)) {
+                    parts.push("\"\"");
+                }
+                parts.push(literal(p.text));
+            }
+            if (!a.bare && parts.is_empty()) {
+                parts.push("\"\"");
+            }
+            this.say(on, "{on}.add_attr(" + literal(a.name) + ", [" + parts.join(", ") + "]);");
+        }
+    }
+
+    // The content of a slot, which is under `on` already. What is said about the block itself
+    // comes last, and so does this.
+    fn build_in(node k, string v, string on) {
+        int before = this.early.length;
+        this.build(k, v);
+        if (on == "this") {
+            this.late.push(...this.early.slice(before));
+            this.early.truncate(before);
+        }
+    }
+
+    // An element of the program: an object of its class, with its attributes as fields.
+    fn own(node k, string v, string on) {
+        array<string> made = this.made(k, v);
+        if (k.mark == "*") {
+            string name = this.o.path + "_" + k.name;
+            // The item is `x` there.
+            array<string> lines = this.made(k, "x");
+            this.lists.push(list_class(name, k.tag, lines));
+            this.early.push("{name}_list {v} = new {name}_list(start);");
+        } else {
+            this.early.push(made.join("\n"));
+            if (has_content(k)) {
+                this.early.push("std.html.dom {v}_in = {v}.inside;");
+                this.build(k, v + "_in");
+            }
+            if (k.mark == "!") {
+                this.early.push("{v}.show_unless(" + literal(k.name) + ");");
+            }
+        }
+        if (k.name != "" && k.mark != "!") {
+            this.assigns.push("this.{k.name} = {v};");
+        }
+        this.say(on, "{on}.append({v});");
+    }
+
+    // The code that makes one in the variable `v`.
+    fn made(node k, string v): array<string> {
+        array<string> out = ["auto {v} = new", this.line(k.at + 1), k.tag, "();"];
+        foreach (k.attrs as a) {
+            if (!a.pieces.any(fn(piece p) => p.value)) {
+                out.push(...given_value(this.r, v, a));
+                continue;
+            }
+            array<string> parts = [];
+            foreach (a.pieces as p) {
+                if (p.value == (parts.length % 2 == 0)) {
+                    parts.push("\"\"");
+                }
+                parts.push(literal(p.text));
+            }
+            // The first line says whether there is such a member.
+            out.push("discard std.html.takes_text({v}.", this.line(a.at), a.name, ");", "{v}.give(" + literal(a.name) + ", [" + parts.join(", ") + "]);");
+        }
+        return out;
+    }
+
+    // Puts the children of `n` under the node in `on`.
+    fn build(node n, string on) {
+        foreach (n.kids as k) {
+            if (k.kind == RAW) {
+                this.say(on, "{on}.add_raw(" + literal(k.text) + ");");
+                continue;
+            }
+            if (k.kind == TEXT) {
+                ?saying s = k.translated ? said_by(k.pieces, keeps_blanks(n)) : null;
+                if (s is saying) {
+                    this.say(on, "{on}.add_said(" + literal(s.before) + ", \n" + this.line(k.at) + "\n__(" + literal(s.text) + "), " + literal(s.after) + ", " + names_of(s) + ");");
+                    continue;
+                }
+                foreach (k.pieces as p) {
+                    this.say(on, on + (p.value ? ".add_value(" : ".add_raw(") + literal(p.text) + ");");
+                }
+                continue;
+            }
+            this.count++;
+            string v = "e{this.count}";
+            if (k.own) {
+                this.own(k, v, on);
+                continue;
+            }
+            if (k.tag.lower() == "slot" && this.r.of != "") {
+                this.say(on, "std.html.dom {v} = {on}.add_slot();");
+                this.build_in(k, v, on);
+                continue;
+            }
+            ?member m = k.name == "" || k.mark == "?" || k.mark == "!" ? null : this.o.find(k.name);
+            if (m is member && m.kind != M_LEAF) {
+                string cls = m.kind == M_LIST ? m.cls + "_list" : m.cls;
+                this.early.push("{cls} {v} = new {cls}(start);");
+                this.assigns.push("this.{m.name} = {v};");
+                this.say(on, "{on}.append({v});");
+                continue;
+            }
+            this.early.push("std.html.dom {v} = new std.html.dom(" + literal(k.tag) + ");");
+            this.attrs(k, v);
+            if (m is member) {
+                this.assigns.push("this.{m.name} = {v};");
+            }
+            if (k.mark == "?") {
+                this.early.push("{v}.show_when(" + literal(k.name) + ");");
+            } else {
+                if (k.mark == "!") {
+                    this.early.push("{v}.show_unless(" + literal(k.name) + ");");
+                }
+                this.build(k, v);
+            }
+            this.say(on, "{on}.append({v});");
+        }
+    }
+}
+
+fn names_of(saying s): string {
+    return "[" + s.values.map(fn(piece p) => literal(p.text)).join(", ") + "]";
+}
+
+// ------------------------------------------------------------ string mode
+
+// Writes a function that puts the HTML together and calls it at once. A
+// block closure in a plugin's code takes the variables it uses by itself.
+class string_code {
+    array<string> code = [];
+    array<string> plain = [];
+    // The items of the lists around, the innermost first.
+    array<string> items = [];
+    int count = 0;
+    construct(public readonly reader r) {}
+
+    fn run(node root): string {
+        this.code.push("(fn(): string \{");
+        this.code.push("array<string> __html = [];");
+        this.nodes(root);
+        this.flush();
+        this.code.push("return __html.join(\"\");");
+        this.code.push("})()");
+        return this.code.join("\n");
+    }
+
+    fn flush() {
+        if (!this.plain.is_empty()) {
+            this.code.push("__html.push(" + literal(this.plain.join("")) + ");");
+            this.plain = [];
+        }
+    }
+
+    fn fresh(): string {
+        this.count++;
+        return "__html_{this.count}";
+    }
+
+    // Code that reads `name`: a field of an item first, then a variable.
+    fn read(string name, int at): string {
+        return variable(this.r, name, at, this.items, "").join("\n");
+    }
+
+    fn nodes(node n) {
+        foreach (n.kids as k) {
+            if (k.kind == RAW) {
+                this.plain.push(k.text);
+            } elseif (k.kind == TEXT) {
+                ?saying s = k.translated ? said_by(k.pieces, keeps_blanks(n)) : null;
+                if (s is saying) {
+                    this.plain.push(s.before);
+                    this.say(s, k.at, "std.html.said");
+                    this.plain.push(s.after);
+                    continue;
+                }
+                foreach (k.pieces as p) {
+                    if (p.value) {
+                        this.flush();
+                        this.code.push("__html.push(std.html.encode(std.html.text(\n" + this.read(p.text, p.at) + "\n)));");
+                    } else {
+                        this.plain.push(p.text);
+                    }
+                }
+            } else {
+                this.element(k);
+            }
+        }
+    }
+
+    // A text in the language of the user, with its values.
+    fn say(saying s, int at, string with_) {
+        this.flush();
+        this.code.push("__html.push({with_}(\n" + this.line(at) + "\n__(" + literal(s.text) + "), [");
+        array<string> names = [];
+        foreach (s.values as v) {
+            if (!names.contains(v.text)) {
+                names.push(v.text);
+                this.code.push(literal(v.text) + " => std.html.text(\n" + this.read(v.text, v.at) + "\n),");
+            }
+        }
+        this.code.push("]));");
+    }
+
+    // An element of the program: it is made, gets its attributes and its content, and gives its
+    // HTML.
+    fn own(node e) {
+        string v = this.fresh();
+        this.flush();
+        this.code.push("auto {v} = new\n" + this.line(e.at + 1) + "\n" + e.tag + "\n();");
+        foreach (e.attrs as a) {
+            if (!a.pieces.any(fn(piece p) => p.value)) {
+                this.code.push(...given_value(this.r, v, a));
+                continue;
+            }
+            this.code.push("{v}.\n" + this.line(a.at) + "\n" + a.name + "\n =");
+            piece only = a.pieces.first() ?? piece(text: "");
+            if (a.pieces.length == 1 && only.value) {
+                // The value itself, of any type that the member takes.
+                this.code.push(this.read(only.text, only.at));
+            } else {
+                this.code.push("[" + a.pieces.map(fn(piece p) => p.value ? "std.html.text(\n" + this.read(p.text, p.at) + "\n)" : literal(html.decode(p.text))).join(", ") + "].join(\"\")");
+            }
+            this.code.push(";");
+        }
+        if (has_content(e)) {
+            // Its content is written into a list of its own.
+            this.code.push("array<string> {v}_out = __html;\n__html = [];");
+            this.nodes(e);
+            this.flush();
+            this.code.push("{v}.inside.add_raw(__html.join(\"\"));\n__html = {v}_out;");
+        }
+        this.code.push("__html.push({v}.to_string());");
+    }
+
+    fn line(int at): string {
+        return mark(this.r, at);
+    }
+
+    fn element(node e) {
+        string shown = "";
+        if (e.mark != "") {
+            this.flush();
+        }
+        if (e.mark == "*") {
+            string item = this.fresh();
+            this.code.push("foreach (\n" + this.read(e.name, e.name_at) + "\n as {item}) \{");
+            this.items.insert(0, item);
+        } elseif (e.mark == "?") {
+            shown = this.fresh();
+            this.code.push("?string {shown} = std.html.optional(\n" + this.read(e.name, e.name_at) + "\n);");
+            this.code.push("if ({shown} is string) \{");
+        } elseif (e.mark == "!" && e.of_list) {
+            this.code.push("if ((\n" + this.read(e.name, e.name_at) + "\n).is_empty()) \{");
+        } elseif (e.mark == "!") {
+            this.code.push("if (std.html.optional(\n" + this.read(e.name, e.name_at) + "\n) is null) \{");
+        }
+        if (e.own) {
+            this.own(e);
+            this.close(e);
+            return;
+        }
+        this.plain.push("<" + e.tag);
+        foreach (e.attrs as a) {
+            ?saying said = e.translated && is_said(e, a.name) ? said_by(a.pieces) : null;
+            if (said is saying) {
+                this.plain.push(" " + a.name + "=\"");
+                this.say(said, a.at, "std.html.said_in");
+                this.plain.push("\"");
+                continue;
+            }
+            if (!a.pieces.any(fn(piece p) => p.value)) {
+                this.plain.push(plain_attr(a));
+                continue;
+            }
+            this.plain.push(" " + a.name + "=\"");
+            if (!html.is_address(a.name)) {
+                // Not an address: each value is encoded where it stands,
+                // and the HTML around it is part of the block's own text.
+                foreach (a.pieces as p) {
+                    if (p.value) {
+                        this.flush();
+                        this.code.push("__html.push(std.html.encode_attr(std.html.text(\n" + this.read(p.text, p.at) + "\n)));");
+                    } else {
+                        this.plain.push(p.text);
+                    }
+                }
+                this.plain.push("\"");
+                continue;
+            }
+            this.flush();
+            // The same parts as `std.html.dom` keeps: HTML and values in turn.
+            array<string> parts = [];
+            foreach (a.pieces as p) {
+                if (p.value == (parts.length % 2 == 0)) {
+                    parts.push("\"\"");
+                }
+                parts.push(p.value ? "std.html.text(\n" + this.read(p.text, p.at) + "\n)" : literal(p.text));
+            }
+            this.code.push("__html.push(std.html.attr_html(" + literal(a.name) + ", [" + parts.join(", ") + "]));");
+            this.plain.push("\"");
+        }
+        this.plain.push(">");
+        if (!html.is_void(e.tag)) {
+            if (shown != "") {
+                this.flush();
+                this.code.push("__html.push(std.html.encode({shown}));");
+            } else {
+                this.nodes(e);
+            }
+            this.plain.push("</" + e.tag + ">");
+        }
+        this.close(e);
+    }
+
+    // Ends what the mark of an element began.
+    fn close(node e) {
+        if (e.mark != "") {
+            this.flush();
+            this.code.push("}");
+        }
+        if (e.mark == "*") {
+            discard this.items.remove(0);
+        }
+    }
+}
+
+// ------------------------------------------------------------ js modes
+
+// What every function of the `js` modes starts with. `o` is an object
+// with members, and `w` keeps, for each member's name, its value `v`, the
+// functions `u` to run when it changes, and `empty`, which says whether a
+// list or an optional member shows nothing.
+const string JS_START = <:txt
+    var D = document;
+    function H(s) { var t = D.createElement("textarea"); t.innerHTML = s; return t.value; }
+    function E(p, tag, attrs) {
+      var e = D.createElement(tag);
+      for (var i = 0; i < attrs.length; i += 2) e.setAttribute(attrs[i], attrs[i + 1]);
+      if (p) p.appendChild(e);
+      return e;
+    }
+    function X(p, s) { return p.appendChild(D.createTextNode(s)); }
+    function K(w, name) { return w[name] || (w[name] = { v: "", u: [], empty: null }); }
+    function F(c) { c.u.forEach(function (f) { f(); }); }
+    function P(o, w, name) {
+      var c = K(w, name);
+      if (!c.own) {
+        c.own = true;
+        c.v = I[name];
+        Object.defineProperty(o, name, { enumerable: true, get: function () { return c.v; }, set: function (x) { c.v = x == null ? "" : String(x); F(c); } });
+      }
+      return c;
+    }
+    function V(p, o, w, name) {
+      var c = P(o, w, name), t = X(p, c.v);
+      c.u.push(function () { t.data = c.v; });
+    }
+    function Q(s, names) {
+      var out = [""], at = 0, m, r = /[{](\w+)[}]/g;
+      while ((m = r.exec(s))) if (names.indexOf(m[1]) >= 0) { out[out.length - 1] += H(s.slice(at, m.index)); out.push(m[1], ""); at = m.index + m[0].length; }
+      out[out.length - 1] += H(s.slice(at));
+      return out;
+    }
+    function T(p, o, w, s, names) {
+      Q(s, names).forEach(function (x, i) { if (i % 2) V(p, o, w, x); else if (x) X(p, x); });
+    }
+    function U(n, s) {
+      if (!/^(href|src|action|formaction)$/i.test(n)) return s;
+      var m = /^([a-zA-Z][a-zA-Z0-9+.\-]*):/.exec(s.replace(/[\u0000-\u0020]/g, ""));
+      return !m || /^(https?|mailto)$/i.test(m[1]) ? s : "#";
+    }
+    function A(e, o, w, n, parts, g) {
+      function put() {
+        if (g && !g.on) return;
+        var s = "";
+        for (var i = 0; i < parts.length; i++) s += i % 2 ? o[parts[i]] : parts[i];
+        e.setAttribute(n, U(n, s));
+      }
+      for (var i = 1; i < parts.length; i += 2) P(o, w, parts[i]).u.push(put);
+      if (g) g.late.push(put); else put();
+    }
+    function M(p) { return p.appendChild(D.createComment("")); }
+    function L(p, o, w, name, make) {
+      var a = M(p), items = [], c = K(w, name);
+      c.empty = function () { return items.length == 0; };
+      o[name] = {
+        add: function () { var e = make(); a.parentNode.insertBefore(e, a); items.push(e); F(c); return e; },
+        clear: function () { items.forEach(function (e) { if (e.parentNode) e.parentNode.removeChild(e); }); items.length = 0; F(c); },
+        get length() { return items.length; }
+      };
+    }
+    function O(p, e, o, w, name) {
+      var a = M(p), c = K(w, name), v = null;
+      c.empty = function () { return v === null; };
+      Object.defineProperty(o, name, { enumerable: true, get: function () { return v; }, set: function (x) {
+        v = x == null ? null : String(x);
+        if (v === null) { if (e.parentNode) e.parentNode.removeChild(e); } else { e.textContent = v; a.parentNode.insertBefore(e, a); }
+        F(c);
+      } });
+    }
+    function N(p, e, w, name) {
+      var a = M(p), c = K(w, name);
+      function put() {
+        if (!c.empty || c.empty()) a.parentNode.insertBefore(e, a); else if (e.parentNode) e.parentNode.removeChild(e);
+      }
+      c.u.push(put);
+      put();
+    }
+    :>;
+
+// Text as a JavaScript string for an element's content or an attribute's
+// value: the browser reads the `&…;` names in it.
+fn js_text(string html_text): string {
+    string s = html.js_string(html_text);
+    return html_text.contains("&") ? "H({s})" : s;
+}
+
+// The top element of a block that is the block's own object: the only
+// one, when it is not a prop itself.
+fn only_element(node root): ?node {
+    ?node only = null;
+    foreach (root.kids as k) {
+        if (k.kind == ELEMENT && only is null) {
+            only = k;
+        } elseif (k.kind != TEXT || k.pieces.any(fn(piece p) => p.value || p.text.trim() != "")) {
+            return null;
+        }
+    }
+    return only is node && only.name == "" ? only : null;
+}
+
+// The first element of the program in `n`.
+fn own_in(node n): ?node {
+    foreach (n.kids as k) {
+        ?node found = k.own ? k : own_in(k);
+        if (found is node) {
+            return found;
+        }
+    }
+    return null;
+}
+
+fn js_code(reader r, shape s, node root, bool element): answer {
+    ?node top = only_element(root);
+    ?node own = own_in(root);
+    if (own is node) {
+        r.wrong(own.at, own.tag.length + 1, "`{own.tag}` is an element of the program, which is there only where that runs, and not in JavaScript");
+        return answer(problems: r.problems);
+    }
+    if (element) {
+        if (top is null) {
+            r.wrong(0, 1, "a custom element is one element without `prop`, with all the rest inside it");
+        } elseif (!top.tag.contains("-")) {
+            r.wrong(top.at, top.tag.length + 1, "the name of a custom element has a `-` in it, as in `<product-card>`");
+        }
+        if (r.failed()) {
+            return answer(problems: r.problems);
+        }
+    }
+    js_writer w = new js_writer();
+    array<string> js = [];
+    if (element && top is node) {
+        js.push("customElements.define(" + html.js_string(top.tag.lower()) + ", class extends HTMLElement \{");
+        js.push("constructor() \{");
+        js.push("super();");
+        js.push("var o1 = this, w1 = \{}, f = D.createDocumentFragment(), g = \{ on: false, late: [] };");
+        w.attrs(top, "o1", 1, "g");
+        w.build(top, "f", 1);
+        js = both(js, w.take());
+        js.push("this.__html = function () \{ if (g.on) return; g.on = true; g.late.forEach(function (x) \{ x(); }); o1.appendChild(f); };");
+        js.push("}");
+        js.push("connectedCallback() \{ this.__html(); }");
+        js.push("});");
+    } elseif (top is node) {
+        js.push("var o1 = E(null, " + html.js_string(top.tag) + ", [" + w.plain(top) + "]), w1 = \{};");
+        w.attrs(top, "o1", 1, "");
+        w.build(top, "o1", 1);
+        js = both(js, w.take());
+        js.push("return o1;");
+    } else {
+        js.push("var o1 = D.createDocumentFragment(), w1 = \{};");
+        w.build(root, "o1", 1);
+        js = both(js, w.take());
+        js.push("return o1;");
+    }
+    // The start values are worked out by the program; all the rest is text.
+    array<string> code = [literal((element ? "(function () \{" : "function () \{") + "\nvar I = \{")];
+    foreach (s.values as n => v) {
+        code.push("+ " + literal((n > 0 ? ", " : "") + html.js_string(v.text) + ": ") + " + std.html.js(std.html.text(");
+        foreach (variable(r, v.text, v.at, [], "\"\"") as line) {
+            code.push(line);
+        }
+        code.push("))");
+    }
+    if (w.says.is_empty()) {
+        code.push("+ " + literal("};\n"));
+    } else {
+        code.push("+ " + literal("};\nvar S = ["));
+        foreach (w.says as n => x) {
+            code.push("+ " + literal(n > 0 ? ", " : "") + " + std.html.js(\n__(" + literal(x.text) + "))");
+        }
+        code.push("+ " + literal("];\n"));
+    }
+    code.push("+ " + literal(JS_START + "\n" + js.join("\n") + "\n" + (element ? "})();" : "}")));
+    return answer(code: code.join("\n"), problems: r.problems);
+}
+
+// Writes the JavaScript that builds the nodes. `oN` and `wN` are the
+// object with members number N and its table (see `JS_START`).
+class js_writer {
+    array<string> lines = [];
+    // The texts for translators, which the program puts into the list `S`.
+    array<saying> says = [];
+    int count = 0;
+    int owners = 1;
+
+    // The lines written so far.
+    fn take(): array<string> {
+        array<string> out = this.lines;
+        this.lines = [];
+        return out;
+    }
+
+    fn fresh(): string {
+        this.count++;
+        return "e{this.count}";
+    }
+
+    // The attributes without values, for `E`.
+    fn plain(node e): string {
+        array<string> out = [];
+        foreach (e.attrs as a) {
+            if (a.bare) {
+                out.push(html.js_string(a.name) + ", \"\"");
+            } elseif (!a.pieces.any(fn(piece p) => p.value) && !(e.translated && is_said(e, a.name) && said_by(a.pieces) is saying)) {
+                out.push(html.js_string(a.name) + ", " + js_text(a.pieces.map(fn(piece p) => p.text).join("")));
+            }
+        }
+        return out.join(", ");
+    }
+
+    // The attributes with values of the element in `on`. With `gate`,
+    // every attribute waits for it, since a custom element may get its
+    // attributes only when it is in a page.
+    fn attrs(node e, string on, int o, string gate) {
+        foreach (e.attrs as a) {
+            ?saying said = e.translated && is_said(e, a.name) ? said_by(a.pieces) : null;
+            if (said is saying) {
+                this.lines.push("A({on}, o{o}, w{o}, " + html.js_string(a.name) + ", Q(S[" + this.says.length + "], [" + said.values.map(fn(piece p) => html.js_string(p.text)).join(", ") + "])" + (gate == "" ? "" : ", " + gate) + ");");
+                this.says.push(said);
+                continue;
+            }
+            bool filled = a.pieces.any(fn(piece p) => p.value);
+            if (!filled && gate == "") {
+                continue;
+            }
+            array<string> parts = [];
+            foreach (a.pieces as p) {
+                if (p.value == (parts.length % 2 == 0)) {
+                    parts.push("\"\"");
+                }
+                parts.push(p.value ? html.js_string(p.text) : js_text(p.text));
+            }
+            if (parts.is_empty()) {
+                parts.push("\"\"");
+            }
+            this.lines.push("A({on}, o{o}, w{o}, " + html.js_string(a.name) + ", [" + parts.join(", ") + "]" + (gate == "" ? "" : ", " + gate) + ");");
+        }
+    }
+
+    // Puts the children of `n` under the node in `on`; `o` is the number
+    // of the object that gets the members.
+    fn build(node n, string on, int o) {
+        foreach (n.kids as k) {
+            if (k.kind == RAW) {
+                if (k.text.starts_with("<!--")) {
+                    this.lines.push("{on}.appendChild(D.createComment(" + html.js_string(k.text.slice(4, k.text.length - 3)) + "));");
+                } elseif (!k.text.starts_with("<!")) {
+                    this.lines.push("X({on}, " + html.js_string(k.text) + ");");
+                }
+                continue;
+            }
+            if (k.kind == TEXT) {
+                ?saying s = k.translated ? said_by(k.pieces, keeps_blanks(n)) : null;
+                if (s is saying) {
+                    this.lines.push("T({on}, o{o}, w{o}, S[" + this.says.length + "], [" + s.values.map(fn(piece p) => html.js_string(p.text)).join(", ") + "]);");
+                    this.says.push(s);
+                    continue;
+                }
+                foreach (k.pieces as p) {
+                    if (p.value) {
+                        this.lines.push("V({on}, o{o}, w{o}, " + html.js_string(p.text) + ");");
+                    } else {
+                        this.lines.push("X({on}, " + js_text(p.text) + ");");
+                    }
+                }
+                continue;
+            }
+            string v = this.fresh();
+            string name = html.js_string(k.name);
+            string made = "E(null, " + html.js_string(k.tag) + ", [" + this.plain(k) + "])";
+            if (k.mark == "*") {
+                // A function that makes one item, with members of its own.
+                this.owners++;
+                int own = this.owners;
+                this.lines.push("L({on}, o{o}, w{o}, {name}, function () \{");
+                this.lines.push("var o{own} = {made}, w{own} = \{};");
+                this.attrs(k, "o{own}", own, "");
+                this.build(k, "o{own}", own);
+                this.lines.push("return o{own};");
+                this.lines.push("});");
+            } elseif (k.mark == "?") {
+                this.lines.push("var {v} = {made};");
+                this.attrs(k, v, o, "");
+                this.lines.push("O({on}, {v}, o{o}, w{o}, {name});");
+            } elseif (k.mark == "!") {
+                this.lines.push("var {v} = {made};");
+                this.attrs(k, v, o, "");
+                this.build(k, v, o);
+                this.lines.push("N({on}, {v}, w{o}, {name});");
+            } elseif (k.cls != "") {
+                this.owners++;
+                int own = this.owners;
+                this.lines.push("var o{own} = {made}, w{own} = \{};");
+                this.lines.push("{on}.appendChild(o{own});");
+                this.lines.push("o{o}[{name}] = o{own};");
+                this.attrs(k, "o{own}", own, "");
+                this.build(k, "o{own}", own);
+            } else {
+                this.lines.push("var {v} = {made};");
+                this.lines.push("{on}.appendChild({v});");
+                if (k.name != "") {
+                    this.lines.push("o{o}[{name}] = {v};");
+                }
+                this.attrs(k, v, o, "");
+                this.build(k, v, o);
+            }
+        }
+    }
+}
+
+try serve(new html_dsl());

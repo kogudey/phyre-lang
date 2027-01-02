@@ -1,0 +1,392 @@
+// The files that a block needs to look as it will on its site: the styles of the site's pages,
+// and the pictures and fonts that they name. Only files of the program's own folder are read,
+// and nothing comes from the network.
+import engine.guard.sys;
+import program;
+import program.{own_element};
+import engine.page.css_text;
+import engine.page.view.{has_pictures};
+import std.encoding as codes;
+import std.fs;
+import std.html.markup;
+import std.html.markup.{part, reader};
+import std.path as paths;
+import std.ui.blocks;
+import std.ui.picture.{picture};
+import std.url;
+
+// The most that is read of one file.
+const int MOST = 32 << 20;
+// How many source files are looked at.
+const int MOST_FILES = 1000;
+
+// A sheet as a page names it: its text, or its address.
+record sheet_of {
+    string text = "";
+    string href = "";
+    string media = "";
+}
+
+// What a page has around its content.
+record frame {
+    array<sheet_of> sheets = [];
+    // The attributes of its `<html>` and `<body>`, as they are written.
+    string of_html = "";
+    string of_body = "";
+}
+
+// A picture or a font of the disk, open for as long as the program runs, since std.ui
+// finds it by the path of the open file.
+class kept_file {
+    readonly string opened;
+    readonly ?picture shown;
+    readonly int changed;
+
+    construct(string opened, ?picture shown, int changed) {
+        this.opened = opened;
+        this.shown = shown;
+        this.changed = changed;
+    }
+}
+
+class read_source {
+    construct(public readonly int changed, public readonly ?frame around, public readonly array<own_element> own) {}
+}
+
+class site_files implements has_pictures {
+    // The file of the block, and the folder of its program.
+    string path = "";
+    string root = "";
+    // The texts on the tabs of the editor.
+    map<string, string> open = [];
+    map<string, kept_file> kept = [];
+    map<string, read_source> read = [];
+
+    construct() {}
+
+    fn use(string path, string folder, map<string, string> open) {
+        this.path = path;
+        this.root = root_of(path, folder);
+        this.open = open;
+    }
+
+    // ---- addresses ----
+
+    // The file that an address of a page leads to, or "". `from` is the folder that relative
+    // ones start in, "" for the page itself.
+    fn file_for(string to, string from): string {
+        string plain = to.trim().split("#").first()?.split("?").first() ?? "";
+        if (plain == "" || plain.contains("\{") || plain.starts_with("//") || (plain.find(":") ?? -1) >= 0) {
+            return "";
+        }
+        plain = url.decode(plain);
+        array<string> places = [this.root + "/public", this.root];
+        if (!plain.starts_with("/")) {
+            places = from == "" ? [this.root + "/public", paths.dir_name(this.path), this.root] : [from];
+        }
+        foreach (places as dir) {
+            string file = paths.normalize(dir + "/" + plain);
+            if (file.starts_with(this.root + "/") && is_file(file)) {
+                return file;
+            }
+        }
+        return "";
+    }
+
+    fn file(string name): ?kept_file {
+        int changed = changed_at(name);
+        if (had = this.kept[name] is) {
+            kept_file: {
+                if (had.changed == changed) {
+                    return had;
+                }
+            }
+            default: {}
+        }
+        int fd = changed < 0 ? -1 : sys.open_to_read(name);
+        int size = fd < 0 ? -1 : sys.size_of(fd);
+        if (size < 0 || size > MOST) {
+            sys.close_fd(fd);
+            return null;
+        }
+        ?picture shown = null;
+        if (p = picture.decode(sys.read_at(fd, 0, size)) is) {
+            picture: shown = p.upright();
+            // A font, or nothing that can be shown.
+            error: {}
+        }
+        kept_file k = new kept_file(sys.path_of(fd), shown, changed);
+        this.kept[name] = k;
+        return k;
+    }
+
+    // ---- for the view ----
+
+    fn resolved(string to): string {
+        return to.starts_with("data:") ? to : this.file_for(to, "");
+    }
+
+    fn picture_at(string whole): ?picture {
+        if (whole.starts_with("data:")) {
+            return picture_in(whole);
+        }
+        return whole == "" ? null : this.file(whole)?.shown;
+    }
+
+    fn is_missing(string whole): bool {
+        return this.picture_at(whole) is null;
+    }
+
+    fn in_style(string to): string {
+        return this.placed(to, "");
+    }
+
+    fn placed(string to, string from): string {
+        if (to.starts_with("data:") || to.starts_with("#")) {
+            return to;
+        }
+        string file = this.file_for(to, from);
+        return file == "" ? to : (this.file(file)?.opened ?? to);
+    }
+
+    // ---- styles ----
+
+    // The texts of these sheets, each with those that it takes in before it.
+    fn texts_of(array<sheet_of> all): array<string> {
+        array<string> out = [];
+        foreach (all as s) {
+            if (s.href == "") {
+                out.push(...this.sheet_texts(s.text, "", s.media, 0));
+                continue;
+            }
+            string file = this.file_for(s.href, "");
+            if (file != "") {
+                out.push(...this.sheet_texts(this.text_of(file), paths.dir_name(file), s.media, 0));
+            }
+        }
+        return out;
+    }
+
+    fn sheet_texts(string text, string from, string how, int depth): array<string> {
+        array<string> out = [];
+        css_text.parts p = css_text.read(text);
+        foreach (p.imports as i) {
+            string file = depth > 8 ? "" : this.file_for(i.url, from);
+            if (file != "") {
+                foreach (this.sheet_texts(this.text_of(file), paths.dir_name(file), i.how, depth + 1) as t) {
+                    out.push(how == "" ? t : css_text.wrapped(t, how));
+                }
+            }
+        }
+        string own = css_text.with_addresses(p.rest, fn(string u): string => this.placed(u, from));
+        out.push(how == "" ? own : css_text.wrapped(own, how));
+        return out;
+    }
+
+    // A file as it is on its tab, or else on the disk.
+    fn text_of(string file): string {
+        if (this.open.has(file)) {
+            return this.open.get(file, "");
+        }
+        if (s = fs.read_text(file) is) {
+            string: return s;
+            error: return "";
+        }
+    }
+
+    // The page that a part of one stands in: the block of the program that has a `<head>`. Of
+    // several the one in the same file, or in the folder that is nearest, is taken.
+    fn layout(): frame {
+        frame|null best = null;
+        int nearest = -1;
+        foreach (this.sources() as file) {
+            frame|null f = this.frame_in(file);
+            if (f is null) {
+                continue;
+            }
+            int near = file == this.path ? 100000 : shared_length(file, this.path);
+            if (near > nearest) {
+                nearest = near;
+                best = f;
+            }
+        }
+        return best ?? frame();
+    }
+
+    fn sources(): array<string> {
+        array<string> out = sources_in(this.root, 0);
+        foreach (this.open as file => _) {
+            if (file.ends_with(".ppl") && file.starts_with(this.root + "/") && !out.contains(file)) {
+                out.push(file);
+            }
+        }
+        out.sort();
+        return out;
+    }
+
+    // The elements of the program, by the names of their classes.
+    fn elements(): map<string, own_element> {
+        array<own_element> all = [];
+        foreach (this.sources() as file) {
+            all.push(...this.source(file).own);
+        }
+        return program.elements_of(all, this.root);
+    }
+
+    fn frame_in(string file): ?frame {
+        return this.source(file).around;
+    }
+
+    // What a file has, which is read again when it changed.
+    fn source(string file): read_source {
+        if (this.open.has(file)) {
+            string text = this.open.get(file, "");
+            return new read_source(0, frame_of(text), program.classes_in(file, text));
+        }
+        int changed = changed_at(file);
+        if (had = this.read[file] is) {
+            read_source: {
+                if (had.changed == changed) {
+                    return had;
+                }
+            }
+            default: {}
+        }
+        string text = this.text_of(file);
+        read_source now = new read_source(changed, frame_of(text), program.classes_in(file, text));
+        this.read[file] = now;
+        return now;
+    }
+}
+
+// The frame of the first whole page among the blocks of a file.
+fn frame_of(string text): ?frame {
+    // Most files have none, and are not read further.
+    if (!text.contains("<:html") || !text.contains("<head")) {
+        return null;
+    }
+    foreach (blocks.blocks_in(text.split("\n")) as b) {
+        if (b.name == "html" && !b.modes.contains("src") && b.text.contains("<head")) {
+            return frame_from((new reader(b.text.chars())).read());
+        }
+    }
+    return null;
+}
+
+// What a page has for itself.
+fn frame_from(array<part> all): frame {
+    frame out = frame();
+    array<part> left = all;
+    while (!left.is_empty()) {
+        part p = left.first() ?? new part(markup.kind.text, 0);
+        // In the order of the text.
+        array<part> next = p.parts;
+        next.push(...left.slice(1));
+        left = next;
+        if (p.sort != markup.kind.element) {
+            continue;
+        }
+        string media = p.get("media");
+        if (p.tag == "html") {
+            out.of_html = attributes_of(p);
+        } elseif (p.tag == "body") {
+            out.of_body = attributes_of(p);
+        } elseif (p.tag == "style") {
+            out.sheets.push(sheet_of(text: p.own_text() ?? "", media: media));
+        } elseif (p.tag == "link" && p.get("rel").lower().split(" ").contains("stylesheet") && media.lower() != "print") {
+            out.sheets.push(sheet_of(href: p.get("href"), media: media));
+        }
+    }
+    return out;
+}
+
+// The attributes of a tag for between its name and its `>`.
+fn attributes_of(part p): string {
+    string out = "";
+    foreach (p.attrs as a) {
+        if (a.name != "prop") {
+            out = out + " " + a.name + (a.bare ? "" : "=\"" + a.value.replace("\"", "&quot;") + "\"");
+        }
+    }
+    return out;
+}
+
+fn sources_in(string dir, int depth): array<string> {
+    array<string> out = [];
+    if (names = fs.list(dir) is) {
+        error: return out;
+        default: {
+            if (depth > 0 && names.contains("project.ini")) {
+                return out;
+            }
+            foreach (names as n) {
+                if (n.ends_with(".ppl")) {
+                    out.push(dir + "/" + n);
+                } elseif (!n.contains(".") && n != "generated" && !(depth == 0 && n == "public") && depth < 6) {
+                    out.push(...sources_in(dir + "/" + n, depth + 1));
+                }
+                if (out.length > MOST_FILES) {
+                    break;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+fn shared_length(string a, string b): int {
+    array<string> x = paths.dir_name(a).split("/");
+    array<string> y = paths.dir_name(b).split("/");
+    int n = 0;
+    while (n < x.length && n < y.length && (x.get(n) ?? "") == (y.get(n) ?? "")) {
+        n++;
+    }
+    // Of two that share as much, the one further up.
+    return n * 100 - x.length;
+}
+
+fn changed_at(string file): int {
+    if (i = fs.info(file) is) {
+        error: return -1;
+        default: return i.is_dir ? -1 : i.modified;
+    }
+}
+
+fn is_file(string name): bool {
+    return changed_at(name) >= 0;
+}
+
+// The folder of the program: the nearest with a project.ini, else that of the file.
+fn root_of(string file, string folder): string {
+    string at = paths.dir_name(file);
+    for (int i = 0; i < 30; i++) {
+        if (is_file(at + "/project.ini")) {
+            return at;
+        }
+        string up = paths.dir_name(at);
+        if (at == folder || up == at || up == ".") {
+            break;
+        }
+        at = up;
+    }
+    return paths.dir_name(file);
+}
+
+// A picture that is written into its address.
+fn picture_in(string to): ?picture {
+    int cut = to.find(",") ?? -1;
+    if (cut < 0) {
+        return null;
+    }
+    bytes data = url.decode_bytes(to.slice(cut + 1));
+    if (to.slice(0, cut).lower().trim().ends_with("base64")) {
+        if (d = codes.from_base64(url.text_of(data)) is) {
+            bytes: data = d;
+            error: return null;
+        }
+    }
+    if (p = picture.decode(data) is) {
+        picture: return p.upright();
+        error: return null;
+    }
+}

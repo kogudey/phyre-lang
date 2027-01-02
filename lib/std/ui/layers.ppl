@@ -1,0 +1,1513 @@
+// std.ui.layers: the order in which CSS paints what may lie over each other, and
+// the other way round for the mouse.
+//
+// An element that is a layer paints, from the back to the front: itself, the
+// layers in it with a `z-index` below 0, its blocks, what floats, its text, what
+// is positioned, and the layers with a `z-index` above 0. std.ui.render paints
+// what has none of that in the order of the tree.
+
+import std.ui.boxes;
+import std.ui.boxes.{facts, facts_of, place};
+import std.ui.css;
+import std.ui.css.{property, value};
+import std.ui.css_math;
+import std.ui.dom.{css_box, element, rect};
+import std.ui.draw;
+import std.ui.draw.{marked, painter};
+import std.ui.effects;
+import std.ui.flow;
+import std.ui.flow.{laid, laid_of, piece, text_run};
+import std.ui.inks;
+import std.ui.layout;
+import std.ui.paths;
+import std.ui.paths.{point};
+import std.ui.render;
+import std.ui.surface;
+import std.ui.tables;
+import std.ui.text;
+import std.ui.text.{look, look_of};
+
+// Whether the element is painted as one, with all that is in it.
+public fn is_layer(element e): bool {
+    css.computed c = e.computed;
+    if (c.opacity < 1.0) {
+        return true;
+    }
+    ?css.own_style o = e.css_box.own;
+    if (o is null) {
+        return false;
+    }
+    facts f = facts_of(e);
+    if (f.place == place.fixed || f.place == place.sticky) {
+        return true;
+    }
+    if (o.given.has(property.z_index.value) && !o.is(property.z_index, "auto") && (f.place != place.static || is_item(e))) {
+        return true;
+    }
+    if (f.holds(true) && e.computed.display != css.display.inline) {
+        return true;
+    }
+    if (effects.has_any(e) && e.computed.display != css.display.inline) {
+        return true;
+    }
+    ?value w = o.value_of(property.will_change);
+    return w is value && css.pieces(w).any(fn(value v) => ["opacity", "position", "clip-path", "mask", "mask-image", "mix-blend-mode", "isolation"].contains(v.word) || v.word == "z-index" && (f.place != place.static || is_item(e)));
+}
+
+// An item of a flex box or a grid, where `z-index` counts without `position`.
+fn is_item(element e): bool {
+    ?element p = e.parent;
+    if (p is null) {
+        return false;
+    }
+    css.display d = p.computed.display;
+    return d == css.display.flex || d == css.display.inline_flex || d == css.display.grid || d == css.display.inline_grid;
+}
+
+fn z_of(element e): int {
+    ?css.own_style o = e.css_box.own;
+    ?value v = o is null ? null : o.value_of(property.z_index);
+    return v is value && v.word != "auto" ? css.as_int((css_math.at(v, 0.0) + 0.5).floor()) : 0;
+}
+
+// Whether an element may be painted out of the order of the tree; `own` is its
+// style.
+public fn may_lift(element e, css.own_style own): bool {
+    foreach (own.given as key => v) {
+        if (key == property.content_visibility.value && v.word != "visible" || LIFTS.has(key) && !(v.kind == css.kind.word && ["none", "static", "auto", "normal"].contains(v.word))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether an element stands by itself now, by an opacity or a transform that it had not
+// yet when all was styled, and the elements around it do not know of it.
+public fn is_newly_lifted(element e): bool {
+    ?css_box b = e.parent?.css_box;
+    if (b is null || b.layered) {
+        return false;
+    }
+    ?css.own_style own = e.css_box.own;
+    return b.flows && e.computed.opacity < 1.0 || own is css.own_style && may_lift(e, own);
+}
+
+static map<int, bool> LIFTS = lifting();
+
+fn lifting(): map<int, bool> {
+    map<int, bool> out = [];
+    foreach ([property.position, property.z_index, property.transform, property.translate, property.rotate, property.scale, property.perspective, property.filter, property.backdrop_filter, property.transform_style, property.will_change, property.contain, property.clip_path, property.mask_image, property.mix_blend_mode, property.isolation, property.offset_path, property.backface_visibility, property.clip] as p) {
+        out[p.value] = true;
+    }
+    return out;
+}
+
+fn is_placed(element e): bool {
+    return e.css_box.own is css.own_style && facts_of(e).place != place.static;
+}
+
+// Whether it stands by itself in the layer that it is in.
+fn is_lifted(element e): bool {
+    return is_placed(e) || is_layer(e);
+}
+
+class lifted {
+    public int z = 0;
+
+    // `clips` are the elements around it that cut off what is outside of them.
+    construct(public readonly element e, public readonly bool whole, public readonly array<element> clips) {
+        this.z = whole ? z_of(e) : 0;
+    }
+}
+
+// What is in `e`, for painting: as the layout has it.
+public fn inside_of(element e): array<element> {
+    if (e.css_box.flows && !flow.is_atom(e)) {
+        return laid_of(e).inside;
+    }
+    return e.children.filter(fn(element k) => k.computed.display != css.display.none);
+}
+
+public fn cuts(element e): bool {
+    if (e.css_box.flows && laid_of(e).on_line) {
+        return false;
+    }
+    return e.computed.overflow != css.overflow.visible || e.css_box.flows && laid_of(e).cut || e.css_box.flows && e.css_box.own is css.own_style && facts_of(e).contains("paint");
+}
+
+// Collects what is lifted in `e`.
+class lifter {
+    public array<lifted> all = [];
+    readonly element root;
+
+    construct(element root) {
+        this.root = root;
+        this.look(root, []);
+    }
+
+    private fn look(element e, array<element> clips) {
+        if (!e.css_box.layered) {
+            return;
+        }
+        array<element> inner = clips;
+        if (e != this.root && cuts(e)) {
+            inner.push(e);
+        }
+        foreach (inside_of(e) as k) {
+            if (k == e || k.css_box.unseen) {
+                continue;
+            }
+            array<element> its = inner;
+            if (is_lifted(k)) {
+                facts f = facts_of(k);
+                if (f.is_out()) {
+                    ?element h = laid_of(k).holder;
+                    its = h is element ? inner.filter(fn(element c) => c == h || c.contains(h)) : inner;
+                }
+                bool whole = is_layer(k);
+                this.all.push(new lifted(k, whole, its));
+                if (whole) {
+                    continue;
+                }
+            }
+            this.look(k, its);
+        }
+    }
+
+    fn sorted(bool below): array<lifted> {
+        array<int> order = [];
+        array<lifted> all = this.all;
+        foreach (all as i => l) {
+            if (below ? l.z < 0 : l.z >= 0) {
+                order.push(i);
+            }
+        }
+        order.sort(fn(int a, int b): int {
+            int p = z_at(all, a);
+            int q = z_at(all, b);
+            return p == q ? a <=> b : p <=> q;
+        } using (all));
+        array<lifted> out = [];
+        foreach (order as i) {
+            ?lifted l = all.get(i);
+            if (l is lifted) {
+                out.push(l);
+            }
+        }
+        return out;
+    }
+}
+
+fn z_at(array<lifted> all, int i): int {
+    ?lifted l = all.get(i);
+    return l is lifted ? l.z : 0;
+}
+
+// ---- painting ----
+
+// Paints a layer with all that is in it.
+public fn paint(element e, painter p) {
+    css.computed c = e.computed;
+    if (c.display == css.display.none || c.opacity <= 0.0) {
+        return;
+    }
+    bool plain = is_plain(e);
+    int mark = p.begin_mark(e, marked.whole, true, !plain);
+    paint_now(e, p, plain);
+    p.end_mark(mark);
+}
+
+// Paints what a mark holds, as the element is now.
+public fn paint_again(draw.mark m, painter p) {
+    if (m.kind ==) {
+        marked.whole: paint(m.e, p);
+        marked.tree: render.paint(m.e, p);
+        marked.alone: paint_part(m.e, p);
+        marked.box: box(m.e, p);
+    }
+}
+
+// Whether what an element is painted with needs no group.
+fn is_plain(element e): bool {
+    return !effects.has_any(e) && !effects.is_turned(e) && !(e.css_box.flows && e.computed.opacity < 1.0) && !(e.css_box.layered && effects.has_blend(e));
+}
+
+fn paint_now(element e, painter p, bool plain) {
+    css.computed c = e.computed;
+    if (plain) {
+        float saved = p.alpha;
+        p.alpha = saved * c.opacity;
+        paint_layer(e, p, []);
+        p.alpha = saved;
+        return;
+    }
+    if (effects.is_space(e)) {
+        foreach (sorted_planes(e, effects.matrix_of(e)) as s) {
+            paint_plane(s, p);
+        }
+        return;
+    }
+    paint_plane(new plane(e, effects.is_turned(e) ? effects.matrix_of(e) : paths.UNIT, []), p);
+}
+
+// An element in space: painted with its matrix, without the elements in it
+// that are planes of their own.
+class plane {
+    construct(public readonly element e, public readonly array<float> m, public readonly array<element> without) {}
+
+    // Where its corners go.
+    fn corners(): array<point> {
+        rect r = this.e.frame;
+        array<float> m = this.m;
+        return [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]].map(fn(array<float> k) => paths.put(m, r.x + r.w * (k.get(0) ?? 0.0), r.y + r.h * (k.get(1) ?? 0.0)));
+    }
+
+    // How far to the front it is where (x, y) is seen.
+    fn depth(float x, float y): float {
+        ?point q = paths.back(this.m, x, y);
+        if (q is null) {
+            return 0.0;
+        }
+        array<float> m = this.m;
+        float w = (m.get(3) ?? 0.0) * q.x + (m.get(7) ?? 0.0) * q.y + (m.get(15) ?? 1.0);
+        return ((m.get(2) ?? 0.0) * q.x + (m.get(6) ?? 0.0) * q.y + (m.get(14) ?? 0.0)) / (w == 0.0 ? 1.0e-9 : w);
+    }
+}
+
+fn gather(element e, array<float> m, array<plane> all): array<plane> {
+    array<plane> out = all;
+    array<plane> back = [];
+    array<plane> front = [];
+    array<element> without = [];
+    if (e.css_box.layered) {
+        lifter l = new lifter(e);
+        foreach (l.sorted(true) as i => k) {
+            if (k.whole && k.clips.is_empty() && is_child(k.e, e) && effects.is_turned(k.e)) {
+                without.push(k.e);
+                back = in_space(k.e, m, back);
+            }
+        }
+        foreach (l.sorted(false) as k) {
+            if (k.whole && k.clips.is_empty() && is_child(k.e, e) && effects.is_turned(k.e)) {
+                without.push(k.e);
+                front = in_space(k.e, m, front);
+            }
+        }
+    }
+    out.push(new plane(e, m, without), ...back);
+    out.push(...front);
+    return out;
+}
+
+fn is_child(element k, element e): bool {
+    ?element p = effects.parent_of(k);
+    return p is element && p == e;
+}
+
+fn in_space(element k, array<float> m, array<plane> all): array<plane> {
+    array<float> its = paths.times(m, effects.matrix_of(k));
+    if (effects.is_space(k)) {
+        return gather(k, its, all);
+    }
+    array<plane> out = all;
+    out.push(new plane(k, its, []));
+    return out;
+}
+
+// The planes of a space from the back to the front.
+fn sorted_planes(element e, array<float> m): array<plane> {
+    array<plane> out = [];
+    foreach (gather(e, m, []) as s) {
+        // Behind the first that it is behind of, and after all the others.
+        int at = out.length;
+        for (int i = out.length - 1; i >= 0; i--) {
+            ?plane o = out.get(i);
+            if (o is plane && is_behind(s, o)) {
+                at = i;
+            }
+        }
+        out.insert(at, s);
+    }
+    return out;
+}
+
+// Whether `a` is behind `b` where both are seen.
+fn is_behind(plane a, plane b): bool {
+    array<point> both = common(a.corners(), b.corners());
+    if (both.length < 3) {
+        return false;
+    }
+    float x = 0.0;
+    float y = 0.0;
+    foreach (both as q) {
+        x += q.x / float(both.length);
+        y += q.y / float(both.length);
+    }
+    return a.depth(x, y) < b.depth(x, y) - 0.01;
+}
+
+// The part of a plane with corners `a` that is inside of `b`.
+fn common(array<point> a, array<point> b): array<point> {
+    array<point> out = a;
+    float way = 0.0;
+    for (int i = 0; i < b.length; i++) {
+        point p = b.get(i) ?? point();
+        point q = b.get((i + 1) % b.length) ?? point();
+        way += p.x * q.y - q.x * p.y;
+    }
+    for (int i = 0; i < b.length; i++) {
+        point p = b.get(i) ?? point();
+        point q = b.get((i + 1) % b.length) ?? point();
+        fn(point): float side = fn(point z): float => ((q.x - p.x) * (z.y - p.y) - (q.y - p.y) * (z.x - p.x)) * (way < 0.0 ? -1.0 : 1.0);
+        array<point> now = [];
+        for (int j = 0; j < out.length; j++) {
+            point u = out.get(j) ?? point();
+            point v = out.get((j + 1) % out.length) ?? point();
+            float su = side(u);
+            float sv = side(v);
+            if (su >= 0.0) {
+                now.push(u);
+            }
+            if (su > 0.001 && sv < -0.001 || su < -0.001 && sv > 0.001) {
+                now.push(paths.toward(u, v, su / (su - sv)));
+            }
+        }
+        out = now;
+    }
+    return out;
+}
+
+fn paint_plane(plane given, painter p) {
+    element e = given.e;
+    if (effects.is_away(e, given.m) || is_lost(given.m)) {
+        return;
+    }
+    plane s = straight(given);
+    bool flat = is_flat(s.m);
+    bool same = s.m == paths.UNIT;
+    string turn = same ? "" : paths.flat_text(s.m);
+    bool turned = p.turned;
+    p.turned = turned || !same;
+    if (flat) {
+        effects.backdrop(e, p, turn, same ? e.frame : paths.bounds(s.m, e.frame));
+    }
+    float saved = p.alpha;
+    p.alpha = 1.0;
+    p.begin_group();
+    paint_layer(e, p, s.without);
+    if (effects.has_mask(e)) {
+        effects.mask(e, p);
+    }
+    p.alpha = saved;
+    string how = effects.how_of(e);
+    string blend = effects.blend_of(e);
+    if (e.css_box.layered && blend == "" && effects.has_blend(e)) {
+        how += " A";
+    }
+    if (effects.has_mask(e)) {
+        how += " A";
+    }
+    if (saved < 1.0) {
+        how += " O " + paths.n(saved * e.computed.opacity);
+    }
+    rect all = draw.extent_of(p.list);
+    p.turned = turned;
+    rect wide = effects.grown(e, all);
+    if (flat) {
+        if (how == "" && blend == "" && same) {
+            p.end_group("", all);
+            return;
+        }
+        p.end_group((turn + " " + how + " " + blend).trim(), same ? wide : paths.bounds(s.m, wide));
+        return;
+    }
+    if (how != "") {
+        p.end_group(how, wide);
+        p.begin_group_of_last();
+    }
+    // Only what is near the window can be seen.
+    rect box = near(s.m, wide);
+    p.end_group(("Q " + paths.ns([box.x, box.y, box.w, box.h]) + " " + s.m.map(fn(float v) => paths.exact(v)).join(" ") + " " + blend).trim(), flow.window_of(e));
+}
+
+// Whether a matrix leaves the plane of the window as it is.
+fn is_flat(array<float> m): bool {
+    fn(int): float at = fn(int i): float => m.get(i) ?? 0.0;
+    return at(3) == 0.0 && at(7) == 0.0 && at(15) == 1.0;
+}
+
+// Whether nothing is left of an element with this matrix, as with a scale of 0.
+fn is_lost(array<float> m): bool {
+    fn(int): float at = fn(int i): float => m.get(i) ?? 0.0;
+    // By the first column.
+    fn(int, int, int): float part = fn(int a, int b, int c): float {
+        return at(4 + a) * (at(8 + b) * at(12 + c) - at(8 + c) * at(12 + b)) - at(4 + b) * (at(8 + a) * at(12 + c) - at(8 + c) * at(12 + a)) + at(4 + c) * (at(8 + a) * at(12 + b) - at(8 + b) * at(12 + a));
+    } using (at);
+    float all = at(0) * part(1, 2, 3) - at(1) * part(0, 2, 3) + at(2) * part(0, 1, 3) - at(3) * part(0, 1, 2);
+    return all > -1.0e-12 && all < 1.0e-12;
+}
+
+// One that is only larger or smaller by its perspective, as flat as others are.
+fn straight(plane s): plane {
+    fn(int): float at = fn(int i): float => s.m.get(i) ?? 0.0;
+    float w = at(15);
+    if (at(3) != 0.0 || at(7) != 0.0 || w == 1.0 || w <= 0.0) {
+        return s;
+    }
+    return new plane(s.e, s.m.map(fn(float v) => v / w), s.without);
+}
+
+fn near(array<float> m, rect r): rect {
+    return rect(x: r.x < -4000.0 ? -4000.0 : r.x, y: r.y < -4000.0 ? -4000.0 : r.y, w: r.w > 8000.0 ? 8000.0 : r.w, h: r.h > 8000.0 ? 8000.0 : r.h);
+}
+
+// Paints a layer but not `without`, which other planes have.
+fn paint_layer(element e, painter p, array<element> without) {
+    bool named = !e.tag.starts_with("#");
+    if (named) {
+        p.enter(e);
+    }
+    array<lifted> back = [];
+    array<lifted> front = [];
+    if (e.css_box.layered) {
+        lifter l = new lifter(e);
+        back = l.sorted(true);
+        front = l.sorted(false);
+        if (!without.is_empty()) {
+            back = back.filter(fn(lifted k) => !without.contains(k.e));
+            front = front.filter(fn(lifted k) => !without.contains(k.e));
+        }
+    }
+    own_box(e, p);
+    bool clips = cuts(e);
+    if (clips) {
+        clip_to(e, p);
+    }
+    foreach (back as l) {
+        paint_lifted(l, p);
+    }
+    paint_content(e, p);
+    foreach (front as l) {
+        paint_lifted(l, p);
+    }
+    finish(e, p, clips);
+    own_outline(e, p);
+    if (named) {
+        p.leave();
+    }
+}
+
+public fn own_outline(element e, painter p) {
+    if (!is_seen(e) || !(e.css_box.own is css.own_style)) {
+        return;
+    }
+    laid x = laid_of(e);
+    if (e.css_box.flows && x.pieces.length > 0) {
+        element holder = x.container ?? e;
+        foreach (x.pieces as part) {
+            surface.outline(e, p, flow.in_window(holder, part.l + x.dl, part.b + x.db, part.w, part.h));
+        }
+        return;
+    }
+    surface.outline(e, p, e.frame);
+}
+
+fn paint_lifted(lifted l, painter p) {
+    foreach (l.clips as c) {
+        clip_to(c, p);
+        if (c.bar_v || c.bar_h) {
+            // Its bars are painted already, and this must not cover them.
+            rect r = bars_off(c);
+            p.clip(r.x, r.y, r.w, r.h);
+        }
+    }
+    if (l.whole) {
+        paint(l.e, p);
+    } else {
+        paint_alone(l.e, p);
+    }
+    for (int i = l.clips.length - 1; i >= 0; i--) {
+        ?element c = l.clips.get(i);
+        if (c is element) {
+            if (c.bar_v || c.bar_h) {
+                p.unclip();
+            }
+            end_clip(c, p);
+        }
+    }
+}
+
+// Inside of the borders of an element and beside its bars.
+fn bars_off(element e): rect {
+    css.computed c = e.computed;
+    float w = e.frame.w - c.border_left - c.border_right - (e.bar_v ? layout.bar_wide() : 0.0);
+    float h = e.frame.h - c.border_top - c.border_bottom - (e.bar_h ? layout.bar_high() : 0.0);
+    return rect(x: e.frame.x + c.border_left, y: e.frame.y + c.border_top, w: w > 0.0 ? w : 0.0, h: h > 0.0 ? h : 0.0);
+}
+
+// Paints an element and what is in it but not lifted.
+fn paint_alone(element e, painter p) {
+    if (p.black) {
+        paint_words(e, p);
+        return;
+    }
+    if (e.computed.display == css.display.none) {
+        return;
+    }
+    if (!e.css_box.flows && !e.css_box.layered) {
+        render.paint(e, p);
+        return;
+    }
+    int mark = p.begin_mark(e, marked.alone, false);
+    paint_part(e, p);
+    p.end_mark(mark);
+}
+
+fn paint_part(element e, painter p) {
+    bool named = !e.tag.starts_with("#");
+    if (named) {
+        p.enter(e);
+    }
+    own_box(e, p);
+    bool clips = cuts(e);
+    if (clips) {
+        clip_to(e, p);
+    }
+    paint_content(e, p);
+    finish(e, p, clips);
+    if (e.css_box.outlined) {
+        own_outline(e, p);
+    }
+    if (named) {
+        p.leave();
+    }
+}
+
+// The outlines of what `paint_content` paints in its order: over all of it.
+fn paint_outlines(element e, painter p) {
+    foreach (inside_of(e) as k) {
+        if (k == e || !k.css_box.outlined || !k.css_box.flows && !laid_of(k).on_line || flow.is_atom(k) || is_lifted(k) || facts_of(k).floats != 0 || !laid_of(k).on_line && flow.stands_alone(k)) {
+            continue;
+        }
+        bool clips = cuts(k);
+        if (clips) {
+            clip_to(k, p);
+        }
+        paint_outlines(k, p);
+        if (clips) {
+            end_clip(k, p);
+        }
+        own_outline(k, p);
+    }
+}
+
+fn finish(element e, painter p, bool clips) {
+    if (e.computed.overflow == css.overflow.scroll) {
+        render.scrollbars(e, p);
+    }
+    render.paint_grip(e, p);
+    if (clips) {
+        end_clip(e, p);
+    }
+}
+
+// Cuts off what is outside of the element, until `end_clip`.
+public fn clip_to(element e, painter p) {
+    if (clip_shape(e, p) != "") {
+        p.begin_cut();
+        return;
+    }
+    rect r = clip_box(e);
+    p.clip(r.x, r.y, r.w, r.h);
+}
+
+public fn end_clip(element e, painter p) {
+    string how = clip_shape(e, p);
+    if (how != "") {
+        rect all = clip_box(e);
+        array<rect> parts = clip_parts(e);
+        ?rect first = parts.first();
+        if (first is rect) {
+            float x1 = first.x + first.w;
+            float y1 = first.y + first.h;
+            all = first;
+            foreach (parts as r) {
+                all.x = r.x < all.x ? r.x : all.x;
+                all.y = r.y < all.y ? r.y : all.y;
+                x1 = r.x + r.w > x1 ? r.x + r.w : x1;
+                y1 = r.y + r.h > y1 ? r.y + r.h : y1;
+            }
+            all.w = x1 - all.x;
+            all.h = y1 - all.y;
+        }
+        p.end_group("P z " + how + " ;", all);
+        return;
+    }
+    p.unclip();
+}
+
+const float FAR = 100000.0;
+
+// Inside of its borders; a way that is `visible` is not cut.
+fn clip_box(element e): rect {
+    css.computed c = e.computed;
+    rect r = rect(x: e.frame.x + c.border_left, y: e.frame.y + c.border_top, w: e.frame.w - c.border_left - c.border_right, h: e.frame.h - c.border_top - c.border_bottom);
+    if (!e.css_box.flows) {
+        return r;
+    }
+    facts f = facts_of(e);
+    if (f.over_x == "clip" || f.over_y == "clip" || f.contains("paint") && !f.scrolls() && f.over_x != "hidden" && f.over_y != "hidden") {
+        ?css.own_style o = e.css_box.own;
+        ?value v = o is css.own_style ? o.value_of(property.overflow_clip_margin) : null;
+        if (v is value) {
+            float more = 0.0;
+            foreach (css.pieces(v) as q) {
+                if (q.kind == css.kind.word) {
+                    r = surface.named_shape(e, e.frame, q.word).box;
+                } else {
+                    more = css_math.at(q, 0.0);
+                }
+            }
+            r = rect(x: r.x - more, y: r.y - more, w: r.w + 2.0 * more, h: r.h + 2.0 * more);
+        }
+    }
+    if (f.over_x == "visible" && !f.contains("paint")) {
+        r.x = -FAR;
+        r.w = 2.0 * FAR;
+    }
+    if (f.over_y == "visible" && !f.contains("paint")) {
+        r.y = -FAR;
+        r.h = 2.0 * FAR;
+    }
+    return r;
+}
+
+// Whether a child of an element with round corners reaches into one of them, so
+// that it has to be cut there.
+fn has_in_corners(element e, rect r): bool {
+    css.computed c = e.computed;
+    fn(element, float, float, float): bool covers = fn(element k, float radius, float x, float y): bool {
+        // Where the arc is farthest from the corner.
+        float d = radius * 0.29;
+        return d > 0.3 && k.frame.contains(x < 0.0 ? r.x + d : r.x + r.w - d, y < 0.0 ? r.y + d : r.y + r.h - d);
+    } using (r);
+    return e.children.any(fn(element k) => k.computed.display != css.display.none && (covers(k, c.radius_tl - c.border_left, -1.0, -1.0) || covers(k, c.radius_tr - c.border_right, 1.0, -1.0) || covers(k, c.radius_br - c.border_right, 1.0, 1.0) || covers(k, c.radius_bl - c.border_left, -1.0, 1.0)));
+}
+
+// The insides of the pieces of one that is in several columns, which cut what is
+// in it each; else nothing.
+fn clip_parts(element e): array<rect> {
+    ?laid x = e.css_box.laid;
+    if (x is null || x.on_line || x.pieces.length < 2) {
+        return [];
+    }
+    element whole = x.container ?? e;
+    css.computed c = e.computed;
+    return x.pieces.map(fn(piece a): rect {
+        rect r = flow.in_window(whole, a.l, a.b, a.w, a.h);
+        float top = a.first ? c.border_top : 0.0;
+        float low = a.last ? c.border_bottom : 0.0;
+        return rect(x: r.x + c.border_left, y: r.y + top, w: r.w - c.border_left - c.border_right, h: r.h - top - low);
+    } using (whole, c));
+}
+
+// The path of what cuts, when it is no upright rectangle; else "".
+fn clip_shape(element e, painter p): string {
+    css.computed c = e.computed;
+    array<rect> parts = clip_parts(e);
+    if (!parts.is_empty()) {
+        return parts.map(fn(rect r) => paths.boxed(r, paths.SQUARE)).join(" ");
+    }
+    bool round = c.radius_tl > 0.0 || c.radius_tr > 0.0 || c.radius_br > 0.0 || c.radius_bl > 0.0;
+    if (!round && !p.turned && !(e.css_box.own is css.own_style)) {
+        return "";
+    }
+    rect r = clip_box(e);
+    if ((e.css_box.flows || round && has_in_corners(e, r)) && r.w < FAR && r.h < FAR) {
+        paths.round_rect s = surface.padding_shape(e, e.frame);
+        // `overflow-clip-margin` starts from another box.
+        if (!paths.is_square(s.radii)) {
+            float by = s.box.x - r.x;
+            return by == 0.0 ? s.path() : s.inset(-by, -by, -by, -by).path();
+        }
+    }
+    return p.turned ? paths.boxed(r, paths.SQUARE) : "";
+}
+
+fn paint_content(element e, painter p) {
+    if (!e.css_box.flows || flow.is_atom(e)) {
+        if (is_seen(e)) {
+            content(e, p);
+        }
+        foreach (inside_of(e) as k) {
+            if (!is_lifted(k)) {
+                paint_alone(k, p);
+            }
+        }
+        return;
+    }
+    if (is_seen(e)) {
+        content(e, p);
+    }
+    laid x = laid_of(e);
+    if (x.on_line) {
+        if (e.css_box.parted) {
+            paint_blocks(e, p);
+        }
+        paint_floats(e, p);
+        paint_line(e, e, p);
+        if (e.css_box.outlined) {
+            paint_outlines(e, p);
+        }
+        return;
+    }
+    paint_blocks(e, p);
+    paint_floats(e, p);
+    paint_texts(e, p);
+    ?tables.table_look t = x.more.table;
+    if (t is tables.table_look) {
+        paint_joined(e, t, p);
+    }
+    if (e.css_box.outlined) {
+        paint_outlines(e, p);
+    }
+}
+
+public fn is_seen(element e): bool {
+    ?css.passed_style s = e.css_box.passed;
+    return !e.css_box.unseen && !(s is css.passed_style && s.given.has(property.visibility.value) && !s.is(property.visibility, "visible"));
+}
+
+// Whether what is in an element on lines is a block, which cuts it.
+fn is_block_in(element k): bool {
+    return !laid_of(k).on_line && facts_of(k).floats == 0 && !flow.is_on_line(k, true);
+}
+
+// The backgrounds and borders of the blocks in `e`.
+fn paint_blocks(element e, painter p) {
+    foreach (inside_of(e) as k) {
+        if (k != e && k.css_box.parted && laid_of(k).on_line && !is_lifted(k)) {
+            paint_blocks(k, p);
+            continue;
+        }
+        if (laid_of(e).on_line && !is_block_in(k)) {
+            continue;
+        }
+        if (k == e || is_lifted(k) || k.css_box.flows && (laid_of(k).on_line || facts_of(k).floats != 0 || flow.stands_alone(k))) {
+            continue;
+        }
+        if (!k.css_box.flows || flow.is_atom(k)) {
+            paint_alone(k, p);
+            continue;
+        }
+        own_box(k, p);
+        bool clips = cuts(k);
+        if (clips) {
+            clip_to(k, p);
+        }
+        paint_blocks(k, p);
+        if (clips) {
+            end_clip(k, p);
+        }
+    }
+}
+
+fn paint_floats(element e, painter p) {
+    foreach (inside_of(e) as k) {
+        if (k == e || !k.css_box.flows || is_lifted(k)) {
+            continue;
+        }
+        if (facts_of(k).floats != 0) {
+            paint_alone(k, p);
+        } elseif (!flow.is_atom(k) && !flow.stands_alone(k)) {
+            bool clips = cuts(k);
+            if (clips) {
+                clip_to(k, p);
+            }
+            paint_floats(k, p);
+            if (clips) {
+                end_clip(k, p);
+            }
+        }
+    }
+}
+
+fn paint_texts(element e, painter p) {
+    laid x = laid_of(e);
+    ?element line = e.css_box.rare?.on_first;
+    ?piece first = x.more.first_piece;
+    if (line is element && first is piece) {
+        // What `::first-line` has behind its text.
+        line.frame = flow.in_window(e, first.l, first.b, first.w, first.h);
+        box(line, p);
+    }
+    foreach (inside_of(e) as k) {
+        if (k == e) {
+            paint_runs(e, e, p);
+            continue;
+        }
+        if (!k.css_box.flows && !laid_of(k).on_line || is_lifted(k) || facts_of(k).floats != 0) {
+            if (p.black) {
+                // `background-clip: text` takes all the words.
+                paint_words(k, p);
+            }
+            continue;
+        }
+        laid y = laid_of(k);
+        if (y.on_line) {
+            paint_line(e, k, p);
+        } elseif (flow.stands_alone(k)) {
+            paint_alone(k, p);
+        } elseif (!flow.is_atom(k)) {
+            paint_block_texts(k, p);
+        }
+    }
+    if (!is_seen(e)) {
+        return;
+    }
+    foreach (x.more.dots as r) {
+        paint_run(e, e, e, r, p);
+    }
+}
+
+// The texts in a block, cut off as it says, and its scrollbars.
+fn paint_block_texts(element k, painter p) {
+    bool clips = cuts(k);
+    if (clips) {
+        clip_to(k, p);
+    }
+    paint_texts(k, p);
+    if (k.computed.overflow == css.overflow.scroll) {
+        render.scrollbars(k, p);
+    }
+    render.paint_grip(k, p);
+    if (clips) {
+        end_clip(k, p);
+    }
+    ?tables.table_look t = laid_of(k).more.table;
+    if (t is tables.table_look) {
+        paint_joined(k, t, p);
+    }
+}
+
+// Paints the parts of an element on lines from number `from` on, up to the first that
+// is below `to`; returns the number of that.
+fn paint_pieces(element holder, element k, int from, float to, painter p): int {
+    laid y = laid_of(k);
+    rect all = k.frame;
+    int i = from;
+    while (i < y.pieces.length) {
+        ?piece part = y.pieces.get(i);
+        if (part is null || part.b + part.h / 2.0 > to) {
+            break;
+        }
+        k.frame = flow.in_window(holder, part.l + y.dl, part.b + y.db, part.w, part.h);
+        piece_box(k, part, p);
+        i++;
+    }
+    k.frame = all;
+    return i;
+}
+
+// An element or a text on lines of the content of `box`.
+fn paint_line(element box, element k, painter p) {
+    laid y = laid_of(k);
+    element holder = y.container ?? box;
+    bool boxed = k.tag != "#text" && k.computed.display != css.display.contents && is_seen(k);
+    // Line for line, when only blocks right in it cut it: what is behind a line is over
+    // the text of a block above it.
+    bool steps = boxed && k.css_box.parted && !y.inside.any(fn(element c) => c != k && c.css_box.parted && laid_of(c).on_line);
+    int done = 0;
+    if (boxed) {
+        ?element next = steps ? next_block(y.inside, k, 0) : null;
+        done = paint_pieces(holder, k, 0, next is element ? laid_of(next).b : flow.INF, p);
+    }
+    if (y.inside.is_empty() || k.text != "") {
+        paint_runs(holder, k, p);
+    }
+    foreach (y.inside as i => c) {
+        if (c == k || is_lifted(c)) {
+            continue;
+        }
+        if (laid_of(c).on_line) {
+            paint_line(holder, c, p);
+        } elseif (is_block_in(c)) {
+            if (c.css_box.flows && !flow.is_atom(c)) {
+                paint_block_texts(c, p);
+            }
+            if (steps) {
+                ?element next = next_block(y.inside, k, i + 1);
+                done = paint_pieces(holder, k, done, next is element ? laid_of(next).b : flow.INF, p);
+            }
+        } elseif (facts_of(c).floats == 0) {
+            paint_alone(c, p);
+        }
+    }
+}
+
+// The first block of `all` from number `from` on that is painted with `k`, which it is in.
+fn next_block(array<element> all, element k, int from): ?element {
+    for (int i = from; i < all.length; i++) {
+        ?element c = all.get(i);
+        if (c is element && c != k && !is_lifted(c) && is_block_in(c)) {
+            return c;
+        }
+    }
+    return null;
+}
+
+fn paint_runs(element box, element k, painter p) {
+    if (!is_seen(k)) {
+        return;
+    }
+    array<text_run> runs = laid_of(k).runs;
+    if (runs.is_empty()) {
+        return;
+    }
+    ?element other = k.css_box.rare?.on_first;
+    if (other is element && runs.any(fn(text_run r) => r.how.starts_with("line"))) {
+        // Those on the first line look as that says.
+        paint_as(box, k, other, runs.filter(fn(text_run r) => r.how.starts_with("line")).map(fn(text_run r) => r with { how: r.how.slice(4) }), p);
+        runs = runs.filter(fn(text_run r) => !r.how.starts_with("line"));
+    }
+    paint_as(box, k, k, runs, p);
+}
+
+// Paints texts of `k` in the style of `like`.
+fn paint_as(element box, element k, element like, array<text_run> runs, painter p) {
+    if (runs.is_empty()) {
+        return;
+    }
+    ?draw.text_ink had = p.ink;
+    ?draw.text_ink ink = inks.ink_of(like);
+    if (ink is draw.text_ink && !ink.lines.is_empty() && k.tag != "#marker") {
+        // The lines go on from one part of a line to the next.
+        paint_lined(box, k, like, runs, ink, p);
+    } else {
+        p.ink = ink is draw.text_ink && k.tag == "#marker" ? ink with { lines: [] } : ink;
+        foreach (runs as r) {
+            paint_run(box, k, like, r, p);
+        }
+    }
+    p.ink = had;
+}
+
+fn paint_lined(element box, element k, element like, array<text_run> runs, draw.text_ink ink, painter p) {
+    look o = look_of(like);
+    laid y = laid_of(k);
+    p.ink = ink with { lines: [] };
+    fn(text_run, bool): void rules = fn(text_run r, bool above) {
+        rect at = flow.in_window(box, r.l + (k == box ? 0.0 : y.dl), r.b + (k == box ? 0.0 : y.db), r.w, 0.0);
+        string words = o.letter == 0.0 && o.word == 0.0 && r.how == "" && !o.stands ? r.s : "";
+        if (o.turn != 0) {
+            text.turned(p, o, at, fn(painter q) {
+                inks.rules(q, ink.lines, above, 0.0, o.mid, r.w, o.face, o.size, words);
+            } using (o, ink, r, above, words));
+            return;
+        }
+        inks.rules(p, ink.lines, above, at.x, at.y, r.w, o.face, o.size, words);
+    } using (p, box, k, y, o, ink);
+    // Parts of one line, with what is between them.
+    array<text_run> joined = [];
+    foreach (runs as r) {
+        ?text_run last = joined.last();
+        if (last is text_run && last.b == r.b && r.l >= last.l) {
+            discard joined.pop();
+            joined.push(last with { w: r.l + r.w - last.l, s: last.s + r.s });
+        } else {
+            joined.push(r);
+        }
+    }
+    if (!ink.shades.is_empty() && !p.black) {
+        // Shadows are below all lines and letters.
+        for (int i = ink.shades.length - 1; i >= 0; i--) {
+            ?draw.text_shade s = ink.shades.get(i);
+            if (s is null) {
+                continue;
+            }
+            foreach (joined as r) {
+                rect at = flow.in_window(box, r.l + (k == box ? 0.0 : y.dl), r.b + (k == box ? 0.0 : y.db), r.w, 0.0);
+                string words = o.letter == 0.0 && o.word == 0.0 && r.how == "" && !o.stands ? r.s : "";
+                if (o.turn == 0) {
+                    inks.rules_shade(p, ink.lines, s, at.x, at.y, r.w, o.face, o.size, words);
+                    continue;
+                }
+                p.ink = ink with { lines: [], shades: [s] };
+                text.turned(p, o, at, fn(painter q) {
+                    ?draw.text_ink now = q.ink;
+                    ?draw.text_shade its = now is draw.text_ink ? now.shades.first() : null;
+                    if (its is draw.text_shade) {
+                        inks.rules_shade(q, ink.lines, its, 0.0, o.mid, r.w, o.face, o.size, words);
+                    }
+                } using (o, ink, r, words));
+            }
+            p.ink = ink with { lines: [], shades: [s], under: true };
+            foreach (runs as r) {
+                paint_run(box, k, like, r, p);
+            }
+        }
+        p.ink = ink with { lines: [], shades: [] };
+    }
+    foreach (joined as r) {
+        rules(r, false);
+    }
+    foreach (runs as r) {
+        paint_run(box, k, like, r, p);
+    }
+    foreach (joined as r) {
+        rules(r, true);
+    }
+}
+
+fn paint_run(element box, element k, element like, text_run r, painter p) {
+    laid y = laid_of(k);
+    look o = look_of(like);
+    rect at = flow.in_window(box, r.l + (k == box ? 0.0 : y.dl), r.b + (k == box ? 0.0 : y.db), r.w, 0.0);
+    if (k.tag == "#marker" && paint_mark(k, r, at, o, p)) {
+        return;
+    }
+    text.paint_run(p, o, r, at);
+}
+
+// The dot, the ring or the square before an item of a list.
+fn paint_mark(element k, text_run r, rect at, look o, painter p): bool {
+    string sign = r.s.trim();
+    if (sign != "•" && sign != "◦" && sign != "▪") {
+        return false;
+    }
+    float d = ((o.up * 2.0 / 3.0 + 1.0) / 2.0).floor();
+    float down = 1.5 * (o.up - o.up * 2.0 / 3.0);
+    rect b = rect(x: (at.x + (o.width(sign) - d) / 2.0).round(), y: (at.y - o.up + down).round(), w: d, h: d);
+    if (facts_of(k).way.vertical) {
+        b = rect(x: (at.x + o.up - down - d).round(), y: (at.y + (o.width(sign) - d) / 2.0).round(), w: d, h: d);
+    }
+    array<float> round = sign == "▪" ? paths.SQUARE : [d / 2.0, d / 2.0, d / 2.0, d / 2.0, d / 2.0, d / 2.0, d / 2.0, d / 2.0];
+    paths.round_rect outer = paths.round_rect(box: b, radii: round);
+    string hole = sign == "◦" ? " " + outer.inset(1.0, 1.0, 1.0, 1.0).path() : "";
+    p.shape(b, "en" + "s " + (k.computed.color & 0xFFFFFFFF) + "|" + outer.path() + hole, k.computed.color);
+    return true;
+}
+
+// What an element has behind and around its content.
+public fn box(element e, painter p) {
+    if (surface.is_needed(e)) {
+        surface.paint(e, p, e.frame, fn(painter q) {
+            paint_words(e, q);
+        } using (e));
+        return;
+    }
+    render.box(e, p);
+}
+
+// What a widget paints by itself, its texts as the style has them.
+public fn content(element e, painter p) {
+    ?draw.text_ink had = p.ink;
+    p.ink = inks.ink_of(e);
+    ?css.passed_style s = e.css_box.passed;
+    ?value caret = s is css.passed_style ? s.value_of(property.caret_color) : null;
+    p.caret_ink = caret is value && caret.kind == css.kind.color ? caret.color : null;
+    e.paint_content(p);
+    p.caret_ink = null;
+    p.ink = had;
+}
+
+// The text of an element, for `background-clip: text`.
+fn paint_words(element e, painter p) {
+    bool had = p.black;
+    p.black = true;
+    laid x = laid_of(e);
+    if (e.css_box.flows && x.on_line) {
+        paint_line_words(x.container ?? e, e, p);
+    } elseif (e.css_box.flows && !flow.is_atom(e)) {
+        paint_texts(e, p);
+    } else {
+        content(e, p);
+    }
+    p.black = had;
+}
+
+fn paint_line_words(element holder, element k, painter p) {
+    laid y = laid_of(k);
+    if (y.inside.is_empty() || k.text != "") {
+        paint_runs(holder, k, p);
+    }
+    foreach (y.inside as c) {
+        if (c != k && laid_of(c).on_line) {
+            paint_line_words(holder, c, p);
+        } elseif (c != k && is_block_in(c)) {
+            paint_words(c, p);
+        }
+    }
+}
+
+// The part of an element on one line, or in one column when it goes `down`;
+// only the first has the border at its start.
+fn piece_box(element k, piece part, painter p, bool down = false) {
+    facts f = facts_of(k);
+    laid x = laid_of(k);
+    if (part.first && part.last || f.word_of(property.box_decoration_break, "slice") == "clone") {
+        box(k, p);
+        return;
+    }
+    bool across = f.way.vertical == down;
+    if (surface.is_needed(k)) {
+        // As a part of the whole, cut off where it goes on elsewhere.
+        float before = 0.0;
+        float all = 0.0;
+        bool found = false;
+        foreach (x.pieces as q) {
+            float long = down ? q.h : q.w;
+            found = found || q == part;
+            before += found ? 0.0 : long;
+            all += long;
+        }
+        rect r = k.frame;
+        rect whole = r;
+        bool backward = down ? f.way.vertical && f.way.first == boxes.RIGHT : f.way.backward;
+        float at = backward ? all - before - (across ? r.w : r.h) : before;
+        if (across) {
+            whole.x = r.x - at;
+            whole.w = all;
+        } else {
+            whole.y = r.y - at;
+            whole.h = all;
+        }
+        float far = 10000.0;
+        rect cut = rect(x: r.x - far, y: r.y - far, w: r.w + 2.0 * far, h: r.h + 2.0 * far);
+        bool starts = backward ? part.last : part.first;
+        bool ends = backward ? part.first : part.last;
+        if (across) {
+            cut.x = starts ? cut.x : r.x;
+            cut.w = (ends ? r.x + r.w + far : r.x + r.w) - cut.x;
+        } else {
+            cut.y = starts ? cut.y : r.y;
+            cut.h = (ends ? r.y + r.h + far : r.y + r.h) - cut.y;
+        }
+        p.clip(cut.x, cut.y, cut.w, cut.h);
+        k.frame = whole;
+        box(k, p);
+        k.frame = r;
+        p.unclip();
+        return;
+    }
+    css.computed had = k.computed;
+    css.computed c = had;
+    bool left = f.way.backward ? !part.last : !part.first;
+    bool right = f.way.backward ? !part.first : !part.last;
+    if (down) {
+        if (!part.first) {
+            c.border_top = 0.0;
+            c.radius_tl = 0.0;
+            c.radius_tr = 0.0;
+        }
+        if (!part.last) {
+            c.border_bottom = 0.0;
+            c.radius_bl = 0.0;
+            c.radius_br = 0.0;
+        }
+    } else {
+        if (left) {
+            c.border_left = 0.0;
+            c.radius_tl = 0.0;
+            c.radius_bl = 0.0;
+        }
+        if (right) {
+            c.border_right = 0.0;
+            c.radius_tr = 0.0;
+            c.radius_br = 0.0;
+        }
+    }
+    k.computed = c;
+    render.box(k, p);
+    k.computed = had;
+}
+
+fn own_box(element e, painter p) {
+    if (!is_seen(e)) {
+        return;
+    }
+    laid x = laid_of(e);
+    if (e.css_box.flows && x.on_line) {
+        // Its parts on lines have the boxes.
+        return;
+    }
+    if (e.css_box.flows && x.pieces.length > 0) {
+        rect all = e.frame;
+        element holder = x.container ?? e;
+        foreach (x.pieces as part) {
+            e.frame = flow.in_window(holder, part.l + x.dl, part.b + x.db, part.w, part.h);
+            piece_box(e, part, p, true);
+        }
+        e.frame = all;
+        if (x.rules.length > 0) {
+            paint_rules(e, x.rules, p);
+        }
+        return;
+    }
+    ?tables.table_look t = x.more.table;
+    if (t is tables.table_look && e.css_box.flows && (t.shares || t.before > 0.0 || t.after > 0.0)) {
+        // Without its captions, and without the borders that cells share.
+        rect all = e.frame;
+        css.computed had = e.computed;
+        e.frame = rect(x: all.x, y: all.y + t.before, w: all.w, h: all.h - t.before - t.after);
+        if (t.shares) {
+            e.computed = had with { border_top: 0.0, border_right: 0.0, border_bottom: 0.0, border_left: 0.0 };
+        }
+        box(e, p);
+        e.computed = had;
+        e.frame = all;
+        return;
+    }
+    bool in_table = [css.display.table_row, css.display.row_group, css.display.header_group, css.display.footer_group, css.display.column_group, css.display.table_column].contains(e.computed.display);
+    if ((e.computed.display == css.display.table_cell || in_table) && e.css_box.flows) {
+        // Only cells have borders, and those may be shared.
+        if (in_table || facts_of(e).edges is tables.cell_edges) {
+            css.computed had = e.computed;
+            e.computed = had with { border_top: 0.0, border_right: 0.0, border_bottom: 0.0, border_left: 0.0 };
+            ?array<element> cells = x.more.behind;
+            if (cells is array<element> && had.radius_tl == 0.0 && (had.shadow.color >> 24) & 255 == 0) {
+                behind(e, cells, p);
+            } else {
+                box(e, p);
+            }
+            e.computed = had;
+            return;
+        }
+        ?css.passed_style s = e.css_box.passed;
+        if (s is css.passed_style && s.is(property.empty_cells, "hide") && !inside_of(e).any(fn(element k) => !facts_of(k).is_out() && !(k.tag == "#text" && text.is_blank(k.text)))) {
+            return;
+        }
+    }
+    int mark = p.begin_mark(e, marked.box, false);
+    box(e, p);
+    p.end_mark(mark);
+    if (e.css_box.flows && x.rules.length > 0) {
+        paint_rules(e, x.rules, p);
+    }
+}
+
+// What a row or a column has behind its cells: nothing is between them.
+fn behind(element e, array<element> cells, painter p) {
+    rect all = e.frame;
+    bool plain = !surface.is_needed(e) && (e.computed.background2 == 0 || e.computed.background2 == e.computed.background) && e.computed.background_stops.is_empty();
+    foreach (cells as k) {
+        rect r = k.frame;
+        if (r.w <= 0.0 || r.h <= 0.0) {
+            continue;
+        }
+        if (plain) {
+            e.frame = r;
+            box(e, p);
+        } else {
+            p.clip(r.x, r.y, r.w, r.h);
+            box(e, p);
+            p.unclip();
+        }
+    }
+    e.frame = all;
+}
+
+// The lines between columns.
+fn paint_rules(element e, array<piece> rules, painter p) {
+    ?css.own_style o = e.css_box.own;
+    ?value style = o is css.own_style ? o.value_of(property.column_rule_style) : null;
+    if (o is null || style is null || style.word == "none" || style.word == "hidden") {
+        return;
+    }
+    ?value w = o.value_of(property.column_rule_width);
+    float wide = w is value && w.kind != css.kind.word ? css_math.at(w, 0.0) : (w is value && w.word == "thin" ? 1.0 : (w is value && w.word == "thick" ? 5.0 : 3.0));
+    ?value ink = o.value_of(property.column_rule_color);
+    int color = ink is value && ink.kind == css.kind.color ? ink.color : e.computed.color;
+    element of = laid_of(e).rules_in ?? e;
+    foreach (rules as l) {
+        rect r = flow.in_window(of, l.l - wide / 2.0, l.b, wide, l.h);
+        bool down = r.h >= r.w;
+        surface.edge(p, r, down, style.word, color);
+    }
+}
+
+// The borders that the cells of a table share.
+fn paint_joined(element e, tables.table_look t, painter p) {
+    foreach (t.lines as l) {
+        rect r = flow.in_window(e, l.l, l.b, l.down ? l.width : l.long, l.down ? l.long : l.width);
+        surface.edge(p, r, r.h > r.w || r.h == r.w && l.down, l.style, l.color);
+    }
+}
+
+// ---- the mouse ----
+
+// The deepest element at (x, y), or null.
+public fn hit(element e, float x, float y): ?element {
+    if (e.computed.display == css.display.none) {
+        return null;
+    }
+    if (!effects.has_any(e) && !effects.is_turned(e)) {
+        return hit_layer(e, x, y, []);
+    }
+    array<plane> all = effects.is_space(e) ? sorted_planes(e, effects.matrix_of(e)) : [new plane(e, effects.is_turned(e) ? effects.matrix_of(e) : paths.UNIT, [])];
+    for (int i = all.length - 1; i >= 0; i--) {
+        ?plane s = all.get(i);
+        if (s is null || effects.is_away(s.e, s.m)) {
+            continue;
+        }
+        ?point q = paths.back(s.m, x, y);
+        if (q is null || !effects.is_inside(s.e, q.x, q.y)) {
+            continue;
+        }
+        ?element got = hit_layer(s.e, q.x, q.y, s.without);
+        if (got is element) {
+            return got;
+        }
+    }
+    return null;
+}
+
+// Where a place in the window is for `e` and what paints it: as if nothing
+// around it had turned it.
+public fn place_in(element e, float x, float y): point {
+    point at = point(x: x, y: y);
+    array<element> turned = [];
+    ?element k = e;
+    while (k is element) {
+        if (k.css_box.own is css.own_style && effects.is_turned(k)) {
+            turned.push(k);
+        }
+        k = k.parent;
+    }
+    array<float> m = paths.UNIT;
+    for (int i = turned.length - 1; i >= 0; i--) {
+        ?element t = turned.get(i);
+        if (t is null) {
+            continue;
+        }
+        m = paths.times(m, effects.matrix_of(t));
+        if (!effects.is_space(t)) {
+            at = paths.back(m, at.x, at.y) ?? at;
+            m = paths.UNIT;
+        }
+    }
+    return m == paths.UNIT ? at : paths.back(m, at.x, at.y) ?? at;
+}
+
+// How far what turns `e` and what is around it moves its left top corner: for
+// what opens over it, as a list.
+public fn moved_by(element e): point {
+    float x = e.frame.x;
+    float y = e.frame.y;
+    point at = point(x: x, y: y);
+    ?element k = e;
+    while (k is element) {
+        if (k.css_box.own is css.own_style && effects.is_turned(k)) {
+            at = paths.put(effects.matrix_of(k), at.x, at.y);
+        }
+        k = k.parent;
+    }
+    return point(x: at.x - x, y: at.y - y);
+}
+
+fn hit_layer(element e, float x, float y, array<element> without): ?element {
+    array<lifted> front = [];
+    array<lifted> back = [];
+    if (e.css_box.layered) {
+        lifter l = new lifter(e);
+        front = l.sorted(false);
+        back = l.sorted(true);
+        if (!without.is_empty()) {
+            back = back.filter(fn(lifted k) => !without.contains(k.e));
+            front = front.filter(fn(lifted k) => !without.contains(k.e));
+        }
+    }
+    if (e.inert) {
+        return e.frame.contains(x, y) ? e : null;
+    }
+    bool out = cuts(e) && !e.frame.contains(x, y);
+    if (!out) {
+        ?element got = hit_lifted(front, x, y);
+        if (got is null) {
+            got = hit_in(e, x, y);
+        }
+        if (got is null) {
+            got = hit_lifted(back, x, y);
+        }
+        if (got is element) {
+            return got;
+        }
+    }
+    return takes(e) && e.frame.contains(x, y) ? e : null;
+}
+
+fn takes(element e): bool {
+    ?css.passed_style s = e.css_box.passed;
+    if (s is null) {
+        return true;
+    }
+    return is_seen(e) && !s.is(property.pointer_events, "none") && !e.tag.starts_with("#");
+}
+
+fn hit_lifted(array<lifted> all, float x, float y): ?element {
+    for (int i = all.length - 1; i >= 0; i--) {
+        ?lifted l = all.get(i);
+        if (l is null || !l.clips.all(fn(element c) => c.frame.contains(x, y))) {
+            continue;
+        }
+        ?element got = l.whole ? hit(l.e, x, y) : hit_alone(l.e, x, y);
+        if (got is element) {
+            return got;
+        }
+    }
+    return null;
+}
+
+fn hit_alone(element e, float x, float y): ?element {
+    if (!e.css_box.flows && !e.css_box.layered) {
+        return layout.hit(e, x, y);
+    }
+    if (e.inert) {
+        return e.frame.contains(x, y) ? e : null;
+    }
+    if (cuts(e) && !e.frame.contains(x, y)) {
+        return null;
+    }
+    ?element got = hit_in(e, x, y);
+    if (got is element) {
+        return got;
+    }
+    if (e.tag.starts_with("#") && is_at(e, x, y)) {
+        // A text, or what a style put there: the element that it is of.
+        ?element p = e.parent;
+        return p is element && takes(p) ? p : null;
+    }
+    return takes(e) && is_at(e, x, y) ? e : null;
+}
+
+// What is not lifted, the last one first; text before blocks.
+fn hit_in(element e, float x, float y): ?element {
+    array<element> all = inside_of(e);
+    foreach ([true, false] as lines) {
+        for (int i = all.length - 1; i >= 0; i--) {
+            ?element k = all.get(i);
+            if (k is null || k == e || is_lifted(k)) {
+                continue;
+            }
+            bool on = laid_of(k).on_line && !k.css_box.parted || facts_of(k).floats != 0;
+            if (on != lines) {
+                continue;
+            }
+            ?element got = hit_alone(k, x, y);
+            if (got is element) {
+                return got;
+            }
+        }
+    }
+    return null;
+}
+
+// Whether a point is on the element: on one of its parts, when it is on lines.
+fn is_at(element e, float x, float y): bool {
+    laid z = laid_of(e);
+    if (e.css_box.flows && z.pieces.length > 0) {
+        element holder = z.container ?? e;
+        return z.pieces.any(fn(piece t) => flow.in_window(holder, t.l + z.dl, t.b + z.db, t.w, t.h).contains(x, y));
+    }
+    return e.frame.contains(x, y);
+}

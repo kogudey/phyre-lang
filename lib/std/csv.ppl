@@ -1,0 +1,279 @@
+@hosting_safe;
+
+// std.csv (section 19.30): tables as text, a line for each row and a comma
+// between the cells (RFC 4180), as spreadsheets and databases write them.
+import std.fs;
+import std.io;
+import std.json;
+
+// A text that is no such table: `at_line` is where, from 1.
+public error record bad_csv {
+    int at_line;
+}
+
+// Goes over the bytes of a table. All signs that count are ASCII, so no
+// letter of UTF-8 can be taken for one.
+class splitter {
+    bytes b;
+    int at = 0;
+    int line = 1;
+    // Whether `b` has the end of the table.
+    bool whole;
+    // What `next` found: the end of `b` in the middle of a row, which has to be
+    // read again with more behind it.
+    bool torn = false;
+    byte sign;
+
+    construct(bytes b, bool whole, string separator) {
+        this.b = b;
+        this.whole = whole;
+        bytes s = separator.bytes();
+        if (s.length != 1 || s[0] == 34 || s[0] == 10 || s[0] == 13 || s[0] >= 128) {
+            panic("std.csv: the separator is one ASCII character, and no quote or end of a line");
+        }
+        this.sign = s[0];
+    }
+
+    // The next row; null at the end. Lines with nothing in them are passed over.
+    fn next(): !?array<string> {
+        this.torn = false;
+        while (this.at < this.b.length && (this.b[this.at] == 10 || this.b[this.at] == 13)) {
+            this.line += this.b[this.at] == 10 ? 1 : 0;
+            this.at++;
+        }
+        int from = this.at;
+        int line = this.line;
+        bytes b = this.b;
+        int n = b.length;
+        int i = from;
+        if (i >= n) {
+            this.torn = !this.whole;
+            return null;
+        }
+        array<string> out = [];
+        while (true) {
+            if (i < n && b[i] == 34) {
+                // In quotes, where two stand for one.
+                int first = i + 1;
+                bool twice = false;
+                i++;
+                while (true) {
+                    while (i < n && b[i] != 34) {
+                        line += b[i] == 10 ? 1 : 0;
+                        i++;
+                    }
+                    if (i + 1 >= n && !this.whole) {
+                        return this.tear(from);
+                    }
+                    if (i >= n) {
+                        return bad_csv(at_line: this.line, message: "a quote that is opened in line {this.line} is not closed");
+                    }
+                    if (i + 1 < n && b[i + 1] == 34) {
+                        twice = true;
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+                string cell = try this.text(first, i, line);
+                out.push(twice ? cell.replace("\"\"", "\"") : cell);
+                i++;
+                if (i < n && b[i] != this.sign && b[i] != 10 && b[i] != 13) {
+                    return bad_csv(at_line: line, message: "line {line} has something behind a cell in quotes");
+                }
+            } else {
+                int first = i;
+                while (i < n && b[i] != this.sign && b[i] != 10 && b[i] != 13) {
+                    i++;
+                }
+                out.push(try this.text(first, i, line));
+            }
+            if (i >= n) {
+                if (!this.whole) {
+                    return this.tear(from);
+                }
+                break;
+            }
+            if (b[i] != this.sign) {
+                break;
+            }
+            i++;
+            if (i >= n && !this.whole) {
+                return this.tear(from);
+            }
+        }
+        this.at = i;
+        this.line = line;
+        return out;
+    }
+
+    fn tear(int from): ?array<string> {
+        this.torn = true;
+        this.at = from;
+        return null;
+    }
+
+    fn text(int from, int to, int line): !string {
+        if (s = string.from_utf8(this.b.slice(from, to)) is) {
+            string: return s;
+            error: return bad_csv(at_line: line, message: "line {line} is not UTF-8; read the file as bytes and give it to `encoding.decode` first");
+        }
+    }
+}
+
+// The three bytes that some programs put in front of UTF-8.
+fn after_mark(bytes b): bytes {
+    return b.length >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF ? b.slice(3) : b;
+}
+
+// All rows of a table, as texts.
+public fn read_rows(string text, string separator = ","): !array<array<string>> {
+    splitter s = new splitter(after_mark(text.bytes()), true, separator);
+    array<array<string>> out = [];
+    while (true) {
+        ?array<string> row = try s.next();
+        if (row is null) {
+            return out;
+        }
+        out.push(row);
+    }
+}
+
+// The rows of a table whose first line has the names of the columns, each as a record
+// `T` that has fields with these names: `try csv.read(text, user)`. A cell is read as
+// the type of its field; an empty one is null, or "" for a `string`. Columns that the
+// record does not have are left out.
+public fn read<T>(string text, type<T> target, string separator = ","): !array<T> {
+    splitter s = new splitter(after_mark(text.bytes()), true, separator);
+    ?array<string> names = try s.next();
+    array<T> out = [];
+    while (names is array<string>) {
+        ?array<string> row = try s.next();
+        if (row is null) {
+            break;
+        }
+        out.push(try as_record<T>(names, row, s.line));
+    }
+    return out;
+}
+
+fn as_record<T>(array<string> names, array<string> row, int line): !T {
+    if (row.length != names.length) {
+        int n = row.length;
+        int all = names.length;
+        return bad_csv(at_line: line, message: "line {line} has {n} cells, and the first line {all}");
+    }
+    json.value v = json.form_object("line " + line);
+    foreach (names as i => name) {
+        json.form_put(v, name, json.cell_text(row.get(i) ?? "", "`{name}` in line {line}"));
+    }
+    if (item = __json_in<T>(v) is) {
+        json.missing_field: {
+            string name = item.path.split(".").last() ?? "";
+            return bad_csv(at_line: 1, message: "the table has no column `{name}`");
+        }
+        error: return bad_csv(at_line: line, message: item.message);
+        default: return item;
+    }
+}
+
+// Reads a table a row at a time, so a file of any size takes little memory.
+public resource reader {
+    private io.reader from;
+    private splitter s;
+    private string separator;
+    private bool begun = false;
+    private ?array<string> names = null;
+
+    construct(move io.reader from, string separator = ",") {
+        this.from = move from;
+        this.separator = separator;
+        this.s = new splitter(b"", false, separator);
+    }
+
+    destruct {}
+
+    // The next row as texts; null at the end.
+    public fn next_row(): !?array<string> {
+        while (true) {
+            ?array<string> row = try this.s.next();
+            if (row is array<string> || !this.s.torn) {
+                return row;
+            }
+            // Twice as much each time, when one row is that long.
+            bytes left = this.s.b.slice(this.s.at);
+            bytes more = try this.from.read((left.length * 2).max(65536));
+            if (!this.begun && more.length > 0 && more.length < 3) {
+                // The mark in front may be cut.
+                more = more + try this.from.read(65536);
+            }
+            bytes all = this.begun ? left + more : after_mark(more);
+            this.begun = true;
+            int line = this.s.line;
+            this.s = new splitter(all, more.is_empty(), this.separator);
+            this.s.line = line;
+        }
+    }
+
+    // The next row as a record, by the names in the first line, as `read` does.
+    public fn next<T>(type<T> target): !?T {
+        if (this.names is null) {
+            this.names = try this.next_row();
+        }
+        ?array<string> row = try this.next_row();
+        ?array<string> names = this.names;
+        if (row is null || names is null) {
+            return null;
+        }
+        return try as_record<T>(names, row, this.s.line);
+    }
+}
+
+// Reads the table in a file.
+public fn open(string path, string separator = ","): !reader {
+    io.file f = try io.file.open(path);
+    reader r = new reader(move f, separator);
+    return r;
+}
+
+// The rows as text. A cell with the separator, a quote, an end of a line or a blank at an
+// end is put in quotes.
+public fn write_rows(array<array<string>> rows, string separator = ","): string {
+    return rows.map(fn(array<string> row) => line(row, separator)).join("");
+}
+
+// One row with its end of the line, for a table that is written a row at a time.
+public fn line(array<string> row, string separator = ","): string {
+    if (row.length == 1 && row.all(fn(string s) => s == "")) {
+        // Else it would be a line with nothing in it.
+        return "\"\"\r\n";
+    }
+    return row.map(fn(string s) => quoted(s, separator)).join(separator) + "\r\n";
+}
+
+fn quoted(string s, string separator): string {
+    if (s.contains(separator) || s.contains("\"") || s.contains("\n") || s.contains("\r") || s.starts_with(" ") || s.ends_with(" ")) {
+        return "\"" + s.replace("\"", "\"\"") + "\"";
+    }
+    return s;
+}
+
+// Records as a table, with the names of the fields in the first line; "" for none at all.
+// `null` is an empty cell, and what is no text, number or truth is written as JSON.
+public fn write<T>(array<T> items, string separator = ","): !string {
+    array<string> out = [];
+    foreach (items as i => item) {
+        json.value v = try json.parse(try json.encode(item));
+        array<string> names = v.keys();
+        if (i == 0) {
+            out.push(line(names, separator));
+        }
+        array<string> row = [];
+        foreach (names as name) {
+            json.value c = v.get(name);
+            row.push(c.is_null() ? "" : c.as_text() ?? try json.encode(c));
+        }
+        out.push(line(row, separator));
+    }
+    return out.join("");
+}

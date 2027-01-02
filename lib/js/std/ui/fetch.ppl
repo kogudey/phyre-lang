@@ -1,0 +1,117 @@
+// std.ui.fetch for a program in a page, in place of lib/std/ui/fetch.ppl: asks
+// a server while the window goes on.
+//
+//   import std.http.client;
+//   import std.ui.fetch.{fetch};
+//
+//   load.on(ui.event.click, fn(ui.mouse_event e) {
+//       said.text = "Loading…";
+//       fetch(app, "https://example.com/items", fn(!client.reply r) {
+//           if (r is) {
+//               error: said.text = r.message;
+//               default: said.text = "{r.status}";
+//           }
+//       } using (said));
+//   } using (app, said));
+//
+// `client.fetch` of std.http.client waits for the answer, and until it comes a
+// window handles no event. This one returns at once, and runs a function on the
+// app's thread, between events, when the answer is there. It takes the same
+// arguments, and gives the same answer or error.
+
+import std.http;
+import std.http.client;
+import std.time;
+import std.ui;
+import std.ui.platform;
+
+extern c {
+    // Begins to ask; the event `ready` with `number` tells of the answer.
+    fn begin(int number, string url, string method, array<string> headers, bytes body, int limit_ms, int max_body);
+    fn cancel_c(int number);
+    // The answer, for std.http.client's `answered`.
+    fn take(int number): int;
+}
+
+// A request on its way.
+public class request {
+    hub owner;
+    int number;
+    ?fn(!client.reply): void done;
+
+    construct(hub owner, public readonly string url, fn(!client.reply): void done) {
+        this.owner = owner;
+        this.number = platform.new_id();
+        this.done = done;
+    }
+
+    // Whether its answer is still to come.
+    fn is_waiting(): bool {
+        return !(this.done is null);
+    }
+
+    // Nobody waits for the answer any more: its function does not run, and the
+    // browser stops asking.
+    fn cancel() {
+        if (this.is_waiting()) {
+            this.done = null;
+            discard this.owner.all.remove(this.number);
+            cancel_c(this.number);
+        }
+    }
+
+    fn give(!client.reply r) {
+        ?fn(!client.reply): void call = this.done;
+        this.done = null;
+        if (call is fn(!client.reply): void) {
+            call(r);
+        }
+    }
+}
+
+// Asks `url` as `client.fetch` does, and runs `done` with the answer, or with
+// the error when none came.
+public fn fetch(ui.app owner, string url, fn(!client.reply): void done, http.method method = http.method.get, map<string, string> headers = [], bytes body = b"", ?duration timeout = null, int max_body = 67108864): request {
+    hub h = hub_of(owner);
+    request r = new request(h, url, done);
+    h.all[r.number] = r;
+    if (pairs = client.pairs_of(url, headers) is) {
+        error: {
+            // As any other error: after this function returned.
+            string message = pairs.message;
+            discard owner.after(0ms, fn() {
+                discard h.all.remove(r.number);
+                r.give(error(message));
+            } using (h, r, message));
+        }
+        default: begin(r.number, url, method.value, pairs, body, (timeout ?? client.DEFAULT_LIMIT).to_millis(), max_body);
+    }
+    return r;
+}
+
+fn hub_of(ui.app owner): hub {
+    foreach (owner.peer_users as u) {
+        if (u is hub) {
+            return u;
+        }
+    }
+    hub h = new hub();
+    owner.peer_users.push(h);
+    return h;
+}
+
+// The requests of an app, by their numbers.
+class hub implements ui.peer_user {
+    map<int, request> all = [];
+
+    construct() {}
+
+    fn peer_ready(int id): bool {
+        ?request r = this.all.remove(id);
+        if (r is null) {
+            return false;
+        }
+        r.give(client.answered(r.url, take(id)));
+        return true;
+    }
+}

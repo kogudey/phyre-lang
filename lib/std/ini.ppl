@@ -1,0 +1,207 @@
+@hosting_safe;
+
+// std.ini (section 19.34): settings in a text that people write: `key = value`, under
+// `[sections]`. A document keeps its remarks and its order when a program changes it.
+import std.json;
+
+// A line that is none of an ini file: `at_line` is which, from 1.
+public error record bad_ini {
+    int at_line;
+}
+
+// A line, and what it means: `key` is "" for all but a setting.
+record row {
+    string text;
+    // The section that it is in, or that it begins.
+    string section;
+    string key = "";
+    string value = "";
+    // What is behind the value: a remark, with the blanks before it.
+    string behind = "";
+    bool head = false;
+}
+
+public class document {
+    private array<row> rows = [];
+
+    construct() {}
+
+    // The value of a key in a section, "" for what is above the first one; null when there is
+    // none. Of several the last counts.
+    public fn get(string section, string key): ?string {
+        return this.rows.filter(fn(row r) => r.section == section && r.key == key && key != "").last()?.value;
+    }
+
+    // All of a key that may be there more than once.
+    public fn all(string section, string key): array<string> {
+        return this.rows.filter(fn(row r) => r.section == section && r.key == key && key != "").map(fn(row r) => r.value);
+    }
+
+    public fn sections(): array<string> {
+        return this.rows.filter(fn(row r) => r.head).map(fn(row r) => r.section).unique();
+    }
+
+    public fn keys(string section): array<string> {
+        return this.rows.filter(fn(row r) => r.section == section && r.key != "").map(fn(row r) => r.key).unique();
+    }
+
+    // Changes a setting where it is, or adds it at the end of its section.
+    public fn set(string section, string key, string value) {
+        if (key.trim() != key || key == "" || key.contains("=") || key.contains("\n") || key.starts_with("[") || key.starts_with(";") || key.starts_with("#") || section.contains("]") || section.contains("\n") || section.trim() != section) {
+            panic("std.ini: `{key}` in `{section}` cannot be the name of a setting");
+        }
+        int at = -1;
+        int end = -1;
+        foreach (this.rows as i => r) {
+            if (r.section == section) {
+                at = r.key == key ? i : at;
+                end = r.key != "" || r.head ? i : end;
+            }
+        }
+        row made = row(text: "", section: section, key: key, value: value);
+        if (r = this.rows.get(at) is) {
+            row: {
+                made.behind = r.behind;
+                made.text = r.text.slice(0, r.text.length - r.text.trim_start().length) + key + " = " + quoted(value) + r.behind;
+                discard this.rows[at] = made;
+                return;
+            }
+            null: {}
+        }
+        made.text = key + " = " + quoted(value);
+        if (end < 0 && section != "") {
+            if (!this.rows.is_empty() && (this.rows.last()?.text ?? "") != "") {
+                this.rows.push(row(text: "", section: this.rows.last()?.section ?? ""));
+            }
+            this.rows.push(row(text: "[" + section + "]", section: section, head: true));
+            this.rows.push(made);
+        } else {
+            this.rows.insert(end + 1, made);
+        }
+    }
+
+    public fn remove(string section, string key) {
+        this.rows = this.rows.filter(fn(row r) => r.section != section || r.key != key || key == "");
+    }
+
+    // As a file has it.
+    public fn to_string(): string {
+        return this.rows.map(fn(row r) => r.text + "\n").join("");
+    }
+
+    fn add(row r) {
+        this.rows.push(r);
+    }
+
+    // The settings as a value that `read` takes apart.
+    fn as_value(): json.value {
+        json.value out = json.form_object("the settings");
+        this.fill(out, "");
+        foreach (this.sections() as s) {
+            json.value v = json.form_object("[{s}]");
+            this.fill(v, s);
+            json.form_put(out, s, v);
+        }
+        return out;
+    }
+
+    private fn fill(json.value to, string section) {
+        foreach (this.keys(section) as k) {
+            string shown = section == "" ? "`{k}`" : "`{k}` in [{section}]";
+            json.value list = json.form_array(shown, true);
+            foreach (this.all(section, k) as v) {
+                json.form_add(list, json.cell_text(v, shown));
+            }
+            json.form_put(to, k, list);
+        }
+    }
+}
+
+// A value that starts or ends with a blank, or has a remark's sign in it, needs quotes.
+fn quoted(string v): string {
+    if (v == v.trim() && !v.contains(" ;") && !v.contains(" #") && !v.contains("\t;") && !v.contains("\t#") && !v.contains("\n") && !v.contains("\r") && !v.starts_with("\"") && !v.starts_with(";") && !v.starts_with("#")) {
+        return v;
+    }
+    return "\"" + v.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r") + "\"";
+}
+
+public fn parse(string text): !document {
+    document out = new document();
+    string section = "";
+    string all = text.starts_with("\u{feff}") ? text.slice(1) : text;
+    foreach (all.lines() as i => raw) {
+        string line = raw.trim();
+        int number = i + 1;
+        if (line == "" || line.starts_with(";") || line.starts_with("#")) {
+            out.add(row(text: raw, section: section));
+            continue;
+        }
+        if (line.starts_with("[")) {
+            string head = without_remark(line);
+            if (!head.ends_with("]") || head.length < 3) {
+                return bad_ini(at_line: number, message: "line {number} is no section, which looks like `[name]`");
+            }
+            section = head.slice(1, head.length - 1).trim();
+            out.add(row(text: raw, section: section, head: true));
+            continue;
+        }
+        int cut = line.find("=") ?? -1;
+        if (cut < 1) {
+            return bad_ini(at_line: number, message: "line {number} is no setting, which looks like `key = value`");
+        }
+        string key = line.slice(0, cut).trim();
+        string value = line.slice(cut + 1).trim();
+        string behind = "";
+        if (value.starts_with("\"")) {
+            array<string> c = value.chars();
+            array<string> got = [];
+            int k = 1;
+            while (k < c.length && (c.get(k) ?? "") != "\"") {
+                string x = c.get(k) ?? "";
+                if (x == "\\") {
+                    k++;
+                    string y = c.get(k) ?? "";
+                    x = y == "n" ? "\n" : (y == "r" ? "\r" : (y == "t" ? "\t" : y));
+                }
+                got.push(x);
+                k++;
+            }
+            behind = value.slice(k + 1);
+            if (k >= c.length || behind.trim() != "" && !behind.trim().starts_with(";") && !behind.trim().starts_with("#")) {
+                return bad_ini(at_line: number, message: "line {number} has a value with a quote that is not closed at its end");
+            }
+            value = got.join("");
+        } else {
+            string only = without_remark(value);
+            behind = value.slice(only.length);
+            value = only;
+        }
+        out.add(row(text: raw, section: section, key: key, value: value, behind: behind));
+    }
+    return out;
+}
+
+// A remark behind a value has a blank before its sign, so `a;b` and `#fff` are values.
+fn without_remark(string v): string {
+    int end = v.length;
+    foreach ([" ;", "\t;", " #", "\t#"] as sign) {
+        end = end.min(v.find(sign) ?? end);
+    }
+    return v.starts_with(";") || v.starts_with("#") && v.contains(" ") && v.length > 1 && v.slice(1, 2) == " " ? "" : v.slice(0, end).trim_end();
+}
+
+// The settings as a record: what is above the first section are its own fields, and each
+// section is a field that is a record. Settings that the record does not have are left out.
+public fn read<T>(string text, type<T> target): !T {
+    document d = try parse(text);
+    if (r = __json_in<T>(d.as_value()) is) {
+        json.missing_field: {
+            array<string> way = r.path.split(".");
+            string name = way.last() ?? "";
+            string section = way.length > 1 ? way.slice(0, way.length - 1).join(".") : "";
+            return bad_ini(at_line: 0, message: section.starts_with("[") ? "`{name}` is missing in {section}" : "`{name}` is missing");
+        }
+        error: return bad_ini(at_line: 0, message: r.message);
+        default: return r;
+    }
+}

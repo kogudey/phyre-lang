@@ -1,0 +1,293 @@
+// std.mail.smtp (section 19.38): gives messages to a mail server (RFC 5321). A program that
+// imports it links OpenSSL, as std.tls does.
+@hosting_safe;
+
+import std.encoding;
+import std.mail;
+import std.net;
+import std.tls;
+
+// How the connection is kept from others.
+public enum security {
+    // Begins in the clear and goes on in TLS, before anything is said: the usual one, port 587.
+    starttls;
+    // TLS from the first byte: port 465.
+    tls;
+    // None at all, for a server on this computer or in one's own network. No password goes there.
+    none;
+}
+
+public record server {
+    string host;
+    net.port port = 587;
+    string user = "";
+    string password = "";
+    security how = security.starttls;
+    duration timeout = 30s;
+    // Of an authority that the system does not know (PEM).
+    string ca_file = "";
+    // What this computer calls itself.
+    string name = "localhost";
+}
+
+// The server did not take it. From 500 on it never will; from 400 on it may later.
+public error record refused {
+    int code;
+    // The address that it was about, or "".
+    string address = "";
+
+    public fn is_for_now(): bool {
+        return this.code >= 400 && this.code < 500;
+    }
+}
+
+// What a session needs of a connection.
+interface wire {
+    fn line(): !string;
+    fn say(string text): !void;
+    fn give(bytes data): !void;
+}
+
+resource open_wire implements wire {
+    net.connection c;
+
+    construct(move net.connection c) {
+        this.c = move c;
+    }
+
+    destruct {}
+
+    fn line(): !string {
+        ?string l = try this.c.read_line(4096);
+        return l is string ? l : gone();
+    }
+
+    fn say(string text): !void {
+        try this.c.write(text);
+    }
+
+    fn give(bytes data): !void {
+        try this.c.write_bytes(data);
+    }
+}
+
+resource closed_wire implements wire {
+    tls.connection c;
+    bytes left = b"";
+
+    construct(move tls.connection c) {
+        this.c = move c;
+    }
+
+    destruct {}
+
+    fn line(): !string {
+        while (true) {
+            ?int end = this.left.find(b"\n");
+            if (end is int) {
+                string l = try encoding.decode(this.left.slice(0, end), "utf-8", replace: true);
+                this.left = this.left.slice(end + 1);
+                return l.ends_with("\r") ? l.slice(0, l.length - 1) : l;
+            }
+            bytes more = this.left.length > 65536 ? b"" : try this.c.read(4096);
+            if (more.is_empty()) {
+                return gone();
+            }
+            this.left = this.left + more;
+        }
+    }
+
+    fn say(string text): !void {
+        try this.c.write(text);
+    }
+
+    fn give(bytes data): !void {
+        try this.c.write_bytes(data);
+    }
+}
+
+fn gone(): refused {
+    return refused(code: 421, message: "the mail server closed the connection");
+}
+
+record answer {
+    int code;
+    array<string> lines;
+}
+
+// An answer of the server: lines `250-…`, and the last `250 …`.
+fn heard(wire w): !answer {
+    array<string> lines = [];
+    while (lines.length < 200) {
+        string l = try w.line();
+        int code = 0;
+        if (n = int.parse(l.slice(0, 3)) is) {
+            int: code = n;
+            error: {}
+        }
+        if (code < 200 || code > 599) {
+            return refused(code: 500, message: "this is no mail server: it says `{l}`");
+        }
+        lines.push(l.slice(4));
+        if (l.slice(3, 4) != "-") {
+            return answer(code: code, lines: lines);
+        }
+    }
+    return refused(code: 500, message: "the mail server does not come to an end");
+}
+
+// Says a line and wants an answer from `want` to `want + 99`.
+fn ask(wire w, string text, int want, string about = "", string shown = ""): !answer {
+    try w.say(text + "\r\n");
+    answer a = try heard(w);
+    if (a.code < want || a.code > want + 99) {
+        string what = shown == "" ? text : shown;
+        string said = a.lines.join(" ");
+        int code = a.code;
+        return refused(code: code, address: about, message: "the mail server answered `{what}` with {code} {said}");
+    }
+    return a;
+}
+
+// The names of what the server can do.
+fn greet(wire w, string name): !array<string> {
+    try w.say("EHLO " + name + "\r\n");
+    answer a = try heard(w);
+    if (a.code == 250) {
+        return a.lines.slice(1).map(fn(string l) => l.upper());
+    }
+    discard try ask(w, "HELO " + name, 200);
+    return [];
+}
+
+fn sign_in(wire w, server s, array<string> can): !void {
+    if (s.user == "") {
+        return;
+    }
+    array<string> ways = (can.find(fn(string l) => l.starts_with("AUTH ")) ?? "").split(" ");
+    if (ways.contains("PLAIN") || !ways.contains("LOGIN")) {
+        discard try ask(w, "AUTH PLAIN " + encoding.base64(("\0" + s.user + "\0" + s.password).bytes()), 200, "", "AUTH PLAIN");
+        return;
+    }
+    discard try ask(w, "AUTH LOGIN", 300);
+    discard try ask(w, encoding.base64(s.user.bytes()), 300, "", "the user's name");
+    discard try ask(w, encoding.base64(s.password.bytes()), 200, "", "the password");
+}
+
+// A message that is ready to go.
+record parcel {
+    string from;
+    array<string> to;
+    bytes text;
+}
+
+fn give(wire w, parcel p): !void {
+    string from = p.from;
+    discard try ask(w, "MAIL FROM:<{from}>", 200, from);
+    foreach (p.to as a) {
+        discard try ask(w, "RCPT TO:<{a}>", 200, a);
+    }
+    discard try ask(w, "DATA", 300);
+    // A line that is one dot ends the message, so one more goes in front of each that has one.
+    bytes safe = p.text.replace(b"\r\n.", b"\r\n..");
+    safe = safe.starts_with(b".") ? b"." + safe : safe;
+    try w.give(safe.ends_with(b"\r\n") ? safe : safe + b"\r\n");
+    discard try ask(w, ".", 200, "", "the message");
+}
+
+// Everything with one connection. A message that is refused ends it.
+fn session(wire w, server s, array<string> can, array<parcel> all): !void {
+    try sign_in(w, s, can);
+    foreach (all as p) {
+        try give(w, p);
+    }
+    // It has the messages, whatever it says now.
+    // The answer is waited for: closing before it may take from the server what it has not read.
+    !answer bye = ask(w, "QUIT", 200);
+    discard bye;
+}
+
+// Sends a message. Either the server has it for all of its addresses, or it is an error and
+// nobody gets it.
+public fn send(server s, mail.message m): !void {
+    try send_all(s, [m]);
+}
+
+// Gives a message that is written already, as `mail.write` writes them, to these
+// addresses; its lines end with `\\r\\n`. `send` is for those of a program's own.
+public fn send_ready(server s, string from, array<string> to, bytes text): !void {
+    array<string> all = [];
+    foreach (to as a) {
+        all.push((try mail.read_address(a)).address);
+    }
+    if (all.is_empty()) {
+        return refused(code: 500, message: "the message goes to nobody");
+    }
+    try deliver(s, [parcel(from: (try mail.read_address(from)).address, to: all, text: text)]);
+}
+
+// Several with one connection, in their order. The first that is refused ends it, and those
+// before it are sent.
+public fn send_all(server s, array<mail.message> messages): !void {
+    // What is wrong with a message is known before the server hears of the first.
+    array<parcel> all = [];
+    foreach (messages as m) {
+        all.push(parcel(from: (try mail.read_address(m.from)).address, to: try mail.recipients(m), text: (try mail.write(m)).bytes()));
+    }
+    try deliver(s, all);
+}
+
+fn deliver(server s, array<parcel> all): !void {
+    if (s.how == security.none && s.password != "") {
+        return refused(code: 500, message: "a password is not sent without TLS; use `security.starttls` or `security.tls`");
+    }
+    if (s.how == security.tls) {
+        net.connection tcp = try net.connect_tcp(s.host, s.port, s.timeout);
+        tls.connection c = try tls.upgrade(move tcp, s.host, s.timeout, s.ca_file);
+        closed_wire w = new closed_wire(move c);
+        discard try greeting(w);
+        try session(w, s, try greet(w, s.name), all);
+        return;
+    }
+    net.connection tcp = try net.connect_tcp(s.host, s.port, s.timeout);
+    tcp.set_timeout(s.timeout);
+    if (s.how == security.none) {
+        open_wire w = new open_wire(move tcp);
+        discard try greeting(w);
+        try session(w, s, try greet(w, s.name), all);
+        return;
+    }
+    // Nothing that came before TLS counts afterwards, for it may be from someone else.
+    string first = try tcp.read_line(4096) ?? "";
+    if (!first.starts_with("220")) {
+        return refused(code: 500, message: "this is no mail server that is ready: it says `{first}`");
+    }
+    try tcp.write("EHLO " + s.name + "\r\n");
+    bool can = false;
+    while (true) {
+        string l = try tcp.read_line(4096) ?? "";
+        can = can || l.slice(4).upper() == "STARTTLS";
+        if (l.slice(3, 4) != "-") {
+            break;
+        }
+    }
+    if (!can) {
+        return refused(code: 500, message: "the mail server has no STARTTLS, and nothing is sent in the clear");
+    }
+    try tcp.write("STARTTLS\r\n");
+    string ready = try tcp.read_line(4096) ?? "";
+    if (!ready.starts_with("220")) {
+        return refused(code: 500, message: "the mail server did not begin TLS: it says `{ready}`");
+    }
+    tls.connection c = try tls.upgrade(move tcp, s.host, s.timeout, s.ca_file);
+    closed_wire w = new closed_wire(move c);
+    try session(w, s, try greet(w, s.name), all);
+}
+
+fn greeting(wire w): !void {
+    answer a = try heard(w);
+    if (a.code != 220) {
+        string said = a.lines.join(" ");
+        return refused(code: a.code, message: "the mail server is not ready: {said}");
+    }
+}

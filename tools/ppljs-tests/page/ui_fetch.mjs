@@ -1,0 +1,21 @@
+// The example ui_fetch in a page, with a local server in the place of its own.
+import { spawn } from "node:child_process";
+import { dir, done, ok, page } from "./browser.mjs";
+const server = spawn("node", [new URL("../fetch/server.mjs", import.meta.url).pathname]);
+const base = await new Promise((r) => server.stdout.once("data", (d) => r(String(d).trim())));
+const p = await page(dir + "ui_fetch.js", { w: 420, h: 420, ask: (u, o) => fetch(String(u).replace("https://jsonplaceholder.typicode.com", base), o) });
+const fields = () => p.all("input.ppl-field").map((e) => e.value).join("|"), load = p.by("button", "Load"), cancel = p.by("button", "Cancel");
+const off = (b) => b.getAttribute("aria-disabled") === "true";
+const says = (t) => p.doc.body.textContent.includes(t);
+const until = async (f) => { for (let i = 0; i < 100 && !f(); i++) await p.wait(20); return f(); };
+const number = async (n) => { const f = p.q("input.ppl-field"); p.click(f); f.select(); p.doc.dispatchEvent(new p.win.Event("selectionchange")); p.insert(n); await p.wait(20); };
+ok(off(cancel) && !off(load), "nothing to cancel yet");
+p.click(load); await p.wait(20); ok(says("Loading…") && !off(cancel), "it loads, and can be cancelled");
+ok(await until(() => says("Loaded Ayşe Demir")), "loaded"); ok(fields() === "1|Ayşe Demir|ayse@example.com|555-0100|Gül Sokak|İzmir|35000|Demir Yazılım", "filled: " + fields());
+ok(off(cancel), "and nothing is left to cancel");
+await number("2"); p.click(load); ok(await until(() => says("Loaded Can Yılmaz")), "another one: " + fields());
+await number("1"); p.click(load); await p.wait(30); p.click(cancel); await p.wait(400); ok(says("Cancelled") && fields().includes("Can Yılmaz"), "cancelled, the form stays: " + fields());
+await number("99"); p.click(load); ok(await until(() => says("There is no person 99")), "nobody has that number");
+server.kill(); await p.wait(50); await number("1"); p.click(load); ok(await until(() => says("cannot ask")), "no server");
+ok(p.log.length === 0, "no errors: " + p.log.join("\n"));
+done();

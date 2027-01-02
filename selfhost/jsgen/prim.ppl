@@ -1,0 +1,371 @@
+// Operators, conversions and the methods of text and numbers (sections 5,
+// 3.11, 19.1 and 19.3).
+import sema.types;
+import sema.types.{ty};
+import sema.checker.{enuminfo, recinfo};
+import sema.hir.{hx};
+import jsgen.gen;
+import jsgen.gen.{gen, conv, eq, is_cond, text_code, enum_js, rec_js, field_js, boxed, is_member, int_text};
+import jsgen.names.{js_str, js_float};
+import jsgen.expr.{expr, operands, once, simple};
+import jsgen.coll.{slice_ends, is_from_end};
+
+static readonly map<string, string> op_names = ["+" => "add", "-" => "sub", "*" => "mul", "/" => "div", "%" => "rem", "**" => "pow", "w+" => "+", "w-" => "-", "w*" => "*", "w**" => "**", "<<" => "shl", ">>" => "shr", "&" => "and", "|" => "or", "^" => "xor"];
+
+// `a op b` on whole numbers of the type numbered `k`.
+fn arith(gen g, string op, int k, string a, string b, string at): string {
+    string n = op_names.get(op, "");
+    if (op.starts_with("w")) {
+        return "$wrapi({k}, \"{n}\", {a}, {b}, {at})";
+    }
+    if (n == "and" || n == "or" || n == "xor") {
+        return "${n}({a}, {b})";
+    }
+    return k == types.I64 ? "${n}({a}, {b}, {at})" : "${n}k({k}, {a}, {b}, {at})";
+}
+
+fn binop(gen g, string op, int t0, string a, string b, string at): string {
+    int t = g.t.based(t0);
+    if (op == "==") {
+        return eq(g, a, b, t);
+    } elseif (op == "!=") {
+        string e = eq(g, a, b, t);
+        return e == "({a} === {b})" ? "({a} !== {b})" : "(!{e})";
+    }
+    ty x = g.t.get(t);
+    if (op == "<=>") {
+        if (x.k == types.K_STRING) {
+            return "$scmp({a}, {b})";
+        } elseif (x.k == types.K_DECIMAL) {
+            return "$dcmp({a}, {b})";
+        } elseif (x.k == types.K_ENUM) {
+            int bt = (g.c.enums.get(x.a) ?? new enuminfo("", -1, -1)).backing;
+            string values = enum_js(g, x.a);
+            return binop(g, op, bt, "{values}[{a}]", "{values}[{b}]", at);
+        }
+        return "$cmp({a}, {b})";
+    }
+    bool compares = op == "<" || op == ">" || op == "<=" || op == ">=";
+    if (x.k == types.K_INT) {
+        return compares ? "({a} {op} {b})" : arith(g, op, x.a, a, b, at);
+    } elseif (x.k == types.K_FLOAT) {
+        if (compares) {
+            return "({a} {op} {b})";
+        }
+        string v = op == "**" ? "$powf({a}, {b})" : "({a} {op} {b})";
+        return x.a == types.F32 ? "Math.fround({v})" : v;
+    } elseif (x.k == types.K_DURATION) {
+        return compares ? "({a} {op} {b})" : arith(g, op, types.I64, a, b, at);
+    } elseif (x.k == types.K_COMPLEX) {
+        return (x.a == types.F32 ? "$z32(" : "(") + "$c" + op_names.get(op, "") + "({a}, {b}))";
+    } elseif (x.k == types.K_DECIMAL) {
+        return compares ? "($dcmp({a}, {b}) {op} 0)" : "$d" + op_names.get(op, "") + "({a}, {b}, {at})";
+    } elseif (x.k == types.K_STRING) {
+        return "($scmp({a}, {b}) {op} 0)";
+    } elseif (x.k == types.K_BYTES) {
+        return "$badd({a}, {b})";
+    } elseif (x.k == types.K_ENUM) {
+        int bt = (g.c.enums.get(x.a) ?? new enuminfo("", -1, -1)).backing;
+        string values = enum_js(g, x.a);
+        return binop(g, op, bt, "{values}[{a}]", "{values}[{b}]", at);
+    }
+    return "({a} {op} {b})";
+}
+
+// `int8(x)`, `float(n)`, `string(x)` and the other conversions (section
+// 3.11).
+fn convert(gen g, string c, int from0, int to0, string at): string {
+    int from = g.t.based(from0);
+    int to = g.t.based(to0);
+    ty a = g.t.get(from);
+    ty b = g.t.get(to);
+    if (from == to) {
+        return c;
+    } elseif (b.k == types.K_STRING) {
+        return a.k == types.K_BYTES ? "$y2s({c})" : text_code(g, c, from);
+    } elseif (a.k == types.K_INT && b.k == types.K_INT) {
+        return g.t.widens(from, to) ? c : "$i2i({b.a}, {c}, {at})";
+    } elseif (a.k == types.K_FLOAT && b.k == types.K_INT) {
+        return "$f2i({b.a}, {c}, {at})";
+    } elseif (b.k == types.K_COMPLEX && a.k == types.K_INT) {
+        return "new $C($i2f({c}), 0)";
+    } elseif (b.k == types.K_COMPLEX) {
+        return conv(g, c, from, to);
+    } elseif (a.k == types.K_DECIMAL && b.k == types.K_INT) {
+        return "$d2i({b.a}, {c}, {at})";
+    } elseif (a.k == types.K_DECIMAL && b.k == types.K_FLOAT) {
+        return b.a == types.F32 ? "Math.fround($d2f({c}))" : "$d2f({c})";
+    } elseif (b.k == types.K_DECIMAL && a.k == types.K_FLOAT) {
+        return "$f2d({c}, " + string(a.a == types.F32) + ", {at})";
+    } elseif (b.k == types.K_DECIMAL) {
+        return "$i2d({c}, {at})";
+    } elseif (b.k == types.K_CSTR || b.k == types.K_CPTR || a.k == types.K_CSTR || a.k == types.K_CPTR) {
+        return c;
+    }
+    return conv(g, c, from, to);
+}
+
+// The member of the union `rt` that is no error, or `null`.
+fn main_member(gen g, int rt): int {
+    foreach (g.t.members(rt) as m) {
+        if (!g.t.is_error_member(m) && m != types.NULL) {
+            return m;
+        }
+    }
+    return types.UNKNOWN;
+}
+
+// `int("12")` and the other parses from text, giving `T|error`.
+fn parse_code(gen g, string c, int rt, string at): string {
+    ty x = g.t.get(g.t.based(main_member(g, rt)));
+    string func = js_str(g.fn_name);
+    if (x.k == types.K_DECIMAL) {
+        return "$pdec({c}, {at}, {func})";
+    } elseif (x.k == types.K_INT) {
+        return "$pint({x.a}, {c}, {at}, {func})";
+    }
+    return "$pflt({c}, " + string(x.a == types.F32) + ", {at}, {func})";
+}
+
+fn enum_from(gen g, hx e, int a0): string {
+    enuminfo en = g.c.enums.get(e.iv) ?? new enuminfo("", -1, -1);
+    string v = expr(g, a0);
+    return "$orno(" + enum_js(g, e.iv) + ".indexOf({v}))";
+}
+
+// ------------------------------------------------------- types with rules
+
+fn rule_text(gen g, int to): string {
+    types.rule r = g.t.rule(g.t.rule_of(to));
+    string ends = r.is_float ? string(r.flo) + ".." + string(r.fhi) : string(r.lo) + ".." + string(r.hi);
+    return ends + " for `" + r.name + "`";
+}
+
+record rule_parts {
+    string n;
+    string lo;
+    string hi;
+    string kind;
+}
+
+fn rule_test(gen g, int to, string v): rule_parts {
+    types.rule r = g.t.rule(g.t.rule_of(to));
+    if (r.kind == types.R_LENGTH) {
+        int k = g.kind(g.t.based(r.base));
+        return rule_parts(n: k == types.K_STRING ? "$len({v})" : "{v}.length", lo: int_text(r.lo, false), hi: int_text(r.hi, false), kind: "n");
+    } elseif (r.is_float) {
+        return rule_parts(n: v, lo: js_float(r.flo), hi: js_float(r.fhi), kind: "f");
+    }
+    return rule_parts(n: v, lo: int_text(r.lo, false), hi: int_text(r.hi, false), kind: "i");
+}
+
+// A new number `v` for a place of type `t`, tested when that has a range.
+fn ruled(gen g, int t, string v, string at): string {
+    if (g.t.rule_of(t) < 0) {
+        return v;
+    }
+    rule_parts p = rule_test(g, t, v);
+    return "$ruled(\"{p.kind}\", {p.n}, {p.lo}, {p.hi}, " + js_str(rule_text(g, t)) + ", {at})";
+}
+
+// `name(x)` for a type with a rule, when the value is not proven: the
+// value itself, after a test that panics (section 3.12).
+fn rule_check(gen g, hx e, int a0, string at): string {
+    string v = once(g, a0);
+    rule_parts p = rule_test(g, e.iv, v);
+    g.emit("$rule(\"{p.kind}\", {p.n}, {p.lo}, {p.hi}, " + js_str(rule_text(g, e.iv)) + ", {at});");
+    return v;
+}
+
+// `name(x)` for a type with `@rule.check`: `a0` calls the function of the
+// type, which gives the value or an error; an error panics here.
+fn rule_kept(gen g, hx e, int a0, string at): string {
+    string v = once(g, a0);
+    string name = js_str("`" + g.t.rule(g.t.rule_of(e.iv)).name + "`: ");
+    string own = g.c.check_rec < 0 ? "null" : rec_js(g, g.c.check_rec);
+    g.emit("if ({v} instanceof $Err) $rule_kept({v}, {name}, {own}, {at});");
+    return conv(g, v, g.h(a0).ty, e.iv);
+}
+
+// `name.checked(x)`: the value, or a `range_error` or a `length_error`
+// (section 3.12).
+fn rule_checked(gen g, hx e, int a0, string at): string {
+    int to = e.iv;
+    string v = once(g, a0);
+    rule_parts p = rule_test(g, to, v);
+    int rec = p.kind == "n" ? g.c.length_rec : g.c.range_rec;
+    string text = js_str(rule_text(g, to));
+    string r = g.tmp();
+    g.emit("{r} = $rule_err(\"{p.kind}\", {p.n}, {p.lo}, {p.hi}, {text}, " + rec_js(g, rec) + ", {at}, " + js_str(g.fn_name) + ");");
+    return "({r} ?? " + conv(g, v, to, e.ty) + ")";
+}
+
+// ------------------------------------------------------------- methods
+
+static readonly set<string> checks_line = set("split", "replace", "repeat", "pad_start", "pad_end");
+
+fn prim(gen g, string op, hx e, string at): string {
+    int ot = g.t.based(g.h(e.xs.first() ?? -1).ty);
+    ty x = g.t.get(ot);
+    array<string> v = operands(g, e.xs);
+    string a = v.first() ?? "";
+    string all = v.join(", ");
+    string func = js_str(g.fn_name);
+    bool txt = x.k == types.K_STRING;
+    if (op == "byte_len") {
+        return txt ? "$blen({a})" : "{a}.length";
+    } elseif (op == "from_utf8" || op == "from_code_point") {
+        return "${op}({a}, {at}, {func})";
+    } elseif (op == "bytes_of") {
+        return "Uint8Array.from({a})";
+    } elseif (op == "byte_at") {
+        return "$bat({all}, {at})";
+    } elseif (txt || x.k == types.K_BYTES) {
+        string pre = txt ? "$s_" : "$b_";
+        if (op == "is_empty") {
+            return "({a}.length === 0)";
+        } elseif (txt && op == "contains") {
+            return "{a}.includes(" + (v.get(1) ?? "") + ")";
+        } elseif (txt && op == "starts_with") {
+            return "{a}.startsWith(" + (v.get(1) ?? "") + ")";
+        } elseif (txt && op == "ends_with") {
+            return "{a}.endsWith(" + (v.get(1) ?? "") + ")";
+        } elseif (op == "slice") {
+            string n = "";
+            if (is_from_end(g, e.xs.get(1) ?? -1) || is_from_end(g, e.xs.get(2) ?? -1)) {
+                a = simple(a) ? a : g.keep(a);
+                n = txt ? "$len({a})" : "{a}.length";
+            }
+            return "{pre}slice({a}, " + slice_ends(g, e, n, v) + ")";
+        } elseif (op == "lower" || op == "upper" || op == "is_letter" || op == "lines" || op == "chars" || op == "trim" || op == "trim_start" || op == "trim_end") {
+            return "{pre}{op}({a})";
+        } elseif (op == "bytes") {
+            return "$bytes({a})";
+        }
+        return "{pre}{op}({all}" + (checks_line.has(op) ? ", {at})" : ")");
+    } elseif (op == "to_base") {
+        return "$to_base({all}, {at})";
+    } elseif (x.k == types.K_COMPLEX) {
+        if (op == "re" || op == "im") {
+            return "{a}.{op}";
+        }
+        string made = "$c_{op}({all})";
+        return x.a != types.F32 ? made : (op == "abs" || op == "arg" ? "Math.fround({made})" : "$z32({made})");
+    } elseif (x.k == types.K_DECIMAL) {
+        if (op == "scale") {
+            return "{a}.s";
+        } elseif (op == "is_zero") {
+            return "({a}.c === 0n)";
+        } elseif (op.starts_with("checked_")) {
+            return "$dchecked(\"" + op.slice(8) + "\", {all}, " + rec_js(g, g.c.overflow_rec) + ", {at}, {func})";
+        } elseif (op == "abs" || op == "min" || op == "max" || op == "clamp") {
+            return "$d_{op}({all}" + (op == "clamp" ? ", {at})" : ")");
+        }
+        return "$dround({all}, \"{op}\")";
+    } elseif (op.starts_with("checked_")) {
+        if (op == "checked_neg") {
+            all += ", 0";
+        }
+        return "$checked({x.a}, \"" + op.slice(8) + "\", {all}, " + rec_js(g, g.c.overflow_rec) + ", {at}, {func})";
+    } elseif (op == "is_nan" || op == "is_finite") {
+        return op == "is_nan" ? "Number.isNaN({a})" : "Number.isFinite({a})";
+    } elseif (op == "to_nanos") {
+        return a;
+    } elseif (op == "to_millis") {
+        return "$div({a}, 1000000, {at})";
+    } elseif (op == "to_seconds") {
+        return "(Number({a}) / 1e9)";
+    } elseif (op == "to_string") {
+        return "$dt({a})";
+    } elseif (x.k == types.K_FLOAT) {
+        string f = op == "floor" || op == "ceil" || op == "trunc" ? "Math.{op}({a})" : op == "abs" ? "Math.abs({a})" : op == "clamp" ? "$clamp({all}, {at})" : "$f{op}({all})";
+        return x.a == types.F32 && op == "round" ? "Math.fround({f})" : f;
+    }
+    int k = x.k == types.K_INT ? x.a : types.I64;
+    if (op == "abs") {
+        return "$abs({k}, {a}, {at})";
+    } elseif (op == "min" || op == "max") {
+        return "$i{op}({all})";
+    } elseif (op == "clamp") {
+        return "$clamp({all}, {at})";
+    } elseif (op == "pow") {
+        return "$ipow({k}, {all}, {at})";
+    }
+    panic("no JavaScript for the method `{op}`");
+}
+
+// ------------------------------------------------------------- std.test
+
+fn test_check(gen g, hx e, string at): string {
+    array<string> v = operands(g, e.xs);
+    int t = g.h(e.xs.first() ?? -1).ty;
+    string a = v.get(0) ?? "";
+    string b = v.get(1) ?? "";
+    if (e.s == "test_equal") {
+        a = simple(a) ? a : g.keep(a);
+        b = simple(b) ? b : g.keep(b);
+        string d = desc_fn(g, t);
+        g.emit("$t_equal(" + eq(g, a, b, t) + ", {a}, {b}, {d}, " + string(e.iv == 1) + ", {at});");
+    } elseif (e.s == "test_near") {
+        g.emit("$t_near({a}, {b}, " + (v.get(2) ?? "") + ", {at});");
+    } elseif (e.s == "test_is_error") {
+        a = simple(a) ? a : g.keep(a);
+        g.emit("if (!" + is_cond(g, a, t, e.iv) + ") $t_is_error({a}, " + js_str(g.t.show(e.iv)) + ", " + desc_fn(g, t) + ", {at});");
+    } elseif (e.s == "test_fail" || e.s == "test_skip") {
+        g.emit("${e.s}({a}, {at});");
+    } else {
+        g.emit("$test_skip(\"a program in a browser has no files\", {at});");
+        return "\"\"";
+    }
+    return "undefined";
+}
+
+// A function that describes a value of type `t`, for the messages of
+// `std.test`.
+fn desc_fn(gen g, int t0): string {
+    int t = g.t.based(t0);
+    ty x = g.t.get(t);
+    int k = x.k;
+    string name = "$z{t}";
+    if (!g.first(name)) {
+        return name;
+    }
+    string body = "";
+    if (k == types.K_STRING || k == types.K_BYTES) {
+        body = "return $quote(x);";
+    } elseif (g.t.is_printable(t)) {
+        body = "return " + text_code(g, "x", t) + ";";
+    } elseif (k == types.K_NULL || k == types.K_UNDEFINED || k == types.K_VOID) {
+        body = "return String(x);";
+    } elseif (k == types.K_FUNC) {
+        body = "return \"<function>\";";
+    } elseif (k == types.K_CLASS || k == types.K_IFACE) {
+        body = "return " + js_str("<" + g.t.show(t) + ">") + ";";
+    } elseif (k == types.K_RECORD) {
+        recinfo rec = g.rec(x.a);
+        array<string> ps = [];
+        foreach (rec.fields as i => f) {
+            if (!(rec.is_error && i >= 1 && i < 5)) {
+                ps.push(js_str("{f.name}: ") + " + " + desc_fn(g, f.ty) + "(x." + field_js(g, x.a, i) + ")");
+            }
+        }
+        body = "return " + js_str(rec.name + "(") + " + [" + ps.join(", ") + "].join(\", \") + \")\";";
+    } elseif (k == types.K_ENUM) {
+        enuminfo en = g.c.enums.get(x.a) ?? new enuminfo("", -1, -1);
+        body = "return " + js_str(en.name + ".") + " + [" + en.cases.map(fn(string s) => js_str(s)).join(", ") + "][x];";
+    } elseif (k == types.K_ARRAY || k == types.K_FIXED) {
+        body = "return \"[\" + x.map(" + desc_fn(g, x.a) + ").join(\", \") + \"]\";";
+    } elseif (k == types.K_MAP) {
+        body = "return \"[\" + [...x.entries()].map((e) => " + desc_fn(g, x.a) + "(e[0]) + \" => \" + " + desc_fn(g, x.b) + "(e[1])).join(\", \") + \"]\";";
+    } elseif (k == types.K_SET) {
+        body = "return \"set(\" + [...x].map(" + desc_fn(g, x.a) + ").join(\", \") + \")\";";
+    } elseif (k == types.K_ERROR) {
+        body = "return \"error(\" + $quote(x.message) + \")\";";
+    } elseif (k == types.K_UNION) {
+        foreach (x.list as m) {
+            body += "if (" + is_member(g, "x", t, m) + ") return " + desc_fn(g, m) + "(" + (boxed(g, t, m) ? "x.v" : "x") + "); ";
+        }
+    }
+    g.helpers += "function {name}(x) \{ {body} }\n";
+    return name;
+}

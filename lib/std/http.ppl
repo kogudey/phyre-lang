@@ -1,0 +1,4618 @@
+// std.http (section 19.12): HTTP/1.1 for PPL programs.
+//
+// A program answers requests with controllers: classes that implement
+// `http.controller`, with a `route` and with methods named after the HTTP
+// verbs. The compiler finds them and writes the module `std.http.table`,
+// through which `server.serve()` calls them. `http.listen` opens a server
+// of its own, meant for development, tests, and running behind a proxy:
+// it has no TLS.
+//
+// Reading a request is strict on purpose. A request that two programs
+// could read in two ways, such as one with both a length and chunks, is
+// refused, never guessed at. C only.
+@hosting_safe;
+
+import std.encoding;
+import std.env;
+import std.fs;
+import std.io;
+import std.json;
+import std.log;
+import std.net;
+import std.path.{is_absolute};
+import std.random;
+import std.time;
+import std.http.fastcgi;
+import std.http.schedule;
+import std.http.websocket;
+import std.http.table;
+
+// ---------------------------------------------------------------- types
+
+// The request methods a controller can answer.
+public enum method: string {
+    get = "GET";
+    query = "QUERY";
+    head = "HEAD";
+    post = "POST";
+    put = "PUT";
+    patch = "PATCH";
+    delete = "DELETE";
+    options = "OPTIONS";
+}
+
+// One header: its name in lower case, and its value.
+public record field {
+    string name;
+    string value;
+}
+
+// A request that is refused before any controller sees it; `status` is the
+// answer, such as 400 or 431.
+public error record refusal {
+    status_code status;
+    // How long to wait before asking again, for `Retry-After`; 0 for nothing.
+    duration retry_after = 0s;
+}
+
+// The number of an answer of HTTP, as 200, 404 or 503: three digits whose
+// first says what kind of answer it is, from 1 to 5. A type with a rule
+// (section 3.12): a number written in a program is taken as it is, and one
+// from outside goes through `status_code.checked`.
+@rule.range(100, 599)
+public type status_code = int;
+
+// How much of a request is read: the bytes of its head, the number of its
+// headers, and the bytes of its body.
+public record limits {
+    int head = 16384;
+    int headers = 100;
+    int body = 10485760;
+}
+
+// A class that answers requests implements this. It has no methods of its
+// own: the compiler reads the class's `route` and its methods named `get`,
+// `query`, `head`, `post`, `put`, `patch`, `delete` and `options`.
+public interface controller {}
+
+// A class that makes the answers for errors, for the whole program: those that
+// a controller gives, and 404 and 405 where none answers. It says for which
+// with `const int status = 404;`, or 0 for every one that no other handler
+// has.
+public interface error_handler {
+    fn handle(request req, error e): response;
+}
+
+// A cookie to set. `max_age` of `null` makes a cookie that ends with the
+// browser's session.
+public record cookie {
+    string name;
+    string value;
+    string path = "/";
+    string domain = "";
+    ?duration max_age = null;
+    bool http_only = false;
+    bool secure = false;
+    string same_site = "Lax";
+}
+
+// What a client asked for.
+public record request {
+    method method;
+    // The path, with its `%XX` parts decoded, such as "/users/7".
+    string path;
+    // What a route's `*` stands for; "" for other routes.
+    string rest = "";
+    // The path and query as they were sent.
+    string target;
+    // The text after `?`, not decoded.
+    string query_text = "";
+    // "HTTP/1.1" or "HTTP/1.0".
+    string version = "HTTP/1.1";
+    array<field> headers = [];
+    // The address of the other side, without its port, and its port.
+    string remote_address = "";
+    int remote_port = 0;
+    // The address and port of this side that the request came to.
+    string local_address = "";
+    int local_port = 0;
+    // "http", or "https" when the connection was encrypted.
+    string scheme = "http";
+    // The method as it was sent, such as "PROPFIND", which a gateway route
+    // passes on; `method` is `get` for a method the enum does not have
+    // (`parse_head` with `any_method`).
+    string method_text = "";
+    bytes content = b"";
+    // What a `multipart/form-data` body held; its files are on disk.
+    ?posted sent = null;
+    // In a site library, a file that holds the body when the host passed
+    // it as one, such as a body it wrote to disk; -1 otherwise.
+    int body_fd = -1;
+
+    // A reader over the body wherever it is: here in `content`; in a
+    // hosted site, the request's slot, memory or spooled file.
+    public fn body_reader(): io.reader {
+        if (this.body_fd >= 0) {
+            int fd = site_reopen_c(this.body_fd);
+            if (fd >= 0) {
+                if (f = io.adopt_fd(fd, "the request's body") is) {
+                    error: {}
+                    default: return f;
+                }
+            }
+        }
+        return new io.memory_reader(this.content);
+    }
+
+    // The first value of a header, by its name in any case.
+    public fn header(string name): ?string {
+        string want = name.lower();
+        foreach (this.headers as h) {
+            if (h.name == want) {
+                return h.value;
+            }
+        }
+        return null;
+    }
+
+    public fn header_all(string name): array<string> {
+        string want = name.lower();
+        array<string> out = [];
+        foreach (this.headers as h) {
+            if (h.name == want) {
+                out.push(h.value);
+            }
+        }
+        return out;
+    }
+
+    // The first value of a name in the query, decoded; "" for a name
+    // without `=`.
+    public fn query(string name): ?string {
+        return this.query_all(name).get(0);
+    }
+
+    public fn query_all(string name): array<string> {
+        array<string> out = [];
+        foreach (pairs(this.query_text) as p) {
+            if (p.name == name) {
+                out.push(p.value);
+            }
+        }
+        return out;
+    }
+
+    // The value of a cookie the browser sent.
+    public fn cookie(string name): ?string {
+        foreach (this.header_all("cookie") as line) {
+            foreach (line.split(";") as part) {
+                string p = trimmed(part);
+                ?int eq = p.find("=");
+                if (eq is int && p.slice(0, eq) == name) {
+                    string v = p.slice(eq + 1);
+                    if (v.length >= 2 && v.starts_with("\"") && v.ends_with("\"")) {
+                        v = v.slice(1, v.length - 1);
+                    }
+                    return v;
+                }
+            }
+        }
+        return null;
+    }
+
+    // The body. It has been read whole, within the server's limit, before
+    // the controller runs.
+    public fn body(): !bytes {
+        if (this.content.is_empty() && this.body_fd >= 0) {
+            // A form with files, which a hosted site did not read whole.
+            return site_read_fd(this.body_fd);
+        }
+        return this.content;
+    }
+
+    // The body as text. It is read as UTF-8, or as the charset that its
+    // Content-Type names (`text/plain; charset=iso-8859-9`), which
+    // std.encoding turns into UTF-8 (section 19.14). A body that is not
+    // what it says is a `refusal` with the status 400, and a charset that
+    // std.encoding does not have one with 415; a controller can pass
+    // both on with `try`.
+    public fn text(): !string {
+        string named = charset_of(this.header("content-type") ?? "");
+        if (named != "") {
+            string name = encoding.charset_name(named) ?? "";
+            if (name == "") {
+                return refuse(415, "the body's charset is not one this server reads");
+            }
+            if (name != "utf-8") {
+                if (s = encoding.decode(this.content, name) is) {
+                    error: return refuse(400, "invalid charset: the body is not " + name + ", which its Content-Type names");
+                    default: return s;
+                }
+            }
+        }
+        if (s = string.from_utf8(this.content) is) {
+            error: return refuse(400, "invalid charset: the body is not UTF-8, and its Content-Type names no other charset");
+            default: return s;
+        }
+    }
+
+    // The body as JSON, decoded like `json.decode`. A body that does not
+    // fit is a `refusal` with the status 400.
+    public fn json<T>(type<T> target): !T {
+        if (item = json.decode(try this.text(), target) is) {
+            error: return refuse(400, item.message);
+            default: return item;
+        }
+    }
+}
+
+// Where a response that is written while it is sent puts its bytes. What
+// is written is held until 8192 bytes have come, or until `flush`.
+public resource stream implements io.writer {
+    int handle;
+    // Whether each piece goes out as a chunk (HTTP/1.1) or as it is.
+    bool chunked;
+    // A descriptor to write to in place of a connection, such as 1 for
+    // the standard output of `serve_cgi`; -1 for none.
+    int fd = -1;
+    // The FastCGI request whose `stdout` records carry the bytes, for
+    // `listen_fastcgi`; 0 for none.
+    fastcgi.request_number fcgi_id = 0;
+    // In a site library, the host's response whose `write` takes the
+    // bytes; 0 for none.
+    int site_resp = 0;
+    bytes held = b"";
+
+    construct(int handle, bool chunked, int fd = -1, fastcgi.request_number fcgi_id = 0, int site_resp = 0) {
+        this.handle = handle;
+        this.chunked = chunked;
+        this.fd = fd;
+        this.fcgi_id = fcgi_id;
+        this.site_resp = site_resp;
+    }
+
+    public fn write(string text): !void {
+        try this.write_bytes(text.bytes());
+    }
+
+    public fn write_bytes(bytes data): !void {
+        this.held = this.held + data;
+        if (this.held.length >= 8192) {
+            try this.flush();
+        }
+    }
+
+    // Sends what is held now.
+    public fn flush(): !void {
+        if (this.held.is_empty()) {
+            return;
+        }
+        bytes out = this.held;
+        this.held = b"";
+        if (this.chunked) {
+            out = (hex_of(out.length) + "\r\n").bytes() + out + b"\r\n";
+        }
+        if (this.site_resp != 0) {
+            if (!site_write_c(this.site_resp, out)) {
+                return error("the other side is gone");
+            }
+            return;
+        }
+        if (this.fcgi_id > 0) {
+            try net.write_on(this.handle, fastcgi.records(fastcgi.record_type.stdout, this.fcgi_id, out));
+            return;
+        }
+        if (this.fd >= 0) {
+            io.stream to = io.stream(fd: this.fd);
+            try to.write_bytes(out);
+            try to.flush();
+            return;
+        }
+        try net.write_on(this.handle, out);
+    }
+
+    destruct {}
+}
+
+// An answer. It is a resource, so it has one owner: a controller makes
+// one, changes it, and returns it.
+public resource response {
+    status_code status = 200;
+    // Whether a page has sent this answer itself already, by flushing
+    // (`run_page`): there is nothing left to give the host.
+    bool sent = false;
+    array<field> headers = [];
+    bytes body = b"";
+    // A file to send in place of `body`.
+    ?string file_path = null;
+    // What writes the body while it is sent, in place of `body`.
+    ?fn(stream): !void writer = null;
+
+    construct(status_code status = 200) {
+        this.status = status;
+    }
+
+    public static fn html(string page, status_code status = 200): response {
+        return response.bytes(page.bytes(), "text/html; charset=utf-8", status);
+    }
+
+    public static fn text(string text, status_code status = 200): response {
+        return response.bytes(text.bytes(), "text/plain; charset=utf-8", status);
+    }
+
+    // `item` as JSON, encoded like `json.encode`. A value that cannot be
+    // encoded gives 500.
+    public static fn json<T>(T item, status_code status = 200): response {
+        if (text = json.encode(item) is) {
+            error: {
+                complain("cannot encode a response as JSON: " + text.message);
+                return plain(500);
+            }
+            default: return response.bytes(text.bytes(), "application/json", status);
+        }
+    }
+
+    public static fn bytes(bytes data, string content_type = "application/octet-stream", status_code status = 200): response {
+        response r = new response(status);
+        r.headers.push(field(name: "content-type", value: content_type));
+        r.body = data;
+        return r;
+    }
+
+    // Sends the browser to another address: 302, or 301, 303, 307 or 308
+    // when asked.
+    public static fn redirect(string to, status_code status = 302): response {
+        response r = new response(status);
+        r.headers.push(field(name: "location", value: to));
+        return r;
+    }
+
+    // A file's bytes; its type comes from the end of its name unless a
+    // `content-type` header is set. A file that is not there gives 404.
+    public static fn file(string path, status_code status = 200): response {
+        response r = new response(status);
+        r.file_path = path;
+        return r;
+    }
+
+    // An answer whose body `writer` writes while it is sent, so a long
+    // page reaches the browser piece by piece and is never whole in
+    // memory. The status and the headers go out before `writer` runs: an
+    // error it returns can only end the connection.
+    public static fn streamed(fn(stream): !void writer, string content_type = "text/html; charset=utf-8", status_code status = 200): response {
+        response r = new response(status);
+        r.headers.push(field(name: "content-type", value: content_type));
+        r.writer = writer;
+        return r;
+    }
+
+    public static fn not_found(): response {
+        return plain(404);
+    }
+
+    // An answer with only a status, such as 204.
+    public static fn empty(status_code status = 204): response {
+        return new response(status);
+    }
+
+    // Adds a header.
+    public fn set_header(string name, string value) {
+        this.headers.push(field(name: name.lower(), value: value));
+    }
+
+    // Adds a cookie to set.
+    public fn set_cookie(cookie c) {
+        this.set_header("set-cookie", cookie_text(c));
+    }
+
+    destruct {}
+}
+
+// A message of a WebSocket: `text` is set for a text message, which has
+// been checked to be UTF-8, and `bytes` holds the bytes of both kinds.
+public record ws_message {
+    ?string text = null;
+    bytes bytes = b"";
+}
+
+// A resource that answers a WebSocket implements this: the compiler reads
+// its `route` and its methods `on_open`, `on_message` and `on_close`.
+public interface wscontroller {}
+
+// The small store of one WebSocket: string keys and values, at most `cap`
+// bytes of them in all (4096 by default). A method can keep what the next
+// message needs here, since a new controller is made for each call.
+public resource ws_data {
+    map<string, string> values = [];
+    int cap;
+    int used = 0;
+
+    construct(int cap = 4096) {
+        this.cap = cap;
+    }
+
+    public fn get(string key): ?string {
+        if (this.values.has(key)) {
+            return this.values.get(key, "");
+        }
+        return null;
+    }
+
+    // Keeps `value` under `key`; an error when the store would go past
+    // its cap.
+    public fn set(string key, string value): !void {
+        int before = this.values.has(key) ? key.bytes().length + this.values.get(key, "").bytes().length : 0;
+        int after = this.used - before + key.bytes().length + value.bytes().length;
+        if (after > this.cap) {
+            return error("the data of a WebSocket can hold " + this.cap + " bytes");
+        }
+        this.values[key] = value;
+        this.used = after;
+    }
+
+    public fn remove(string key) {
+        if (this.values.has(key)) {
+            this.used -= key.bytes().length + this.values.get(key, "").bytes().length;
+            this.values.remove(key);
+        }
+    }
+
+    destruct {}
+}
+
+// One WebSocket, as its controller's methods see it. What a method sends
+// goes out on the socket; in `on_open` it waits until the handshake has
+// been answered.
+public resource ws {
+    // A random id of the socket.
+    string id;
+    // The address of the other side.
+    string remote_address;
+    // When the socket opened.
+    time.instant opened;
+    ws_data data;
+    // The socket's descriptor, for the server's list of sockets.
+    int fd;
+    bool live = false;
+    bool ended = false;
+    array<bytes> waiting = [];
+    // A close that a method asked for: its code, or 0.
+    int closing = 0;
+    string closing_reason = "";
+    // In a site library, the host's response that the socket's actions go
+    // to (ocak's router keeps the socket); 0 otherwise.
+    int hosted = 0;
+
+    construct(int fd, string remote_address, int data_cap) {
+        this.fd = fd;
+        this.id = random.token();
+        this.remote_address = remote_address;
+        this.opened = time.now();
+        this.data = new ws_data(data_cap);
+    }
+
+    fn out(bytes frame): !void {
+        if (this.ended || this.closing != 0) {
+            return error("the WebSocket is closed");
+        }
+        if (!this.live) {
+            this.waiting.push(frame);
+            return;
+        }
+        if (!ws_send_c(this.fd, frame)) {
+            return error("cannot send on the WebSocket: the other side does not read");
+        }
+    }
+
+    // An action for the host that keeps the socket.
+    fn host(int action, string a, bytes b): !void {
+        if (this.ended || this.closing != 0) {
+            return error("the WebSocket is closed");
+        }
+        if (!site_ws_c(this.hosted, action, a, b)) {
+            return error("the host does not take WebSocket messages");
+        }
+    }
+
+    // Sends a text message.
+    public fn send(string text): !void {
+        if (this.hosted != 0) {
+            try this.host(1, "", text.bytes());
+            return;
+        }
+        try this.out(ws_frame(1, text.bytes()));
+    }
+
+    // Sends a binary message.
+    public fn send_bytes(bytes data): !void {
+        if (this.hosted != 0) {
+            try this.host(2, "", data);
+            return;
+        }
+        try this.out(ws_frame(2, data));
+    }
+
+    // Closes the socket once the method returns, after what was sent
+    // before.
+    public fn close(int code = 1000, string reason = ""): !void {
+        if (code != 1000 && (code < 3000 || code > 4999)) {
+            return error("a WebSocket is closed with 1000 or a code from 3000 to 4999");
+        }
+        if (this.closing == 0) {
+            this.closing = code;
+            this.closing_reason = reason;
+        }
+    }
+
+    // Adds the socket to a topic of the server; `publish` reaches it.
+    public fn subscribe(string topic): !void {
+        if (this.ended) {
+            return error("the WebSocket is closed");
+        }
+        if (this.hosted != 0) {
+            try this.host(4, topic, b"");
+            return;
+        }
+        ws_subscribe_c(this.fd, topic);
+    }
+
+    public fn unsubscribe(string topic): !void {
+        if (this.hosted != 0) {
+            discard site_ws_c(this.hosted, 5, topic, b"");
+            return;
+        }
+        ws_unsubscribe_c(this.fd, topic);
+    }
+
+    // Sends a text message to every socket of the topic, this one
+    // included if it is subscribed.
+    public fn publish(string topic, string text): !void {
+        if (this.hosted != 0) {
+            discard site_ws_c(this.hosted, 6, topic, text.bytes());
+            return;
+        }
+        discard ws_publish_c(topic, ws_frame(1, text.bytes()));
+    }
+
+    public fn publish_bytes(string topic, bytes data): !void {
+        if (this.hosted != 0) {
+            discard site_ws_c(this.hosted, 7, topic, data);
+            return;
+        }
+        discard ws_publish_c(topic, ws_frame(2, data));
+    }
+
+    destruct {}
+}
+
+// Sends a text message to every WebSocket of the topic, from any
+// controller of the program; gives how many sockets it reached.
+public fn publish(string topic, string text): int {
+    if (site_hosted_c()) {
+        // In a site library the host keeps the sockets and their topics.
+        return site_publish_c(topic, text.bytes(), false);
+    }
+    return ws_publish_c(topic, ws_frame(1, text.bytes()));
+}
+
+// The bytes of a whole frame from a server, which is not masked.
+fn ws_frame(int op, bytes payload): bytes {
+    return websocket.frame_bytes(websocket.frame(op: websocket.opcode.from(op) ?? websocket.opcode.text, payload: payload));
+}
+
+extern c {
+    fn ws_open_c(int fd, int max): int;
+    fn ws_live_c(int fd);
+    fn ws_shut_c(int fd);
+    fn ws_send_c(int fd, bytes frame): bool;
+    fn ws_subscribe_c(int fd, string topic);
+    fn ws_unsubscribe_c(int fd, string topic);
+    fn ws_publish_c(string topic, bytes frame): int;
+}
+
+// What the compiler writes into `std.http.table` for each controller: its
+// route, its number for `table.call`, and the verbs it has methods for; a
+// WebSocket controller has its methods' names, such as "on_message", and
+// `websocket` set. `hints` are its `early_hints`, values of `Link` fields.
+public record route {
+    string pattern;
+    int controller;
+    array<string> verbs;
+    bool websocket = false;
+    array<string> hints = [];
+    // The methods that requests from other sites may call (`from_anywhere`).
+    array<string> open = [];
+    array<rate_rule> rates = [];
+}
+
+// At a method, a controller or a base of controllers: a page of another site
+// may send requests to it (section 19.12, Requests from other sites).
+public attribute record from_anywhere {}
+
+// At a method or a controller: how often one address may ask (section 19.12,
+// How often a method may be asked). 0 is for no limit of that kind, and `burst`
+// is how many may come at once, a third of `per_minute` unless it is said.
+public attribute record rate {
+    int per_minute = 0;
+    int per_hour = 0;
+    int burst = 0;
+}
+
+// At a `get`: a host such as ocak keeps the answer for `life`, and gives it to
+// the next visitors without asking the site (section 19.12, Answers that are
+// kept). A request with one of the `cookies`, or with `authorization`, always
+// goes to the site. std.http's own server keeps nothing.
+public attribute record cached {
+    duration life;
+    array<string> cookies = ["sid"];
+}
+
+// Takes the kept answers of a path out, after what it shows has changed; with
+// `*` at its end, those of every path that begins so. It works in a request, a
+// WebSocket event and a task of a hosted site, and does nothing elsewhere.
+public fn forget(string path) {
+    if (site_hosted_c()) {
+        site_forget_c(path);
+    }
+}
+
+// What an `@http.rate` says, for the method `verb`, or for all of a controller
+// with "".
+public record rate_rule {
+    string verb;
+    int per_minute;
+    int per_hour;
+    int burst;
+}
+
+// ------------------------------------------------------- counts by time
+
+// When each name will have had nothing for so long that it is as if it had
+// never been counted, in nanoseconds of the monotonic clock. This is for
+// std.http's own server and for programs; in a site of ocak the host counts.
+static shared map<string, int> full_at = [];
+// More names than these are not kept: the ones whose time is over go, and
+// when that is not enough, all.
+const int MOST_NAMES = 100000;
+
+enum count_what {
+    take;
+    left;
+    clear;
+}
+
+// Counts one for `key`: `burst` may come at once, and then one in `each`
+// nanoseconds. Gives how long to wait, 0 when it was counted; for `left` how
+// many there still are.
+fn counted(string key, int each, int burst, count_what what): int {
+    if (site_hosted_c()) {
+        int said = site_limit_c(key, each, burst, if (what ==) {
+            count_what.take: 0;
+            count_what.left: 1;
+            count_what.clear: 2;
+        });
+        if (said >= 0) {
+            return said;
+        }
+    }
+    int now = time.monotonic().to_nanos();
+    int room = each * (burst - 1);
+    lock (full_at) {
+        if (what == count_what.clear) {
+            full_at.remove(key);
+            return 0;
+        }
+        int at = full_at.get(key, 0).max(now);
+        if (what == count_what.left) {
+            return at - now > room ? 0 : (room - (at - now)) / each + 1;
+        }
+        if (at - now > room) {
+            return at - now - room;
+        }
+        if (full_at.length >= MOST_NAMES && !full_at.has(key)) {
+            foreach (full_at.keys() as k) {
+                if (full_at.get(k, 0) <= now) {
+                    full_at.remove(k);
+                }
+            }
+            if (full_at.length >= MOST_NAMES) {
+                full_at = [];
+            }
+        }
+        full_at[key] = at + each;
+        return 0;
+    }
+}
+
+// Counts something of the site's own, such as the tries at one account
+// (section 19.12). A program makes one for each thing that it counts.
+public record limiter {
+    string name;
+    int count;
+    duration per;
+
+    fn each(): int {
+        if (this.count < 1 || this.per.to_nanos() < this.count) {
+            panic("http.limiter `{this.name}`: `count` is at least 1, in a `per` that is not 0");
+        }
+        return this.per.to_nanos() / this.count;
+    }
+
+    fn named(string key): string {
+        return "limiter " + this.name + "\u{0}" + key;
+    }
+
+    // Counts one for `key`. Past `count` it is a refusal with 429 and the time
+    // to wait.
+    public fn take(string key): !void {
+        int pause = counted(this.named(key), this.each(), this.count, count_what.take);
+        if (pause > 0) {
+            return refusal(status: 429, retry_after: pause * 1ns, message: "this was tried too often; it may be tried again later");
+        }
+    }
+
+    // How many there still are for `key`.
+    public fn left(string key): int {
+        return counted(this.named(key), this.each(), this.count, count_what.left);
+    }
+
+    // Forgets what was counted for `key`.
+    public fn clear(string key) {
+        discard counted(this.named(key), this.each(), this.count, count_what.clear);
+    }
+}
+
+// The address as it is counted: of IPv6 the /64, which is what one customer has.
+fn counted_address(string address): string {
+    if (!address.contains(":")) {
+        return address;
+    }
+    array<string> halves = address.split("::");
+    array<string> parts = (halves.first() ?? "").split(":").filter(fn(string p) => p != "");
+    if (halves.length == 1) {
+        return parts.slice(0, 4).join(":");
+    }
+    int behind = (halves.last() ?? "").split(":").filter(fn(string p) => p != "").length;
+    while (parts.length + behind < 8 && parts.length < 4) {
+        parts.push("0");
+    }
+    return parts.slice(0, 4).join(":") + (parts.length < 4 ? ":" + (halves.last() ?? "") : "");
+}
+
+// How long a request has to wait by the `@http.rate` of its method, 0 for not
+// at all. A host such as ocak has looked at it already.
+fn too_often(pattern p, string verb, request req): duration {
+    if (p.rates.is_empty() || site_hosted_c()) {
+        return 0s;
+    }
+    // That of a method stands before that of the controller.
+    ?rate_rule r = p.rates.find(fn(rate_rule x) => x.verb == verb || x.verb == "");
+    if (r is null) {
+        return 0s;
+    }
+    string key = "rate " + p.text + " " + r.verb + " " + counted_address(req.remote_address);
+    int pause = 0;
+    if (r.per_minute > 0) {
+        pause = counted(key, 60000000000 / r.per_minute, r.burst > 0 ? r.burst : (r.per_minute / 3).max(1), count_what.take);
+    }
+    if (pause == 0 && r.per_hour > 0) {
+        pause = counted(key + " h", 3600000000000 / r.per_hour, r.per_minute == 0 && r.burst > 0 ? r.burst : r.per_hour, count_what.take);
+    }
+    return pause * 1ns;
+}
+
+// Says with `r` when to come again.
+fn with_wait(move response a, duration pause): response {
+    if (pause > 0s && !a.headers.any(fn(field h) => h.name.lower() == "retry-after")) {
+        a.set_header("retry-after", string((pause.to_millis() + 999) / 1000));
+    }
+    return a;
+}
+
+// ------------------------------------------------------- small helpers
+
+fn complain(string what) {
+    if (site_hosted_c()) {
+        // In a site library the host's log takes it (std.log).
+        log.err("http: " + what);
+        return;
+    }
+    discard io.stderr.write("http: " + what + "\n");
+}
+
+fn refuse(status_code status, string why): refusal {
+    return refusal(status: status, message: why);
+}
+
+// Without the spaces and tabs at both ends.
+fn trimmed(string s): string {
+    int a = 0;
+    int b = s.length;
+    while (a < b && (s.slice(a, a + 1) == " " || s.slice(a, a + 1) == "\t")) {
+        a += 1;
+    }
+    while (b > a && (s.slice(b - 1, b) == " " || s.slice(b - 1, b) == "\t")) {
+        b -= 1;
+    }
+    return s.slice(a, b);
+}
+
+// The value of a hex digit, or -1.
+fn hex(int c): int {
+    if (c >= 48 && c <= 57) {
+        return c - 48;
+    }
+    if (c >= 97 && c <= 102) {
+        return c - 87;
+    }
+    if (c >= 65 && c <= 70) {
+        return c - 55;
+    }
+    return -1;
+}
+
+// Text with its `%XX` parts decoded, and `+` as a space when `plus` is
+// set. `null` when a `%` is not followed by two hex digits, or the result
+// is not UTF-8 or holds a 0 byte.
+fn decoded(string text, bool plus): ?string {
+    bytes b = text.bytes();
+    if (b.find(b"%") is null && (!plus || b.find(b"+") is null)) {
+        return text;
+    }
+    array<byte> out = [];
+    int i = 0;
+    while (i < b.length) {
+        int c = b[i];
+        if (c == 37) {
+            if (i + 2 >= b.length) {
+                return null;
+            }
+            int hi = hex(b[i + 1]);
+            int lo = hex(b[i + 2]);
+            if (hi < 0 || lo < 0 || (hi == 0 && lo == 0)) {
+                return null;
+            }
+            out.push(byte(hi * 16 + lo));
+            i += 3;
+        } else {
+            out.push(byte(plus && c == 43 ? 32 : c));
+            i += 1;
+        }
+    }
+    if (s = string.from_utf8(bytes.of(out)) is) {
+        error: return null;
+        default: return s;
+    }
+}
+
+// The names and values of a query or a form body. A part that cannot be
+// decoded is kept as it was sent.
+fn pairs(string text): array<field> {
+    array<field> out = [];
+    if (text == "") {
+        return out;
+    }
+    foreach (text.split("&") as part) {
+        if (part == "") {
+            continue;
+        }
+        ?int eq = part.find("=");
+        string name = eq is int ? part.slice(0, eq) : part;
+        string value = eq is int ? part.slice(eq + 1) : "";
+        out.push(field(name: decoded(name, true) ?? name, value: decoded(value, true) ?? value));
+    }
+    return out;
+}
+
+// A path value as a whole number: digits only, with an optional `-`, and
+// written in the one way a number has, so not `007` or `-0`. `null` for
+// anything else, which the server answers with 404.
+public fn path_int(string text): ?int {
+    bytes b = text.bytes();
+    int from = b.length > 0 && b[0] == 45 ? 1 : 0;
+    if (b.length == from || b.length - from > 18) {
+        return null;
+    }
+    if (b[from] == 48 && (b.length > from + 1 || from == 1)) {
+        return null;
+    }
+    for (int i = from; i < b.length; i += 1) {
+        if (b[i] < 48 || b[i] > 57) {
+            return null;
+        }
+    }
+    if (n = int.parse(text) is) {
+        error: return null;
+        default: return n;
+    }
+}
+
+fn cookie_text(cookie c): string {
+    string out = c.name + "=" + c.value;
+    if (c.path != "") {
+        out += "; Path=" + c.path;
+    }
+    if (c.domain != "") {
+        out += "; Domain=" + c.domain;
+    }
+    ?duration age = c.max_age;
+    if (age is duration) {
+        out += "; Max-Age=" + (age.to_nanos() / 1000000000);
+    }
+    if (c.http_only) {
+        out += "; HttpOnly";
+    }
+    if (c.secure) {
+        out += "; Secure";
+    }
+    if (c.same_site != "") {
+        out += "; SameSite=" + c.same_site;
+    }
+    return out;
+}
+
+// The words of a status.
+// The reason phrases, made once: every answer asks for one.
+const map<int, string> REASONS = [
+    100 => "Continue",
+    200 => "OK",
+    201 => "Created",
+    202 => "Accepted",
+    204 => "No Content",
+    206 => "Partial Content",
+    301 => "Moved Permanently",
+    302 => "Found",
+    303 => "See Other",
+    304 => "Not Modified",
+    307 => "Temporary Redirect",
+    308 => "Permanent Redirect",
+    400 => "Bad Request",
+    401 => "Unauthorized",
+    403 => "Forbidden",
+    404 => "Not Found",
+    405 => "Method Not Allowed",
+    408 => "Request Timeout",
+    409 => "Conflict",
+    410 => "Gone",
+    411 => "Length Required",
+    413 => "Content Too Large",
+    414 => "URI Too Long",
+    415 => "Unsupported Media Type",
+    417 => "Expectation Failed",
+    421 => "Misdirected Request",
+    422 => "Unprocessable Content",
+    426 => "Upgrade Required",
+    429 => "Too Many Requests",
+    431 => "Request Header Fields Too Large",
+    500 => "Internal Server Error",
+    501 => "Not Implemented",
+    502 => "Bad Gateway",
+    503 => "Service Unavailable",
+    504 => "Gateway Timeout",
+    505 => "HTTP Version Not Supported",
+];
+
+fn reason(status_code status): string {
+    return REASONS.get(status, "Status");
+}
+
+// The server's own page for a status.
+// The reason phrase of a status, such as "Not Found", for a server that
+// writes its own heads, as ocak's router does.
+// It takes any number, since such a server has the number from elsewhere.
+public fn reason_of(int status): string {
+    return REASONS.get(status, "Status");
+}
+
+// The type of a file from the end of its name, as `response.file` gives
+// it.
+public fn content_type_of(string path): string {
+    return type_of(path);
+}
+
+fn plain(status_code status): response {
+    return response.text(status + " " + reason(status) + "\n", status: status);
+}
+
+// The type of a file, from the end of its name.
+fn type_of(string path): string {
+    ?int dot = path.find_last(".");
+    ?int slash = path.find_last("/");
+    if (dot is null || (slash is int && slash > dot)) {
+        return "application/octet-stream";
+    }
+    map<string, string> known = [
+        "html" => "text/html; charset=utf-8",
+        "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" => "text/javascript; charset=utf-8",
+        "mjs" => "text/javascript; charset=utf-8",
+        "json" => "application/json",
+        "txt" => "text/plain; charset=utf-8",
+        "csv" => "text/csv; charset=utf-8",
+        "xml" => "application/xml",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" => "image/jpeg",
+        "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "wasm" => "application/wasm",
+        "mp4" => "video/mp4",
+        "mp3" => "audio/mpeg",
+    ];
+    return known.get(path.slice(dot + 1).lower(), "application/octet-stream");
+}
+
+// ------------------------------------------------- reading a request
+
+// What has come from the other side and is not used yet.
+class intake {
+    bytes held = b"";
+    construct() {}
+}
+
+// Reads once more; false at the end of what the other side sends.
+fn more(io.reader from, intake b): !bool {
+    bytes got = try from.read(65536);
+    if (got.is_empty()) {
+        return false;
+    }
+    b.held = b.held.is_empty() ? got : b.held + got;
+    return true;
+}
+
+// The head of the next request, with the empty line that ends it; `null`
+// when the other side closed between two requests.
+fn read_head(io.reader from, intake b, limits lim): !?bytes {
+    // Empty lines before a request are skipped, as the standard asks.
+    int looked = 0;
+    while (true) {
+        while (b.held.starts_with(b"\r\n")) {
+            b.held = b.held.slice(2);
+            looked = 0;
+        }
+        ?int end = b.held.find(b"\r\n\r\n", looked > 3 ? looked - 3 : 0);
+        if (end is int) {
+            if (end + 4 > lim.head) {
+                return refuse(431, "the head of the request is longer than " + lim.head + " bytes");
+            }
+            bytes head = b.held.slice(0, end + 4);
+            b.held = b.held.slice(end + 4);
+            return head;
+        }
+        if (b.held.length > lim.head) {
+            return refuse(431, "the head of the request is longer than " + lim.head + " bytes");
+        }
+        looked = b.held.length;
+        if (!try more(from, b)) {
+            if (b.held.is_empty() || b.held == b"\r") {
+                return null;
+            }
+            return refuse(400, "the request ended inside its head");
+        }
+    }
+}
+
+// Whether every character may be in a method or a header's name.
+fn is_token(string s): bool {
+    bytes b = s.bytes();
+    if (b.is_empty()) {
+        return false;
+    }
+    for (int i = 0; i < b.length; i += 1) {
+        int c = b[i];
+        bool letter = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57);
+        // ! # $ % & ' * + - . ^ _ ` | ~
+        bool mark = c == 33 || (c >= 35 && c <= 39) || c == 42 || c == 43 || c == 45 || c == 46 || c == 94 || c == 95 || c == 96 || c == 124 || c == 126;
+        if (!letter && !mark) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Whether the bytes from `a` to `z` are a token: a method or a header's
+// name.
+fn token_at(bytes b, int a, int z): bool {
+    if (z <= a) {
+        return false;
+    }
+    for (int i = a; i < z; i += 1) {
+        int c = b[i];
+        bool letter = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57);
+        // ! # $ % & ' * + - . ^ _ ` | ~
+        bool mark = c == 33 || (c >= 35 && c <= 39) || c == 42 || c == 43 || c == 45 || c == 46 || c == 94 || c == 95 || c == 96 || c == 124 || c == 126;
+        if (!letter && !mark) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The text of the bytes from `a` to `z`, which share the head's memory. The
+// head was checked to be UTF-8 and every cut is next to an ASCII byte, so
+// the part is UTF-8 too.
+fn text_at(bytes b, int a, int z): string {
+    if (s = string.from_utf8(b.slice(a, z)) is) {
+        error: return "";
+        default: return s;
+    }
+}
+
+// Whether the bytes from `a` to `z` hold `%2F`, `%5C` or `%00`, in either
+// case.
+fn encoded_separator(bytes b, int a, int z): bool {
+    for (int i = a; i + 2 < z; i += 1) {
+        if (b[i] == 37) {
+            int x = b[i + 1];
+            int y = b[i + 2] | 32;
+            if ((x == 50 && y == 102) || (x == 53 && y == 99) || (x == 48 && b[i + 2] == 48)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Whether a part of the path between slashes is `.` or `..`.
+fn dot_part(string path): bool {
+    return path == "." || path == ".." || path.starts_with("./") || path.starts_with("../") || path.ends_with("/.") || path.ends_with("/..") || path.contains("/./") || path.contains("/../");
+}
+
+// A request from the bytes of its head, as `read_head` gives them. The
+// body is not part of it yet. The head is read in place: its parts are
+// texts that share the head's memory.
+public fn parse_head(bytes raw, limits lim = limits(), bool any_method = false): !request {
+    int n = raw.length;
+    // Line ends are \r\n and nothing else; no other control character but
+    // a tab may be anywhere.
+    for (int i = 0; i < n; i += 1) {
+        int c = raw[i];
+        if (c == 13) {
+            if (i + 1 >= n || raw[i + 1] != 10) {
+                return refuse(400, "a line of the head does not end with \\r\\n");
+            }
+        } elseif (c == 10) {
+            if (i == 0 || raw[i - 1] != 13) {
+                return refuse(400, "a line of the head does not end with \\r\\n");
+            }
+        } elseif ((c < 32 && c != 9) || c == 127) {
+            return refuse(400, "the head holds a control character");
+        }
+    }
+    if (string.from_utf8(raw) is error) {
+        return refuse(400, "invalid charset: the request's head holds bytes that are not UTF-8, and this server reads request lines and headers as UTF-8 only");
+    }
+    int end = raw.find(b"\r\n") ?? n;
+    // The first line is three parts with one space between them.
+    int s1 = raw.find(b" ") ?? n;
+    int s2 = s1 < end ? (raw.find(b" ", s1 + 1) ?? n) : n;
+    int s3 = s2 < end ? (raw.find(b" ", s2 + 1) ?? n) : n;
+    if (s2 >= end || s3 < end) {
+        return refuse(400, "the first line is not `METHOD target HTTP/1.1`");
+    }
+    int tab = raw.find(b"\t") ?? n;
+    if (!token_at(raw, 0, s1) || tab < end) {
+        return refuse(400, "the first line is not `METHOD target HTTP/1.1`");
+    }
+    string verb = text_at(raw, 0, s1);
+    string target = text_at(raw, s1 + 1, s2);
+    string version = text_at(raw, s2 + 1, end);
+    if (version != "HTTP/1.1" && version != "HTTP/1.0") {
+        if (version.starts_with("HTTP/")) {
+            return refuse(505, "only HTTP/1.0 and HTTP/1.1 are spoken");
+        }
+        return refuse(400, "the first line is not `METHOD target HTTP/1.1`");
+    }
+    ?method known = method.from(verb);
+    if (known is null) {
+        if (!any_method) {
+            return refuse(501, "the method is not one this server knows");
+        }
+        // A gateway route passes any method on (section 19.12).
+        known = method.get;
+    }
+    int hash = raw.find(b"#", s1 + 1) ?? n;
+    if (target == "*") {
+        if (known != method.options) {
+            return refuse(400, "only OPTIONS may ask for `*`");
+        }
+    } elseif (raw[s1 + 1] != 47 || hash < s2) {
+        return refuse(400, "the target must be a path that starts with `/`");
+    }
+    int mark = raw.find(b"?", s1 + 1) ?? n;
+    int path_end = mark < s2 ? mark : s2;
+    // A slash, a backslash or a NUL written as `%XX` would mean another
+    // path once decoded, so it is refused, as a `.` or `..` part is.
+    if (encoded_separator(raw, s1 + 1, path_end)) {
+        return refuse(400, "the path holds an encoded `/`, `\\` or NUL");
+    }
+    string raw_path = text_at(raw, s1 + 1, path_end);
+    ?string path = raw_path;
+    if ((raw.find(b"%", s1 + 1) ?? n) < path_end) {
+        path = decoded(raw_path, false);
+    }
+    if (path is null) {
+        return refuse(400, "the path cannot be decoded");
+    }
+    if (dot_part(path)) {
+        return refuse(400, "the path has a `.` or `..` part");
+    }
+    request req = request(method: known, path: path, target: target, query_text: mark < s2 ? text_at(raw, mark + 1, s2) : "", version: version, method_text: verb);
+
+    // The headers end at the first empty line, which `read_head` made the
+    // last one.
+    int at = end + 2;
+    while (at < n) {
+        int stop = raw.find(b"\r\n", at) ?? n;
+        if (stop == at) {
+            break;
+        }
+        int first = raw[at];
+        if (first == 32 || first == 9) {
+            return refuse(400, "a header goes on in a second line");
+        }
+        int colon = raw.find(b":", at) ?? n;
+        if (colon >= stop || !token_at(raw, at, colon)) {
+            return refuse(400, "a header has no name before its `:`");
+        }
+        if (req.headers.length >= lim.headers) {
+            return refuse(431, "the request has more than " + lim.headers + " headers");
+        }
+        string name = text_at(raw, at, colon);
+        for (int i = at; i < colon; i += 1) {
+            int c = raw[i];
+            if (c >= 65 && c <= 90) {
+                name = name.lower();
+                break;
+            }
+        }
+        int a = colon + 1;
+        int z = stop;
+        while (a < z && (raw[a] == 32 || raw[a] == 9)) {
+            a += 1;
+        }
+        while (z > a && (raw[z - 1] == 32 || raw[z - 1] == 9)) {
+            z -= 1;
+        }
+        req.headers.push(field(name: name, value: text_at(raw, a, z)));
+        at = stop + 2;
+    }
+    int hosts = 0;
+    foreach (req.headers as h) {
+        if (h.name == "host") {
+            hosts += 1;
+        }
+    }
+    if (hosts > 1 || (hosts == 0 && version == "HTTP/1.1")) {
+        return refuse(400, hosts == 0 ? "the request has no `host` header" : "the request has more than one `host` header");
+    }
+    return req;
+}
+
+// How the body of a request is sent: `length` bytes, or in chunks.
+public record framing {
+    int length = 0;
+    bool chunked = false;
+}
+
+// Reads how the body comes from the headers. A request that could be read
+// in two ways is refused.
+public fn frame(request req): !framing {
+    array<string> lengths = req.header_all("content-length");
+    array<string> codings = req.header_all("transfer-encoding");
+    if (!codings.is_empty()) {
+        if (!lengths.is_empty()) {
+            return refuse(400, "the request has both `content-length` and `transfer-encoding`");
+        }
+        if (req.version == "HTTP/1.0") {
+            return refuse(400, "`transfer-encoding` is not part of HTTP/1.0");
+        }
+        if (codings.length != 1 || (codings.get(0) ?? "").lower() != "chunked") {
+            return refuse(501, "the only `transfer-encoding` this server reads is `chunked`");
+        }
+        return framing(chunked: true);
+    }
+    if (lengths.is_empty()) {
+        return framing();
+    }
+    string one = lengths.get(0) ?? "";
+    foreach (lengths as l) {
+        if (l != one) {
+            return refuse(400, "the request has two different `content-length` headers");
+        }
+    }
+    bytes digits = one.bytes();
+    if (digits.is_empty() || digits.length > 18) {
+        return refuse(400, "`content-length` is not a number");
+    }
+    int n = 0;
+    for (int i = 0; i < digits.length; i += 1) {
+        if (digits[i] < 48 || digits[i] > 57) {
+            return refuse(400, "`content-length` is not a number");
+        }
+        n = n * 10 + (digits[i] - 48);
+    }
+    return framing(length: n);
+}
+
+// The `length` bytes of a body.
+fn read_length(io.reader from, intake b, int length): !bytes {
+    array<bytes> parts = [];
+    int have = 0;
+    while (have < length) {
+        if (b.held.is_empty() && !try more(from, b)) {
+            return refuse(400, "the request ended inside its body");
+        }
+        int take = b.held.length > length - have ? length - have : b.held.length;
+        parts.push(b.held.slice(0, take));
+        b.held = b.held.slice(take);
+        have += take;
+    }
+    return parts.join(b"");
+}
+
+// One line of at most `limit` bytes, without its \r\n.
+fn read_line(io.reader from, intake b, int limit): !bytes {
+    while (true) {
+        ?int end = b.held.find(b"\r\n");
+        if (end is int) {
+            if (end > limit) {
+                return refuse(400, "a line between chunks is too long");
+            }
+            bytes line = b.held.slice(0, end);
+            b.held = b.held.slice(end + 2);
+            return line;
+        }
+        if (b.held.length > limit + 1) {
+            return refuse(400, "a line between chunks is too long");
+        }
+        if (!try more(from, b)) {
+            return refuse(400, "the request ended inside its body");
+        }
+    }
+}
+
+// The size of the next chunk, from the line before it.
+fn chunk_size(io.reader from, intake b): !int {
+    bytes line = try read_line(from, b, 256);
+    // What follows a `;` are extensions, which no one uses.
+    ?int semi = line.find(b";");
+    bytes digits = semi is int ? line.slice(0, semi) : line;
+    if (digits.is_empty() || digits.length > 15) {
+        return refuse(400, "the size of a chunk is not a hex number");
+    }
+    int size = 0;
+    for (int i = 0; i < digits.length; i += 1) {
+        int d = hex(digits[i]);
+        if (d < 0) {
+            return refuse(400, "the size of a chunk is not a hex number");
+        }
+        size = size * 16 + d;
+    }
+    return size;
+}
+
+// What follows the last chunk: trailers, which are read and dropped.
+fn chunks_end(io.reader from, intake b): !void {
+    for (int i = 0; i < 32; i += 1) {
+        if ((try read_line(from, b, 4096)).is_empty()) {
+            return;
+        }
+    }
+    return refuse(400, "the body ends with too many trailers");
+}
+
+// A body that comes in chunks, of at most `max` bytes in all.
+fn read_chunks(io.reader from, intake b, int max): !bytes {
+    array<bytes> parts = [];
+    int have = 0;
+    while (true) {
+        int size = try chunk_size(from, b);
+        if (size == 0) {
+            break;
+        }
+        if (size > max - have) {
+            return refuse(413, "the body is larger than " + max + " bytes");
+        }
+        parts.push(try read_length(from, b, size));
+        have += size;
+        if ((try read_length(from, b, 2)) != b"\r\n") {
+            return refuse(400, "a chunk is not followed by \\r\\n");
+        }
+    }
+    try chunks_end(from, b);
+    return parts.join(b"");
+}
+
+// The body of `req`, of at most `max` bytes.
+fn read_body(io.reader from, intake b, framing f, int max): !bytes {
+    if (f.chunked) {
+        return read_chunks(from, b, max);
+    }
+    if (f.length > max) {
+        return refuse(413, "the body is larger than " + max + " bytes");
+    }
+    return read_length(from, b, f.length);
+}
+
+// Reads the requests in `data` one after the other, as a server does with
+// what a connection sends: for tests of the parser. Each request gives
+// "METHOD path, N headers, N bytes"; one that is refused gives its status
+// and ends the list.
+public fn read_all(io.reader from, limits lim = limits()): array<string> {
+    array<string> out = [];
+    intake b = new intake();
+    while (out.length < 1000) {
+        if (r = read_next(from, b, lim) is) {
+            refusal: {
+                out.push("refused " + r.status + ": " + r.message);
+                return out;
+            }
+            error: {
+                out.push("error: " + r.message);
+                return out;
+            }
+            null: return out;
+            default: out.push(r.method.value + " " + r.path + ", " + r.headers.length + " headers, " + r.content.length + " bytes");
+        }
+    }
+    return out;
+}
+
+// The next whole request, or `null` when the other side closed.
+fn read_next(io.reader from, intake b, limits lim): !?request {
+    ?bytes head = try read_head(from, b, lim);
+    if (head is null) {
+        return null;
+    }
+    request req = try parse_head(head, lim);
+    framing f = try frame(req);
+    req.content = try read_body(from, b, f, lim.body);
+    return req;
+}
+
+// ---------------------------------------------------------------- routes
+
+// A route, taken apart for matching.
+record pattern {
+    // The parts between the `/`; a part `{name}` stands for any one part.
+    array<string> parts;
+    // Whether the route ends in `*`.
+    bool star;
+    int controller;
+    array<string> verbs;
+    // How many of the parts are fixed text.
+    int fixed;
+    string text;
+    bool websocket = false;
+    array<string> hints = [];
+    array<string> open = [];
+    array<rate_rule> rates = [];
+}
+
+fn is_value(string part): bool {
+    return part.length > 2 && part.starts_with("\{") && part.ends_with("}");
+}
+
+fn taken_apart(route r): pattern {
+    string p = r.pattern;
+    bool star = false;
+    if (p == "*") {
+        return pattern(parts: [], star: true, controller: r.controller, verbs: r.verbs, fixed: 0, text: p, websocket: r.websocket, hints: r.hints, open: r.open, rates: r.rates);
+    }
+    if (p.ends_with("/*")) {
+        star = true;
+        p = p.slice(0, p.length - 2);
+    }
+    array<string> parts = p == "" ? [] : p.slice(1).split("/");
+    int fixed = 0;
+    foreach (parts as part) {
+        if (!is_value(part)) {
+            fixed += 1;
+        }
+    }
+    return pattern(parts: parts, star: star, controller: r.controller, verbs: r.verbs, fixed: fixed, text: r.pattern, websocket: r.websocket, hints: r.hints, open: r.open, rates: r.rates);
+}
+
+// The order routes are tried in: those without `*` first; among them the
+// one with more fixed parts; among routes with `*` the longer one; and a
+// fixed part before a `{name}` at the first place two routes differ.
+fn before(pattern a, pattern b): int {
+    if (a.star != b.star) {
+        return a.star ? 1 : -1;
+    }
+    if (a.star && a.parts.length != b.parts.length) {
+        return b.parts.length <=> a.parts.length;
+    }
+    if (a.fixed != b.fixed) {
+        return b.fixed <=> a.fixed;
+    }
+    for (int i = 0; i < a.parts.length && i < b.parts.length; i += 1) {
+        bool av = is_value(a.parts.get(i) ?? "");
+        bool bv = is_value(b.parts.get(i) ?? "");
+        if (av != bv) {
+            return av ? 1 : -1;
+        }
+    }
+    return a.text <=> b.text;
+}
+
+// The routes of the program, in the order they are tried.
+record routes {
+    // Routes of fixed text only, by that text.
+    map<string, int> exact;
+    array<pattern> all;
+}
+
+fn all_routes(): routes {
+    array<pattern> all = table.routes().map(fn(route r) => taken_apart(r));
+    all.sort(before);
+    map<string, int> exact = [];
+    foreach (all as i => p) {
+        if (!p.star && p.fixed == p.parts.length) {
+            exact[p.text] = i;
+        }
+    }
+    return routes(exact: exact, all: all);
+}
+
+// A route that fits a path.
+record found {
+    pattern p;
+    // What the `{name}` parts stand for, in their order.
+    array<string> values;
+    string rest;
+}
+
+fn fits(pattern p, array<string> parts): ?found {
+    if (p.star ? parts.length < p.parts.length : parts.length != p.parts.length) {
+        return null;
+    }
+    array<string> values = [];
+    foreach (p.parts as i => want) {
+        string have = parts.get(i) ?? "";
+        if (is_value(want)) {
+            if (have == "") {
+                return null;
+            }
+            values.push(have);
+        } elseif (want != have) {
+            return null;
+        }
+    }
+    if (!p.star) {
+        return found(p: p, values: values, rest: "");
+    }
+    // A route `/docs/*` is for what is under `/docs/`, not for `/docs`.
+    if (parts.length == p.parts.length && !p.parts.is_empty()) {
+        return null;
+    }
+    return found(p: p, values: values, rest: parts.slice(p.parts.length).join("/"));
+}
+
+fn find_route(routes all, string path): ?found {
+    if (all.exact.has(path)) {
+        ?pattern p = all.all.get(all.exact.get(path, 0));
+        if (p is pattern) {
+            return found(p: p, values: [], rest: "");
+        }
+    }
+    array<string> parts = path == "/" ? [] : path.slice(1).split("/");
+    foreach (all.all as p) {
+        ?found f = fits(p, parts);
+        if (f is found) {
+            return f;
+        }
+    }
+    return null;
+}
+
+// The methods a controller answers, for an `allow` header.
+fn allowed(array<string> verbs): string {
+    array<string> out = [];
+    bool reads = verbs.contains("get") || verbs.contains("query");
+    foreach (["get", "head", "query", "post", "put", "patch", "delete"] as v) {
+        if (verbs.contains(v) || (reads && (v == "get" || v == "head"))) {
+            out.push(v.upper());
+        }
+    }
+    out.push("OPTIONS");
+    return out.join(", ");
+}
+
+// The answer to a request that a controller, or the reading of its
+// parameters, refused. What was wrong is told for a 400, so that the
+// other side can put it right.
+fn refused(status_code status, string why): response {
+    if (status < 400 || status > 599) {
+        return plain(500);
+    }
+    if (status != 400 || why == "") {
+        return plain(status);
+    }
+    return response.text("400 Bad Request\n" + why + "\n", status: 400);
+}
+
+// An answer that says which verbs an address takes.
+fn allowing(status_code status, string verbs): response {
+    response r = status == 204 ? response.empty() : plain(status);
+    r.set_header("allow", verbs);
+    return r;
+}
+
+// The answer for an error: that of the program's own handler for `status`, or
+// `usual`.
+fn failed(status_code status, request req, error e, move response usual): response {
+    if (r = table.error_answer(status, req, e) is) {
+        response: return r;
+        null: return usual;
+    }
+}
+
+// The answer of the program's controllers to a request.
+fn answer(routes all, request req): response {
+    if (req.path == "*") {
+        return allowing(204, "GET, HEAD, QUERY, POST, PUT, PATCH, DELETE, OPTIONS");
+    }
+    ?found f = find_route(all, req.path);
+    if (f is null) {
+        return failed(404, req, refuse(404, "nothing answers at this address"), plain(404));
+    }
+    if (f.p.websocket) {
+        // Only std.http's own server opens WebSockets (`converse`).
+        return refused(400, "a WebSocket route takes only a WebSocket handshake");
+    }
+    array<string> verbs = f.p.verbs;
+    string verb = req.method.value.lower();
+    if (!verbs.contains(verb)) {
+        // `query` also answers GET, and HEAD is GET without the body.
+        bool reads = req.method == method.get || req.method == method.head;
+        if (reads && verbs.contains("get")) {
+            verb = "get";
+        } elseif (reads && verbs.contains("query")) {
+            verb = "query";
+        } elseif (req.method == method.options) {
+            return allowing(204, allowed(verbs));
+        } else {
+            string known = allowed(verbs);
+            response r = failed(405, req, refuse(405, "this address takes " + known), allowing(405, known));
+            if (!r.headers.any(fn(field x) => x.name.lower() == "allow")) {
+                r.set_header("allow", known);
+            }
+            return r;
+        }
+    }
+    if (["post", "put", "patch", "delete"].contains(verb) && !f.p.open.contains(verb) && from_elsewhere(req)) {
+        string why = "this request comes from a page of another site";
+        return failed(403, req, refuse(403, why), response.text("403 Forbidden\n" + why + "\n", status: 403));
+    }
+    duration pause = too_often(f.p, verb, req);
+    if (pause > 0s) {
+        refusal why = refusal(status: 429, retry_after: pause, message: "this address asks too often");
+        return with_wait(failed(429, req, why, plain(429)), pause);
+    }
+    request seen = req;
+    seen.rest = f.rest;
+    if (r = table.call(f.p.controller, verb, seen, f.values) is) {
+        // A controller that passes a refusal on refuses the request.
+        refusal: return with_wait(failed(r.status, req, r, refused(r.status, r.message)), r.retry_after);
+        // A call that waited past the request's deadline (time.within).
+        time.cancelled: {
+            complain(req.method.value + " " + req.path + ": " + r.message);
+            return failed(504, req, r, plain(504));
+        }
+        error: {
+            complain(req.method.value + " " + req.path + ": " + r.message);
+            return failed(500, req, r, plain(500));
+        }
+        default: {
+            // The early hints again, for those that did not take the 103,
+            // unless the answer has `Link` fields of its own.
+            if ((verb == "get" || verb == "query") && r.status >= 200 && r.status < 300 && !r.headers.any(fn(field h) => h.name.lower() == "link")) {
+                foreach (f.p.hints as h) {
+                    r.headers.push(field(name: "link", value: h));
+                }
+            }
+            return r;
+        }
+    }
+}
+
+// Whether a browser sent `req` for a page of another site, by what it says of
+// that itself. A program says nothing, and a page cannot change what the
+// browser says. A subdomain is another site here, which cookies do not know.
+fn from_elsewhere(request req): bool {
+    ?string place = req.header("sec-fetch-site");
+    if (place is string) {
+        return place != "same-origin" && place != "none";
+    }
+    ?string origin = req.header("origin");
+    if (origin is null) {
+        return false;
+    }
+    array<string> parts = origin.lower().split("://");
+    string port = (parts.first() ?? "") == "https" ? ":443" : ":80";
+    string here = (req.header("host") ?? "").lower();
+    return parts.length != 2 || (parts.last() ?? "") != (here.ends_with(port) ? here.slice(0, here.length - port.length) : here);
+}
+
+// The early hints for a request: those of its controller, for GET and
+// QUERY of HTTP/1.1; never for HTTP/1.0, which knows no 1xx answers, and
+// never for HEAD.
+fn early_hints(routes all, request req): array<string> {
+    if (req.version != "HTTP/1.1" || (req.method != method.get && req.method != method.query)) {
+        return [];
+    }
+    ?found f = find_route(all, req.path);
+    if (f is null || f.p.websocket) {
+        return [];
+    }
+    if (req.method == method.get ? !f.p.verbs.contains("get") && !f.p.verbs.contains("query") : !f.p.verbs.contains("query")) {
+        return [];
+    }
+    return f.p.hints;
+}
+
+// The 103 answer with `hints`.
+fn early_head(array<string> hints): string {
+    string out = "HTTP/1.1 103 Early Hints\r\n";
+    foreach (hints as h) {
+        out += "Link: " + h + "\r\n";
+    }
+    return out + "\r\n";
+}
+
+// ------------------------------------------------- writing a response
+
+// Whether a header's name or value would break the head apart.
+fn breaks(string s): bool {
+    bytes b = s.bytes();
+    for (int i = 0; i < b.length; i += 1) {
+        if (b[i] == 13 || b[i] == 10 || b[i] == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// A number in hexadecimal, for the size of a chunk.
+fn hex_of(int n): string {
+    string digits = "0123456789abcdef";
+    string out = "";
+    int left = n;
+    while (left > 0 || out == "") {
+        out = digits.slice(left % 16, left % 16 + 1) + out;
+        left = left / 16;
+    }
+    return out;
+}
+
+// The head of a response whose body has `length` bytes, or comes in
+// chunks when `length` is -1, or until the connection closes when it is
+// -2. The server sets the headers that say how the body is sent; a
+// response's own are dropped. `content_type` is added when it is not "".
+fn head_of(response r, int length, bool keep, string content_type = ""): string {
+    array<string> out = ["HTTP/1.1 " + r.status + " " + reason(r.status)];
+    foreach (r.headers as h) {
+        if (h.name == "content-length" || h.name == "transfer-encoding" || h.name == "connection" || h.name == "date") {
+            continue;
+        }
+        out.push(h.name + ": " + h.value);
+    }
+    if (content_type != "") {
+        out.push("content-type: " + content_type);
+    }
+    out.push("date: " + time.now().format("D, d M Y H:i:s") + " GMT");
+    if (length == -1) {
+        out.push("transfer-encoding: chunked");
+    } elseif (length >= 0 && r.status != 204 && r.status != 304) {
+        out.push("content-length: " + length);
+    }
+    if (!keep) {
+        out.push("connection: close");
+    }
+    return out.join("\r\n") + "\r\n\r\n";
+}
+
+// Whether a response can be sent: its status is one, and no header breaks
+// the head.
+fn sound(response r): bool {
+    if (r.status < 200 || r.status > 599) {
+        complain("a response has the status " + r.status);
+        return false;
+    }
+    foreach (r.headers as h) {
+        if (!is_token(h.name) || breaks(h.value)) {
+            complain("a response has a header that cannot be sent: " + h.name.replace("\r", " ").replace("\n", " "));
+            return false;
+        }
+    }
+    return true;
+}
+
+// Sends an answer that is only a status and its name.
+fn send_plain(net.connection to, status_code status, bool keep, bool bare): !void {
+    response r = plain(status);
+    try send(to, r, keep, bare);
+}
+
+// Sends a response; `bare` leaves the body out, for HEAD. `chunks` says
+// whether the other side reads chunks (HTTP/1.1). What comes back is
+// whether the connection can take another request.
+fn send(net.connection to, response r, bool keep, bool bare, bool chunks = false): !bool {
+    if (!sound(r)) {
+        try send_plain(to, 500, keep, bare);
+        return keep;
+    }
+    ?string path = r.file_path;
+    if (path is string) {
+        if (f = io.file.open(path) is) {
+            error: {
+                bool missing = f is fs.not_found;
+                if (!missing) {
+                    complain("cannot send " + path + ": " + f.message);
+                }
+                try send_plain(to, missing ? 404 : 500, keep, bare);
+            }
+            default: {
+                int size = (try fs.info(path)).size;
+                bool typed = r.headers.any(fn(field h) => h.name == "content-type");
+                try to.write(head_of(r, size, keep, typed ? "" : type_of(path)));
+                if (!bare && size > 0) {
+                    try to.send_file(f, 0, size);
+                }
+            }
+        }
+        return keep;
+    }
+    bool empty = bare || r.status == 204 || r.status == 304;
+    ?fn(stream): !void writer = r.writer;
+    if (writer is fn(stream): !void) {
+        // Without chunks the end of the body is the end of the connection.
+        bool open = keep && (chunks || empty);
+        try to.write(head_of(r, chunks ? -1 : -2, open));
+        if (empty) {
+            return open;
+        }
+        stream out = new stream(net.handle_of(to), chunks);
+        if (done = writer(out) is) {
+            error: {
+                complain("a response stopped while it was sent: " + done.message);
+                return false;
+            }
+            default: {}
+        }
+        try out.flush();
+        if (chunks) {
+            try to.write("0\r\n\r\n");
+        }
+        return open;
+    }
+    bytes head = head_of(r, r.body.length, keep).bytes();
+    try to.write_bytes(empty || r.body.is_empty() ? head : head + r.body);
+    return keep;
+}
+
+// ---------------------------------------------------------- typed input
+//
+// A controller's method names what it takes as parameters, and the
+// compiler writes the call that fills them (see `std.http.table`). The
+// values come from the query string and then from the body, by name; a
+// value of the body takes the place of one of the query string. Names
+// with brackets make lists and records, as in PHP: `tags[]=a&tags[]=b`,
+// `address[city]=Izmir`, `items[0][name]=pen`.
+
+// The most values one request may send, and how deep brackets may go.
+const int MAX_FIELDS = 1000;
+const int MAX_DEPTH = 8;
+
+// A file that a form sent. The server wrote it to `path`, a temporary
+// file that is removed when the request has been answered: a controller
+// that keeps the file moves or copies it. `name` is what the other side
+// called the file; it is not checked and must not be used as a path.
+public record upload {
+    // As the client called it; never a path to use.
+    string name;
+    string content_type;
+    int size;
+    // Where the file is while the request lasts. Only the server sets this,
+    // or the library of a hosted site: an upload is read from a file that a
+    // form sent, and from nothing else.
+    @json.skip
+    ?string path = null;
+
+    // The file, open for reading from its start.
+    public fn open(): !io.file {
+        ?string p = this.path;
+        if (p is null) {
+            return error("the upload " + this.name + " has no file here");
+        }
+        return io.file.open(p);
+    }
+
+    // Copies the file to `to`, which must not be there yet:
+    // `fs.already_exists` when it is.
+    public fn save_to(string to): !void {
+        io.file from = try this.open();
+        io.file kept = try io.file.open(to, io.open_mode.create_new);
+        discard try io.copy_rest(from, kept);
+    }
+}
+
+// What a `multipart/form-data` body held: its values, and its files with
+// the name each was sent under.
+record posted {
+    array<field> fields = [];
+    array<string> file_names = [];
+    @json.skip
+    array<upload> files = [];
+    // The files for `current()` of a page, which reads the request again as JSON.
+    array<file_note> notes = [];
+}
+
+record file_note {
+    string name;
+    string content_type;
+    int size;
+}
+
+// The same while the body is read.
+class gathered {
+    array<field> fields = [];
+    array<string> file_names = [];
+    array<upload> files = [];
+    construct() {}
+}
+
+// Text that is UTF-8, or "".
+fn utf8(bytes b): string {
+    if (s = string.from_utf8(b) is) {
+        error: return "";
+        default: return s;
+    }
+}
+
+// What a request sent, ready for the parameters of a method.
+public class inputs {
+    json.value all;
+    array<string> file_names = [];
+    array<upload> files = [];
+
+    construct(json.value all) {
+        this.all = all;
+    }
+}
+
+// One name of a form while it is taken apart: text, or a list of what
+// was sent under names below it.
+class part {
+    // 0 text or a file, 1 names below it, 2 the values sent under one plain name.
+    int kind = 0;
+    string text = "";
+    ?upload file = null;
+    array<string> names = [];
+    map<string, part> below = [];
+    array<part> several = [];
+    // The number that the next `[]` gets.
+    int next = 0;
+
+    construct(int kind) {
+        this.kind = kind;
+    }
+
+    fn child(string name): ?part {
+        if (this.below.has(name)) {
+            return this.below.get(name, this);
+        }
+        return null;
+    }
+
+    fn put(string name, part p) {
+        if (!this.below.has(name)) {
+            this.names.push(name);
+        }
+        this.below[name] = p;
+        ?int n = path_int(name);
+        if (n is int && n >= this.next) {
+            this.next = n + 1;
+        }
+    }
+}
+
+// The parts of a name: `a[b][]` gives a, b and "". A name whose brackets
+// do not close is one part, as it is written.
+fn name_parts(string name): array<string> {
+    ?int open = name.find("[");
+    if (open is null || open == 0 || !name.ends_with("]")) {
+        return [name];
+    }
+    array<string> out = [name.slice(0, open)];
+    string rest = name.slice(open);
+    while (rest != "") {
+        ?int close = rest.find("]");
+        if (!rest.starts_with("[") || close is null) {
+            return [name];
+        }
+        out.push(rest.slice(1, close));
+        rest = rest.slice(close + 1);
+    }
+    return out;
+}
+
+// Puts one value of a form, a text or a file, into `root`.
+fn place(part root, string name, string value, ?upload file = null): !void {
+    array<string> keys = name_parts(name);
+    if (keys.length > MAX_DEPTH + 1) {
+        return refuse(400, "the name `" + (keys.first() ?? "") + "` has more than " + MAX_DEPTH + " levels of brackets");
+    }
+    part at = root;
+    for (int i = 0; i + 1 < keys.length; i += 1) {
+        string key = keys.get(i) ?? "";
+        if (key == "") {
+            key = "" + at.next;
+        }
+        ?part next = at.child(key);
+        if (next is null || next.kind != 1) {
+            part made = new part(1);
+            at.put(key, made);
+            at = made;
+        } else {
+            at = next;
+        }
+    }
+    string last = keys.last() ?? "";
+    part leaf = new part(0);
+    leaf.text = value;
+    leaf.file = file;
+    if (last == "" && keys.length > 1) {
+        at.put("" + at.next, leaf);
+        return;
+    }
+    ?part old = at.child(last);
+    if (keys.length == 1 && old is part && old.kind != 1) {
+        // The same plain name again, as a list of choices sends it.
+        if (old.kind == 0) {
+            part both = new part(2);
+            both.several.push(old);
+            both.several.push(leaf);
+            at.put(last, both);
+        } else {
+            old.several.push(leaf);
+        }
+        return;
+    }
+    at.put(last, leaf);
+}
+
+// Whether every name below `p` is a whole number, so that it is a list.
+fn is_numbered(part p): bool {
+    if (p.names.is_empty()) {
+        return false;
+    }
+    foreach (p.names as n) {
+        ?int i = path_int(n);
+        if (i is null || i < 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// A part as a value of `std.json`, which is what the parameters are read
+// from.
+fn value_of(part p, string path): json.value {
+    if (p.kind == 0) {
+        ?upload u = p.file;
+        return u is upload ? json.form_file(u.name, u.content_type, u.size, u.path, path) : json.form_text(p.text, path);
+    }
+    if (p.kind == 2) {
+        json.value list = json.form_array(path, true);
+        foreach (p.several as i => one) {
+            json.form_add(list, value_of(one, path + "[" + i + "]"));
+        }
+        return list;
+    }
+    if (is_numbered(p)) {
+        array<string> order = p.names.sorted(fn(string a, string b) => (path_int(a) ?? 0) <=> (path_int(b) ?? 0));
+        json.value list = json.form_array(path, false);
+        foreach (order as i => name) {
+            ?part one = p.child(name);
+            if (one is part) {
+                json.form_add(list, value_of(one, path + "[" + i + "]"));
+            }
+        }
+        return list;
+    }
+    json.value o = json.form_object(path);
+    foreach (p.names as name) {
+        ?part one = p.child(name);
+        if (one is part) {
+            json.form_put(o, name, value_of(one, json.key_path(path, name)));
+        }
+    }
+    return o;
+}
+
+// The values of a form or a query string, as one object. A file has its place by its name
+// as a text has: `product[picture]` is the field `picture` of `product`.
+fn form_values(array<field> sent, array<string> file_names = [], array<upload> files = []): !json.value {
+    if (sent.length > MAX_FIELDS) {
+        return refuse(400, "the request sends more than " + MAX_FIELDS + " values");
+    }
+    part root = new part(1);
+    foreach (sent as f) {
+        try place(root, f.name, f.value);
+    }
+    foreach (files as i => u) {
+        try place(root, file_names.get(i) ?? "", "", u);
+    }
+    json.value o = json.form_object("$");
+    foreach (root.names as name) {
+        ?part one = root.child(name);
+        if (one is part) {
+            json.form_put(o, name, value_of(one, json.key_path("$", name)));
+        }
+    }
+    return o;
+}
+
+// The kind of body a `content-type` names, in small letters and without
+// what follows a `;`.
+fn body_kind(request req): string {
+    string t = req.header("content-type") ?? "";
+    ?int semi = t.find(";");
+    return (semi is int ? t.slice(0, semi) : t).trim().lower();
+}
+
+// What `req` sent: the query string, and over it the body of a request
+// that is not GET or HEAD. The body is a form, or JSON that is an object.
+public fn given(request req): !inputs {
+    json.value all = try form_values(pairs(req.query_text));
+    inputs out = new inputs(all);
+    if (req.method == method.get || req.method == method.head) {
+        return out;
+    }
+    string kind = body_kind(req);
+    ?posted sent = req.sent;
+    json.value body = json.form_object("$");
+    if (sent is posted) {
+        body = try form_values(sent.fields, sent.file_names, sent.files);
+        out.file_names = sent.file_names;
+        out.files = sent.files;
+    } elseif (kind == "application/x-www-form-urlencoded") {
+        body = try form_values(pairs(try req.text()));
+    } elseif (kind == "application/json" || kind.ends_with("+json")) {
+        if (req.content.is_empty()) {
+            return out;
+        }
+        if (v = json.parse(try req.text()) is) {
+            error: return refuse(400, "the body is not JSON: " + v.message);
+            default: body = v;
+        }
+        if (body.kind() != json.kind.object) {
+            return refuse(400, "the body is JSON, but not an object with a name for each value");
+        }
+    }
+    foreach (body.keys() as name) {
+        json.form_put(all, name, body.get(name));
+    }
+    return out;
+}
+
+// A place in a value, as a form names it: `$.address.city` gives
+// `address[city]`, and `$.items[0].name` gives `items[0][name]`.
+fn form_name(string path): string {
+    string p = path.starts_with("$.") ? path.slice(2) : path.starts_with("$") ? path.slice(1) : path;
+    array<string> names = p.split(".");
+    string out = names.first() ?? "";
+    foreach (names.slice(1) as n) {
+        ?int open = n.find("[");
+        out += open is int ? "[" + n.slice(0, open) + "]" + n.slice(open) : "[" + n + "]";
+    }
+    return out;
+}
+
+// A message of `std.json` with its places written as a form names them.
+fn form_message(string message): string {
+    array<string> words = message.split(" ");
+    foreach (words as i => w) {
+        if (w.starts_with("$")) {
+            string end = w.ends_with(";") || w.ends_with(",") || w.ends_with(":") ? w.slice(w.length - 1) : "";
+            words[i] = form_name(w.slice(0, w.length - end.length)) + end;
+        }
+    }
+    return words.join(" ");
+}
+
+// The value of the parameter `name`, read as `T`. One that is missing or
+// does not fit refuses the request with 400 and says which.
+public fn input<T>(inputs from, string name): !T {
+    if (item = __json_in<T>(from.all.get(name)) is) {
+        error: return refuse(400, form_message(item.message));
+        default: return item;
+    }
+}
+
+// The same for a parameter of type `T|http.invalid`: a method that wants
+// to answer mistakes itself.
+public fn checked_input<T>(inputs from, string name): T|invalid {
+    json.value v = from.all.get(name);
+    if (item = __json_in<T>(v) is) {
+        error: return found_wrong(from, __json_faults<T>(v));
+        default: return item;
+    }
+}
+
+// What a request sent that does not fit, to show the form again.
+public enum fault {
+    // Not sent.
+    missing;
+    // Another kind of value, such as a text for a number.
+    wrong_type;
+    // It breaks a rule of its type (section 3.12).
+    rule;
+}
+
+// What is wrong with one field of a form.
+public record field_error {
+    // As a form names it: `mail`, `address[city]`.
+    string field;
+    fault what;
+    // For people, in English: "must be from 18 to 100".
+    string message;
+    // For a program that writes a message of its own: the type whose rule
+    // was broken, and the ends of its `@rule.range` or `@rule.length`.
+    string type_name = "";
+    string min = "";
+    string max = "";
+}
+
+// Fields that do not fit, each with its message.
+public error record invalid {
+    array<field_error> errors;
+    // The texts and numbers that were sent, by name.
+    map<string, string> sent;
+
+    // The errors of one field.
+    public fn of(string field): array<field_error> {
+        return this.errors.filter(fn(field_error e) => e.field == field);
+    }
+}
+
+fn found_wrong(inputs from, array<error> faults): invalid {
+    array<field_error> out = [];
+    foreach (faults as e) {
+        if (e is json.broken_rule) {
+            out.push(field_error(field: form_name(e.path), what: fault.rule, message: e.reason, type_name: e.type_name, min: e.min, max: e.max));
+        } elseif (e is json.missing_field) {
+            out.push(field_error(field: form_name(e.path), what: fault.missing, message: "is missing"));
+        } elseif (e is json.type_mismatch) {
+            out.push(field_error(field: form_name(e.path), what: fault.wrong_type, message: e.message.replace(" at " + e.path, "")));
+        } else {
+            out.push(field_error(field: "", what: fault.wrong_type, message: form_message(e.message)));
+        }
+    }
+    map<string, string> sent = [];
+    foreach (texts_of(from.all) as name => text) {
+        sent[name] = text;
+    }
+    string all = out.map(fn(field_error e) => e.field + " " + e.message).join("; ");
+    return invalid(errors: out, sent: sent, message: all);
+}
+
+// The texts and numbers in `v`, each by its name in the form: `product[name]`.
+fn texts_of(json.value v): map<string, string> {
+    map<string, string> out = [];
+    if (v.is_file()) {
+        return out;
+    }
+    if (v.kind() == json.kind.object || v.kind() == json.kind.array) {
+        foreach (v.items() as x) {
+            foreach (texts_of(x) as name => text) {
+                out[name] = text;
+            }
+        }
+        return out;
+    }
+    ?string t = v.as_text();
+    if (t is string) {
+        out[form_name(v.path)] = t;
+    }
+    return out;
+}
+
+// Whether the request sent anything under `name`.
+public fn has(inputs from, string name): bool {
+    return from.all.get(name).exists();
+}
+
+// The files sent under `name`, which may be written `name[]`.
+public fn files(inputs from, string name): array<upload> {
+    array<upload> out = [];
+    foreach (from.file_names as i => n) {
+        ?upload u = from.files.get(i);
+        if (u is upload && (n == name || n == name + "[]")) {
+            out.push(u);
+        }
+    }
+    return out;
+}
+
+// The file sent under `name`, or `null`.
+public fn file_or_none(inputs from, string name): ?upload {
+    return files(from, name).first();
+}
+
+// The file sent under `name`; without one the request is refused.
+public fn file(inputs from, string name): !upload {
+    ?upload u = file_or_none(from, name);
+    if (u is null) {
+        return refuse(400, name + " is missing; expected a file");
+    }
+    return u;
+}
+
+// ------------------------------------------------- multipart/form-data
+
+// A body while it is read piece by piece.
+class source {
+    bool chunked;
+    // What is left of the body, or of the chunk that is being read.
+    int left;
+    int max;
+    int total = 0;
+    bool ended = false;
+    // For tests: the body ends where what is read ends.
+    bool to_end = false;
+
+    construct(framing f, int max) {
+        this.chunked = f.chunked;
+        this.left = f.chunked ? 0 : f.length;
+        this.max = max;
+    }
+}
+
+// The next piece of a body; empty at its end.
+fn piece(io.reader from, intake b, source s): !bytes {
+    if (s.ended) {
+        return b"";
+    }
+    if (s.left == 0) {
+        if (!s.chunked) {
+            s.ended = true;
+            return b"";
+        }
+        int size = try chunk_size(from, b);
+        if (size == 0) {
+            try chunks_end(from, b);
+            s.ended = true;
+            return b"";
+        }
+        if (size > s.max - s.total) {
+            return refuse(413, "the body is larger than " + s.max + " bytes");
+        }
+        s.left = size;
+    }
+    if (b.held.is_empty() && !try more(from, b)) {
+        if (s.to_end) {
+            s.ended = true;
+            return b"";
+        }
+        return refuse(400, "the request ended inside its body");
+    }
+    int take = b.held.length > s.left ? s.left : b.held.length;
+    bytes out = b.held.slice(0, take);
+    b.held = b.held.slice(take);
+    s.left -= take;
+    s.total += take;
+    if (s.chunked && s.left == 0 && (try read_length(from, b, 2)) != b"\r\n") {
+        return refuse(400, "a chunk is not followed by \\r\\n");
+    }
+    return out;
+}
+
+// The charset that a content type names, or "".
+fn charset_of(string content_type): string {
+    if (!content_type.lower().contains("charset")) {
+        return "";
+    }
+    ?int semi = content_type.find(";");
+    if (semi is null) {
+        return "";
+    }
+    return parameters(content_type.slice(semi)).get("charset", "");
+}
+
+// The boundary that a `multipart/form-data` content type names, or
+// `null` for another content type.
+fn boundary_of(string content_type): ?string {
+    ?int semi = content_type.find(";");
+    if (semi is null || content_type.slice(0, semi).trim().lower() != "multipart/form-data") {
+        return null;
+    }
+    map<string, string> named = parameters(content_type.slice(semi));
+    string b = named.get("boundary", "");
+    if (b == "" || b.length > 70) {
+        return null;
+    }
+    return b;
+}
+
+// The `name=value` parts of a header's value after its first `;`. A value
+// may be in double quotes, where `\` comes before a quote that is part of
+// it.
+fn parameters(string text): map<string, string> {
+    map<string, string> out = [];
+    bytes b = text.bytes();
+    int i = 0;
+    while (i < b.length) {
+        while (i < b.length && (b[i] == 59 || b[i] == 32 || b[i] == 9)) {
+            i += 1;
+        }
+        int start = i;
+        while (i < b.length && b[i] != 61 && b[i] != 59) {
+            i += 1;
+        }
+        string name = utf8(b.slice(start, i)).trim().lower();
+        if (i >= b.length || b[i] == 59) {
+            continue;
+        }
+        i += 1;
+        array<byte> value = [];
+        if (i < b.length && b[i] == 34) {
+            i += 1;
+            while (i < b.length && b[i] != 34) {
+                if (b[i] == 92 && i + 1 < b.length) {
+                    i += 1;
+                }
+                value.push(b[i]);
+                i += 1;
+            }
+            i += 1;
+        } else {
+            while (i < b.length && b[i] != 59) {
+                value.push(b[i]);
+                i += 1;
+            }
+        }
+        if (name != "" && !out.has(name)) {
+            out[name] = utf8(bytes.of(value)).trim();
+        }
+    }
+    return out;
+}
+
+// A name for a temporary file in `dir` that no file has yet.
+fn temp_file(string dir): !io.file {
+    string where = dir.ends_with("/") ? dir : dir + "/";
+    for (int i = 0; i < 20; i += 1) {
+        string path = where + "ppl-upload-" + random.between(0, 9223372036854775807) + "-" + random.between(0, 9223372036854775807);
+        if (f = io.file.open(path, io.open_mode.create_new) is) {
+            fs.already_exists: {}
+            error: return f;
+            default: return f;
+        }
+    }
+    return error("cannot make a temporary file in " + dir);
+}
+
+// Removes the temporary files of a request.
+fn drop_files(array<upload> files) {
+    foreach (files as u) {
+        ?string p = u.path;
+        if (p is string) {
+            discard fs.remove(p);
+        }
+    }
+}
+
+// Reads more of the body into `buf`; false at its end.
+fn fill(io.reader from, intake b, source s, intake buf): !bool {
+    bytes got = try piece(from, b, s);
+    if (got.is_empty()) {
+        return false;
+    }
+    buf.held = buf.held.is_empty() ? got : buf.held + got;
+    return true;
+}
+
+// Reads a `multipart/form-data` body into `out`: values as text, and
+// files into temporary files in `dir`, piece by piece, so that a large
+// file is never whole in memory.
+fn read_parts(io.reader from, intake b, source s, string boundary, string dir, gathered out): !void {
+    bytes mark = ("--" + boundary).bytes();
+    bytes next = ("\r\n--" + boundary).bytes();
+    intake buf = new intake();
+    // What comes before the first boundary is not part of the form.
+    while (true) {
+        ?int at = buf.held.find(mark);
+        if (at is int && (at == 0 || buf.held.slice(0, at).ends_with(b"\r\n"))) {
+            buf.held = buf.held.slice(at + mark.length);
+            break;
+        }
+        if (buf.held.length > 65536 || !try fill(from, b, s, buf)) {
+            return refuse(400, "the form has no first boundary");
+        }
+    }
+    while (true) {
+        while (buf.held.length < 2) {
+            if (!try fill(from, b, s, buf)) {
+                return refuse(400, "the form ended inside a boundary");
+            }
+        }
+        if (buf.held.starts_with(b"--")) {
+            // The end of the form; what follows is read and dropped.
+            buf.held = b"";
+            while (try fill(from, b, s, buf)) {
+                buf.held = b"";
+            }
+            return;
+        }
+        if (!buf.held.starts_with(b"\r\n")) {
+            return refuse(400, "a boundary of the form is not followed by \\r\\n");
+        }
+        buf.held = buf.held.slice(2);
+        // The headers of the part.
+        ?int end = buf.held.find(b"\r\n\r\n");
+        while (end is null) {
+            if (buf.held.length > 8192 || !try fill(from, b, s, buf)) {
+                return refuse(400, "the headers of a part of the form are too long or do not end");
+            }
+            end = buf.held.find(b"\r\n\r\n");
+        }
+        string head = "";
+        if (h = string.from_utf8(buf.held.slice(0, end)) is) {
+            error: return refuse(400, "the headers of a part of the form are not UTF-8");
+            default: head = h;
+        }
+        buf.held = buf.held.slice(end + 4);
+        string name = "";
+        ?string file_name = null;
+        string content_type = "application/octet-stream";
+        foreach (head.split("\r\n") as line) {
+            ?int colon = line.find(":");
+            if (colon is null) {
+                return refuse(400, "a header of a part of the form has no `:`");
+            }
+            string key = line.slice(0, colon).trim().lower();
+            string value = line.slice(colon + 1).trim();
+            if (key == "content-disposition") {
+                ?int semi = value.find(";");
+                map<string, string> named = semi is int ? parameters(value.slice(semi)) : [];
+                name = named.get("name", "");
+                if (named.has("filename")) {
+                    file_name = named.get("filename", "");
+                }
+            } elseif (key == "content-type" && value != "") {
+                content_type = value;
+            }
+        }
+        if (name == "") {
+            return refuse(400, "a part of the form has no name");
+        }
+        if (out.fields.length + out.files.length >= MAX_FIELDS) {
+            return refuse(400, "the request sends more than " + MAX_FIELDS + " values");
+        }
+        // The content, up to the next boundary.
+        int size = 0;
+        string path = "";
+        if (file_name is string) {
+            {
+                io.file f = try temp_file(dir);
+                path = f.path;
+                // The file is listed at once, so that it is removed if
+                // the request is refused later.
+                out.file_names.push(name);
+                out.files.push(upload(name: file_name, content_type: content_type, size: 0, path: path));
+                size = try content(from, b, s, buf, next, f);
+                try f.flush();
+            }
+            discard out.files.pop();
+            out.files.push(upload(name: file_name, content_type: content_type, size: size, path: path));
+            if (file_name == "" && size == 0) {
+                // A file field that was left empty.
+                discard fs.remove(path);
+                discard out.files.pop();
+                discard out.file_names.pop();
+            }
+        } else {
+            kept text = new kept();
+            size = try content(from, b, s, buf, next, text);
+            if (t = string.from_utf8(text.parts.join(b"")) is) {
+                error: return refuse(400, "the value of `" + name + "` is not UTF-8");
+                default: out.fields.push(field(name: name, value: t));
+            }
+        }
+    }
+}
+
+// Where the value of a part that is no file is gathered.
+resource kept implements io.writer {
+    array<bytes> parts = [];
+
+    construct() {}
+
+    public fn write_bytes(bytes data): !void {
+        this.parts.push(data);
+    }
+
+    public fn flush(): !void {}
+
+    destruct {}
+}
+
+// Moves the content of a part, which ends before `next`, out of `buf`
+// into `to`. Gives its size.
+fn content(io.reader from, intake b, source s, intake buf, bytes next, io.writer to): !int {
+    int size = 0;
+    while (true) {
+        ?int at = buf.held.find(next);
+        // Without the boundary, all but what could be its start is content.
+        int ready = at is int ? at : buf.held.length - (next.length - 1);
+        if (ready > 0) {
+            bytes out = buf.held.slice(0, ready);
+            try to.write_bytes(out);
+            size += ready;
+            buf.held = buf.held.slice(ready);
+        }
+        if (at is int) {
+            buf.held = buf.held.slice(next.length);
+            return size;
+        }
+        if (!try fill(from, b, s, buf)) {
+            return refuse(400, "the form ended inside a part");
+        }
+    }
+}
+
+// Reads a `multipart/form-data` body. When it is refused, the temporary
+// files it made are removed.
+fn read_form(io.reader from, intake b, framing f, int max, string boundary, string dir, bool to_end = false): !posted {
+    gathered out = new gathered();
+    if (!f.chunked && f.length > max) {
+        return refuse(413, "the body is larger than " + max + " bytes");
+    }
+    source s = new source(f, max);
+    s.to_end = to_end;
+    if (r = read_parts(from, b, s, boundary, dir, out) is) {
+        error: {
+            drop_files(out.files);
+            return r;
+        }
+        default: return posted(fields: out.fields, file_names: out.file_names, files: out.files);
+    }
+}
+
+// Reads `from` as a `multipart/form-data` body with `boundary`, as a
+// server does: for tests of the reader. Each value gives "name=value" and
+// each file "name: file NAME, N bytes"; a body that is refused gives its
+// status. The temporary files, in `dir`, are removed again.
+public fn read_form_all(io.reader from, string boundary, string dir, limits lim = limits()): array<string> {
+    array<string> out = [];
+    intake b = new intake();
+    if (form = read_form(from, b, framing(chunked: false, length: lim.body), lim.body, boundary, dir, to_end: true) is) {
+        refusal: out.push("refused " + form.status);
+        error: out.push("error");
+        default: {
+            foreach (form.fields as f) {
+                out.push(f.name + "=" + f.value);
+            }
+            foreach (form.files as i => u) {
+                out.push((form.file_names.get(i) ?? "") + ": file " + u.name + ", " + u.size + " bytes");
+            }
+            drop_files(form.files);
+        }
+    }
+    return out;
+}
+
+// ------------------------------------------------------------- gateways
+//
+// What a CGI program or a FastCGI application answers is read by one
+// strict reader, shared by gateways, `serve_cgi`'s tests and the FastCGI
+// client (section 19.12). An answer that could be read in two ways is
+// refused with 502, never guessed at.
+
+// The head of a CGI answer, as `read_gateway_head` gives it.
+public record gateway_head {
+    // From `Status`, or 302 for a client redirect, or 200.
+    status_code status = 200;
+    // The fields to send on, in lower case, after the fields that belong
+    // to one connection were dropped.
+    array<field> fields = [];
+    // A `Location` that is a local path, in an answer with no other field
+    // and no body: the gateway answers as if that path had been asked for.
+    ?string local_redirect = null;
+    // What `Content-Length` said, checked to be a number.
+    ?int content_length = null;
+    // False after `X-Accel-Buffering: no`, and for an NPH answer.
+    bool buffering = true;
+    // What was read past the empty line: the start of the body.
+    bytes body_start = b"";
+}
+
+// Fields a gateway sets itself or that belong to one connection.
+fn gateway_dropped(string name): bool {
+    return ["transfer-encoding", "connection", "keep-alive", "te", "trailer", "upgrade", "proxy-connection", "date", "server"].contains(name);
+}
+
+fn bad_gateway(string why): refusal {
+    return refusal(status: 502, message: why);
+}
+
+// A status of three digits from 200 to 599, followed by the end or a space
+// and a reason, which is not kept.
+fn gateway_status(string text): ?status_code {
+    if (text.length < 3 || (text.length > 3 && text.slice(3, 4) != " ")) {
+        return null;
+    }
+    auto n = status_code.checked(path_int(text.slice(0, 3)) ?? 0);
+    if (!(n is status_code) || n < 200) {
+        return null;
+    }
+    return n;
+}
+
+// Whether a body follows the head: what was read past it, or one more read.
+fn gateway_body(io.reader from, intake b, ?int length): !bool {
+    if (length is int) {
+        return length > 0;
+    }
+    if (!b.held.is_empty()) {
+        return true;
+    }
+    return try more(from, b);
+}
+
+// Reads the head of a CGI answer from `from`: lines that end with \n or
+// \r\n, up to the first empty line, of at most `max` bytes and
+// `max_fields` fields. With `nph` the first line is a status line such as
+// `HTTP/1.1 200 OK`, and buffering is off. A head that breaks a rule is a
+// `refusal` with the status 502.
+public fn read_gateway_head(io.reader from, bool nph = false, int max = 32768, int max_fields = 100): !gateway_head {
+    intake b = new intake();
+    gateway_head out = gateway_head(buffering: !nph);
+    bool first = true;
+    bool has_status = false;
+    bool has_type = false;
+    ?string location = null;
+    int count = 0;
+    int pos = 0;
+    while (true) {
+        ?int end = b.held.find(b"\n", pos);
+        if (end is null) {
+            if (b.held.length > max) {
+                return bad_gateway("the head of the answer is longer than " + max + " bytes");
+            }
+            if (!try more(from, b)) {
+                return bad_gateway(b.held.is_empty() ? "the program ended before its answer" : "the answer ended inside its head");
+            }
+            continue;
+        }
+        if (end + 1 > max) {
+            return bad_gateway("the head of the answer is longer than " + max + " bytes");
+        }
+        bytes raw = b.held.slice(pos, end);
+        pos = end + 1;
+        if (raw.length > 0 && raw[raw.length - 1] == 13) {
+            raw = raw.slice(0, raw.length - 1);
+        }
+        for (int i = 0; i < raw.length; i += 1) {
+            int c = raw[i];
+            if (c == 13) {
+                return bad_gateway("a line of the head holds a \\r that does not end it");
+            }
+            if ((c < 32 && c != 9) || c == 127) {
+                return bad_gateway("the head holds a control character");
+            }
+        }
+        string line = "";
+        if (t = string.from_utf8(raw) is) {
+            error: return bad_gateway("the head is not UTF-8");
+            default: line = t;
+        }
+        if (first && nph) {
+            first = false;
+            bool known = line.starts_with("HTTP/1.1 ") || line.starts_with("HTTP/1.0 ");
+            ?status_code n = known ? gateway_status(line.slice(9)) : null;
+            if (n is null) {
+                return bad_gateway("the answer does not start with a status line such as `HTTP/1.1 200 OK`");
+            }
+            out.status = n;
+            has_status = true;
+            continue;
+        }
+        first = false;
+        if (line == "") {
+            break;
+        }
+        if (line.starts_with(" ") || line.starts_with("\t")) {
+            return bad_gateway("a field of the head goes on in a second line");
+        }
+        ?int colon = line.find(":");
+        if (colon is null || !is_token(line.slice(0, colon))) {
+            return bad_gateway("a line of the head is not `Name: value`");
+        }
+        count += 1;
+        if (count > max_fields) {
+            return bad_gateway("the head has more than " + max_fields + " fields");
+        }
+        string name = line.slice(0, colon).lower();
+        string value = trimmed(line.slice(colon + 1));
+        if (name == "status") {
+            if (has_status) {
+                return bad_gateway("the head has a second status");
+            }
+            ?status_code n = gateway_status(value);
+            if (n is null) {
+                return bad_gateway("`Status` is not a status from 200 to 599");
+            }
+            out.status = n;
+            has_status = true;
+        } elseif (name == "content-length") {
+            ?int n = path_int(value);
+            if (n is null || n < 0) {
+                return bad_gateway("`Content-Length` is not a number");
+            }
+            ?int before = out.content_length;
+            if (before is int && before != n) {
+                return bad_gateway("the head has two different `Content-Length` fields");
+            }
+            out.content_length = n;
+        } elseif (name == "x-accel-buffering") {
+            if (value.lower() == "no") {
+                out.buffering = false;
+            }
+        } elseif (!gateway_dropped(name)) {
+            if (name == "location") {
+                if (location is string) {
+                    return bad_gateway("the head has a second `Location`");
+                }
+                location = value;
+            }
+            if (name == "content-type") {
+                has_type = true;
+            }
+            out.fields.push(field(name: name, value: value));
+        }
+    }
+    b.held = b.held.slice(pos);
+    if (location is string) {
+        bool local = location.starts_with("/") && !location.starts_with("//");
+        if (local && !has_status && out.fields.length == 1 && !try gateway_body(from, b, out.content_length)) {
+            out.local_redirect = location;
+            out.fields = [];
+            out.body_start = b.held;
+            return out;
+        }
+        if (!has_status) {
+            out.status = 302;
+        }
+    }
+    bool bodiless = out.status == 204 || out.status == 304;
+    if (!has_type && !bodiless && try gateway_body(from, b, out.content_length)) {
+        return bad_gateway("the answer has a body and no `Content-Type`");
+    }
+    out.body_start = b.held;
+    return out;
+}
+
+// Reads the heads in `from` for tests of the reader: one line, "N fields,
+// status S" with what else was found, or the refusal's status and reason.
+public fn read_gateway_all(io.reader from, bool nph = false, int max = 32768, int max_fields = 100): string {
+    if (h = read_gateway_head(from, nph, max, max_fields) is) {
+        refusal: return "refused " + h.status + ": " + h.message;
+        error: return "error: " + h.message;
+        default: {
+            string out = h.fields.length + " fields, status " + h.status;
+            ?string to = h.local_redirect;
+            if (to is string) {
+                out += ", local redirect to " + to;
+            }
+            ?int n = h.content_length;
+            if (n is int) {
+                out += ", length " + n;
+            }
+            if (!h.buffering) {
+                out += ", not buffered";
+            }
+            return out;
+        }
+    }
+}
+
+// --------------------------------------------------------- CGI programs
+
+// The standard input, as a reader, for `serve_cgi`.
+resource standard_input implements io.reader {
+    construct() {}
+
+    public fn read(int max): !bytes {
+        return io.stdin.read(max);
+    }
+
+    destruct {}
+}
+
+// A decoded path written again with `%XX` for what may not stand in a
+// target as it is.
+fn encoded_path(string path): string {
+    bytes b = path.bytes();
+    bytes digits = b"0123456789ABCDEF";
+    array<byte> out = [];
+    for (int i = 0; i < b.length; i += 1) {
+        int c = b[i];
+        bool letter = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57);
+        // - . _ ~ / ! $ & ' ( ) * + , ; = : @
+        bool mark = c == 45 || c == 46 || c == 95 || c == 126 || c == 47 || c == 33 || c == 36 || (c >= 38 && c <= 44) || c == 59 || c == 61 || c == 58 || c == 64;
+        if (letter || mark) {
+            out.push(byte(c));
+        } else {
+            out.push(byte(37));
+            out.push(digits[c / 16]);
+            out.push(digits[c % 16]);
+        }
+    }
+    if (s = string.from_utf8(bytes.of(out)) is) {
+        error: return "/";
+        default: return s;
+    }
+}
+
+// The path and query that the routes see. A CGI program is one script of
+// a site, so with `below_script` its routes match `PATH_INFO`, the path
+// below the script, as WSGI does: `/cgi-bin/app.cgi/users/7` is
+// `/users/7`, and the script itself is `/`. A FastCGI application is the
+// whole site, so its routes match `REQUEST_URI` as it was sent.
+fn cgi_target(map<string, string> vars, bool below_script): string {
+    string sent = vars.get("REQUEST_URI", "");
+    if (!below_script && sent.starts_with("/")) {
+        return sent;
+    }
+    string path = vars.get("PATH_INFO", "");
+    if (!below_script) {
+        path = vars.get("SCRIPT_NAME", "") + path;
+    }
+    string target = path.starts_with("/") ? encoded_path(path) : "/" + encoded_path(path);
+    string query = vars.get("QUERY_STRING", "");
+    if (query != "") {
+        target += "?" + query;
+    }
+    return target;
+}
+
+// The head of the request that the meta-variables of RFC 3875 describe,
+// as a client would have sent it, so that `parse_head` checks it as it
+// checks any other.
+fn cgi_head(map<string, string> vars, bool below_script): bytes {
+    string verb = vars.get("REQUEST_METHOD", "GET");
+    string target = cgi_target(vars, below_script);
+    string version = vars.get("SERVER_PROTOCOL", "") == "HTTP/1.0" ? "HTTP/1.0" : "HTTP/1.1";
+    array<string> lines = [verb + " " + target + " " + version];
+    array<string> names = [];
+    foreach (vars.keys() as name) {
+        if (name.starts_with("HTTP_") && name.length > 5) {
+            names.push(name);
+        }
+    }
+    names.sort();
+    bool host = false;
+    foreach (names as name) {
+        string header = name.slice(5).lower().replace("_", "-");
+        // The fields that say how the body comes are the gateway's.
+        if (header == "content-length" || header == "content-type" || header == "transfer-encoding") {
+            continue;
+        }
+        host = host || header == "host";
+        lines.push(header + ": " + vars.get(name, ""));
+    }
+    if (!host && vars.get("SERVER_NAME", "") != "") {
+        lines.push("host: " + vars.get("SERVER_NAME", ""));
+    }
+    if (vars.get("CONTENT_TYPE", "") != "") {
+        lines.push("content-type: " + vars.get("CONTENT_TYPE", ""));
+    }
+    if (vars.get("CONTENT_LENGTH", "") != "") {
+        lines.push("content-length: " + vars.get("CONTENT_LENGTH", ""));
+    }
+    return (lines.join("\r\n") + "\r\n\r\n").bytes();
+}
+
+// The head of a CGI answer: `Status`, the response's fields, and
+// `content-length` when `length` is not -1.
+fn cgi_answer_head(response r, int length, string content_type = ""): string {
+    array<string> out = ["Status: " + r.status + " " + reason(r.status)];
+    foreach (r.headers as h) {
+        if (h.name == "content-length" || h.name == "transfer-encoding" || h.name == "connection" || h.name == "date" || h.name == "status") {
+            continue;
+        }
+        out.push(h.name + ": " + h.value);
+    }
+    if (content_type != "") {
+        out.push("content-type: " + content_type);
+    }
+    if (length >= 0 && r.status != 204 && r.status != 304) {
+        out.push("content-length: " + length);
+    }
+    return out.join("\r\n") + "\r\n\r\n";
+}
+
+// Writes a response to `out` in the form of a CGI answer; `bare` leaves
+// the body out, for HEAD. A streamed response's writer gets `out` itself.
+fn send_gateway(stream out, response r, bool bare): !void {
+    if (!sound(r)) {
+        response failed = plain(500);
+        try send_gateway(out, failed, bare);
+        return;
+    }
+    bool empty = bare || r.status == 204 || r.status == 304;
+    ?string path = r.file_path;
+    if (path is string) {
+        if (f = io.file.open(path) is) {
+            error: {
+                bool missing = f is fs.not_found;
+                if (!missing) {
+                    complain("cannot send " + path + ": " + f.message);
+                }
+                response failed = plain(missing ? 404 : 500);
+                try send_gateway(out, failed, bare);
+            }
+            default: {
+                int size = (try fs.info(path)).size;
+                bool typed = r.headers.any(fn(field h) => h.name == "content-type");
+                try out.write(cgi_answer_head(r, size, typed ? "" : type_of(path)));
+                while (!empty) {
+                    bytes part = try f.read(65536);
+                    if (part.is_empty()) {
+                        break;
+                    }
+                    try out.write_bytes(part);
+                }
+                try out.flush();
+            }
+        }
+        return;
+    }
+    ?fn(stream): !void writer = r.writer;
+    if (writer is fn(stream): !void) {
+        try out.write(cgi_answer_head(r, -1));
+        try out.flush();
+        if (empty) {
+            return;
+        }
+        if (done = writer(out) is) {
+            error: {
+                complain("a response stopped while it was sent: " + done.message);
+                return;
+            }
+            default: {}
+        }
+        try out.flush();
+        return;
+    }
+    bytes head = cgi_answer_head(r, r.body.length).bytes();
+    try out.write_bytes(empty || r.body.is_empty() ? head : head + r.body);
+    try out.flush();
+}
+
+// Writes an answer that is only a status and its name.
+fn send_gateway_plain(stream out, status_code status, bool bare): !void {
+    response r = plain(status);
+    try send_gateway(out, r, bare);
+}
+
+// The request that the meta-variables `vars` describe, with its body read
+// from `input` within `lim`; see `cgi_target` for `below_script`. What
+// breaks a rule is a `refusal`, which the caller answers.
+fn gateway_request(map<string, string> vars, bool below_script, io.reader input, limits lim, string upload_dir): !request {
+    // The target as the client sent it is checked by the same rules,
+    // though a CGI program's routes see the path below the script.
+    string sent = vars.get("REQUEST_URI", "");
+    if (below_script && sent != "") {
+        discard try parse_head(("GET " + sent + " HTTP/1.0\r\n\r\n").bytes(), lim);
+    }
+    request req = try parse_head(cgi_head(vars, below_script), lim);
+    if (sent != "") {
+        req.target = sent;
+    }
+    req.remote_address = vars.get("REMOTE_ADDR", "");
+    req.remote_port = path_int(vars.get("REMOTE_PORT", "")) ?? 0;
+    req.local_address = vars.get("SERVER_ADDR", "");
+    req.local_port = path_int(vars.get("SERVER_PORT", "")) ?? 0;
+    string https = vars.get("HTTPS", "").lower();
+    if ((https != "" && https != "off" && https != "0") || vars.get("REQUEST_SCHEME", "") == "https") {
+        req.scheme = "https";
+    }
+    framing f = try frame(req);
+    if (f.length > lim.body) {
+        return refuse(413, "the body is larger than " + lim.body + " bytes");
+    }
+    intake b = new intake();
+    bool reads_only = req.method == method.get || req.method == method.head;
+    ?string boundary = reads_only ? null : boundary_of(req.header("content-type") ?? "");
+    if (boundary is string) {
+        req.sent = try read_form(input, b, f, lim.body, boundary, upload_dir);
+    } else {
+        req.content = try read_body(input, b, f, lim.body);
+    }
+    return req;
+}
+
+// Answers `req` with the program's controllers and writes the answer to
+// `out`, within the request's deadline; the files of its form are removed.
+fn answer_gateway(stream out, request req, routes all, duration request_time): !void {
+    time.set_deadline_nanos(time.monotonic().to_nanos() + request_time.to_nanos());
+    response answered = answer(all, req);
+    !void written = send_gateway(out, answered, req.method == method.head);
+    time.set_deadline_nanos(0);
+    ?posted form = req.sent;
+    if (form is posted) {
+        drop_files(form.files);
+    }
+    return written;
+}
+
+// Answers one request as a CGI program (RFC 3875): the request comes from
+// the meta-variables and the body from the standard input, the program's
+// controllers answer it, and the answer goes to the standard output as
+// `Status`, its fields, an empty line and the body. The routes match
+// `PATH_INFO`, the path below the script; `target` is `REQUEST_URI`. A
+// request that is refused is answered with its status, and the function
+// returns without an error; an error is what could not be read or
+// written.
+@hosting_refused
+public fn serve_cgi(int max_body = 10485760, ?string upload_dir = null, duration request_time = 60s): !void {
+    stream out = new stream(-1, false, 1);
+    standard_input input = new standard_input();
+    if (req = gateway_request(env.all(), true, input, limits(body: max_body), upload_dir ?? fs.temp_dir()) is) {
+        refusal: {
+            complain(req.message);
+            try send_gateway_plain(out, req.status, false);
+        }
+        error: return req;
+        default: try answer_gateway(out, req, all_routes(), request_time);
+    }
+}
+
+// ------------------------------------------------------ FastCGI programs
+
+// One request of a FastCGI connection while its records come.
+class fcgi_pending {
+    fastcgi.request_number id;
+    bool keep;
+    bytes params = b"";
+    bool params_done = false;
+    bytes body = b"";
+    bool too_large = false;
+    construct(fastcgi.request_number id, bool keep) {
+        this.id = id;
+        this.keep = keep;
+    }
+}
+
+// Sends the end of request `id`: an empty `stdout` record and
+// `end_request`.
+fn fcgi_end(net.connection c, fastcgi.request_number id, int protocol_status): !void {
+    try c.write_bytes(fastcgi.records(fastcgi.record_type.stdout, id, b"") + fastcgi.records(fastcgi.record_type.end_request, id, fastcgi.end_content(0, protocol_status)));
+}
+
+// The answer to `get_values`: the values this server knows of those asked.
+fn fcgi_values(bytes asked, int threads): !bytes {
+    array<field> out = [];
+    foreach (try fastcgi.decode_params(asked, 100) as p) {
+        if (p.name == "FCGI_MAX_CONNS" || p.name == "FCGI_MAX_REQS") {
+            out.push(field(name: p.name, value: "" + threads));
+        } elseif (p.name == "FCGI_MPXS_CONNS") {
+            out.push(field(name: p.name, value: "0"));
+        }
+    }
+    return fastcgi.encode_params(out);
+}
+
+// Answers request `p`, whose records have all come, on `c`.
+fn fcgi_answer(net.connection c, fcgi_pending p, settings cfg, int threads): !void {
+    stream out = new stream(net.handle_of(c), false, -1, p.id);
+    if (p.too_large) {
+        try send_gateway_plain(out, 413, false);
+        try fcgi_end(c, p.id, fastcgi.REQUEST_COMPLETE);
+        return;
+    }
+    map<string, string> vars = [];
+    if (pairs = fastcgi.decode_params(p.params, cfg.lim.headers + 100) is) {
+        error: {
+            complain("cannot read the parameters of a FastCGI request: " + pairs.message);
+            try send_gateway_plain(out, 400, false);
+            try fcgi_end(c, p.id, fastcgi.REQUEST_COMPLETE);
+            return;
+        }
+        default: {
+            foreach (pairs as f) {
+                vars[f.name] = f.value;
+            }
+        }
+    }
+    io.memory_reader input = new io.memory_reader(p.body);
+    if (req = gateway_request(vars, false, input, cfg.lim, cfg.upload_dir) is) {
+        refusal: {
+            complain(req.message);
+            try send_gateway_plain(out, req.status, false);
+        }
+        error: {
+            complain("cannot read a FastCGI request: " + req.message);
+            try send_gateway_plain(out, 500, false);
+        }
+        default: try answer_gateway(out, req, cfg.all, cfg.request_time);
+    }
+    try fcgi_end(c, p.id, fastcgi.REQUEST_COMPLETE);
+}
+
+// Answers the requests of one FastCGI connection, one at a time, until it
+// ends; a record that breaks the protocol ends it too.
+fn converse_fastcgi(net.connection c, settings cfg, int threads) {
+    ?fcgi_pending p = null;
+    while (true) {
+        // A web server may keep a connection open between requests.
+        c.set_timeout(p is null ? 60s : 30s);
+        fastcgi.fcgi_record r = fastcgi.fcgi_record(kind: fastcgi.record_type.data, request_id: 0, content: b"");
+        if (got = fastcgi.read_record(c) is) {
+            fastcgi.unknown_record: {
+                bytes reply = bytes.of([byte(got.number), byte(0), byte(0), byte(0), byte(0), byte(0), byte(0), byte(0)]);
+                if (c.write_bytes(fastcgi.records(fastcgi.record_type.unknown_type, 0, reply)) is error) {
+                    return;
+                }
+                continue;
+            }
+            error: {
+                if (!(got is net.timed_out)) {
+                    complain(got.message);
+                }
+                return;
+            }
+            null: return;
+            default: r = got;
+        }
+        if (r.kind == fastcgi.record_type.get_values) {
+            if (values = fcgi_values(r.content, threads) is) {
+                error: {
+                    complain(values.message);
+                    return;
+                }
+                default: {
+                    if (c.write_bytes(fastcgi.records(fastcgi.record_type.get_values_result, 0, values)) is error) {
+                        return;
+                    }
+                }
+            }
+            continue;
+        }
+        if (r.request_id == 0) {
+            complain("FastCGI: a record of the type " + r.kind.value + " for request 0");
+            return;
+        }
+        if (r.kind == fastcgi.record_type.begin_request) {
+            if (r.content.length != 8) {
+                complain("FastCGI: a begin_request record does not have 8 bytes");
+                return;
+            }
+            int role = int(r.content[0]) * 256 + int(r.content[1]);
+            bool keep = (int(r.content[2]) & 1) != 0;
+            if (p is fcgi_pending) {
+                // One request at a time (FCGI_MPXS_CONNS is 0).
+                if (fcgi_end(c, r.request_id, fastcgi.CANT_MPX_CONN) is error) {
+                    return;
+                }
+            } elseif (role != fastcgi.RESPONDER) {
+                if (fcgi_end(c, r.request_id, fastcgi.UNKNOWN_ROLE) is error || !keep) {
+                    return;
+                }
+            } else {
+                p = new fcgi_pending(r.request_id, keep);
+            }
+            continue;
+        }
+        if (p is null || r.request_id != p.id) {
+            // A record of a request that was refused or has ended.
+            continue;
+        }
+        if (r.kind == fastcgi.record_type.abort_request) {
+            bool keep = p.keep;
+            p = null;
+            if (fcgi_end(c, r.request_id, fastcgi.REQUEST_COMPLETE) is error || !keep) {
+                return;
+            }
+        } elseif (r.kind == fastcgi.record_type.params) {
+            if (p.params_done) {
+                complain("FastCGI: parameters after their end");
+                return;
+            }
+            if (r.content.is_empty()) {
+                p.params_done = true;
+            } elseif (p.params.length + r.content.length > cfg.lim.head * 4) {
+                complain("FastCGI: the parameters of a request are larger than " + cfg.lim.head * 4 + " bytes");
+                return;
+            } else {
+                p.params = p.params + r.content;
+            }
+        } elseif (r.kind == fastcgi.record_type.stdin) {
+            if (!p.params_done) {
+                complain("FastCGI: the body of a request before the end of its parameters");
+                return;
+            }
+            if (!r.content.is_empty()) {
+                if (p.body.length + r.content.length > cfg.lim.body) {
+                    p.too_large = true;
+                    p.body = b"";
+                } elseif (!p.too_large) {
+                    p.body = p.body + r.content;
+                }
+                continue;
+            }
+            fcgi_pending done = p;
+            p = null;
+            if (fcgi_answer(c, done, cfg, threads) is error || !done.keep) {
+                return;
+            }
+        } elseif (r.kind != fastcgi.record_type.data) {
+            complain("FastCGI: a record of the type " + r.kind.value + " from the web server");
+            return;
+        }
+    }
+}
+
+// --------------------------------------------------------------- server
+
+// What every thread of a server knows.
+record settings {
+    limits lim;
+    ?string static_root;
+    // The folder for the temporary files of uploads.
+    string upload_dir;
+    routes all;
+    // How long a request may take once it has been read: the thread's
+    // deadline (time.within) while the controller answers and the answer
+    // is sent.
+    duration request_time = 60s;
+    // WebSockets: the origins allowed besides the server's own ("*" for
+    // any), the most open at once, the most bytes of one message, how long
+    // a socket may be quiet, and the bytes of its `ws.data`.
+    array<string> ws_origins = [];
+    int ws_max = 1000;
+    int ws_message = 1048576;
+    duration ws_idle = 5m;
+    int ws_data = 4096;
+}
+
+// The file under `root` that a path names, or `null`: for a path with a
+// part that is empty, starts with `.` or holds a `\`, and for a path that
+// names no file. A folder gives its `index.html`.
+fn static_file(string root, string path): ?string {
+    array<string> parts = path == "/" ? [] : path.slice(1).split("/");
+    if (!parts.is_empty() && (parts.last() ?? "x") == "") {
+        discard parts.pop();
+    }
+    foreach (parts as p) {
+        if (p == "" || p.starts_with(".") || p.contains("\\")) {
+            return null;
+        }
+    }
+    string full = parts.is_empty() ? root : root + "/" + parts.join("/");
+    if (i = fs.info(full) is) {
+        error: return null;
+        default: {
+            if (i.is_dir) {
+                full += "/index.html";
+                if (j = fs.info(full) is) {
+                    error: return null;
+                    default: return j.is_file ? full : null;
+                }
+            }
+            return i.is_file ? full : null;
+        }
+    }
+}
+
+// Whether a list header such as `connection` names `word`.
+fn names(request req, string header, string word): bool {
+    foreach (req.header_all(header) as line) {
+        foreach (line.split(",") as part) {
+            if (trimmed(part).lower() == word) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// The answer to a request: a static file, or what a controller gives.
+fn reply(settings cfg, request req): response {
+    bool reads = req.method == method.get || req.method == method.head;
+    ?string root = cfg.static_root;
+    ?string file = root is string && reads ? static_file(root, req.path) : null;
+    if (file is string) {
+        return response.file(file);
+    }
+    return answer(cfg.all, req);
+}
+
+// Answers the requests of one connection until it ends.
+fn converse(net.connection c, settings cfg) {
+    intake b = new intake();
+    net.address peer = net.address(host: "", port: 0);
+    net.address here = net.address(host: "", port: 0);
+    if (a = c.peer_address() is) {
+        error: {}
+        default: peer = a;
+    }
+    if (a = c.local_address() is) {
+        error: {}
+        default: here = a;
+    }
+    bool first = true;
+    while (true) {
+        // The head must come within 10 seconds; a connection that is kept
+        // open may stay quiet for 5 before it is closed.
+        c.set_timeout(first || !b.held.is_empty() ? 10s : 5s);
+        first = false;
+        request req = request(method: method.get, path: "/", target: "/");
+        if (head = read_head(c, b, cfg.lim) is) {
+            refusal: {
+                discard send_plain(c, head.status, false, false);
+                return;
+            }
+            net.timed_out: {
+                if (!b.held.is_empty()) {
+                    discard send_plain(c, 408, false, false);
+                }
+                return;
+            }
+            error: return;
+            null: return;
+            default: {
+                if (r = parse_head(head, cfg.lim) is) {
+                    error: {
+                        discard send_plain(c, r is refusal ? r.status : 400, false, false);
+                        return;
+                    }
+                    default: req = r;
+                }
+            }
+        }
+        req.remote_address = peer.host;
+        req.remote_port = peer.port;
+        req.local_address = here.host;
+        req.local_port = here.port;
+        c.set_timeout(30s);
+        framing f = framing();
+        if (got = frame(req) is) {
+            error: {
+                discard send_plain(c, got is refusal ? got.status : 400, false, false);
+                return;
+            }
+            default: f = got;
+        }
+        if (!f.chunked && f.length > cfg.lim.body) {
+            discard send_plain(c, 413, false, false);
+            return;
+        }
+        ?string expects = req.header("expect");
+        if (expects is string) {
+            if (expects.lower() != "100-continue") {
+                discard send_plain(c, 417, false, false);
+                return;
+            }
+            if ((f.chunked || f.length > 0) && req.version == "HTTP/1.1" && b.held.is_empty()) {
+                if (c.write("HTTP/1.1 100 Continue\r\n\r\n") is error) {
+                    return;
+                }
+            }
+        }
+        bool reads_only = req.method == method.get || req.method == method.head;
+        ?string boundary = reads_only ? null : boundary_of(req.header("content-type") ?? "");
+        if (boundary is string) {
+            // A form with files goes to disk while it is read.
+            if (form = read_form(c, b, f, cfg.lim.body, boundary, cfg.upload_dir) is) {
+                refusal: {
+                    discard send_plain(c, form.status, false, false);
+                    return;
+                }
+                net.timed_out: {
+                    discard send_plain(c, 408, false, false);
+                    return;
+                }
+                error: {
+                    complain("cannot read a form: " + form.message);
+                    discard send_plain(c, 500, false, false);
+                    return;
+                }
+                default: req.sent = form;
+            }
+        } else {
+            if (body = read_body(c, b, f, cfg.lim.body) is) {
+                refusal: {
+                    discard send_plain(c, body.status, false, false);
+                    return;
+                }
+                net.timed_out: {
+                    discard send_plain(c, 408, false, false);
+                    return;
+                }
+                error: return;
+                default: req.content = body;
+            }
+        }
+        bool keep = req.version == "HTTP/1.1" ? !names(req, "connection", "close") : names(req, "connection", "keep-alive");
+        // A WebSocket route takes the connection over.
+        ?found socket_route = find_route(cfg.all, req.path);
+        if (socket_route is found && socket_route.p.websocket) {
+            serve_websocket(c, cfg, req, socket_route);
+            return;
+        }
+        // A file of the static root answers before the routes (`reply`),
+        // and has no hints.
+        array<string> hints = early_hints(cfg.all, req);
+        ?string root = cfg.static_root;
+        if (!hints.is_empty() && !(root is string && req.method == method.get && static_file(root, req.path) is string)) {
+            if (c.write(early_head(hints)) is error) {
+                return;
+            }
+        }
+        time.set_deadline_nanos(time.monotonic().to_nanos() + cfg.request_time.to_nanos());
+        response r = reply(cfg, req);
+        !bool open = send(c, r, keep, req.method == method.head, req.version == "HTTP/1.1");
+        time.set_deadline_nanos(0);
+        // The temporary files of uploads last as long as the request.
+        ?posted form = req.sent;
+        if (form is posted) {
+            drop_files(form.files);
+        }
+        if (open is error || !open) {
+            return;
+        }
+    }
+}
+
+// ------------------------------------------------- WebSockets in the server
+
+// Where the assembler of a socket writes its pongs and closes: through the
+// server's list of sockets, so no frame is cut by another thread's.
+resource ws_writer implements io.writer {
+    int fd;
+
+    construct(int fd) {
+        this.fd = fd;
+    }
+
+    public fn write_bytes(bytes data): !void {
+        if (!ws_send_c(this.fd, data)) {
+            return error("cannot send on the WebSocket");
+        }
+    }
+
+    public fn flush(): !void {}
+
+    destruct {}
+}
+
+// Answers a handshake that opens no socket.
+fn ws_refuse(net.connection c, status_code status, bool version) {
+    response r = plain(status);
+    if (version) {
+        r.set_header("sec-websocket-version", "13");
+    }
+    discard send(c, r, false, false);
+}
+
+// Whether a browser's `origin` may open a socket: the server's own
+// scheme and host, an origin of `ws_origins`, or any with "*". A request
+// without `origin` comes from a program, not a browser, and may.
+fn origin_allowed(request req, settings cfg): bool {
+    ?string origin = req.header("origin");
+    if (origin is null) {
+        return true;
+    }
+    if (cfg.ws_origins.contains("*") || cfg.ws_origins.contains(origin)) {
+        return true;
+    }
+    return origin.lower() == (req.scheme + "://" + (req.header("host") ?? "")).lower();
+}
+
+// Calls one method of a WebSocket controller within the request's
+// deadline; what it returns.
+fn ws_event(found f, string event, ws socket, request req, ws_message m, int code, duration request_time): !void {
+    time.set_deadline_nanos(time.monotonic().to_nanos() + request_time.to_nanos());
+    !void done = table.ws_call(f.p.controller, event, socket, req, f.values, m, code);
+    time.set_deadline_nanos(0);
+    return done;
+}
+
+// Opens a WebSocket on `c` for the handshake `req`, runs its controller
+// until it closes, and gives the connection back closed.
+fn serve_websocket(net.connection c, settings cfg, request req, found f) {
+    string key = "";
+    if (k = websocket.check_handshake(req) is) {
+        refusal: {
+            ws_refuse(c, k.status, k.status == 426);
+            return;
+        }
+        error: {
+            ws_refuse(c, 400, false);
+            return;
+        }
+        default: key = k;
+    }
+    if (!origin_allowed(req, cfg)) {
+        complain("a WebSocket from the origin " + (req.header("origin") ?? "") + " is refused");
+        ws_refuse(c, 403, false);
+        return;
+    }
+    if (too_often(f.p, "on_open", req) > 0s) {
+        ws_refuse(c, 429, false);
+        return;
+    }
+    int fd = net.connection_fd(c);
+    if (ws_open_c(fd, cfg.ws_max) < 0) {
+        ws_refuse(c, 503, false);
+        return;
+    }
+    ws socket = new ws(fd, req.remote_address, cfg.ws_data);
+    if (f.p.verbs.contains("on_open")) {
+        if (r = ws_event(f, "on_open", socket, req, ws_message(), 0, cfg.request_time) is) {
+            refusal: {
+                ws_shut_c(fd);
+                ws_refuse(c, r.status, false);
+                return;
+            }
+            error: {
+                complain("on_open of " + req.path + ": " + r.message);
+                ws_shut_c(fd);
+                ws_refuse(c, 403, false);
+                return;
+            }
+            default: {}
+        }
+    }
+    string head = "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: " + websocket.accept_key(key) + "\r\n\r\n";
+    if (c.write(head) is error) {
+        ws_shut_c(fd);
+        return;
+    }
+    socket.live = true;
+    ws_live_c(fd);
+    foreach (socket.waiting as frame) {
+        discard ws_send_c(fd, frame);
+    }
+    socket.waiting = [];
+    int code = ws_loop(c, cfg, f, socket, req);
+    ws_shut_c(fd);
+    socket.ended = true;
+    if (f.p.verbs.contains("on_close")) {
+        if (r = ws_event(f, "on_close", socket, req, ws_message(), code, cfg.request_time) is) {
+            error: complain("on_close of " + req.path + ": " + r.message);
+            default: {}
+        }
+    }
+}
+
+// Reads the messages of an open socket and calls `on_message` for each,
+// in order, until the socket closes; gives the close code. A ping goes
+// out after 30 quiet seconds, and a socket that does not answer it, or
+// sends no message for `ws_idle`, is closed with 1001.
+fn ws_loop(net.connection c, settings cfg, found f, ws socket, request req): int {
+    websocket.assembler a = new websocket.assembler(cfg.ws_message, true);
+    ws_writer to = new ws_writer(socket.fd);
+    duration last = time.monotonic();
+    bool pinged = false;
+    c.set_timeout(30s);
+    while (true) {
+        if (socket.closing != 0) {
+            discard a.close(to, socket.closing, socket.closing_reason);
+            return socket.closing;
+        }
+        if (net.buffered(c) == 0) {
+            if (ready = io.wait_any([socket.fd], timeout: 30s) is) {
+                error: return 1006;
+                default: {
+                    if (ready.is_empty()) {
+                        if (time.monotonic() - last >= cfg.ws_idle || pinged) {
+                            discard a.close(to, 1001, pinged ? "no answer to a ping" : "the socket was quiet too long");
+                            return 1001;
+                        }
+                        pinged = true;
+                        if (!ws_send_c(socket.fd, websocket.frame_bytes(websocket.frame(op: websocket.opcode.ping)))) {
+                            return 1006;
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+        if (got = a.step(c, to) is) {
+            websocket.close_frame: return got.code;
+            error: return 1006;
+            null: pinged = false;
+            default: {
+                pinged = false;
+                last = time.monotonic();
+                if (r = ws_event(f, "on_message", socket, req, got, 0, cfg.request_time) is) {
+                    error: complain("on_message of " + req.path + ": " + r.message);
+                    default: {}
+                }
+            }
+        }
+    }
+}
+
+// One thread of a server: takes connections one at a time. `listener` is
+// the number of the server's listener, which stays open while the thread
+// runs. What it returns is why no more connections can be taken.
+fn work(int listener, string where, settings cfg, int fastcgi_threads = 0): string {
+    while (true) {
+        if (c = net.accept_on(listener, where, 250ms) is) {
+            net.timed_out: {}
+            error: return c.message;
+            default: {
+                if (fastcgi_threads > 0) {
+                    converse_fastcgi(c, cfg, fastcgi_threads);
+                } else {
+                    converse(c, cfg);
+                }
+            }
+        }
+    }
+}
+
+// A server that `http.listen` opened.
+public resource server {
+    net.listener l;
+    int threads;
+    limits lim;
+    ?string static_root;
+    string upload_dir;
+    duration request_time;
+    // Whether the server speaks FastCGI (`listen_fastcgi`) and not HTTP.
+    bool speaks_fastcgi = false;
+    array<string> ws_origins = [];
+    int ws_max = 1000;
+    int ws_message = 1048576;
+    duration ws_idle = 5m;
+
+    construct(move net.listener l, int threads, limits lim, ?string static_root, string upload_dir, duration request_time, bool speaks_fastcgi = false) {
+        this.speaks_fastcgi = speaks_fastcgi;
+        this.request_time = request_time;
+        this.upload_dir = upload_dir;
+        this.l = move l;
+        this.threads = threads;
+        this.lim = lim;
+        this.static_root = static_root;
+    }
+
+    // The port the server listens on; useful when it asked for port 0.
+    public fn port(): int {
+        return this.l.port();
+    }
+
+    // Answers requests with the program's controllers until the process is
+    // told to stop. It returns only when the server can no longer take
+    // connections.
+    public fn serve(): !void {
+        settings cfg = settings(lim: this.lim, static_root: this.static_root, upload_dir: this.upload_dir, all: all_routes(), request_time: this.request_time, ws_origins: this.ws_origins, ws_max: this.ws_max, ws_message: this.ws_message, ws_idle: this.ws_idle);
+        int listener = net.listener_handle(this.l);
+        string where = net.listener_where(this.l);
+        array<thread<string>> busy = [];
+        for (int i = 0; i < this.threads; i += 1) {
+            busy.push(spawn work(listener, where, cfg, this.speaks_fastcgi ? this.threads : 0));
+        }
+        // The first server of the program runs its tasks.
+        array<thread<void>> keepers = [];
+        if (servers.add(1) == 1) {
+            foreach (table.tasks() as i => t) {
+                keepers.push(spawn keep_time(i, t));
+            }
+        }
+        string failed = "";
+        foreach (wait busy as f) {
+            failed = f;
+        }
+        discard servers.add(-1);
+        wait keepers;
+        return error(failed);
+    }
+
+    destruct {}
+}
+
+// Opens a server on an address such as "0.0.0.0:8080", "[::1]:8080" or
+// ":8080" for every address. `threads` is how many connections it serves
+// at the same time. With `static_root`, a GET for a file under that
+// folder is answered with the file. `request_time` is how long a request
+// may take once it has been read; a call that waits past it gives
+// `time.cancelled`, and a controller that passes that on answers 504.
+// `ws_origins`, `ws_max`, `ws_message` and `ws_idle` are for WebSocket
+// routes: the origins a browser may open a socket from besides the
+// server's own ("*" for any), the most sockets open at once, the most
+// bytes of one message, and how long a socket may send no message.
+@hosting_refused
+public fn listen(string address, int threads = 32, int max_body = 10485760, ?string static_root = null, ?string upload_dir = null, duration request_time = 60s, array<string> ws_origins = [], int ws_max = 1000, int ws_message = 1048576, duration ws_idle = 5m): !server {
+    ?int colon = address.find_last(":");
+    if (colon is null) {
+        return error("cannot listen on " + address + ": the address has no port, as in \"0.0.0.0:8080\"");
+    }
+    string host = address.slice(0, colon);
+    if (host.starts_with("[") && host.ends_with("]")) {
+        host = host.slice(1, host.length - 1);
+    }
+    auto port = net.port.checked(path_int(address.slice(colon + 1)) ?? -1);
+    if (!(port is net.port)) {
+        return error("cannot listen on " + address + ": the port is not a number from 0 to 65535");
+    }
+    if (threads < 1) {
+        return error("cannot listen on " + address + ": a server needs at least one thread");
+    }
+    net.listener l = try net.listen_tcp(host, port, backlog: 1024);
+    if (request_time <= 0s) {
+        return error("cannot listen on " + address + ": request_time must be above 0");
+    }
+    server s = new server(move l, threads, limits(body: max_body), static_root, upload_dir ?? fs.temp_dir(), request_time);
+    s.ws_origins = ws_origins;
+    s.ws_max = ws_max;
+    s.ws_message = ws_message;
+    s.ws_idle = ws_idle;
+    return s;
+}
+
+// The listener of `listen_fastcgi`.
+fn fastcgi_listener(?string address): !net.listener {
+    if (address is null) {
+        if (env.os() == env.os_kind.windows) {
+            return error("cannot listen for FastCGI: no process manager leaves a socket on Windows; give an address");
+        }
+        // FCGI_LISTENSOCK_FILENO: a process manager such as spawn-fcgi
+        // leaves the listening socket on the standard input.
+        if (i = fs.info("/dev/stdin") is) {
+            error: {}
+            default: {
+                if (!i.is_socket) {
+                    return error("cannot listen for FastCGI: descriptor 0 is not a socket that a process manager left; give an address");
+                }
+            }
+        }
+        return net.adopt_listener_fd(0);
+    }
+    // `C:/run/app.sock` is a path too, and not a host and port.
+    if (is_absolute(address) || address.starts_with("unix:")) {
+        return net.listen_unix(address.starts_with("unix:") ? address.slice(5) : address, replace: true, backlog: 1024);
+    }
+    ?int colon = address.find_last(":");
+    if (colon is null) {
+        return error("cannot listen for FastCGI on " + address + ": the address is not a socket's path or a host and port");
+    }
+    string host = address.slice(0, colon);
+    if (host.starts_with("[") && host.ends_with("]")) {
+        host = host.slice(1, host.length - 1);
+    }
+    auto port = net.port.checked(path_int(address.slice(colon + 1)) ?? -1);
+    if (!(port is net.port)) {
+        return error("cannot listen for FastCGI on " + address + ": the port is not a number from 0 to 65535");
+    }
+    return net.listen_tcp(host, port, backlog: 1024);
+}
+
+// Opens a server that answers requests with the program's controllers as
+// a FastCGI application, behind a web server such as nginx or Apache.
+// `address` is a Unix socket's path, such as "/run/app.sock" (an old
+// socket file there is replaced), or a TCP address such as
+// "127.0.0.1:9000"; with `null` the server takes the listening socket
+// that a FastCGI process manager left on descriptor 0. A connection
+// carries one request at a time (FCGI_MPXS_CONNS is 0), and the web
+// server's `keep_conn` keeps it open for the next. Routes match
+// `REQUEST_URI`, as the web server received it.
+@hosting_refused
+public fn listen_fastcgi(?string address = null, int threads = 32, int max_body = 10485760, ?string upload_dir = null, duration request_time = 60s): !server {
+    if (threads < 1) {
+        return error("cannot listen for FastCGI: a server needs at least one thread");
+    }
+    if (request_time <= 0s) {
+        return error("cannot listen for FastCGI: request_time must be above 0");
+    }
+    net.listener l = try fastcgi_listener(address);
+    return new server(move l, threads, limits(body: max_body), null, upload_dir ?? fs.temp_dir(), request_time, speaks_fastcgi: true);
+}
+
+// ------------------------------------------------ site libraries (ocak)
+//
+// A project of `kind = site` or `kind = pages`, built with `--site`, is a
+// shared library that a host such as ocak's worker loads once and calls
+// for every request (spec/ocak.md, Site as a shared library). The
+// compiler writes its entry points (`std.http.entry`), which call the
+// functions below with the addresses of the host's `ppl_req`, `ppl_resp`
+// and `ppl_host` (lib/runtime/ppl_site.h). They are `@hosting_refused`, so
+// the code of an uploaded site cannot call them.
+
+// The class that does a site's work once per library implements this:
+// its `static fn init(): !void` runs when the host loads the library,
+// after the statics, and its `static fn shutdown()` before the host lets
+// it go. Its `static fn deploy(): !void` runs once for each deployment,
+// before any of them, which is where tables are changed (std.sql.migrate). A program has at most one, and needs none.
+public interface site {}
+
+// Work at set times (section 19.12): a class that implements this has a
+// `const string schedule`, such as "daily 03:00", and a `static fn run():
+// !void`. `const string zone` names a time zone, and `const bool catch_up =
+// false` leaves out a time that was missed while nothing ran.
+public interface task {}
+
+// A task of the program, for the code that the compiler writes: its name for
+// people, and when it runs.
+public record task_rule {
+    string name;
+    schedule.rule rule;
+}
+
+// Runs task `i` for a host, within a deadline of the monotonic clock in
+// nanoseconds (0: none). What went wrong, "" for nothing.
+@hosting_refused
+public fn site_task(int i, int deadline): string {
+    time.set_deadline_nanos(deadline);
+    !void r = table.run_task(i);
+    time.set_deadline_nanos(0);
+    return r is error ? (r.message == "" ? "it failed" : r.message) : "";
+}
+
+// How many servers of this program run: its tasks run as long as one does.
+static atomic<int> servers;
+
+// Runs one task of a program with a server of its own at its times, never
+// twice at once, as long as the server runs.
+fn keep_time(int i, task_rule t) {
+    while (true) {
+        if (at = schedule.next(t.rule, time.now()) is) {
+            error: {
+                complain("the task " + t.name + " has no next time: " + at.message);
+                return;
+            }
+            default: {
+                // In steps, since the clock may be set and the server may end.
+                while (time.now().is_before(at)) {
+                    if (servers.load() == 0) {
+                        return;
+                    }
+                    duration rest = at.since(time.now());
+                    time.sleep(rest < 1s ? rest + 1ms : 1s);
+                }
+            }
+        }
+        string why = site_task(i, 0);
+        if (why != "") {
+            complain("the task " + t.name + " failed: " + why);
+        }
+    }
+}
+
+// What the request at `req` holds as text; bytes that are not UTF-8 are
+// left out, as for a request that std.http reads itself.
+fn site_text(int req, int which): string {
+    return utf8(site_text_c(req, which));
+}
+
+// The request at `req` as std.http's request. A body that the host passed
+// as a file is read in too, so the typed parameters see it, but for a form
+// with files.
+fn site_request(int req): !request {
+    string verb = site_text(req, 0);
+    ?method m = method.from(verb);
+    request r = request(method: m ?? method.get, path: site_text(req, 2), target: site_text(req, 1), query_text: site_text(req, 3), version: site_text(req, 4), remote_address: site_text(req, 6), remote_port: site_number_c(req, 1), local_address: site_text(req, 7), local_port: site_number_c(req, 2), scheme: site_text(req, 5), method_text: verb);
+    if (r.scheme == "") {
+        r.scheme = "http";
+    }
+    if (r.version == "") {
+        r.version = "HTTP/1.1";
+    }
+    int count = site_number_c(req, 3);
+    for (int i = 0; i < count; i += 1) {
+        r.headers.push(field(name: utf8(site_field_c(req, i, false, false)).lower(), value: utf8(site_field_c(req, i, false, true))));
+    }
+    if (m is null) {
+        return refuse(501, "the method " + verb + " is not one a site answers");
+    }
+    int fd = site_number_c(req, 4);
+    int size = site_number_c(req, 5);
+    if (fd >= 0) {
+        r.body_fd = fd;
+    } else {
+        r.content = site_body_c(req);
+        size = r.content.length;
+    }
+    bool reads_only = r.method == method.get || r.method == method.head;
+    ?string boundary = reads_only ? null : boundary_of(r.header("content-type") ?? "");
+    if (boundary is string) {
+        // As in the server (`converse`): the files of a form go to disk while
+        // it is read. The host has kept its limit for the body.
+        io.reader from = r.body_reader();
+        r.sent = try read_form(from, new intake(), framing(length: size), size, boundary, fs.temp_dir());
+    } elseif (fd >= 0) {
+        r.content = try site_read_fd(fd);
+    }
+    return r;
+}
+
+// What the file `fd` holds, which stays open.
+fn site_read_fd(int fd): !bytes {
+    int own = site_reopen_c(fd);
+    if (own < 0) {
+        return error("cannot read the request's body: the host's file cannot be opened again");
+    }
+    io.file f = try io.adopt_fd(own, "the request's body");
+    return try f.read_all_bytes();
+}
+
+// For `ppl_site_light`, which the compiler writes for a site library: fills
+// the host's table of what runs requests as light threads (ppl_site.h).
+// 1 when this runtime has them.
+@hosting_refused
+public fn site_light(int api): int {
+    return site_light_c(api);
+}
+
+// For the code the compiler writes: sets up what the host gives, then
+// runs the site's statics' work and `init` (`start`). 0 when it passed.
+@hosting_refused
+public fn site_init(int host, fn(): !void start): int {
+    return site_begin(host, "init", start);
+}
+
+// The same for `deploy`, which runs once for each deployment, in a process
+// of its own.
+@hosting_refused
+public fn site_deploy(int host, fn(): !void start): int {
+    return site_begin(host, "deploy", start);
+}
+
+fn site_begin(int host, string name, fn(): !void start): int {
+    int fd = site_host_c(host, 0);
+    if (fd >= 0) {
+        log.set_sink(fd, site_host_c(host, 1), site_host_c(host, 2));
+    }
+    if (done = start() is) {
+        error: {
+            log.err("the site's {name} failed: " + done.message);
+            return 1;
+        }
+        default: return 0;
+    }
+}
+
+// For the code the compiler writes: answers the request at `req` through
+// the host's response at `resp`, within the request's deadline.
+@hosting_refused
+public fn site_handle(int req, int resp) {
+    int kind = site_number_c(req, 0);
+    if (kind != 0) {
+        site_ws_event(req, resp, kind);
+        return;
+    }
+    if (r = site_request(req) is) {
+        refusal: {
+            response no = refused(r.status, r.message);
+            site_deliver(no, resp, false);
+        }
+        error: {
+            complain("cannot read the host's request: " + r.message);
+            response no = plain(500);
+            site_deliver(no, resp, false);
+        }
+        default: {
+            time.set_deadline_nanos(site_number_c(req, 6));
+            site_set_current_c(resp);
+            response a = answer(all_routes(), r);
+            site_set_current_c(0);
+            time.set_deadline_nanos(0);
+            ?posted sent = r.sent;
+            site_deliver(a, resp, r.method == method.head);
+            if (sent is posted) {
+                drop_files(sent.files);
+            }
+        }
+    }
+}
+
+// Gives the host a response. `bare` leaves the body out, for HEAD.
+fn site_deliver(response r, int resp, bool bare) {
+    if (r.sent) {
+        // A page that flushed has sent its answer already (`run_page`).
+        return;
+    }
+    if (!sound(r)) {
+        response no = plain(500);
+        site_deliver(no, resp, bare);
+        return;
+    }
+    ?string path = r.file_path;
+    if (path is string) {
+        if (f = io.file.open(path) is) {
+            error: {
+                bool missing = f is fs.not_found;
+                if (!missing) {
+                    complain("cannot send " + path + ": " + f.message);
+                }
+                response no = plain(missing ? 404 : 500);
+                site_deliver(no, resp, bare);
+            }
+            default: {
+                int size = 0;
+                if (i = fs.info(path) is) {
+                    error: {}
+                    default: size = i.size;
+                }
+                site_head(r, resp, r.headers.any(fn(field h) => h.name == "content-type") ? "" : type_of(path));
+                if (!bare && !site_file_c(resp, f.fd(), 0, size)) {
+                    complain("the host did not take the file " + path);
+                }
+            }
+        }
+        return;
+    }
+    site_head(r, resp, "");
+    ?fn(stream): !void writer = r.writer;
+    if (writer is fn(stream): !void) {
+        if (!site_flush_c(resp) || bare) {
+            return;
+        }
+        stream out = new stream(0, false, site_resp: resp);
+        if (done = writer(out) is) {
+            error: {
+                complain("a response stopped while it was sent: " + done.message);
+                // The head has gone: a status of 500 now tells the host that
+                // the answer is not whole, so it cuts the connection.
+                site_status_c(resp, 500);
+                return;
+            }
+            default: {}
+        }
+        if (f = out.flush() is) {
+            error: {
+                complain("a response stopped while it was sent: " + f.message);
+                site_status_c(resp, 500);
+            }
+            default: {}
+        }
+        return;
+    }
+    if (!bare && !r.body.is_empty()) {
+        discard site_write_c(resp, r.body);
+    }
+}
+
+fn site_head(response r, int resp, string content_type) {
+    site_status_c(resp, r.status);
+    foreach (r.headers as h) {
+        if (h.name == "content-length" || h.name == "transfer-encoding" || h.name == "connection" || h.name == "date") {
+            continue;
+        }
+        site_header_c(resp, h.name, h.value);
+    }
+    if (content_type != "") {
+        site_header_c(resp, "content-type", content_type);
+    }
+}
+
+// A WebSocket event that the host passes on: the host
+// keeps the socket, does the handshake and the framing, and sends one
+// event at a time for each socket. The socket's data comes with the event
+// and its changes go back as actions, as do what the method sends, its
+// topics and a close. For `on_open`, the status 101 lets the socket open,
+// and any other status refuses it.
+fn site_ws_event(int req, int resp, int kind) {
+    request r = request(method: method.get, path: "/", target: "/");
+    if (got = site_request(req) is) {
+        error: {
+            site_status_c(resp, 500);
+            return;
+        }
+        default: r = got;
+    }
+    ?found f = find_route(all_routes(), r.path);
+    if (f is null || !f.p.websocket) {
+        site_status_c(resp, 404);
+        return;
+    }
+    ws socket = new ws(-1, r.remote_address, 1 << 20);
+    socket.id = utf8_of(site_text_c(req, 8));
+    socket.hosted = resp;
+    socket.live = true;
+    int opened = site_number_c(req, 10);
+    if (opened > 0) {
+        socket.opened = time.from_unix(opened / 1000000000);
+    }
+    map<string, string> before = [];
+    int count = site_number_c(req, 7);
+    for (int i = 0; i < count; i++) {
+        string k = utf8_of(site_field_c(req, i, true, false));
+        string v = utf8_of(site_field_c(req, i, true, true));
+        before[k] = v;
+        discard socket.data.set(k, v);
+    }
+    ws_message m = ws_message();
+    if (kind == 2) {
+        bytes b = site_message_c(req);
+        if (site_number_c(req, 8) == 1) {
+            m = ws_message(text: utf8_of(b), bytes: b);
+        } else {
+            m = ws_message(bytes: b);
+        }
+    }
+    string event = kind == 1 ? "on_open" : kind == 2 ? "on_message" : "on_close";
+    if (kind == 3) {
+        socket.ended = true;
+    }
+    int status = 101;
+    if (f.p.verbs.contains(event)) {
+        time.set_deadline_nanos(site_number_c(req, 6));
+        !void done = table.ws_call(f.p.controller, event, socket, r, f.values, m, kind == 3 ? site_number_c(req, 9) : 0);
+        time.set_deadline_nanos(0);
+        if (done is refusal) {
+            status = done.status;
+        } elseif (done is error) {
+            complain(event + " of " + r.path + ": " + done.message);
+            status = kind == 1 ? 403 : 101;
+        }
+    }
+    // The changes of the socket's data.
+    foreach (socket.data.values as k => v) {
+        if (before.get(k, "\u{0}") != v) {
+            discard site_ws_c(resp, 8, k, v.bytes());
+        }
+    }
+    foreach (before as k => v) {
+        if (!socket.data.values.has(k)) {
+            discard site_ws_c(resp, 9, k, b"");
+        }
+    }
+    if (socket.closing != 0 && kind != 3) {
+        bytes code = bytes.of([byte(socket.closing >> 8), byte(socket.closing & 255)]);
+        discard site_ws_c(resp, 3, socket.closing_reason, code);
+    }
+    site_status_c(resp, status);
+}
+
+fn utf8_of(bytes b): string {
+    if (s = string.from_utf8(b) is) {
+        error: return "";
+        default: return s;
+    }
+}
+
+// ---------------------------------------------------------------- pages
+//
+// A site of pages (`kind = pages`): each file under `pages/` is a page,
+// whose statements the compiler puts into a function and runs for every
+// request to its address, as `run_page` below does. What `echo` writes is
+// the body, held until the page ends or calls `http.flush()`. `GET`,
+// `POST`, `HEADER`, `COOKIE` and `SERVER` give the values of the request
+// the page is answering, `FILES` its uploads.
+
+// The values of one kind that the request of this thread sent: the first
+// value of a name, as PHP's `$_GET` holds it.
+public record page_values {
+    int kind;
+
+    public fn get(string name): ?string {
+        int n = page_count_c(this.kind);
+        for (int i = 0; i < n; i += 1) {
+            if (page_item_c(this.kind, i, false) == name) {
+                return page_item_c(this.kind, i, true);
+            }
+        }
+        return null;
+    }
+
+    public fn has(string name): bool {
+        return this.get(name) is string;
+    }
+
+    // Every value of a name, in the order they came.
+    public fn all(string name): array<string> {
+        array<string> out = [];
+        int n = page_count_c(this.kind);
+        for (int i = 0; i < n; i += 1) {
+            if (page_item_c(this.kind, i, false) == name) {
+                out.push(page_item_c(this.kind, i, true));
+            }
+        }
+        return out;
+    }
+
+    // The names, each once, in the order they first came.
+    public fn keys(): array<string> {
+        array<string> out = [];
+        int n = page_count_c(this.kind);
+        for (int i = 0; i < n; i += 1) {
+            string k = page_item_c(this.kind, i, false);
+            if (!out.contains(k)) {
+                out.push(k);
+            }
+        }
+        return out;
+    }
+
+    // The first value of each name.
+    public fn to_map(): map<string, string> {
+        map<string, string> out = [];
+        int n = page_count_c(this.kind);
+        for (int i = 0; i < n; i += 1) {
+            string k = page_item_c(this.kind, i, false);
+            if (!out.has(k)) {
+                out[k] = page_item_c(this.kind, i, true);
+            }
+        }
+        return out;
+    }
+}
+
+// The query string's values.
+public static readonly page_values GET = page_values(kind: 0);
+// The values of a form that was posted, url-encoded or multipart.
+public static readonly page_values POST = page_values(kind: 1);
+// The headers, by their names in lower case.
+public static readonly page_values HEADER = page_values(kind: 2);
+public static readonly page_values COOKIE = page_values(kind: 3);
+// What PHP's `$_SERVER` holds that a page needs: REQUEST_METHOD,
+// REQUEST_URI, PATH_INFO, QUERY_STRING, REMOTE_ADDR, REMOTE_PORT,
+// SERVER_ADDR, SERVER_PORT, SERVER_PROTOCOL, REQUEST_SCHEME and HTTPS.
+public static readonly page_values SERVER = page_values(kind: 4);
+
+// The files a form sent, by the name of their field.
+public record page_files {
+    int kind = 7;
+
+    public fn get(string name): ?upload {
+        ?request r = page_request();
+        if (r is null) {
+            return null;
+        }
+        ?posted sent = r.sent;
+        if (sent is null) {
+            return null;
+        }
+        foreach (sent.file_names as i => n) {
+            if (n == name) {
+                return sent.files.get(i);
+            }
+        }
+        return null;
+    }
+}
+
+public static readonly page_files FILES = page_files();
+
+// The request this thread's page is answering, for what the maps above
+// do not hold, such as `query_all` and `json`; null outside a page.
+public fn current(): ?request {
+    return page_request();
+}
+
+fn page_request(): ?request {
+    if (!page_running_c()) {
+        return null;
+    }
+    if (r = json.decode(page_item_c(6, 0, true), request) is) {
+        error: return null;
+        default: {
+            request whole = r;
+            ?posted sent = whole.sent;
+            if (sent is posted) {
+                array<upload> files = [];
+                foreach (sent.notes as i => n) {
+                    files.push(upload(name: n.name, content_type: n.content_type, size: n.size, path: page_item_c(6, i + 1, true)));
+                }
+                whole.sent = sent with { files: files };
+            }
+            return whole;
+        }
+    }
+}
+
+// Sets the status of the page's answer. After `flush` it changes nothing.
+public fn status(status_code code) {
+    page_set_status_c(code);
+}
+
+// Adds a header to the page's answer, as `response.set_header` does.
+public fn header(string name, string value) {
+    if (!page_streaming_c()) {
+        page_add_c(5, name.lower(), value);
+    }
+}
+
+// Sends the browser to another address: 302, or `status`.
+public fn redirect(string to, status_code status = 302) {
+    page_set_status_c(status);
+    header("location", to);
+}
+
+// Sends the status, the headers and what the page wrote so far, and makes
+// the rest of the answer a stream: what `echo` writes then goes out at
+// once. The status and headers cannot change after it. Outside a site
+// library, and outside a page, it does nothing.
+public fn flush(): !void {
+    int resp = page_resp_c();
+    if (resp == 0 || page_streaming_c()) {
+        return;
+    }
+    site_status_c(resp, page_status_c());
+    int n = page_count_c(5);
+    bool typed = false;
+    for (int i = 0; i < n; i += 1) {
+        string name = page_item_c(5, i, false);
+        typed = typed || name == "content-type";
+        site_header_c(resp, name, page_item_c(5, i, true));
+    }
+    if (!typed) {
+        site_header_c(resp, "content-type", "text/html; charset=utf-8");
+    }
+    if (!site_flush_c(resp)) {
+        return error("the other side is gone");
+    }
+    bytes held = page_take_c();
+    if (!held.is_empty() && !site_write_c(resp, held)) {
+        return error("the other side is gone");
+    }
+    page_stream_c();
+}
+
+// For the code the compiler writes for a page: runs `body` as the answer
+// to `req`. An error that reaches the end of the page answers 500, and
+// its message goes to the log, never to the client.
+@hosting_refused
+public fn run_page(request req, fn(): !void body): !response {
+    int page_buffer = site_page_buffer_c();
+    page_begin_c(site_current_resp());
+    foreach (pairs(req.query_text) as p) {
+        page_add_c(0, p.name, p.value);
+    }
+    if (req.method != method.get && req.method != method.head) {
+        ?posted sent = req.sent;
+        if (sent is posted) {
+            foreach (sent.fields as f) {
+                page_add_c(1, f.name, f.value);
+            }
+        } elseif (body_kind(req) == "application/x-www-form-urlencoded") {
+            if (t = req.text() is) {
+                error: {}
+                default: {
+                    foreach (pairs(t) as p) {
+                        page_add_c(1, p.name, p.value);
+                    }
+                }
+            }
+        }
+    }
+    foreach (req.headers as h) {
+        page_add_c(2, h.name, h.value);
+    }
+    foreach (req.header_all("cookie") as line) {
+        foreach (line.split(";") as part) {
+            string c = trimmed(part);
+            ?int eq = c.find("=");
+            if (eq is int) {
+                page_add_c(3, c.slice(0, eq), c.slice(eq + 1));
+            }
+        }
+    }
+    ?int q = req.target.find("?");
+    map<string, string> server = ["REQUEST_METHOD" => req.method_text == "" ? req.method.value : req.method_text, "REQUEST_URI" => req.target, "PATH_INFO" => req.path, "QUERY_STRING" => req.query_text, "REMOTE_ADDR" => req.remote_address, "REMOTE_PORT" => string(req.remote_port), "SERVER_ADDR" => req.local_address, "SERVER_PORT" => string(req.local_port), "SERVER_PROTOCOL" => req.version, "REQUEST_SCHEME" => req.scheme];
+    if (req.scheme == "https") {
+        server["HTTPS"] = "on";
+    }
+    foreach (server as k => v) {
+        page_add_c(4, k, v);
+    }
+    // The whole request, for `current()`, which reads it again as JSON.
+    request noted = req;
+    ?posted with_files = req.sent;
+    if (with_files is posted) {
+        noted.sent = with_files with { notes: with_files.files.map(fn(upload u) => file_note(name: u.name, content_type: u.content_type, size: u.size)) };
+    }
+    if (whole = json.encode(noted) is) {
+        error: {}
+        default: {
+            page_add_c(6, "request", whole);
+            // JSON leaves out where the files are.
+            ?posted sent = req.sent;
+            if (sent is posted) {
+                foreach (sent.files as u) {
+                    page_add_c(6, "file", u.path ?? "");
+                }
+            }
+        }
+    }
+    !void done = body();
+    int status = page_status_c();
+    bool streaming = page_streaming_c();
+    int held = page_held_c();
+    bytes out = page_take_c();
+    array<field> headers = [];
+    int n = page_count_c(5);
+    for (int i = 0; i < n; i += 1) {
+        headers.push(field(name: page_item_c(5, i, false), value: page_item_c(5, i, true)));
+    }
+    page_end_c();
+    if (done is error) {
+        complain(req.method.value + " " + req.path + ": " + done.message);
+        if (streaming) {
+            return error("the page failed after it was flushed: " + done.message);
+        }
+        return plain(done is time.cancelled ? 504 : 500);
+    }
+    if (streaming) {
+        // Already sent; what is left was written straight to the host.
+        response gone = new response();
+        gone.sent = true;
+        return gone;
+    }
+    if (held > page_buffer) {
+        complain(req.method.value + " " + req.path + ": the page wrote " + held + " bytes without http.flush(), more than its page_buffer of " + page_buffer);
+        return plain(500);
+    }
+    // What the page set with `http.status`, which takes a `status_code`.
+    auto said = status_code.checked(status);
+    response r = new response(said is status_code ? said : 500);
+    r.body = out;
+    bool typed = false;
+    foreach (headers as h) {
+        typed = typed || h.name == "content-type";
+        r.headers.push(h);
+    }
+    if (!typed) {
+        r.headers.push(field(name: "content-type", value: "text/html; charset=utf-8"));
+    }
+    return r;
+}
+
+// The host's response that this thread is answering, for a page's flush.
+fn site_current_resp(): int {
+    return site_current_c();
+}
+
+extern c {
+    fn site_text_c(int req, int which): bytes;
+    fn site_number_c(int req, int which): int;
+    fn site_field_c(int req, int i, bool data, bool value): bytes;
+    fn site_body_c(int req): bytes;
+    fn site_message_c(int req): bytes;
+    fn site_status_c(int resp, int status);
+    fn site_header_c(int resp, string name, string value);
+    fn site_write_c(int resp, bytes data): bool;
+    fn site_flush_c(int resp): bool;
+    fn site_file_c(int resp, int fd, int offset, int length): bool;
+    fn site_ws_c(int resp, int action, string a, bytes b): bool;
+    fn site_host_c(int host, int which): int;
+    fn site_light_c(int api): int;
+    fn site_hosted_c(): bool;
+    fn site_publish_c(string topic, bytes data, bool binary): int;
+    fn site_forget_c(string path);
+    fn site_limit_c(string key, int each, int burst, int what): int;
+    fn site_reopen_c(int fd): int;
+    fn site_current_c(): int;
+    fn site_page_buffer_c(): int;
+    fn site_set_current_c(int resp);
+    fn page_begin_c(int resp);
+    fn page_end_c();
+    fn page_running_c(): bool;
+    fn page_add_c(int which, string name, string value);
+    fn page_count_c(int which): int;
+    fn page_item_c(int which, int i, bool value): string;
+    fn page_set_status_c(int status);
+    fn page_status_c(): int;
+    fn page_streaming_c(): bool;
+    fn page_resp_c(): int;
+    fn page_take_c(): bytes;
+    fn page_held_c(): int;
+    fn page_stream_c();
+}

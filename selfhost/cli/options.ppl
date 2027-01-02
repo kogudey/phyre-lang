@@ -1,0 +1,288 @@
+// The build options of section 15.4 that this compiler has, as the Rust
+// compiler's `Options`.
+import std.env;
+import cli.host;
+import cli.paths;
+import cgen.plan;
+import cli.messages.{say};
+import sema.restricted;
+import sema.restricted.{rules};
+
+class options {
+    // The file to make; "" when `-o` was not given.
+    string out = "";
+    int jobs = host.cores();
+    // The folder that keeps the generated C, or "".
+    string emit_c = "";
+    string cc = env.get("CC") ?? "cc";
+    array<string> opt = ["-O1"];
+    // `--lib`: the kinds of C library to make (section 15.6), "static"
+    // and "shared"; empty for a program.
+    array<string> lib = [];
+    // `-static`: a program with its libraries in it (section 15.4).
+    bool fixed = false;
+    // `--target=windows`: an .exe, whatever system this is (section 15.4).
+    bool windows = env.os() == env.os_kind.windows;
+    // Whether `--cc` or CC names the C compiler.
+    bool cc_given = env.get("CC") is string;
+    // `--memory-report`: print which objects are counted, and why; with
+    // `=all`, also the others, and with `=json`, as JSON.
+    bool report = false;
+    bool report_all = false;
+    bool report_json = false;
+    // `pplc check`: end after the messages and the report, and make nothing.
+    bool only_check = false;
+    // `--no-cache`: compile every C file, and keep none.
+    bool no_cache = false;
+    // Set by `pplc prepare` and `pplc build <library>`: the compiled files of
+    // the modules of `compiled_of`, a library or `std`, go into this folder,
+    // and no program is made.
+    string compiled = "";
+    string compiled_of = "";
+    // `--profile`: the program writes where its time and memory went when
+    // it ends (section 15.12).
+    bool profile = false;
+    // Called when the C files are in their folder, which it gets: `false`
+    // ends the build there, without an error.
+    ?fn(string): bool written = null;
+    // `--cycle-pass`: the bytes of cycle candidates that start a check, or
+    // -1 when it was not given.
+    int cycle_pass = -1;
+    // The memory manager (section 12.7).
+    int memory = plan.M_RC;
+    bool memory_given = false;
+    // `screen` of project.ini, or 0.
+    int screen = 0;
+    // `--restricted`, `--no-threads` and `--reflect-allow` (section 15.11).
+    rules limits = rules();
+    construct() {}
+}
+
+// One file of a C library and its kind.
+record lib_file {
+    string kind;
+    string path;
+}
+
+fn needs(string option, string what) {
+    say("pplc: `{option}` needs {what}");
+}
+
+// The kind that the name of a library file says it is, or "".
+fn lib_kind(string path): string {
+    string n = paths.file_name(path);
+    if (n.ends_with(".a")) {
+        return "static";
+    }
+    return n.ends_with(".so") || n.contains(".so.") ? "shared" : "";
+}
+
+// Nothing, with the reason printed, when an option is unknown or misses
+// its value.
+fn parse(array<string> args): ?options {
+    options o = new options();
+    // `--lib` without a kind: the name after `-o` says which.
+    bool plain_lib = false;
+    int i = 0;
+    while (i < args.length) {
+        string a = args.get(i) ?? "";
+        ?string v = args.get(i + 1);
+        i++;
+        if (a == "-o" || a == "--emit-c" || a == "--cc" || a == "-j") {
+            if (v is null) {
+                needs(a, a == "-o" ? "the name of the file to make" : a == "--emit-c" ? "a folder" : a == "--cc" ? "a C compiler" : "a number");
+                return null;
+            }
+            i++;
+            if (a == "-o") {
+                o.out = v;
+            } elseif (a == "--emit-c") {
+                o.emit_c = v;
+            } elseif (a == "--cc") {
+                o.cc = v;
+                o.cc_given = true;
+            } else {
+                int n = job_count(v);
+                if (n <= 0) {
+                    needs(a, "a number above 0, not `{v}`");
+                    return null;
+                }
+                o.jobs = n;
+            }
+        } elseif (a == "--release") {
+            o.opt = ["-O2"];
+        } elseif (a == "--debug") {
+            o.opt = ["-O0", "-g"];
+        } elseif (a == "--memory-report" || a.starts_with("--memory-report=")) {
+            string forms = a.slice(16);
+            array<string> asked = a.contains("=") ? forms.split(",") : [];
+            foreach (asked as k) {
+                if (k != "all" && k != "json") {
+                    needs("--memory-report=", "`all`, `json` or `all,json`, not `{forms}`");
+                    return null;
+                }
+                o.report_all = o.report_all || k == "all";
+                o.report_json = o.report_json || k == "json";
+            }
+            o.report = true;
+        } elseif (a == "--lib") {
+            plain_lib = true;
+        } elseif (a.starts_with("--lib=")) {
+            string kinds = a.slice(6);
+            foreach (kinds.split(",") as k) {
+                if (k != "static" && k != "shared") {
+                    needs("--lib=", "`static`, `shared` or `static,shared`, not `{kinds}`");
+                    return null;
+                }
+                if (!o.lib.contains(k)) {
+                    o.lib.push(k);
+                }
+            }
+        } elseif (a == "--cycle-pass" || a.starts_with("--cycle-pass=")) {
+            string size = a.starts_with("--cycle-pass=") ? a.slice(13) : v ?? "";
+            i += a == "--cycle-pass" ? 1 : 0;
+            int n = byte_size(size);
+            if (n < 0) {
+                needs("--cycle-pass", "a size, such as `512k`, `16m` or `1g`" + (size == "" ? "" : ", not `{size}`"));
+                return null;
+            }
+            o.cycle_pass = n;
+        } elseif (a.starts_with("--target=")) {
+            string to = a.slice(9);
+            if (to != "windows") {
+                needs("--target=", "`windows`, not `{to}`; without it a program is for the system that pplc runs on");
+                return null;
+            }
+            o.windows = true;
+            o.limits.windows = true;
+        } elseif (a == "-static") {
+            if (env.os() == env.os_kind.macos) {
+                say("pplc: macOS has no static programs, so `-static` cannot be used there");
+                return null;
+            }
+            o.fixed = true;
+        } elseif (a == "--no-cache") {
+            o.no_cache = true;
+        } elseif (a == "--profile") {
+            o.profile = true;
+        } elseif (a == "--site") {
+            // A site library (spec/ocak.md): a shared library with the
+            // entry points the compiler writes; project.ini's `kind` says
+            // whether of controllers or of pages.
+            o.limits.site = "site";
+        } elseif (a == "--restricted") {
+            o.limits.restricted = true;
+        } elseif (a == "--no-threads") {
+            o.limits.no_threads = true;
+        } elseif (a == "--reflect-allow" || a.starts_with("--reflect-allow=")) {
+            string pattern = a.starts_with("--reflect-allow=") ? a.slice(16) : v ?? "";
+            i += a == "--reflect-allow" ? 1 : 0;
+            string trouble = pattern == "" ? "a namespace, as in `shop.*`" : restricted.pattern_trouble(pattern);
+            if (trouble != "") {
+                needs("--reflect-allow", trouble);
+                return null;
+            }
+            o.limits.reflect_allow.push(pattern);
+        } elseif (a.starts_with("--memory=")) {
+            string m = a.slice(9);
+            int mode = memory_mode(m);
+            if (mode < 0) {
+                needs("--memory=", "`rc`, `tiered` or `check`, not `{m}`");
+                return null;
+            }
+            o.memory = mode;
+            o.memory_given = true;
+        } else {
+            say("pplc: unknown option `{a}`");
+            return null;
+        }
+    }
+    if (!o.memory_given && o.opt.contains("-O2")) {
+        o.memory = plan.M_TIERED;
+    }
+    if (o.windows && (!o.lib.is_empty() || plain_lib || o.limits.site != "")) {
+        say("pplc: `--target=windows` makes programs only; C libraries and sites are not there for Windows");
+        return null;
+    }
+    if (o.profile && (o.windows || !o.lib.is_empty() || plain_lib || o.limits.site != "")) {
+        say("pplc: `--profile` is for programs on Linux and macOS: not for " + (o.windows ? "Windows" : "a C library or a site") + " yet");
+        return null;
+    }
+    if (o.fixed && (!o.lib.is_empty() || plain_lib || o.limits.site != "")) {
+        say("pplc: `-static` makes a program; for a C library there is `--lib=static`" + (o.limits.site == "" ? "" : ", and a site is always a shared library"));
+        return null;
+    }
+    if (o.limits.site != "") {
+        if (!o.lib.is_empty() || plain_lib) {
+            say("pplc: `--site` makes a shared library of its own; leave out `--lib`");
+            return null;
+        }
+        o.lib.push("shared");
+    }
+    string named = o.out == "" ? "" : lib_kind(o.out);
+    if (plain_lib && o.lib.is_empty()) {
+        o.lib.push(named == "" ? "static" : named);
+    }
+    string asked = o.lib.length == 1 ? (o.lib.first() ?? "") : "";
+    if (asked != "" && named != "" && named != asked) {
+        string out = o.out;
+        say("pplc: `--lib={asked}` makes a {asked} library, but {out} is the name of a {named} one");
+        return null;
+    }
+    return o;
+}
+
+// The memory manager with this name, or -1.
+fn memory_mode(string name): int {
+    return (["rc", "tiered", "check"]).index_of(name) ?? -1;
+}
+
+// A size in bytes, with `k`, `m` or `g` after the number for units of
+// 1024; -1 when it is not one.
+fn byte_size(string text): int {
+    string s = text.lower();
+    int unit = 1;
+    foreach (["k", "m", "g"] as i => u) {
+        if (s.ends_with(u)) {
+            unit = 1 << (10 * (i + 1));
+            s = s.slice(0, s.length - 1);
+        }
+    }
+    if (n = int.parse(s) is) {
+        int: return n < 0 || n > 1099511627776 ? -1 : n * unit;
+        default: return -1;
+    }
+}
+
+fn job_count(string text): int {
+    if (n = int.parse(text) is) {
+        int: return n;
+        default: return 0;
+    }
+}
+
+// The files of the library. `-o` names the file or, when both kinds are
+// made, both of them, with `.a` and `.so` in place of its own ending.
+// Without `-o` it is `lib<name>` in `dir`.
+fn lib_files(options o, string dir, string name): array<lib_file> {
+    if (o.lib.length == 1 && o.out != "") {
+        return [lib_file(kind: o.lib.first() ?? "", path: o.out)];
+    }
+    string base = o.out;
+    if (base == "") {
+        base = paths.joined(dir, "lib" + name);
+    } elseif (lib_kind(base) != "") {
+        string n = paths.file_name(base);
+        string stem = n;
+        ?int at = n.find(".so.");
+        if (n.ends_with(".a")) {
+            stem = n.slice(0, n.length - 2);
+        } elseif (n.ends_with(".so")) {
+            stem = n.slice(0, n.length - 3);
+        } elseif (at is int) {
+            stem = n.slice(0, at);
+        }
+        base = paths.with_name(base, stem);
+    }
+    return o.lib.map(fn(string k) => lib_file(kind: k, path: base + (k == "static" ? ".a" : ".so")));
+}

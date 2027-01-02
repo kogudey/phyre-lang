@@ -1,0 +1,130 @@
+// Running several programs at the same time: the C compiler for the files
+// of a build, and this compiler itself for `pplc fmt`. A new program
+// starts as soon as another one ends.
+//
+// These are processes, not threads of this program: each has its own
+// memory, so the compiler's own data needs no locks and no atomic counts.
+import std.env;
+import std.fs;
+import std.time;
+import cli.host;
+import cli.paths;
+import cli.progress;
+
+// How long to wait before looking again whether a program has ended.
+const duration NAP = 3ms;
+
+// One program to run. What it writes goes to files that start with `out`.
+class job {
+    int pid = 0;
+    // The wait status when it has ended, or why it could not be started.
+    int status = host.RUNNING;
+    string trouble = "";
+
+    construct(public array<string> cmd, public string out) {}
+
+    // Starts it; whether it runs.
+    fn start(): bool {
+        foreach ([this.out + ".out", this.out + ".err"] as f) {
+            if (e = fs.write_text(f, "") is) {
+                error: {
+                    this.trouble = "cannot write {f}: " + paths.os_text(e);
+                    return false;
+                }
+                default: {}
+            }
+        }
+        int p = host.start_group(this.cmd, ".", this.out + ".out", this.out + ".err");
+        if (p < 0) {
+            this.trouble = p == -1 ? "Permission denied (os error 13)" : "the system cannot start another program";
+            return false;
+        }
+        this.pid = p;
+        return true;
+    }
+
+    fn written(string kind): bytes {
+        if (b = fs.read_bytes(this.out + kind) is) {
+            bytes: return b;
+            default: return b"";
+        }
+    }
+
+    // Whether it ran and ended with exit code 0.
+    fn ok(): bool {
+        return this.trouble == "" && this.status == 0;
+    }
+}
+
+// Runs the programs in this order, at most `most` at the same time. After
+// the first one that fails nothing more is started, but those that run may
+// end, if `stop_early`. All are stopped once this compiler has been asked
+// to stop.
+// `label`, when not "", is shown with how many have ended (cli.progress).
+fn run_all(array<job> all, int most, bool stop_early, string label = "") {
+    array<job> running = [];
+    int next = 0;
+    int ended = 0;
+    bool failed = false;
+    if (label != "") {
+        progress.count(label, 0, all.length);
+    }
+    while (next < all.length || !running.is_empty()) {
+        if (host.caught() != 0) {
+            foreach (running as j) {
+                host.stop_group(j.pid);
+            }
+            return;
+        }
+        while (running.length < most.max(1) && next < all.length && !(failed && stop_early)) {
+            ?job j = all.get(next);
+            next++;
+            if (j is job) {
+                if (j.start()) {
+                    running.push(j);
+                } else {
+                    failed = true;
+                }
+            }
+        }
+        if (running.is_empty()) {
+            return;
+        }
+        array<job> left = [];
+        foreach (running as j) {
+            j.status = host.ended(j.pid);
+            if (j.status == host.RUNNING) {
+                left.push(j);
+            } elseif (j.status != 0) {
+                failed = true;
+            }
+        }
+        if (left.length == running.length) {
+            time.sleep(NAP);
+        } elseif (label != "") {
+            ended += running.length - left.length;
+            progress.count(label, ended, all.length);
+        }
+        running = left;
+    }
+}
+
+// The file that runs when a command names `program`, as the shell finds
+// it, or "".
+fn find_program(string program): string {
+    bool windows = env.os() == env.os_kind.windows;
+    string name = windows && !program.lower().ends_with(".exe") ? program + ".exe" : program;
+    if (program.contains("/")) {
+        return paths.is_file(program) ? program : (paths.is_file(name) ? name : "");
+    }
+    foreach ((env.get("PATH") ?? "/usr/bin:/bin").split(windows ? ";" : ":") as dir) {
+        if (windows && dir == "") {
+            continue;
+        }
+        string p = paths.joined(dir == "" ? "." : paths.typed(dir), name);
+        if (host.may_run(p)) {
+            return p;
+        }
+    }
+    return "";
+}

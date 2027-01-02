@@ -1,0 +1,388 @@
+// std.ui.scrolling: where an element stops when it is scrolled (CSS's scroll
+// snapping, `scroll-margin`, `scroll-padding` and `overscroll-behavior`), and
+// the corner that `resize` lets the mouse drag.
+
+import std.ui.boxes.{facts, facts_of, way};
+import std.ui.css;
+import std.ui.css.{property, value};
+import std.ui.css_math;
+import std.ui.dom.{element, rect, tree_of, tree_state};
+import std.ui.glides.{glide};
+import std.ui.platform;
+
+fn own(element e, property p): ?value {
+    ?css.own_style o = e.css_box.own;
+    return o is css.own_style ? o.value_of(p) : null;
+}
+
+fn word(element e, property p, string otherwise): string {
+    ?value v = own(e, p);
+    return v is value ? v.word : otherwise;
+}
+
+// A length of a side: of `of` when it is a part.
+fn side(element e, property p, float of): float {
+    ?value v = own(e, p);
+    return v is value && v.word != "auto" ? css_math.at(v, of) : 0.0;
+}
+
+// How an element snaps along one axis: 0 not at all, 1 when it is near, 2
+// always.
+public fn strictness(element e, bool down): int {
+    ?value v = own(e, property.scroll_snap_type);
+    if (v is null || v.word == "none" && v.kind == css.kind.word) {
+        return 0;
+    }
+    bool tall = facts_of(e).way.vertical;
+    bool on = false;
+    int out = 1;
+    foreach (css.pieces(v) as p) {
+        if (p.word ==) {
+            "x": on = on || !down;
+            "y": on = on || down;
+            "block": on = on || down != tall;
+            "inline": on = on || down == tall;
+            "both": on = true;
+            "mandatory": out = 2;
+            default: {}
+        }
+    }
+    return on ? out : 0;
+}
+
+// Whether something can be snapped to at all.
+public fn snaps(element e): bool {
+    return strictness(e, true) > 0 || strictness(e, false) > 0;
+}
+
+// The part of a scroll container that shows, without `scroll-padding`.
+public fn port_of(element e): rect {
+    rect r = rect(x: e.content.x - e.computed.padding_left.px(e.frame.w), y: e.content.y - e.computed.padding_top.px(e.frame.w), w: e.content.w + e.computed.padding_left.px(e.frame.w) + e.computed.padding_right.px(e.frame.w), h: e.content.h + e.computed.padding_top.px(e.frame.w) + e.computed.padding_bottom.px(e.frame.w));
+    float l = side(e, property.scroll_padding_left, r.w);
+    float t = side(e, property.scroll_padding_top, r.h);
+    return rect(x: r.x + l, y: r.y + t, w: r.w - l - side(e, property.scroll_padding_right, r.w), h: r.h - t - side(e, property.scroll_padding_bottom, r.h));
+}
+
+// An element with its `scroll-margin`.
+public fn area_of(element k): rect {
+    float l = side(k, property.scroll_margin_left, 0.0);
+    float t = side(k, property.scroll_margin_top, 0.0);
+    return rect(x: k.frame.x - l, y: k.frame.y - t, w: k.frame.w + l + side(k, property.scroll_margin_right, 0.0), h: k.frame.h + t + side(k, property.scroll_margin_bottom, 0.0));
+}
+
+record stop {
+    float at;
+    bool always = false;
+}
+
+fn stops(element e, element inner, bool down, rect port, array<stop> had): array<stop> {
+    array<stop> out = had;
+    foreach (inner.children as k) {
+        if (k.computed.display == css.display.none) {
+            continue;
+        }
+        ?value v = own(k, property.scroll_snap_align);
+        if (v is value && v.word != "none" || v is value && v.kind == css.kind.list) {
+            array<value> two = css.pieces(v);
+            bool block = down != facts_of(e).way.vertical;
+            string how = ((block ? two.first() : two.last()) ?? v).word;
+            rect a = area_of(k);
+            float from = down ? a.y : a.x;
+            float long = down ? a.h : a.w;
+            float start = down ? port.y : port.x;
+            float room = down ? port.h : port.w;
+            float now = down ? e.scroll_y : e.scroll_x;
+            if (how != "none") {
+                float to = how == "center" ? from + long / 2.0 - start - room / 2.0 : (how == "end" ? from + long - start - room : from - start);
+                float most = down ? e.scroll_h - e.content.h : e.scroll_w - e.content.w;
+                float at = now + to;
+                out.push(stop(at: at < 0.0 ? 0.0 : (at > most ? most : at), always: word(k, property.scroll_snap_stop, "normal") == "always"));
+                if (long > room) {
+                    // One that is larger than the room can be read on.
+                    float end = now + from + long - start - room;
+                    for (float x = at; x < end; x += 1.0) {
+                        if ((x - now).abs() < 1.0) {
+                            out.push(stop(at: now < most ? now : most));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (!(k.computed.overflow == css.overflow.scroll && snaps(k))) {
+            out = stops(e, k, down, port, out);
+        }
+    }
+    return out;
+}
+
+// Where scrolling ends that began at `from` along an axis, and is now at the
+// place that the element has.
+public fn stop_for(element e, bool down, float from): float {
+    float now = down ? e.scroll_y : e.scroll_x;
+    int strict = strictness(e, down);
+    if (strict == 0) {
+        return now;
+    }
+    rect port = port_of(e);
+    array<stop> all = stops(e, e, down, port, []);
+    if (all.is_empty()) {
+        return now;
+    }
+    float way = now - from;
+    ?float best = null;
+    foreach (all as s) {
+        // One that says so is not passed.
+        if (s.always && way != 0.0 && (way > 0.0 ? s.at > from + 0.5 && s.at < now : s.at < from - 0.5 && s.at > now)) {
+            best = best is float && (way > 0.0 ? best < s.at : best > s.at) ? best : s.at;
+        }
+    }
+    if (best is float) {
+        return best;
+    }
+    float to = now;
+    float far = 1.0e9;
+    foreach (all as s) {
+        float d = (s.at - now).abs();
+        if (d < far) {
+            far = d;
+            to = s.at;
+        }
+    }
+    if (strict == 2 && way.abs() >= 20.0 && (to - from).abs() < 0.5) {
+        // Not back to where it was: to the next one on the way.
+        float next = 1.0e9;
+        foreach (all as s) {
+            float d = way > 0.0 ? s.at - from : from - s.at;
+            if (d > 0.5 && d < next) {
+                next = d;
+                to = s.at;
+            }
+        }
+    }
+    float room = down ? port.h : port.w;
+    return strict == 1 && far > room * 0.3 ? now : to;
+}
+
+// Puts an element where it stops; true when that moved it.
+public fn settle(element e, float from_x, float from_y): bool {
+    float x = stop_for(e, false, from_x);
+    float y = stop_for(e, true, from_y);
+    if (x == e.scroll_x && y == e.scroll_y) {
+        return false;
+    }
+    e.scroll_x = x;
+    e.scroll_y = y;
+    return true;
+}
+
+// ---- scroll-behavior ----
+
+// Whether it glides to where the program scrolls it.
+public fn is_smooth(element e): bool {
+    return word(e, property.scroll_behavior, "auto") == "smooth";
+}
+
+// The mouse or a finger moved it, or it stands where it is by itself: it does not glide
+// there, and not on to where it went.
+public fn by_hand(element e) {
+    e.css_box.rare?.glide?.stay(e.scroll_x, e.scroll_y);
+}
+
+// What is above moved what it shows by so much, and its place with it.
+public fn moved(element e, float dx, float dy) {
+    e.css_box.rare?.glide?.shift(dx, dy);
+}
+
+// Before what is in `e` gets its place. An element whose class says in `arrange` where
+// it is scrolled to (`asks`) finds there where it goes, and others where it is now.
+public fn begin(element e, bool asks) {
+    ?glide g = e.css_box.rare?.glide;
+    tree_state t = tree_of(e);
+    if (g is null) {
+        return;
+    }
+    if (t.gliding) {
+        go_on(e, g, t);
+        return;
+    }
+    if (g.seen < t.before || !is_smooth(e)) {
+        // It was not shown, or goes there at once.
+        g.stay(e.scroll_x, e.scroll_y);
+        return;
+    }
+    ask(e, g, t);
+    if (g.runs && !asks) {
+        go_on(e, g, t);
+    }
+    if (g.runs) {
+        e.scroll_x = asks ? g.to_x : g.x;
+        e.scroll_y = asks ? g.to_y : g.y;
+    }
+}
+
+// Puts it where it is now, as far as it could be scrolled the last time.
+fn go_on(element e, glide g, tree_state t) {
+    if (g.runs && !g.fresh) {
+        step(g, t, e.scroll_w - e.content.w, e.scroll_h - e.content.h);
+        e.scroll_x = g.x;
+        e.scroll_y = g.y;
+    }
+}
+
+fn step(glide g, tree_state t, float most_x, float most_y) {
+    bool cells = platform.in_cells();
+    g.go(t.now, most_x, most_y, cells ? platform.CELL_W : 1.0 / t.scale, cells ? platform.CELL_H : 1.0 / t.scale);
+}
+
+// Whether the user's keys scroll it now: they are not slowed down.
+fn is_typed(element e, tree_state t): bool {
+    return t.typed?.contains(e) ?? false;
+}
+
+// Takes where the program put it as the place to go to.
+fn ask(element e, glide g, tree_state t) {
+    bool x = (e.scroll_x - g.x).abs() > 0.01;
+    bool y = (e.scroll_y - g.y).abs() > 0.01;
+    if ((x || y) && is_typed(e, t)) {
+        g.stay(e.scroll_x, e.scroll_y);
+    } elseif (x || y) {
+        g.send(x || !g.runs ? e.scroll_x : g.to_x, y || !g.runs ? e.scroll_y : g.to_y);
+    }
+}
+
+// After that, when it is known how far it can be scrolled: puts it where it is now.
+// True when what is in it has its place for another one.
+public fn finish(element e, bool asks): bool {
+    float most_x = e.scroll_w - e.content.w;
+    float most_y = e.scroll_h - e.content.h;
+    float x = e.scroll_x;
+    float y = e.scroll_y;
+    tree_state t = tree_of(e);
+    ?glide g = e.css_box.rare?.glide;
+    if (g is null || t.frame == 0 || !g.runs && !(asks && !t.gliding && g.seen >= t.before && is_smooth(e))) {
+        e.scroll_x = inside(x, most_x);
+        e.scroll_y = inside(y, most_y);
+        if (t.frame > 0) {
+            glide known = g ?? new glide();
+            known.stay(e.scroll_x, e.scroll_y);
+            known.seen = t.frame;
+            e.css_box.mine().glide = known;
+            note(e, known, t);
+        }
+        return x != e.scroll_x || y != e.scroll_y;
+    }
+    if (asks && !t.gliding) {
+        x = inside(x, most_x);
+        y = inside(y, most_y);
+        if (!g.runs) {
+            ask(e, g, t);
+        } elseif (is_typed(e, t) && (x != g.to_x || y != g.to_y)) {
+            g.stay(x, y);
+        } else {
+            g.send(x, y);
+        }
+    }
+    g.seen = t.frame;
+    step(g, t, most_x, most_y);
+    e.scroll_x = g.x;
+    e.scroll_y = g.y;
+    note(e, g, t);
+    if (g.runs && !t.glides.contains(e)) {
+        t.glides.push(e);
+    }
+    return x != e.scroll_x || y != e.scroll_y;
+}
+
+// Remembers that it is somewhere else than in the frame that is shown.
+fn note(element e, glide g, tree_state t) {
+    if ((g.x != g.painted_x || g.y != g.painted_y) && !t.slid.contains(e)) {
+        t.slid.push(e);
+    }
+}
+
+fn inside(float at, float most): float {
+    float top = most < 0.0 ? 0.0 : most;
+    return at < 0.0 ? 0.0 : (at > top ? top : at);
+}
+
+// Whether what an element does not scroll goes to those around it. Without
+// `overscroll-behavior` it does so only on pages.
+public fn goes_on(element e, bool down): bool {
+    ?value v = own(e, down ? property.overscroll_behavior_y : property.overscroll_behavior_x);
+    if (v is value) {
+        return v.word == "auto";
+    }
+    return facts_of(e).web;
+}
+
+// Scrolls what is around `k` so far that it shows.
+public fn show(element k) {
+    ?element e = k.parent;
+    // How far those in between move it.
+    float up = 0.0;
+    float left = 0.0;
+    while (e is element) {
+        if (e.computed.overflow == css.overflow.scroll) {
+            rect port = port_of(e);
+            rect at = area_of(k);
+            rect a = rect(x: at.x - left, y: at.y - up, w: at.w, h: at.h);
+            float dy = a.y < port.y || a.h > port.h ? a.y - port.y : (a.y + a.h > port.y + port.h ? a.y + a.h - port.y - port.h : 0.0);
+            float dx = a.x < port.x || a.w > port.w ? a.x - port.x : (a.x + a.w > port.x + port.w ? a.x + a.w - port.x - port.w : 0.0);
+            float had_x = e.scroll_x;
+            float had_y = e.scroll_y;
+            e.scroll_x = inside(had_x + dx, e.scroll_w - e.content.w);
+            e.scroll_y = inside(had_y + dy, e.scroll_h - e.content.h);
+            left += e.scroll_x - had_x;
+            up += e.scroll_y - had_y;
+        }
+        e = e.parent;
+    }
+}
+
+// ---- resize ----
+
+// How an element can be resized with the mouse: 1 in its width, 2 in its
+// height, 3 in both.
+public fn resizes(element e): int {
+    ?value v = own(e, property.resize);
+    if (v is null || e.tag.starts_with("#") || e.computed.overflow == css.overflow.visible && !(e.focusable())) {
+        return 0;
+    }
+    bool tall = facts_of(e).way.vertical;
+    if (v.word ==) {
+        "both": return 3;
+        "horizontal": return 1;
+        "vertical": return 2;
+        "inline": return tall ? 2 : 1;
+        "block": return tall ? 1 : 2;
+        default: return 0;
+    }
+}
+
+public const float GRIP = 15.0;
+
+// The corner to drag.
+public fn grip_of(element e): rect {
+    css.computed c = e.computed;
+    return rect(x: e.frame.x + e.frame.w - c.border_right - GRIP, y: e.frame.y + e.frame.h - c.border_bottom - GRIP, w: GRIP, h: GRIP);
+}
+
+// Gives an element the size that the mouse drags it to, as its own style.
+public fn resize_to(element e, float w, float h) {
+    int how = resizes(e);
+    css.computed c = e.computed;
+    bool all = word(e, property.box_sizing, facts_of(e).web ? "content-box" : "border-box") == "border-box";
+    float around_w = all ? 0.0 : c.border_left + c.border_right + c.padding_left.px(0.0) + c.padding_right.px(0.0);
+    float around_h = all ? 0.0 : c.border_top + c.border_bottom + c.padding_top.px(0.0) + c.padding_bottom.px(0.0);
+    css.sheet s = e.style;
+    array<css.declaration> kept = s.own.filter(fn(css.declaration d) => !(d.property == property.width && how & 1 != 0 || d.property == property.height && how & 2 != 0));
+    if (how & 1 != 0) {
+        kept.push(css.declaration(property: property.width, value: css.px(w - around_w < 0.0 ? 0.0 : w - around_w)));
+    }
+    if (how & 2 != 0) {
+        kept.push(css.declaration(property: property.height, value: css.px(h - around_h < 0.0 ? 0.0 : h - around_h)));
+    }
+    s.own = kept;
+    e.style = s;
+}

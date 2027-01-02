@@ -1,0 +1,229 @@
+// Functions the checker writes itself: the code of `std.json`, `std.sql`
+// and `std.reflect` that depends on the program's types (sections 13.3,
+// 19.6 and 19.9).
+//
+// Each is written as PPL text, parsed as part of the library module that
+// needs it and checked like any other function. The text names the
+// program's types as `__tN`, which the checker resolves without the module
+// having to import them.
+import sema.types;
+import sema.types.{ty};
+import sema.checker;
+import sema.checker.{checker, cdiag, fnsig, psig, glob};
+import sema.body.{bodyck};
+import sema.load.{file};
+import sema.hir.{hx, X_BOOL};
+import syntax.ast.{node, nk};
+import syntax.lexer;
+import syntax.parser;
+import syntax.token.{token, lexed};
+
+// A function to write: its text, the types it names and what it is.
+class maker {
+    map<string, int> names = [];
+    string src = "";
+    array<psig> params = [];
+    int ret = types.UNKNOWN;
+    // Added as a note to a message about a part of the type.
+    string part_of = "";
+    // The part of the program that the text stands for, when it is written
+    // in the program's own file: its nodes get this place.
+    ?node at = null;
+    // `module` is the library module, `key` tells the functions apart,
+    // `label` is the function's name, and `what` and `shown` are for
+    // messages about a mistake in the text.
+    construct(public int module, public string key, public string label, public string what, public string shown) {}
+
+    // The name the text uses for type `t`.
+    fn ty(int t): string {
+        string n = "__t{t}";
+        this.names[n] = t;
+        return n;
+    }
+
+    fn param(string name, int t) {
+        this.params.push(psig(name: name, ty: t));
+    }
+}
+
+// A single-quoted PPL string: no interpolation, only `\'` and `\\`.
+fn lit(string s): string {
+    return "'" + s.replace("\\", "\\\\").replace("'", "\\'") + "'";
+}
+
+// The module with this name, or -1.
+fn module_of(checker c, string name): int {
+    foreach (c.mods as i => m) {
+        if (m.name == name) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// The type of class `name` of module `m`.
+fn class_of(checker c, int m, string name): int {
+    glob g = c.md(m).own.get(name, glob(k: checker.G_NONE));
+    return g.k == checker.G_CLASS ? c.t.class_ty(g.i) : types.UNKNOWN;
+}
+
+// Where a problem is reported: where the program used the library, not
+// inside it.
+record place {
+    int f;
+    int lo;
+    int hi;
+}
+
+fn site(checker c, int f, int lo, int hi): place {
+    foreach (c.inst_sites as s) {
+        if (!c.md(s.f).name.starts_with("std.")) {
+            return s;
+        }
+    }
+    return place(f: f, lo: lo, hi: hi);
+}
+
+// A value of no type, after an error.
+fn nothing(bodyck b, int f, int lo, int hi): int {
+    return b.put(hx(k: X_BOOL, ty: types.UNKNOWN, f: f, lo: lo, hi: hi));
+}
+
+// The type a `type<T>` value names; `lo` and `hi` are its argument's place
+// and `such` an example for the message.
+fn named_type(bodyck b, int x, string such, int f, int lo, int hi): int {
+    int t = b.ty_of(x);
+    ty v = b.c.t.get(t);
+    if (v.k == types.K_TYPEOF) {
+        return v.a;
+    } elseif (t != types.UNKNOWN) {
+        string s = b.c.t.show(t);
+        b.err_span(f, lo, hi, "expected a type, such as `{such}`, found `{s}`");
+    }
+    return types.UNKNOWN;
+}
+
+// Parses `src` as more of file `f` and gives the function in it, or -1
+// after adding the message to `bad`. Its nodes and tokens go after the
+// file's own; their places are places in `src`.
+fn parse_into(checker c, int f, string src, array<string> bad): int {
+    ?file x = c.files.get(f);
+    if (x is null) {
+        return -1;
+    }
+    lexed l = lexer.lex(src.bytes(), false);
+    int start = x.lx.tokens.length;
+    int extras = x.lx.extras.length;
+    foreach (l.tokens as t) {
+        token k = t;
+        k.extra = int32(t.extra < 0 ? -1 : t.extra + extras);
+        x.lx.tokens.push(k);
+    }
+    foreach (l.extras as e) {
+        x.lx.extras.push(e);
+    }
+    parser.parser p = new parser.parser(x.lx);
+    p.t = x.t;
+    p.go_to(start);
+    int root = p.file();
+    if (!l.diags.is_empty() || !p.diags.is_empty()) {
+        return -1;
+    }
+    node items = c.nd(f, root);
+    return c.nd(f, c.item(f, items.d, 0)).c;
+}
+
+// Parses and checks the function, once for each key; -1 after an error.
+fn make(bodyck b, maker g, place at): int {
+    checker c = b.c;
+    int have = c.made.get(g.key, -1);
+    if (have >= 0 || g.module < 0) {
+        return have;
+    }
+    string src = g.src;
+    ?file own = c.files.get(g.module);
+    int start = own is file ? own.t.size() : 0;
+    int decl = parse_into(c, g.module, src, []);
+    if (decl < 0 || c.nd(g.module, decl).k != nk.fn_decl) {
+        c.error(at.f, at.lo, at.hi, "internal error in the {g.what} code for `{g.shown}`: it cannot be parsed\n{src}");
+        return -1;
+    }
+    ?node at_node = g.at;
+    if (at_node is node && own is file) {
+        for (int i = start; i < own.t.size(); i++) {
+            node x = own.t.get(i);
+            x.lo = at_node.lo;
+            x.hi = at_node.hi;
+            own.t.put(i, x);
+        }
+    }
+    foreach (g.names as n => t) {
+        ty x = c.t.get(t);
+        int k = x.k == types.K_RECORD ? checker.G_RECORD : x.k == types.K_ENUM ? checker.G_ENUM : x.k == types.K_CLASS ? checker.G_CLASS : checker.G_NONE;
+        if (k != checker.G_NONE) {
+            c.made_globals[n] = glob(k: k, i: x.a);
+        }
+    }
+    fnsig s = new fnsig(g.label);
+    s.src = checker.S_DONE;
+    s.file = g.module;
+    s.decl = decl;
+    s.params = g.params;
+    s.ret = g.ret;
+    int id = c.add_fn(s);
+    c.made[g.key] = id;
+    // Kept for good: its text may be named by others that are written later.
+    discard c.rooted.add(id * 2);
+    array<cdiag> saved_diags = c.diags;
+    c.diags = [];
+    map<string, int> saved_scope = c.type_scope;
+    c.type_scope = g.names;
+    int saved_mod = c.cur_mod;
+    c.cur_mod = g.module;
+    c.making.push(id * 2);
+    b.check_fn_decl(id);
+    discard c.making.pop();
+    c.cur_mod = saved_mod;
+    c.type_scope = saved_scope;
+    array<cdiag> found = c.diags;
+    c.diags = saved_diags;
+    foreach (found as d) {
+        if (d.file == at.f && d.lo == at.lo && d.hi == at.hi) {
+            // A part that cannot be converted: already said where the
+            // program used the library.
+            cdiag e = d;
+            if (g.part_of != "") {
+                e.notes.push("it is part of `{g.part_of}`");
+            }
+            c.diags.push(e);
+        } elseif (!d.warning) {
+            c.error(at.f, at.lo, at.hi, "internal error in the {g.what} code for `{g.shown}`: {d.message}\n{src}");
+        }
+    }
+    return id;
+}
+
+// `__fdefault_R_I` and `__pdefault_F_I`: the default of field `I` of record
+// `R`, or of parameter `I` of function `F`; -1 for any other name.
+fn default_named(bodyck b, string name, int f, int lo, int hi): int {
+    array<string> parts = name.slice(11).split("_");
+    if (parts.length != 2) {
+        return -1;
+    }
+    int a = number(parts.get(0) ?? "");
+    int i = number(parts.get(1) ?? "");
+    int d = -1;
+    if (name.starts_with("__fdefault_")) {
+        d = (b.field_defaults.get(a, [])).get(i) ?? -1;
+    } else {
+        d = b.defaults_of(a).get(i) ?? -1;
+    }
+    return d < 0 ? -1 : b.default_here(d, f, lo, hi);
+}
+
+fn number(string s): int {
+    if (n = int.parse(s) is) {
+        int: return n;
+        default: return -1;
+    }
+}

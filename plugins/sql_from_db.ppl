@@ -1,0 +1,93 @@
+// The `from-db` of `ppl-sqlite` and `ppl-mysql` (section 14.15 of the
+// specification): writes the definitions of a database that exists to an
+// `.sql` file of the project. No rows are read, and nothing in the database
+// changes.
+import sql_check.{count, plan};
+import std.fs;
+import std.path;
+import std.sql.ddl.{table};
+import std.sql.definitions.{piece, piece_kind};
+import std.sql.schema;
+import std.time;
+
+// Where the file goes: the first pattern of the database, whose first `*`
+// becomes `name`.
+fn place(array<string> patterns, string name): !string {
+    foreach (patterns as p) {
+        ?int star = p.find("*");
+        if (!p.starts_with("/") && !p.split("/").contains("..") && star is int && !p.slice(star).contains("/")) {
+            return p.slice(0, star) + name + p.slice(star + 1).replace("*", "");
+        }
+    }
+    return error("where does the file go? `db` in the section [sql] of project.ini has to be a folder of the project, as `db = sql`");
+}
+
+// Tables that the project has already would be there twice.
+fn look_for_tables(plan p, string at): !void {
+    string folder = path.dir_name(path.join(p.folder, at));
+    if (!fs.exists(folder)) {
+        string dir = p.folder;
+        foreach (path.dir_name(at).split("/") as part) {
+            dir = path.join(dir, part);
+            if (!fs.exists(dir)) {
+                try fs.make_dir(dir);
+            }
+        }
+        return;
+    }
+    foreach ((try fs.list(folder)).sorted() as n) {
+        if (n.starts_with(".") || !n.ends_with(".sql")) {
+            continue;
+        }
+        schema.schema s = schema.read([schema.sql_file(name: n, text: try fs.read_text(path.join(folder, n)))], p.of);
+        if (!s.tables().is_empty()) {
+            return error("{n} defines tables already, as `" + (s.tables().first()?.__name ?? "") + "`; from-db begins a project, so nothing was written");
+        }
+    }
+}
+
+// Writes the file and says what is in it; gives the exit code.
+public fn write(plan p, string database, array<piece> all): !int {
+    int tables = all.filter(fn(piece x) => x.kind == piece_kind.table).length;
+    if (tables == 0) {
+        return error("the database has no tables");
+    }
+    time.datetime now = time.now().in_zone(time.local_zone());
+    string safe = "";
+    foreach (database.chars() as c) {
+        safe += c.is_letter() || c >= "0" && c <= "9" ? c.lower() : "_";
+    }
+    string at = try place(p.db.patterns, now.format("Y_m_d") + "_" + safe);
+    try look_for_tables(p, at);
+    string text = "-- timestamp: " + now.format("Y-m-d H:i") + "\n-- The tables of `" + database.replace("\n", " ") + "`, written by from-db.\n";
+    foreach (all as x) {
+        if (x.kind != piece_kind.left_out) {
+            // A comment in the last line would hide the `;`.
+            bool remark = (x.text.lines().last() ?? "").contains("--");
+            text += "\n" + x.text.trim_end() + (remark ? "\n;\n" : ";\n");
+        }
+    }
+    schema.schema s = schema.read([schema.sql_file(name: at, text: text)], p.of);
+    string file = path.join(p.folder, at);
+    if (fs.exists(file)) {
+        return error("there is a file {file} already");
+    }
+    try fs.write_text(file, text);
+    int views = all.filter(fn(piece x) => x.kind == piece_kind.view).length;
+    echo at, ": ", count(tables, "table"), views > 0 ? ", " + count(views, "view") : "", "\n";
+    foreach (s.problems as e) {
+        array<string> before = [];
+        if (t = string.from_utf8(text.bytes().slice(0, e.lo)) is) {
+            string: before = t.split("\n");
+            error: {}
+        }
+        echo at, ":", before.length, ":", (before.last() ?? "").length + 1, ": warning: ", e.message, "\n";
+    }
+    foreach (["trigger", "routine"] as what) {
+        array<piece> gone = all.filter(fn(piece x) => x.kind == piece_kind.left_out && x.text == what);
+        if (!gone.is_empty()) {
+            echo "not written: ", count(gone.length, what), ", ", gone.map(fn(piece x) => "`" + x.name + "`").join(", "), "\n";
+        }
+    }
+    return 0;
+}

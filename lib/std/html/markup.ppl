@@ -1,0 +1,545 @@
+// std.html.markup: the parts of a `<:html` block with their places in the text, and changes
+// of it that leave everything else as it is written. The HTML designer works with it; the
+// plugin itself has a stricter reader (section 14.17 of the specification).
+import std.html;
+
+// What a part of a block is.
+public enum kind {
+    element;
+    // Text between the tags. One of blanks alone is no part.
+    text;
+    // A comment or a `<!…>`.
+    note;
+}
+
+// An attribute as it is written. `value_at` and `value_end` are the place of the value without
+// its quotes; for one without a value both are the end of the name.
+public record given {
+    string name;
+    string value = "";
+    int at;
+    int end;
+    int value_at;
+    int value_end;
+    // `"`, `'`, or "" for none.
+    string quote = "";
+    bool bare = false;
+}
+
+// A mistake: its place, in characters from 0.
+public record mistake {
+    int at;
+    string message;
+}
+
+// One change: `text` in place of the characters from `from` up to `to`.
+public record edit {
+    int from;
+    int to;
+    string text;
+}
+
+// An element, a text or a comment of a block, with its places.
+public class part {
+    public kind sort = kind.element;
+    // In small letters, and as it is written.
+    public string tag = "";
+    public string written = "";
+    // From its first character to behind its last one.
+    public int at = 0;
+    public int end = 0;
+    // Of an element: behind its opening tag, and where its closing tag starts. For one without
+    // content, both are the end.
+    public int open_end = 0;
+    public int close_at = 0;
+    // Written `<x/>`.
+    public bool closed = false;
+    public array<given> attrs = [];
+    public array<part> parts = [];
+    // Of a text or a note: as it is written.
+    public string text = "";
+
+    construct(kind sort, int at) {
+        this.sort = sort;
+        this.at = at;
+    }
+
+    fn find(string name): ?given {
+        return this.attrs.find(fn(given a) => a.name.lower() == name);
+    }
+
+    // What an attribute says, "" for none.
+    fn get(string name): string {
+        return this.find(name)?.value ?? "";
+    }
+
+    // Whether something can stand in it.
+    fn holds(): bool {
+        return this.sort == kind.element && !html.is_void(this.tag);
+    }
+
+    // Its text when it has nothing else in it; null when it has.
+    fn own_text(): ?string {
+        if (!this.holds() || this.parts.length > 1 || this.parts.any(fn(part p) => p.sort != kind.text)) {
+            return null;
+        }
+        return this.parts.first()?.text ?? "";
+    }
+
+    // The mark of its `prop`, `*`, `?` or `!`, or "".
+    fn mark(): string {
+        string first = this.get("prop").slice(0, 1);
+        return first == "*" || first == "?" || first == "!" ? first : "";
+    }
+}
+
+fn is_letter(string c): bool {
+    return c >= "a" && c <= "z" || c >= "A" && c <= "Z";
+}
+
+fn is_blank(string c): bool {
+    return c == " " || c == "\t" || c == "\r";
+}
+
+fn is_space(string c): bool {
+    return is_blank(c) || c == "\n";
+}
+
+// Reads a block. What is not closed ends with what is around it.
+public class reader {
+    public array<mistake> mistakes = [];
+    readonly array<string> chars;
+    int i = 0;
+
+    construct(array<string> chars) {
+        this.chars = chars;
+    }
+
+    fn peek(int n): string {
+        return this.chars.get(this.i + n) ?? "";
+    }
+
+    fn slice(int from, int to): string {
+        return this.chars.slice(from, to).join("");
+    }
+
+    fn ahead(string s): bool {
+        // Most characters end it here, before anything is copied.
+        return this.peek(0).lower() == s.slice(0, 1) && this.slice(this.i, this.i + s.length).lower() == s;
+    }
+
+    fn read(): array<part> {
+        part root = new part(kind.element, 0);
+        array<part> open = [root];
+        int from = 0;
+        while (this.i < this.chars.length) {
+            string next = this.peek(1);
+            if (this.peek(0) != "<" || !(is_letter(next) || next == "/" || next == "!")) {
+                this.i++;
+                continue;
+            }
+            part top = open.last() ?? root;
+            this.words(top, from, this.i);
+            int at = this.i;
+            if (next == "!") {
+                this.over(this.ahead("<!--") ? "-->" : ">");
+                part n = new part(kind.note, at);
+                n.end = this.i;
+                n.text = this.slice(at, this.i);
+                top.parts.push(n);
+            } elseif (next == "/") {
+                this.i += 2;
+                int name_at = this.i;
+                this.over(">");
+                string name = this.slice(name_at, this.i - 1).trim().lower();
+                int match = -1;
+                foreach (open as n => e) {
+                    if (n > 0 && e.tag == name) {
+                        match = n;
+                    }
+                }
+                if (match < 0) {
+                    this.mistakes.push(mistake(at: at, message: "There is no open `<{name}>` for this `</{name}>`."));
+                }
+                while (match > 0 && open.length > match) {
+                    part e = open.pop() ?? root;
+                    e.close_at = at;
+                    e.end = at;
+                    if (open.length > match) {
+                        this.not_closed(e);
+                    } else {
+                        e.end = this.i;
+                    }
+                }
+            } else {
+                part e = this.element();
+                top.parts.push(e);
+                if (e.closed || html.is_void(e.tag)) {
+                    from = this.i;
+                    continue;
+                }
+                if (e.tag == "script" || e.tag == "style") {
+                    int inside = this.i;
+                    while (this.i < this.chars.length && !this.ahead("</" + e.tag)) {
+                        this.i++;
+                    }
+                    this.words(e, inside, this.i);
+                    e.close_at = this.i;
+                    if (this.i >= this.chars.length) {
+                        this.not_closed(e);
+                    } else {
+                        this.over(">");
+                    }
+                    e.end = this.i;
+                } else {
+                    open.push(e);
+                }
+            }
+            from = this.i;
+        }
+        this.words(open.last() ?? root, from, this.chars.length);
+        foreach (open as n => e) {
+            if (n > 0) {
+                e.close_at = this.chars.length;
+                e.end = this.chars.length;
+                this.not_closed(e);
+            }
+        }
+        return root.parts;
+    }
+
+    fn not_closed(part e) {
+        this.mistakes.push(mistake(at: e.at, message: "`<{e.tag}>` is not closed."));
+    }
+
+    // Goes on to behind `end`.
+    fn over(string end) {
+        int at = this.i;
+        while (this.i < this.chars.length && !this.ahead(end)) {
+            this.i++;
+        }
+        if (this.i >= this.chars.length) {
+            this.mistakes.push(mistake(at: at, message: "A `{end}` is missing."));
+        } else {
+            this.i += end.length;
+        }
+    }
+
+    // A text without the blanks around it.
+    fn words(part to, int from, int until) {
+        int a = from;
+        int z = until;
+        while (a < z && is_space(this.chars.get(a) ?? "")) {
+            a++;
+        }
+        while (z > a && is_space(this.chars.get(z - 1) ?? "")) {
+            z--;
+        }
+        if (a < z) {
+            part t = new part(kind.text, a);
+            t.end = z;
+            t.text = this.slice(a, z);
+            to.parts.push(t);
+        }
+    }
+
+    fn element(): part {
+        part e = new part(kind.element, this.i);
+        this.i++;
+        int from = this.i;
+        while (this.i < this.chars.length && !is_space(this.peek(0)) && this.peek(0) != ">" && this.peek(0) != "/") {
+            this.i++;
+        }
+        e.written = this.slice(from, this.i);
+        e.tag = e.written.lower();
+        while (true) {
+            while (is_space(this.peek(0))) {
+                this.i++;
+            }
+            string c = this.peek(0);
+            if (c == "") {
+                this.mistakes.push(mistake(at: e.at, message: "`<{e.tag}` has no `>`."));
+                e.closed = true;
+                break;
+            }
+            if (c == ">" || c == "/" && this.peek(1) == ">") {
+                e.closed = c == "/";
+                this.i += e.closed ? 2 : 1;
+                break;
+            }
+            this.attribute(e);
+        }
+        e.open_end = this.i;
+        e.close_at = this.i;
+        e.end = this.i;
+        return e;
+    }
+
+    fn attribute(part e) {
+        int at = this.i;
+        while (this.i < this.chars.length && !is_space(this.peek(0)) && !"=>".contains(this.peek(0)) && !(this.peek(0) == "/" && this.peek(1) == ">")) {
+            this.i++;
+        }
+        if (this.i == at) {
+            this.mistakes.push(mistake(at: at, message: "The name of an attribute goes here."));
+            this.i++;
+            return;
+        }
+        string name = this.slice(at, this.i);
+        int name_end = this.i;
+        while (is_space(this.peek(0))) {
+            this.i++;
+        }
+        if (this.peek(0) != "=") {
+            this.i = name_end;
+            e.attrs.push(given(name: name, at: at, end: name_end, value_at: name_end, value_end: name_end, bare: true));
+            return;
+        }
+        this.i++;
+        while (is_space(this.peek(0))) {
+            this.i++;
+        }
+        string quote = this.peek(0);
+        if (quote == "\"" || quote == "'") {
+            this.i++;
+            int from = this.i;
+            while (this.i < this.chars.length && this.peek(0) != quote) {
+                this.i++;
+            }
+            int to = this.i;
+            if (to >= this.chars.length) {
+                this.mistakes.push(mistake(at: from - 1, message: "This quote is not closed."));
+            } else {
+                this.i++;
+            }
+            e.attrs.push(given(name: name, value: this.slice(from, to), at: at, end: this.i, value_at: from, value_end: to, quote: quote));
+            return;
+        }
+        int from = this.i;
+        while (this.i < this.chars.length && !is_space(this.peek(0)) && this.peek(0) != ">" && !(this.peek(0) == "/" && this.peek(1) == ">")) {
+            this.i++;
+        }
+        e.attrs.push(given(name: name, value: this.slice(from, this.i), at: at, end: this.i, value_at: from, value_end: this.i));
+    }
+}
+
+// The tag that is open at the end of a text, or "": what `</` ends there. Tags in comments,
+// scripts and quotes are none.
+public fn open_tag(string text): string {
+    array<string> open = [];
+    array<string> cs = text.chars();
+    int i = 0;
+    while (i < cs.length) {
+        if ((cs.get(i) ?? "") != "<") {
+            i++;
+            continue;
+        }
+        if (cs.slice(i, i + 4).join("") == "<!--") {
+            i = behind(cs, i + 4, "-->");
+            if (i < 0) {
+                return "";
+            }
+            continue;
+        }
+        bool ends = (cs.get(i + 1) ?? "") == "/";
+        int from = i + (ends ? 2 : 1);
+        if (!is_letter(cs.get(from) ?? "")) {
+            i++;
+            continue;
+        }
+        int to = from;
+        while (to < cs.length && !is_space(cs.get(to) ?? "") && !">/".contains(cs.get(to) ?? "")) {
+            to++;
+        }
+        string tag = cs.slice(from, to).join("");
+        // Up to its `>`, which may stand in quotes too.
+        string quote = "";
+        i = to;
+        while (i < cs.length && (quote != "" || (cs.get(i) ?? "") != ">")) {
+            string c = cs.get(i) ?? "";
+            if (quote != "") {
+                quote = c == quote ? "" : quote;
+            } elseif ((c == "\"" || c == "'") && (cs.get(i - 1) ?? "") == "=") {
+                quote = c;
+            }
+            i++;
+        }
+        if (i >= cs.length) {
+            return "";
+        }
+        bool closed = (cs.get(i - 1) ?? "") == "/";
+        i++;
+        if (ends) {
+            while (open.any(fn(string o) => o.lower() == tag.lower()) && (open.pop() ?? tag).lower() != tag.lower()) {}
+        } elseif (!closed && !html.is_void(tag)) {
+            open.push(tag);
+            if (tag.lower() == "script" || tag.lower() == "style") {
+                int end = behind(cs, i, "</" + tag.lower());
+                if (end < 0) {
+                    return tag;
+                }
+                i = end - tag.length - 2;
+            }
+        }
+    }
+    return open.last() ?? "";
+}
+
+fn behind(array<string> cs, int from, string end): int {
+    for (int i = from; i + end.length <= cs.length; i++) {
+        if ((cs.get(i) ?? "").lower() == end.slice(0, 1) && cs.slice(i, i + end.length).join("").lower() == end) {
+            return i + end.length;
+        }
+    }
+    return -1;
+}
+
+// ---------------------------------------------------------- the changes
+
+// Where the line starts that has this character.
+fn line_start(array<string> chars, int at): int {
+    int i = at;
+    while (i > 0 && (chars.get(i - 1) ?? "") != "\n") {
+        i--;
+    }
+    return i;
+}
+
+// The blanks at the start of that line.
+fn indent_of(array<string> chars, int at): string {
+    int from = line_start(chars, at);
+    int i = from;
+    while (is_blank(chars.get(i) ?? "")) {
+        i++;
+    }
+    return chars.slice(from, i).join("");
+}
+
+// Whether only blanks stand before it on its line.
+fn starts_line(array<string> chars, int at): bool {
+    return chars.slice(line_start(chars, at), at).all(fn(string c) => is_blank(c));
+}
+
+fn indented(string written, string indent): string {
+    return written.replace("\n", "\n" + indent);
+}
+
+const string STEP = "    ";
+
+// Gives an element an attribute; null for one without a value, as `required`. A value that
+// needs no quotes stays without them where it had none.
+public fn set_attribute(part p, string name, ?string value): edit {
+    ?given old = p.find(name);
+    bool plain = value is string && value != "" && value.chars().all(fn(string c) => is_letter(c) || c >= "0" && c <= "9" || "-_.*?!#/".contains(c)) && !value.ends_with("/");
+    if (old is given) {
+        if (value is null) {
+            return edit(from: old.at, to: old.end, text: old.name);
+        }
+        string q = plain && old.quote == "" ? "" : (old.quote == "" ? "\"" : old.quote);
+        return edit(from: old.at, to: old.end, text: old.name + "=" + q + value.replace(q == "'" ? "'" : "\"", q == "'" ? "&#39;" : "&quot;") + q);
+    }
+    int at = p.attrs.last()?.end ?? p.at + 1 + p.tag.length;
+    // As the others of the tag are written.
+    string q = plain && !p.attrs.is_empty() && p.attrs.all(fn(given a) => a.quote == "") ? "" : "\"";
+    return edit(from: at, to: at, text: " " + name + (value is null ? "" : "=" + q + value.replace("\"", "&quot;") + q));
+}
+
+// Takes an attribute out with the blanks before it; null when there is none.
+public fn remove_attribute(array<string> chars, part p, string name): ?edit {
+    ?given old = p.find(name);
+    if (old is null) {
+        return null;
+    }
+    int from = old.at;
+    while (from > 0 && is_space(chars.get(from - 1) ?? "")) {
+        from--;
+    }
+    return edit(from: from, to: old.end, text: "");
+}
+
+// What the user reads and types for a text: `<`, `>` and `"` without their names.
+public fn plain_text(string written): string {
+    return written.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"");
+}
+
+// The same for the block. Names as `&copy;` stay what they are.
+public fn written_text(string s): string {
+    return s.replace("<", "&lt;").replace(">", "&gt;");
+}
+
+// Puts another text into an element that has nothing else in it, or in place of a text.
+public fn set_text(part p, string written): edit {
+    if (p.sort != kind.element) {
+        return edit(from: p.at, to: p.end, text: written);
+    }
+    ?part had = p.parts.first();
+    if (had is part) {
+        return edit(from: had.at, to: had.end, text: written);
+    }
+    if (p.closed) {
+        return edit(from: p.open_end - 2, to: p.end, text: ">" + written + "</" + p.tag + ">");
+    }
+    return edit(from: p.open_end, to: p.close_at, text: written);
+}
+
+// A part as it is written, without the indent of the line that it starts on.
+public fn written_part(array<string> chars, part p): string {
+    string indent = indent_of(chars, p.at);
+    return chars.slice(p.at, p.end).join("").split("\n").map(fn(string l) => l.starts_with(indent) ? l.slice(indent.length) : l).join("\n");
+}
+
+// Puts a part, as it is written, into `around`, or into the block for null, before the one with
+// number `index` among `all`, those that are there; after the last one when there is none.
+// `outer` are the blanks before the line that the block starts on, for an empty one.
+public fn insert_part(array<string> chars, ?part around, array<part> all, int index, string written, string outer = ""): edit {
+    // Between words a space would show; between elements in one line there was none.
+    bool lines = around is null || chars.slice(around.at, around.end).contains("\n") && !all.any(fn(part p) => p.sort == kind.text);
+    ?part next = all.get(index);
+    if (next is part) {
+        string indent = indent_of(chars, next.at);
+        string gap = starts_line(chars, next.at) ? (lines ? "\n" + indent : " ") : (next.sort == kind.text ? " " : "");
+        return edit(from: next.at, to: next.at, text: indented(written, indent) + gap);
+    }
+    ?part last = all.last();
+    if (last is part) {
+        string indent = indent_of(chars, last.at);
+        string gap = starts_line(chars, last.at) ? (lines ? "\n" + indent : " ") : (last.sort == kind.text ? " " : "");
+        return edit(from: last.end, to: last.end, text: gap + indented(written, indent));
+    }
+    if (around is null) {
+        string inner = outer + STEP + STEP;
+        return edit(from: 0, to: chars.length, text: "\n" + inner + indented(written, inner) + "\n" + outer + STEP);
+    }
+    string own = indent_of(chars, around.at);
+    string held = starts_line(chars, around.at) ? "\n" + own + STEP + indented(written, own + STEP) + "\n" + own : written;
+    if (around.closed) {
+        return edit(from: around.open_end - 2, to: around.end, text: ">" + held + "</" + around.tag + ">");
+    }
+    return edit(from: around.open_end, to: around.close_at, text: held);
+}
+
+// Takes a part out, with its line when nothing else is on that.
+public fn remove_part(array<string> chars, part p): edit {
+    int next = p.end;
+    while (is_blank(chars.get(next) ?? "")) {
+        next++;
+    }
+    string c = chars.get(next) ?? "";
+    if (starts_line(chars, p.at) && (c == "\n" || c == "")) {
+        return edit(from: line_start(chars, p.at), to: c == "" ? next : next + 1, text: "");
+    }
+    // Of the blanks on both sides one stays.
+    return edit(from: p.at, to: next > p.end && is_space(chars.get(p.at - 1) ?? " ") ? next : p.end, text: "");
+}
+
+// Two changes of the same text as one; they may not overlap.
+public fn joined(array<string> chars, edit a, edit b): edit {
+    edit first = a.from < b.from || a.from == b.from && a.to <= b.to ? a : b;
+    edit second = first == a ? b : a;
+    return edit(from: first.from, to: second.to, text: first.text + chars.slice(first.to, second.from).join("") + second.text);
+}
+
+// The text of a block after a change.
+public fn edited(array<string> chars, edit e): string {
+    return chars.slice(0, e.from).join("") + e.text + chars.slice(e.to).join("");
+}

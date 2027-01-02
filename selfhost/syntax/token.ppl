@@ -1,0 +1,223 @@
+// Tokens (section 2 of the specification), as the lexer gives them.
+
+enum kind {
+    ident;
+    keyword;
+    punct;
+    int_lit;
+    float_lit;
+    duration;
+    str;
+    raw_str;
+    bytes_lit;
+    dsl;
+    elided;
+    eof;
+}
+
+// One name of a `{a.b}` path inside a string, with its place.
+record path_name {
+    string name;
+    int lo;
+    int hi;
+}
+
+// A piece of a double-quoted string: text, or a `{a.b}` path.
+class str_part {
+    array<path_name> path = [];
+    construct(public bool is_text, public string text) {}
+}
+
+// The three delimiter forms of a DSL block (section 14.1).
+enum dsl_form {
+    plain;
+    bracket;
+    brace;
+}
+
+class dsl_block {
+    // Written as `<:` with no name, which means `txt` (section 2.6).
+    bool bare = false;
+    array<string> modes = [];
+    string sep = "";
+    string text = "";
+    dsl_form form = dsl_form.plain;
+    int text_lo = 0;
+    int text_hi = 0;
+    construct(public string name) {}
+}
+
+// A token is a record, so an array of them is one block with no
+// allocation per token. What only some tokens have is in `token_extra`.
+// What stands behind a number: its type, or the unit of a duration.
+const array<string> SUFFIXES = ["", "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128", "f32", "f64", "d", "ns", "us", "ms", "s", "m", "h"];
+
+record token {
+    // Small, as the nodes in ast.ppl are.
+    kind k;
+    int32 lo;
+    int32 hi;
+    // The index of this token's `token_extra` in `lexed.extras`, or -1.
+    int32 extra = -1;
+    // The name, keyword or punctuation; a float's digits without `_`; a
+    // raw string's text.
+    string text = "";
+    // An integer's or duration's value when it fits in 64 bits.
+    uint64 value = 0u64;
+    // `i8` … `u64`, `f32`, `f64` or a duration unit; empty when none.
+    // Its number in `SUFFIXES`.
+    uint8 suffix_no = 0;
+
+    fn suffix(): string {
+        return SUFFIXES.get(this.suffix_no) ?? "";
+    }
+}
+
+// Each of them is one that the lexer knows.
+fn suffix_number(string s): uint8 {
+    return uint8(SUFFIXES.index_of(s) ?? 0);
+}
+
+fn a_token(kind k, int lo, int hi, string text = "", int extra = -1): token {
+    return token(k: k, lo: int32(lo), hi: int32(hi), text: text, extra: int32(extra));
+}
+
+class token_extra {
+    // An integer's value in decimal when it does not fit in 64 bits.
+    string big = "";
+    array<str_part> parts = [];
+    bytes data = b"";
+    ?dsl_block block = null;
+    // `///` documentation lines directly before this token.
+    ?string doc = null;
+    construct() {}
+}
+
+record span {
+    int lo;
+    int hi;
+}
+
+// A change that puts a mistake right, which an editor offers: `text` in the
+// place of bytes `lo` to `hi`. With `lo` -1, `text` is a module to import.
+record fixup {
+    string title;
+    int lo;
+    int hi;
+    string text;
+    // What stands there now, to see that a place in a DSL block really is
+    // the name; "" when nothing has to be checked.
+    string was = "";
+}
+
+record diag {
+    int lo;
+    int hi;
+    string message;
+    array<string> notes = [];
+    array<fixup> fixes = [];
+    // For the text of a `src` block: its file, and the place there.
+    string in_file = "";
+    int in_lo = 0;
+    int in_hi = 0;
+}
+
+// A part of a DSL block's text and what its plugin says that it is.
+record block_token {
+    int lo;
+    int hi;
+    string kind;
+}
+
+class lexed {
+    array<token> tokens = [];
+    array<token_extra> extras = [];
+    array<diag> diags = [];
+    // Every `//`, `///` and `/* */` comment, in source order.
+    array<span> comments = [];
+    construct() {}
+}
+
+// The outcome of `txt_value`: the text, or where the wrong line starts.
+record txtres {
+    bool ok;
+    string s = "";
+    int at = 0;
+}
+
+fn blank(string s, bool cr): bool {
+    bytes b = s.bytes();
+    for (int i = 0; i < b.length; i++) {
+        int c = int(b[i]);
+        if (!(c == 32 || c == 9 || (cr && c == 13))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The text of a `txt` block (section 14.6), or where a line starts left
+// of the closing line's indentation.
+fn txt_value(dsl_block d): txtres {
+    string t = d.text;
+    int base = 0;
+    bool sep_nl = d.sep.ends_with("\n");
+    if (!(d.form == dsl_form.plain && sep_nl)) {
+        ?int nl = t.find("\n");
+        if (nl is int) {
+            if (blank(t.slice(0, nl), true)) {
+                base = nl + 1;
+                t = t.slice(nl + 1);
+            }
+        }
+    }
+    int last = -1;
+    for (int i = t.length - 1; i >= 0; i--) {
+        if (t.slice(i, i + 1) == "\n") {
+            last = i;
+            break;
+        }
+    }
+    if (last < 0) {
+        // The closing line right after the opening one: no lines.
+        bool opened = base > 0 || (d.form == dsl_form.plain && sep_nl);
+        if (opened && blank(t, false)) {
+            return txtres(ok: true, s: "");
+        }
+        return txtres(ok: true, s: t);
+    }
+    string indent = t.slice(last + 1);
+    if (!blank(indent, false)) {
+        return txtres(ok: true, s: t);
+    }
+    string body = t.slice(0, last);
+    if (body.ends_with("\r")) {
+        body = body.slice(0, body.length - 1);
+    }
+    if (indent == "") {
+        return txtres(ok: true, s: body);
+    }
+    string out = "";
+    int at = 0;
+    array<string> lines = body.split("\n");
+    for (int i = 0; i < lines.length; i++) {
+        string line = lines.get(i) ?? "";
+        if (i > 0) {
+            out += "\n";
+        }
+        if (line.starts_with(indent)) {
+            out += line.slice(indent.length);
+        } else {
+            string tl = line.ends_with("\r") ? line.slice(0, line.length - 1) : line;
+            if (blank(tl, false)) {
+                if (line.ends_with("\r")) {
+                    out += "\r";
+                }
+            } else {
+                return txtres(ok: false, at: base + at);
+            }
+        }
+        at += line.length + 1;
+    }
+    return txtres(ok: true, s: out);
+}

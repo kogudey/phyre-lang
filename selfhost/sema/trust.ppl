@@ -1,0 +1,1629 @@
+// What is known of a class field that can change (section 7.2): the part
+// that has to look at what runs between a check and a use.
+//
+// A field that can change keeps its declared type in the checked program.
+// The flow of a body has what a test with `is` or an assignment says of it
+// (`flowst.fields`), and where the code needs the narrower type, `open`
+// makes an `X_NARROW` with a claim: that the field still holds a value of
+// that type. Code that asks for no narrower type asks for no claim, so
+// nothing that is accepted without this changes its meaning.
+//
+// Each body has a journal of what runs in it and may change a field: calls,
+// assignments, resources that close. Every entry names the one before it, a
+// place where two ways meet names both, and a loop stands for all that is
+// in it. When the body has been checked, `settle` goes back from each claim
+// to where what is known came from. An assignment on the way is judged
+// there. What a call may do is known only after every body, so `check`, one
+// of the passes, judges the calls: with what each function assigns itself
+// (`notes.ppl`) and through everything it calls.
+//
+// An assignment counts for a field of every object, since two names may
+// stand for one object. What cannot be followed ends what is known.
+import sema.matrix;
+import sema.types;
+import sema.types.{ty};
+import sema.load.{file};
+import sema.checker.{checker, fld, finfo, clsinfo, recinfo};
+import sema.body;
+import sema.body.{bodyck, bcx, cres};
+import sema.hir.{hx, plc, sx, fnbody, X_LOCAL, X_DEREF, X_FIELD, X_OBJFIELD, X_STATIC, X_INDEX, X_NARROW, X_COERCE, X_CALL, X_NEW, X_VIRTUAL, X_IFACECALL, X_CALLVALUE, X_COLL, X_COLLMUT, X_SPAWN, X_PLACEADDR, P_LOCAL, P_DEREF, P_FIELD, P_INDEX, P_OBJFIELD, P_STATIC, OPENED, M_PROVEN, M_DISCARD, S_LET, S_ASSIGN, S_ASSIGNOP, S_CLOSE};
+import sema.walk.{visitor, root};
+import sema.effects.{bits, WORD, spread_bits, calls_of, takes_function, given_functions, KEPT, destructs, runnable};
+import sema.notes.{notes, note};
+
+// What is known of a place: its type `ty`, by a test or an assignment that
+// came right after one of the entries `since`. `needs` are claims that have
+// to hold too: `b.x = a.x` tells as much of `b.x` as is true of `a.x`.
+record held {
+    int ty;
+    int decl;
+    array<int> since = [];
+    array<int> needs = [];
+}
+
+// A read of a place of which something is known, after entry `at`.
+record cand {
+    string slot;
+    held h;
+    int at;
+}
+
+// The kinds of entries.
+const int E_START = 0;
+// Two ways meet.
+const int E_JOIN = 1;
+// A loop: all entries from this one up to `x`, or to the last while the loop
+// is being checked, may have come before.
+const int E_LOOP = 2;
+// Expression `x` calls something.
+const int E_CALL = 3;
+// Place `x` gets a value of type `ty`; of type `alt` if `claim` holds.
+const int E_WRITE = 4;
+// Local `x` gets another value.
+const int E_LOCAL = 5;
+// A resource in a value of type `ty` closes.
+const int E_CLOSE = 6;
+// A lock is taken or let go of, and other threads may change its data.
+const int E_LOCK = 7;
+// A method changes the collection at place `x`, as `alt` says (`moves`).
+const int E_MUT = 8;
+
+record entry {
+    int k;
+    int prev;
+    int other = -1;
+    int x = -1;
+    int ty = -1;
+    int alt = -1;
+    int claim = -1;
+    // The slot that a write fills, when it can be told.
+    string slot = "";
+    int f = 0;
+    int lo = 0;
+    int hi = 0;
+}
+
+// That a place has type `ty` where it is read, after each of the entries
+// `at`. One that is `loose` counts without an expression.
+record claim {
+    string slot;
+    held h;
+    array<int> at;
+    string what;
+    int f;
+    int lo;
+    int hi;
+    bool loose = false;
+}
+
+class journal {
+    array<entry> all = [entry(k: E_START, prev: -1)];
+    array<claim> claims = [];
+    // By expression.
+    map<int, cand> cands = [];
+    // The types of the resources that this body closes, innermost last.
+    array<int> closing = [];
+    construct() {}
+}
+
+// What is left to judge of a claim once its body is checked: whether the
+// calls `calls` and the ends of resources of the types `closes` leave `slot`
+// with type `ty`. The calls `turns` are in a loop around the use. `lead` says
+// where that place came in, when it is not the one that is read.
+record trial {
+    string slot;
+    int ty;
+    string what;
+    string lead = "";
+    array<int> calls = [];
+    set<int> turns = set();
+    array<int> closes = [];
+    // It is only that an element is there.
+    bool there = false;
+}
+
+record doubt {
+    string what;
+    int ty;
+    int decl;
+    int f;
+    int lo;
+    int hi;
+    array<trial> trials = [];
+}
+
+// How a function assigns a field, as part of one number: the member of the
+// field's union that it gives, from 0, or one of these.
+const int G_PART = 253;
+const int G_ANY = 254;
+const int G_UNKNOWN = 255;
+
+// Elements go or come where they were not: `pop`, `remove`, `clear`. Or
+// they only get other values or places: `sort`, `insert`, `a[i] = x`.
+const int G_SHRINK = 251;
+const int G_MOVE = 252;
+// Added to the number of a static property, which a class counts apart.
+const int STATICS = 16777216;
+
+fn gives(int cls, int field, int how): int {
+    return (cls << 34) | (field << 8) | how;
+}
+
+// ------------------------------------------------------------ places
+
+// One step of a path (`body.path_field` and those beside it): `k` is `b` for
+// a field of a record, `c` for one of an object that keeps its value and `d`
+// for one that can change, a static property too; `a` for the element with
+// key `key` of a collection. `l` stands last: not for an element, but for
+// index `key` being below the length.
+record step {
+    string k;
+    int cls = -1;
+    int i = 0;
+    string key = "";
+}
+
+fn step_of(string k, int cls, int i): string {
+    return k + (k == "b" ? "" : body.pad(cls, 10)) + body.pad(i, 10);
+}
+
+fn step_to(string k, string key): string {
+    return k + body.pad(key.length, 10) + key;
+}
+
+// How a path begins that starts at a class.
+const string NO_LOCAL = "1----------";
+
+fn steps_of(string slot): array<step> {
+    array<step> out = [];
+    if (!slot.starts_with("1")) {
+        return out;
+    }
+    int at = 11;
+    while (at < slot.length) {
+        string k = slot.slice(at, at + 1);
+        if (k == "b") {
+            out.push(step(k: k, i: body.num(slot.slice(at + 1, at + 11))));
+            at += 11;
+        } elseif (k == "a" || k == "l") {
+            int n = body.num(slot.slice(at + 1, at + 11));
+            out.push(step(k: k, key: slot.slice(at + 11, at + 11 + n)));
+            at += 11 + n;
+        } else {
+            out.push(step(k: k, cls: body.num(slot.slice(at + 1, at + 11)), i: body.num(slot.slice(at + 11, at + 21))));
+            at += 21;
+        }
+    }
+    return out;
+}
+
+fn root_of(string slot): int {
+    return slot.starts_with("0") ? body.num(slot.slice(1)) : body.path_root(slot);
+}
+
+// Whether field `i` of class `cls`, read from `object`, keeps its value.
+fn keeps_value(bodyck b, bcx cx, int object, int cls, int i): bool {
+    hx o = b.h(object);
+    clsinfo ci = b.c.cls(cls);
+    finfo fi = ci.fmap.get((ci.fields.get(i) ?? fld(name: "", ty: 0)).name, b.no_f());
+    // `construct` still sets those of its own object.
+    bool own = cx.ctor_of >= 0 && o.k == X_LOCAL && o.iv == cx.this_local;
+    return fi.ro && fi.cls == cls && fi.index == i && !own;
+}
+
+// The place that expression `x` reads, as a path from a variable through
+// fields of any kind, or "".
+fn way(bodyck b, bcx cx, int x): string {
+    hx e = b.h(x);
+    if (e.k == X_LOCAL || e.k == X_DEREF) {
+        return body.path_local(e.iv);
+    } elseif (e.k == X_NARROW) {
+        return way(b, cx, e.a);
+    } elseif (e.k == X_FIELD) {
+        string p = way(b, cx, e.a);
+        return p == "" ? "" : p + step_of("b", -1, e.iv);
+    } elseif (e.k == X_OBJFIELD) {
+        string p = way(b, cx, e.a);
+        return p == "" ? "" : p + step_of(keeps_value(b, cx, e.a, e.b, e.iv) ? "c" : "d", e.b, e.iv);
+    } elseif (e.k == X_STATIC) {
+        return NO_LOCAL + step_of("d", e.b, STATICS + e.iv);
+    } elseif (e.k == X_INDEX) {
+        string k = b.key_of(e.b);
+        string p = k == "" ? "" : way(b, cx, e.a);
+        return p == "" ? "" : p + step_to("a", k);
+    }
+    return "";
+}
+
+// Whether something of an object or a class is on path `p`; what is known of
+// other paths is in the flow alone.
+fn has_field(string p): bool {
+    return p != "" && steps_of(p).any(fn(step s) => s.k == "c" || s.k == "d");
+}
+
+// The path of a collection in a field, or "".
+fn coll_way(bodyck b, bcx cx, int x): string {
+    string p = way(b, cx, x);
+    return has_field(p) ? p : "";
+}
+
+// What is known of index `key` of the collection at path `p`, once a
+// comparison says that it is below the length.
+fn below(bcx cx, string p, string key): body.fact {
+    return body.fact(k: body.F_FIELD, slot: p + step_to("l", key), h: held(ty: types.BOOL, decl: types.INT, since: [cx.flow.ev]));
+}
+
+// Where the flow itself forgets what ends the slot: a local is a key in it, or
+// an element of a collection that a local holds is on the way.
+fn in_flow(string slot): bool {
+    foreach (steps_of(slot) as s) {
+        if (s.k == "a" || s.k == "l") {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Local `l` gets another value: it is no longer the key that it was.
+fn forget_key(bcx cx, int l) {
+    if (cx.flow.fields.is_empty()) {
+        return;
+    }
+    foreach (cx.flow.fields.keys() as s) {
+        if (steps_of(s).any(fn(step x) => body.key_local_id(x.key) == l)) {
+            discard cx.flow.fields.remove(s);
+        }
+    }
+}
+
+// Local `l` got less, so what it was below, it still is; but it names another
+// element.
+fn forget_elem_key(bcx cx, int l) {
+    if (cx.flow.fields.is_empty()) {
+        return;
+    }
+    foreach (cx.flow.fields.keys() as s) {
+        if (steps_of(s).any(fn(step x) => x.k == "a" && body.key_local_id(x.key) == l)) {
+            discard cx.flow.fields.remove(s);
+        }
+    }
+}
+
+// Local `l` got `by` more, a constant: `i + 1` is what `i` was before `i--`.
+fn shift_key(bcx cx, int l, int by) {
+    if (cx.flow.fields.is_empty()) {
+        return;
+    }
+    forget_elem_key(cx, l);
+    map<string, held> now = [];
+    foreach (cx.flow.fields as s => h) {
+        ?step last = steps_of(s).last();
+        if (last is step && last.k == "l" && body.key_local_id(last.key) == l) {
+            int more = body.key_by(last.key) - by;
+            if (more >= -body.NEAR && more <= body.NEAR) {
+                now[s.slice(0, s.length - 11 - last.key.length) + step_to("l", body.key_near(l, more))] = h;
+            }
+        } else {
+            now[s] = h;
+        }
+    }
+    cx.flow.fields = now;
+}
+
+// The slot that says that index `x` of the collection at path `at` is below
+// its length, by itself or by an index near it; or "".
+fn beside(bodyck b, bcx cx, string at, int x): string {
+    if (at == "") {
+        return "";
+    }
+    body.near n = b.index_near(x, at);
+    if (!b.at_least_zero(cx, n)) {
+        return "";
+    }
+    string head = at + "l";
+    foreach (cx.flow.fields as s => h) {
+        if (s.starts_with(head)) {
+            string k = s.slice(head.length + 10);
+            if (k.length == body.num(s.slice(head.length, head.length + 10)) && b.says_of(k, n)) {
+                return s;
+            }
+        }
+    }
+    return "";
+}
+
+// The elements of the collections in local `l` may be others.
+fn forget_elems(bcx cx, int l) {
+    if (cx.flow.fields.is_empty()) {
+        return;
+    }
+    foreach (cx.flow.fields.keys() as s) {
+        if (s.starts_with("1") && root_of(s) == l) {
+            foreach (steps_of(s) as x) {
+                if (x.k == "c" || x.k == "d") {
+                    break;
+                } elseif (x.k == "a" || x.k == "l") {
+                    discard cx.flow.fields.remove(s);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn way_of_place(bodyck b, bcx cx, int pi): string {
+    plc p = b.pl(pi);
+    if (p.k == P_LOCAL || p.k == P_DEREF) {
+        return body.path_local(p.a);
+    } elseif (p.k == P_FIELD) {
+        string s = way_of_place(b, cx, p.a);
+        return s == "" || p.cls == OPENED ? s : s + step_of("b", -1, p.b);
+    } elseif (p.k == P_OBJFIELD) {
+        string s = way(b, cx, p.a);
+        return s == "" ? "" : s + step_of("d", p.cls, p.b);
+    } elseif (p.k == P_STATIC) {
+        return NO_LOCAL + step_of("d", p.a, STATICS + p.b);
+    } elseif (p.k == P_INDEX) {
+        string k = b.key_of(p.b);
+        string s = k == "" ? "" : way_of_place(b, cx, p.a);
+        return s == "" ? "" : s + step_to("a", k);
+    }
+    return "";
+}
+
+// The field or static property that a place is in: `i` as in a step, and
+// `cls` -1 when there is none.
+record owner {
+    int cls = -1;
+    int i = -1;
+}
+
+fn owner_of(bodyck b, int p): owner {
+    plc r = root(b, p);
+    if (r.k == P_OBJFIELD) {
+        return owner(cls: r.cls, i: r.b);
+    } elseif (r.k == P_STATIC) {
+        return owner(cls: r.a, i: STATICS + r.b);
+    }
+    return owner();
+}
+
+fn field_at(checker c, int cls, int i): fld {
+    fld none = fld(name: "", ty: 0);
+    return i >= STATICS ? c.cls(cls).statics.get(i - STATICS) ?? none : c.cls(cls).fields.get(i) ?? none;
+}
+
+// The field of fact `k` (`gives`).
+fn field_in(checker c, int k): string {
+    return field_at(c, k >> 34, (k >> 8) & 0x3ffffff).name;
+}
+
+// Whether place `p` is an element, or in one.
+fn indexed(bodyck b, int p): bool {
+    plc x = b.pl(p);
+    return x.k == P_INDEX || x.k == P_FIELD && indexed(b, x.a);
+}
+
+// What method `m` does to the elements that a collection has, or -1.
+fn moves(string m): int {
+    if (m == "push" || m == "push_all" || m == "add") {
+        return -1;
+    }
+    return m == "insert" || m == "reverse" || m.starts_with("sort") ? G_MOVE : G_SHRINK;
+}
+
+// The slot of a field that can change, or of one inside it, that `x` reads;
+// or "". A resource stays with its owner, so its field is left as it is.
+fn slot(bodyck b, bcx cx, int x): string {
+    hx e = b.h(x);
+    if (e.k == X_NARROW) {
+        return slot(b, cx, e.a);
+    } elseif ((e.k != X_FIELD && e.k != X_OBJFIELD && e.k != X_STATIC && e.k != X_INDEX) || !b.c.t.is_union(e.ty) || b.c.t.holds_resource(e.ty)) {
+        return "";
+    }
+    string s = way(b, cx, x);
+    if (s == "") {
+        return "";
+    }
+    // The flow has those of a record, and what keeps its value.
+    bool elem = false;
+    bool kept = false;
+    foreach (steps_of(s) as at) {
+        if (at.k == "d") {
+            return s;
+        }
+        elem = elem || at.k == "a";
+        kept = kept || at.k == "c";
+    }
+    return elem && kept ? s : "";
+}
+
+// A key as the source would write it.
+fn shown_key(bodyck b, bcx cx, int x): string {
+    hx e = b.h(x);
+    if (e.k == X_LOCAL) {
+        return cx.local(e.iv).name;
+    } elseif (e.k == X_NARROW || e.k == X_COERCE) {
+        return shown_key(b, cx, e.a);
+    }
+    string k = b.key_of(x);
+    if (body.key_is_int(k)) {
+        return string(body.key_int_value(k));
+    }
+    if (k.starts_with("2")) {
+        return "\"" + k.slice(1) + "\"";
+    }
+    ?file at = b.c.files.get(e.f);
+    if (at is file && e.hi > e.lo && e.hi - e.lo <= 30) {
+        string|error text = string.from_utf8(at.src.slice(e.lo, e.hi));
+        if (text is string && !text.contains("\n")) {
+            return text;
+        }
+    }
+    return "…";
+}
+
+fn shown_static(bodyck b, int cls, int i): string {
+    string n = b.c.cls(cls).name;
+    string f = field_at(b.c, cls, STATICS + i).name;
+    return n.starts_with("module ") ? f : "{n}.{f}";
+}
+
+// A place as the source would write it.
+fn shown(bodyck b, bcx cx, int x): string {
+    hx e = b.h(x);
+    if (e.k == X_LOCAL || e.k == X_DEREF) {
+        string n = cx.local(e.iv).name;
+        return n.starts_with("_tmp") ? "it" : n;
+    } elseif (e.k == X_NARROW || e.k == X_COERCE) {
+        return shown(b, cx, e.a);
+    } elseif (e.k == X_OBJFIELD) {
+        return shown(b, cx, e.a) + "." + (b.c.cls(e.b).fields.get(e.iv) ?? fld(name: "", ty: 0)).name;
+    } elseif (e.k == X_FIELD) {
+        ty r = b.c.t.get(b.h(e.a).ty);
+        recinfo ri = b.c.records.get(r.a) ?? b.c.no_record;
+        return shown(b, cx, e.a) + "." + (r.k == types.K_RECORD ? (ri.fields.get(e.iv) ?? fld(name: "", ty: 0)).name : "");
+    } elseif (e.k == X_STATIC) {
+        return shown_static(b, e.b, e.iv);
+    } elseif (e.k == X_INDEX) {
+        return shown(b, cx, e.a) + "[" + shown_key(b, cx, e.b) + "]";
+    }
+    return "this value";
+}
+
+fn shown_place(bodyck b, bcx cx, int pi): string {
+    plc p = b.pl(pi);
+    if (p.k == P_OBJFIELD) {
+        return shown(b, cx, p.a) + "." + (b.c.cls(p.cls).fields.get(p.b) ?? fld(name: "", ty: 0)).name;
+    } elseif (p.k == P_STATIC) {
+        return shown_static(b, p.a, p.b);
+    } elseif (p.k == P_INDEX) {
+        return shown_place(b, cx, p.a) + "[" + shown_key(b, cx, p.b) + "]";
+    } elseif (p.k == P_FIELD && p.cls == OPENED) {
+        return shown_place(b, cx, p.a);
+    } elseif (p.k == P_FIELD) {
+        ty r = b.c.t.get(b.place_ty(cx, p.a));
+        recinfo ri = b.c.records.get(r.a) ?? b.c.no_record;
+        return shown_place(b, cx, p.a) + "." + (r.k == types.K_RECORD ? (ri.fields.get(p.b) ?? fld(name: "", ty: 0)).name : "");
+    } elseif (p.k == P_LOCAL || p.k == P_DEREF) {
+        return cx.local(p.a).name;
+    }
+    return "a field";
+}
+
+// ------------------------------------------------------------ the journal
+
+fn add(bcx cx, entry e) {
+    entry x = e;
+    x.prev = cx.flow.ev;
+    cx.j.all.push(x);
+    cx.flow.ev = cx.j.all.length - 1;
+}
+
+// Where two ways meet: the entry for both.
+fn meet(bcx cx, int a, int c): int {
+    if (a == c) {
+        return a;
+    }
+    cx.j.all.push(entry(k: E_JOIN, prev: a, other: c));
+    return cx.j.all.length - 1;
+}
+
+// What is known where two ways meet, after entry `ev`: what is known on both,
+// `x` on one that ends with entry `at_x`, and `y` on one that ends with `at_y`.
+fn both(bodyck b, bcx cx, map<string, held> x, int at_x, map<string, held> y, int at_y, int ev): map<string, held> {
+    map<string, held> out = [];
+    if (x.is_empty() || y.is_empty()) {
+        return out;
+    }
+    foreach (body.sorted(x.keys()) as s) {
+        if (y.has(s)) {
+            held h = both_held(b, cx, s, x.get(s, no_held()), at_x, y.get(s, no_held()), at_y, ev);
+            if (h.ty != h.decl) {
+                out[s] = h;
+            }
+        }
+    }
+    return out;
+}
+
+// A claim that no expression makes, for others that need it.
+fn part(bcx cx, string s, held h, int at): int {
+    cx.j.claims.push(claim(slot: s, h: h, at: [at], what: "", f: 0, lo: 0, hi: 0));
+    return cx.j.claims.length - 1;
+}
+
+fn no_held(): held {
+    return held(ty: 0, decl: 0);
+}
+
+// What is known of slot `s` after entry `ev`, where a way on which `p` is known
+// and that ends with entry `at_p` meets one with `q` and `at_q`.
+//
+// Each way answers for itself. The entries that both facts rest on cannot go
+// into one list: an entry on the first way may stand before the two ways part,
+// and then says nothing of the second.
+//
+//     if (a.f is node) {
+//         a.f = null;
+//         if (a.f is node) {}     // known again, but on one way only
+//         a.f.g;                  // refused
+//     }
+fn both_held(bodyck b, bcx cx, string s, held p, int at_p, held q, int at_q, int ev): held {
+    if (p == q) {
+        return p;
+    }
+    int ty = b.c.t.union([p.ty, q.ty]);
+    if (ty == p.decl) {
+        return held(ty: ty, decl: ty);
+    }
+    return held(ty: ty, decl: p.decl, since: [ev], needs: [part(cx, s, p, at_p), part(cx, s, q, at_q)]);
+}
+
+fn with_all(array<int> a, array<int> c): array<int> {
+    array<int> out = a;
+    foreach (c as x) {
+        if (!out.contains(x)) {
+            out.push(x);
+        }
+    }
+    return out;
+}
+
+// A loop begins; `end_loop` gets what this gives.
+fn begin_loop(bcx cx): int {
+    add(cx, entry(k: E_LOOP, prev: 0));
+    return cx.flow.ev;
+}
+
+fn end_loop(bcx cx, int at) {
+    entry e = cx.j.all.get(at) ?? entry(k: E_START, prev: -1);
+    e.x = cx.j.all.length;
+    discard cx.j.all[at] = e;
+}
+
+// Expression `x` was just made, of a kind that can run code of the program.
+fn ran(bodyck b, int x, hx e) {
+    bcx cx = b.on;
+    int k = e.k;
+    if (k == X_COLLMUT && moves(e.s) >= 0 && owner_of(b, e.a).cls >= 0) {
+        add(cx, entry(k: E_MUT, prev: 0, x: e.a, alt: moves(e.s), f: e.f, lo: e.lo, hi: e.hi));
+    }
+    bool call = k == X_CALL || k == X_NEW || k == X_VIRTUAL || k == X_IFACECALL || k == X_CALLVALUE || k == X_SPAWN;
+    if (!call && k != X_PLACEADDR && !(k == X_COLL && (e.s == "sorted" || takes_function(b, e))) && !(k == X_COLLMUT && (e.s == "sort" || takes_function(b, e)))) {
+        return;
+    }
+    if (k == X_PLACEADDR) {
+        plc p = b.pl(e.a);
+        if (p.k == P_LOCAL || p.k == P_DEREF) {
+            add(cx, entry(k: E_LOCAL, prev: 0, x: p.a, f: e.f, lo: e.lo, hi: e.hi));
+        } else {
+            add(cx, entry(k: E_WRITE, prev: 0, x: e.a, ty: types.UNKNOWN, f: e.f, lo: e.lo, hi: e.hi));
+        }
+        return;
+    }
+    if (call && b.c.t.holds_resource(e.ty)) {
+        // Closed when the statement ends, unless something takes it.
+        cx.j.closing.push(e.ty);
+    }
+    add(cx, entry(k: E_CALL, prev: 0, x: x, f: e.f, lo: e.lo, hi: e.hi));
+}
+
+// The resources that this body got since there were `n` close, or may, here.
+// They are done with when `gone`.
+fn closed(bcx cx, int n, bool gone) {
+    if (cx.j.closing.length <= n) {
+        return;
+    }
+    foreach (cx.j.closing.slice(n) as t) {
+        add(cx, entry(k: E_CLOSE, prev: 0, ty: t));
+    }
+    if (gone) {
+        cx.j.closing.truncate(n);
+    }
+}
+
+// The same after condition `r`, where it is true and where it is false.
+fn closed_after(bcx cx, int n, cres r): cres {
+    if (cx.j.closing.length <= n) {
+        return r;
+    }
+    cres out = r;
+    int end = cx.flow.ev;
+    if (r.at_t >= 0) {
+        cx.flow.ev = r.at_t;
+        closed(cx, n, false);
+        out.at_t = cx.flow.ev;
+    }
+    if (r.at_f >= 0) {
+        cx.flow.ev = r.at_f;
+        closed(cx, n, false);
+        out.at_f = cx.flow.ev;
+    }
+    cx.flow.ev = end;
+    closed(cx, n, false);
+    return out;
+}
+
+fn locks(bcx cx, int f, int lo, int hi) {
+    add(cx, entry(k: E_LOCK, prev: 0, f: f, lo: lo, hi: hi));
+}
+
+// The value inside implicit conversions.
+fn plain(bodyck b, int x): int {
+    int at = x;
+    while (b.h(at).k == X_COERCE) {
+        at = b.h(at).a;
+    }
+    return at;
+}
+
+// Whether knowing type `t` of a place declared `decl` helps any code: `null`
+// alone does not.
+fn helps(bodyck b, int t, int decl): bool {
+    return t != decl && t != types.NEVER && t != types.UNKNOWN && b.c.t.members(t).any(fn(int m) => m != types.NULL && m != types.UNDEFINED);
+}
+
+// Statement `s` was just added to the body.
+fn done(bodyck b, bcx cx, sx s) {
+    if (s.k == S_CLOSE) {
+        add(cx, entry(k: E_CLOSE, prev: 0, ty: cx.declared_ty(s.a), f: s.f, lo: s.lo, hi: s.hi));
+        return;
+    } elseif (s.k == S_LET) {
+        learn_local(b, cx, s.a, s.b);
+        return;
+    } elseif (s.k != S_ASSIGN && s.k != S_ASSIGNOP) {
+        return;
+    }
+    plc p = b.pl(s.a);
+    types.types t = b.c.t;
+    if (p.k == P_LOCAL || p.k == P_DEREF) {
+        if (s.k == S_ASSIGN) {
+            int k = t.kind(cx.declared_ty(p.a));
+            if (k == types.K_CLASS || k == types.K_IFACE || k == types.K_UNION || k == types.K_HANDLE) {
+                add(cx, entry(k: E_LOCAL, prev: 0, x: p.a, f: s.f, lo: s.lo, hi: s.hi));
+            }
+            if (p.k == P_LOCAL) {
+                learn_local(b, cx, p.a, s.b);
+            }
+        }
+        return;
+    }
+    if (owner_of(b, s.a).cls < 0) {
+        return;
+    }
+    // A resource field closes the resource that it had.
+    int decl = b.place_ty(cx, s.a);
+    if (t.holds_resource(decl)) {
+        add(cx, entry(k: E_CLOSE, prev: 0, ty: decl, f: s.f, lo: s.lo, hi: s.hi));
+    }
+    int v = plain(b, s.b);
+    entry e = entry(k: E_WRITE, prev: 0, x: s.a, ty: s.k == S_ASSIGNOP ? s.c : b.ty_of(v), slot: p.k == P_INDEX && p.miss == M_DISCARD ? "" : way_of_place(b, cx, s.a), f: s.f, lo: s.lo, hi: s.hi);
+    int now = e.ty;
+    if (s.k == S_ASSIGN && cx.j.cands.has(v)) {
+        e.claim = claim_of(b, cx, v);
+        e.alt = cand_of(cx, v).h.ty;
+        now = e.alt;
+    }
+    add(cx, e);
+    now = t.is_union(decl) ? t.intersect(decl, now) : decl;
+    if (p.k == P_INDEX) {
+        // It is there now, too.
+        decl = with_miss(b, cx, p.a, decl);
+    }
+    if (e.slot != "" && helps(b, now, decl) && !t.holds_resource(decl)) {
+        cx.flow.fields[e.slot] = held(ty: now, decl: decl, since: [cx.flow.ev], needs: e.claim >= 0 ? [e.claim] : []);
+    }
+}
+
+// Local `l` got the value `x`: as much is known of it as of the field that
+// `x` reads. What an own test or a value of a narrower type says of a local
+// is in `flowst.narrow`, and comes first.
+fn learn_local(bodyck b, bcx cx, int l, int x) {
+    if (x < 0 || cx.j.cands.is_empty()) {
+        return;
+    }
+    int v = plain(b, x);
+    if (!cx.j.cands.has(v) || cx.flow.narrow.has(body.slot_local(l))) {
+        return;
+    }
+    int decl = cx.declared_ty(l);
+    int now = b.c.t.intersect(decl, cand_of(cx, v).h.ty);
+    if (b.c.t.is_union(decl) && helps(b, now, decl)) {
+        cx.flow.fields[body.slot_local(l)] = held(ty: now, decl: decl, since: [cx.flow.ev], needs: [claim_of(b, cx, v)]);
+    }
+}
+
+// The type that reading an element of type `t` of the collection at place `p`
+// has, where it may miss.
+fn with_miss(bodyck b, bcx cx, int p, int t): int {
+    return b.c.t.union([t, b.c.t.kind(b.place_ty(cx, p)) == types.K_MAP ? b.key_error_ty() : b.index_error_ty()]);
+}
+
+// ------------------------------------------------------------ what is known
+
+// Expression `x` reads a field, or a local: notes what is known of it here.
+fn note_read(bodyck b, bcx cx, int x) {
+    if (cx.flow.fields.is_empty()) {
+        return;
+    }
+    hx e = b.h(x);
+    string s = e.k == X_LOCAL ? body.slot_local(e.iv) : slot(b, cx, x);
+    if (s != "" && cx.flow.fields.has(s)) {
+        cx.j.cands[x] = cand(slot: s, h: cx.flow.fields.get(s, no_held()), at: cx.flow.ev);
+    } elseif (e.k == X_INDEX && b.has_miss(e.ty)) {
+        string under = beside(b, cx, way(b, cx, e.a), e.b);
+        if (under != "") {
+            held h = cx.flow.fields.get(under, no_held());
+            h.ty = b.c.t.minus(e.ty, b.index_error_ty());
+            h.decl = e.ty;
+            cx.j.cands[x] = cand(slot: under, h: h, at: cx.flow.ev);
+        }
+    }
+}
+
+// Proves the indexes in place `pi` by what is known of fields, as far as
+// that goes. A write needs no more than that the element is there.
+fn prove(bodyck b, bcx cx, int pi, int f, int lo, int hi) {
+    plc p = b.pl(pi);
+    if (p.k != P_FIELD && p.k != P_INDEX || cx.flow.fields.is_empty()) {
+        return;
+    }
+    prove(b, cx, p.a, f, lo, hi);
+    string at = p.k == P_INDEX && p.miss != M_PROVEN ? way_of_place(b, cx, p.a) : "";
+    if (at == "") {
+        return;
+    }
+    string k = b.key_of(p.b);
+    string s = k == "" ? "" : at + step_to("a", k);
+    if (s == "" || !cx.flow.fields.has(s)) {
+        s = beside(b, cx, at, p.b);
+        if (s == "") {
+            return;
+        }
+    }
+    held h = cx.flow.fields.get(s, no_held());
+    h.ty = p.elem;
+    h.decl = with_miss(b, cx, p.a, p.elem);
+    cx.j.claims.push(claim(slot: s, h: h, at: [cx.flow.ev], what: shown_place(b, cx, pi), f: f, lo: lo, hi: hi, loose: true));
+    p.miss = M_PROVEN;
+    b.set_place(pi, p);
+}
+
+// Place `pi` of a union type `t`, as the collection or matrix that it is known to hold
+// here, to change that in place; or -1.
+fn opened(bodyck b, bcx cx, int pi, int t, int f, int lo, int hi): int {
+    types.types ts = b.c.t;
+    if (!ts.is_union(t)) {
+        return -1;
+    }
+    plc p = b.pl(pi);
+    int now = t;
+    string s = "";
+    if (p.k == P_LOCAL) {
+        now = cx.current_ty(p.a);
+        s = body.slot_local(p.a);
+    } else {
+        string path = b.path_of_place(p.k == P_INDEX ? p.a : pi);
+        string k = p.k == P_INDEX ? b.key_of(p.b) : "3";
+        if (path != "" && k != "" && (p.k == P_FIELD || p.k == P_INDEX)) {
+            now = cx.flow.narrow.get(body.slot_elem(path, k), t);
+        }
+        s = way_of_place(b, cx, pi);
+    }
+    bool field = ts.is_union(now) && s != "" && cx.flow.fields.has(s);
+    held h = cx.flow.fields.get(s, no_held());
+    if (field) {
+        now = ts.intersect(t, h.ty);
+    }
+    int k = ts.kind(now);
+    if ((k != types.K_ARRAY && k != types.K_MAP && k != types.K_SET && k != types.K_FIXED && matrix.held(b.c, now) < 0) || !ts.members(t).contains(now)) {
+        return -1;
+    }
+    if (field) {
+        cx.j.claims.push(claim(slot: s, h: h, at: [cx.flow.ev], what: shown_place(b, cx, pi), f: f, lo: lo, hi: hi, loose: true));
+    }
+    return b.add_place(plc(k: P_FIELD, a: pi, elem: now, cls: OPENED));
+}
+
+// Whether code that runs now may take away the value at place `pi`: an element
+// or a member of a union in a field.
+fn may_go(bodyck b, int pi): bool {
+    plc p = b.pl(pi);
+    if (p.k != P_FIELD && p.k != P_INDEX) {
+        return false;
+    }
+    return (p.k == P_INDEX || p.cls == OPENED) && owner_of(b, p.a).cls >= 0 || may_go(b, p.a);
+}
+
+// The type of `x`, as far as it is known here.
+fn known_ty(bodyck b, bcx cx, int x): int {
+    return cx.j.cands.has(x) ? cand_of(cx, x).h.ty : b.ty_of(x);
+}
+
+fn cand_of(bcx cx, int x): cand {
+    return cx.j.cands.get(x, cand(slot: "", h: no_held(), at: 0));
+}
+
+fn claim_of(bodyck b, bcx cx, int x): int {
+    cand c = cand_of(cx, x);
+    hx e = b.h(x);
+    cx.j.claims.push(claim(slot: c.slot, h: c.h, at: [c.at], what: shown(b, cx, x), f: e.f, lo: e.lo, hi: e.hi));
+    return cx.j.claims.length - 1;
+}
+
+// `x` with the type that is known of it, for code that cannot use the type
+// it is declared with.
+fn open(bodyck b, bcx cx, int x): int {
+    if (cx.j.cands.is_empty() || !cx.j.cands.has(x)) {
+        return x;
+    }
+    hx e = b.h(x);
+    int i = claim_of(b, cx, x);
+    int now = cand_of(cx, x).h.ty;
+    int from = x;
+    if (e.k == X_INDEX && e.iv == 0) {
+        // It is there: read without a test.
+        int elem = b.c.t.minus(b.c.t.minus(e.ty, b.index_error_ty()), b.key_error_ty());
+        from = b.put(hx(k: X_INDEX, ty: elem, f: e.f, lo: e.lo, hi: e.hi, a: e.a, b: e.b, iv: 1));
+    }
+    return b.put(hx(k: X_NARROW, ty: now, f: e.f, lo: e.lo, hi: e.hi, a: from, iv: i + 1));
+}
+
+// `x op= v` reads place `pi`, which `e` names: its type where it is known to
+// be one that is no union.
+fn open_place(bodyck b, bcx cx, int pi, int decl, int f, int lo, int hi): int {
+    if (cx.flow.fields.is_empty() || b.pl(pi).k == P_LOCAL) {
+        return decl;
+    }
+    string s = way_of_place(b, cx, pi);
+    if (s == "" || !cx.flow.fields.has(s)) {
+        return decl;
+    }
+    held h = cx.flow.fields.get(s, no_held());
+    if (b.c.t.is_union(h.ty) || b.c.t.is_collection(h.ty) || b.c.t.kind(h.ty) == types.K_FIXED) {
+        return decl;
+    }
+    cx.j.claims.push(claim(slot: s, h: h, at: [cx.flow.ev], what: shown_place(b, cx, pi), f: f, lo: lo, hi: hi, loose: true));
+    return h.ty;
+}
+
+// The claims made from the `n`th on are about a place that is worked out
+// again here, after the value that it gets.
+fn again(bcx cx, int n, int end) {
+    for (int i = n; i < end; i++) {
+        claim c = cx.j.claims.get(i) ?? no_claim();
+        c.at = with_all(c.at, [cx.flow.ev]);
+        discard cx.j.claims[i] = c;
+    }
+}
+
+fn no_claim(): claim {
+    return claim(slot: "", h: no_held(), at: [], what: "", f: 0, lo: 0, hi: 0);
+}
+
+// What a test that place `s` has type `t` says, where it was read after entry
+// `at`. `old` is what was known before.
+fn told(bodyck b, bcx cx, string s, int t, int decl, int at): held {
+    held now = held(ty: t, decl: decl, since: [at]);
+    if (!cx.flow.fields.has(s)) {
+        return now;
+    }
+    held old = cx.flow.fields.get(s, no_held());
+    int one = b.c.t.intersect(old.ty, t);
+    if (one == t || one == types.NEVER || one == types.UNKNOWN) {
+        return now;
+    }
+    // The older one leaves less, and has to hold as long.
+    return held(ty: one, decl: decl, since: old.since, needs: old.needs);
+}
+
+// ------------------------------------------------------------ judging
+
+// Whether a value of type `t` in a place that is known to have type `n` leaves
+// that as it is.
+fn fits(bodyck b, int t, int n): bool {
+    return t != types.UNKNOWN && (t == types.NEVER || b.c.t.assignable(t, n));
+}
+
+// Whether an assignment to field `i` of class `cls`, or to what is at `inner`
+// in it, can end what is known of `slot`: 0 no, 1 yes, 2 when the value does
+// not fit.
+fn touches(array<step> steps, int cls, int i, array<int> inner): int {
+    int out = 0;
+    foreach (steps as at => s) {
+        if (s.k != "d" || s.cls != cls || s.i != i) {
+            continue;
+        }
+        array<step> rest = steps.slice(at + 1);
+        int same = 0;
+        foreach (inner as n => f) {
+            ?step r = rest.get(n);
+            if (r is step && r.k == "b" && r.i == f) {
+                same++;
+            } else {
+                break;
+            }
+        }
+        if (same < inner.length) {
+            // Beside it, or a part of what is known to be there.
+            continue;
+        } elseif (rest.length > inner.length) {
+            return 1;
+        }
+        out = 2;
+    }
+    return out;
+}
+
+// Whether claim `c` says of an element only that it is there.
+fn only_there(bodyck b, held h): bool {
+    types.types t = b.c.t;
+    int miss = t.union([b.index_error_ty(), b.key_error_ty()]);
+    return t.minus(h.decl, miss) == h.ty;
+}
+
+// Whether what is known of a slot can end when the collections in field `i`
+// of class `cls` change as `how` says (`moves`). `there`: it is only that an
+// element is there.
+fn moved(array<step> steps, int cls, int i, int how, bool there): bool {
+    foreach (steps as at => s) {
+        if (s.k != "d" || s.cls != cls || s.i != i) {
+            continue;
+        }
+        for (int j = at + 1; j < steps.length; j++) {
+            string k = (steps.get(j) ?? s).k;
+            if (k == "c" || k == "d") {
+                // In another object from here on.
+                break;
+            } elseif (k == "l" || k == "a") {
+                if (how == G_SHRINK || j + 1 < steps.length || k == "a" && !there) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// Whether an element at place `pi`, right in a field, gets a value that
+// fits everywhere that `slot` goes through that field: `inner` as in `touches`.
+fn fits_all(array<step> steps, int cls, int i, array<int> inner): bool {
+    foreach (steps as at => s) {
+        if (s.k != "d" || s.cls != cls || s.i != i) {
+            continue;
+        }
+        array<step> rest = steps.slice(at + 1);
+        ?step e = rest.get(inner.length);
+        if (rest.length != inner.length + 1 || e is null || e.k != "a") {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The fields between the object's field that place `pi` is in and the place;
+// those behind an index are left out, and `whole` is false then.
+record inside {
+    array<int> fields = [];
+    bool whole = true;
+}
+
+fn inner_of(bodyck b, int pi): inside {
+    plc p = b.pl(pi);
+    if (p.k == P_FIELD) {
+        inside x = inner_of(b, p.a);
+        if (x.whole && p.cls != OPENED) {
+            x.fields.push(p.b);
+        }
+        return x;
+    } elseif (p.k == P_INDEX) {
+        inside x = inner_of(b, p.a);
+        x.whole = false;
+        return x;
+    }
+    return inside();
+}
+
+// What `settle` finds of one claim: why it does not hold, or what is left to
+// judge.
+record verdict {
+    // The entry that ends it, -1 for none; -2 when that cannot be told.
+    int by = -1;
+    // Whether it is in a loop around the use.
+    bool turn = false;
+    // The claim whose place that is, when it is another.
+    string lead = "";
+    array<trial> trials = [];
+}
+
+// The entries that claims of one kind have looked at.
+class walked {
+    set<int> met = set();
+    construct() {}
+}
+
+// What the walk from one claim leaves to judge.
+class tally {
+    array<int> calls = [];
+    set<int> turns = set();
+    array<int> closes = [];
+    construct() {}
+}
+
+class judge {
+    array<entry> all;
+    map<int, verdict> seen = [];
+    // By what a claim says and since when. Two claims that say the same
+    // differ in where they are read, so the second looks only at what the
+    // first did not see. When that is not well, the first one says so.
+    map<string, walked> groups = [];
+    set<int> busy = set();
+
+    construct(public bodyck b, public bcx cx) {
+        this.all = cx.j.all;
+    }
+
+    fn at(int i): entry {
+        return this.all.get(i) ?? entry(k: E_START, prev: -1);
+    }
+
+    fn line(entry e): string {
+        return " in line " + string(this.b.c.line_of(e.f, e.lo));
+    }
+
+    // One claim, and those that it needs.
+    fn claim(int i): verdict {
+        if (this.seen.has(i)) {
+            return this.seen.get(i, verdict());
+        }
+        if (!this.busy.add(i)) {
+            // It would need itself, by way of a loop.
+            return verdict(by: -2);
+        }
+        verdict v = this.go(this.cx.j.claims.get(i) ?? no_claim());
+        discard this.busy.remove(i);
+        this.seen[i] = v;
+        return v;
+    }
+
+    fn go(claim c): verdict {
+        verdict out = verdict();
+        string key = "{c.slot} {c.h.ty} " + c.h.since.map(fn(int x) => string(x)).join(" ") + " | " + c.h.needs.map(fn(int x) => string(x)).join(" ");
+        bool first = !this.groups.has(key);
+        walked past = this.groups.get(key, new walked());
+        this.groups[key] = past;
+        tally mine = new tally();
+        array<step> steps = steps_of(c.slot);
+        array<int> todo = c.at;
+        while (!todo.is_empty()) {
+            int i = todo.pop() ?? 0;
+            if (c.h.since.contains(i) || !past.met.add(i)) {
+                continue;
+            }
+            entry e = this.at(i);
+            if (e.k == E_START) {
+                // Nothing on this way says it.
+                return verdict(by: -2);
+            } elseif (e.k == E_JOIN) {
+                todo.push(e.prev);
+                todo.push(e.other);
+                continue;
+            } elseif (e.k == E_LOOP) {
+                int end = e.x < 0 ? this.all.length : e.x;
+                for (int j = i + 1; j < end; j++) {
+                    if (past.met.add(j)) {
+                        int calls = mine.calls.length;
+                        verdict v = this.one(c, steps, j, mine);
+                        if (v.by != -1) {
+                            v.turn = true;
+                            return v;
+                        }
+                        if (mine.calls.length > calls) {
+                            discard mine.turns.add(this.at(j).x);
+                        }
+                        foreach (v.trials as x) {
+                            out.trials.push(x);
+                        }
+                    }
+                }
+                todo.push(e.prev);
+                continue;
+            } elseif (e.k == E_WRITE && e.slot == c.slot && e.claim < 0 && fits(this.b, e.ty, c.h.ty)) {
+                // Set again on this way, to a value that fits.
+                continue;
+            }
+            verdict v = this.one(c, steps, i, mine);
+            if (v.by != -1) {
+                return v;
+            }
+            foreach (v.trials as x) {
+                out.trials.push(x);
+            }
+            todo.push(e.prev);
+        }
+        if (!first) {
+            c.h.needs = [];
+        }
+        foreach (c.h.needs as n) {
+            verdict v = this.claim(n);
+            string from = (this.cx.j.claims.get(n) ?? no_claim()).what;
+            string lead = from == "" ? "" : "it got the value of `" + from + "`" + this.line(this.at_of(c));
+            if (v.by != -1) {
+                v.lead = v.lead == "" ? lead : v.lead;
+                return v;
+            }
+            foreach (v.trials as t) {
+                t.lead = t.lead == "" ? lead : t.lead;
+                t.what = t.what == "" ? c.what : t.what;
+                out.trials.push(t);
+            }
+        }
+        if (!mine.calls.is_empty() || !mine.closes.is_empty()) {
+            out.trials.push(trial(slot: c.slot, ty: c.h.ty, what: c.what, calls: mine.calls, turns: mine.turns, closes: mine.closes, there: only_there(this.b, c.h)));
+        }
+        return out;
+    }
+
+    // The entry that gave a place its value from another.
+    fn at_of(claim c): entry {
+        return this.at(c.h.since.first() ?? 0);
+    }
+
+    // Entry `i` alone. What is left to judge of it goes into `mine`.
+    fn one(claim c, array<step> steps, int i, tally mine): verdict {
+        entry e = this.at(i);
+        verdict fine = verdict();
+        verdict ends = verdict(by: i);
+        if (e.k == E_LOCK) {
+            return steps.is_empty() ? fine : ends;
+        } elseif (e.k == E_LOCAL) {
+            return root_of(c.slot) == e.x ? ends : fine;
+        } elseif (steps.is_empty()) {
+            // No call can change a local.
+            return fine;
+        } elseif (e.k == E_MUT) {
+            owner r = owner_of(this.b, e.x);
+            return moved(steps, r.cls, r.i, e.alt, only_there(this.b, c.h)) ? ends : fine;
+        } elseif (e.k == E_CALL) {
+            mine.calls.push(e.x);
+        } elseif (e.k == E_CLOSE) {
+            mine.closes.push(e.ty);
+        } elseif (e.k == E_WRITE) {
+            owner r = owner_of(this.b, e.x);
+            if (r.cls < 0) {
+                return fine;
+            }
+            inside at = inner_of(this.b, e.x);
+            int how = 0;
+            if (indexed(this.b, e.x)) {
+                if (!moved(steps, r.cls, r.i, G_MOVE, only_there(this.b, c.h))) {
+                    return fine;
+                }
+                plc p = this.b.pl(e.x);
+                inside up = p.k == P_INDEX && !indexed(this.b, p.a) ? inner_of(this.b, p.a) : inside(whole: false);
+                how = up.whole && fits_all(steps, r.cls, r.i, up.fields) ? 2 : 1;
+                at.whole = true;
+            } else {
+                how = touches(steps, r.cls, r.i, at.fields);
+            }
+            if (how == 0 || (!at.whole && how == 2) || (how == 2 && fits(this.b, e.ty, c.h.ty))) {
+                return fine;
+            } elseif (how == 1 || e.claim < 0 || !fits(this.b, e.alt, c.h.ty)) {
+                return ends;
+            }
+            // It got the value of a place of which as much is known.
+            verdict v = this.claim(e.claim);
+            if (v.by != -1) {
+                return ends;
+            }
+            array<trial> all = [];
+            foreach (v.trials as x) {
+                x.lead = x.lead == "" ? "`" + shown_place(this.b, this.cx, e.x) + "` got the value of `" + x.what + "`" + this.line(e) : x.lead;
+                all.push(x);
+            }
+            return verdict(trials: all);
+        }
+        return fine;
+    }
+}
+
+// Finds what is in the finished body: its claims, and whether the journal has
+// all that can change a field.
+class finder extends visitor {
+    set<int> claims = set();
+    set<int> calls = set();
+    set<int> writes = set();
+    construct(bodyck b) {
+        parent.construct(b);
+    }
+
+    fn on_expr(int x) {
+        hx e = this.b.h(x);
+        int k = e.k;
+        if (k == X_NARROW && e.iv > 0) {
+            discard this.claims.add(e.iv - 1);
+        } elseif (k == X_COLLMUT && moves(e.s) >= 0 && owner_of(this.b, e.a).cls >= 0) {
+            discard this.writes.add(e.a);
+        }
+        if (k == X_CALL || k == X_NEW || k == X_VIRTUAL || k == X_IFACECALL || k == X_CALLVALUE || k == X_SPAWN || (k == X_COLL || k == X_COLLMUT) && takes_function(this.b, e)) {
+            discard this.calls.add(x);
+        }
+    }
+
+    fn on_place(int p, bool whole) {}
+
+    fn on_stmt(sx s) {
+        if (s.k == S_ASSIGN && owner_of(this.b, s.a).cls >= 0) {
+            discard this.writes.add(s.a);
+        }
+    }
+}
+
+// `f` is checked, with `cx`: judges its claims as far as that goes here, and
+// leaves the calls to `check`.
+fn settle(bodyck b, bcx cx, fnbody f) {
+    if (cx.j.claims.is_empty()) {
+        return;
+    }
+    finder w = new finder(b);
+    w.block(f.block);
+    foreach (cx.j.claims as i => c) {
+        if (c.loose) {
+            discard w.claims.add(i);
+        }
+    }
+    if (w.claims.is_empty()) {
+        return;
+    }
+    foreach (cx.j.all as e) {
+        if (e.k == E_CALL) {
+            discard w.calls.remove(e.x);
+        } elseif (e.k == E_WRITE || e.k == E_MUT) {
+            discard w.writes.remove(e.x);
+        }
+    }
+    bool lost = !w.calls.is_empty() || !w.writes.is_empty();
+    judge j = new judge(b, cx);
+    array<int> live = w.claims.to_array();
+    live.sort();
+    set<string> said = set();
+    foreach (live as i) {
+        claim c = cx.j.claims.get(i) ?? no_claim();
+        verdict v = lost ? verdict(by: -2) : j.claim(i);
+        doubt d = doubt(what: c.what, ty: c.h.ty, decl: c.h.decl, f: c.f, lo: c.lo, hi: c.hi, trials: v.trials);
+        if (v.by == -1) {
+            if (!v.trials.is_empty()) {
+                f.doubts.push(d);
+            }
+            continue;
+        }
+        // One message for each reason: the next use fails with the first.
+        if (said.add(c.slot + " " + string(v.by))) {
+            say(b, d, v.lead, v.by < 0 ? "" : reason(b, cx, j.at(v.by), when(b, j.at(v.by).f, j.at(v.by).lo, d, v.turn)));
+        }
+    }
+}
+
+// Words for something at `lo` that runs before the use, though it stands after
+// it in the source.
+fn when(bodyck b, int f, int lo, doubt d, bool turn): string {
+    if (f != d.f || lo <= d.hi) {
+        return "";
+    }
+    return turn ? ", in an earlier turn of the loop" : " (which runs first)";
+}
+
+// What an entry of the journal does, for a message.
+fn reason(bodyck b, bcx cx, entry e, string turn): string {
+    string line = " in line " + string(b.c.line_of(e.f, e.lo));
+    if (e.k == E_LOCAL) {
+        string n = cx.local(e.x).name;
+        return "`{n}` is set{line}{turn}";
+    } elseif (e.k == E_WRITE) {
+        string p = shown_place(b, cx, e.x);
+        return "`{p}` is set{line}{turn}";
+    } elseif (e.k == E_MUT) {
+        string p = shown_place(b, cx, e.x);
+        return "`{p}` is changed{line}{turn}";
+    } elseif (e.k == E_LOCK) {
+        return "the `lock`{line}, which lets other threads change it";
+    }
+    return "";
+}
+
+// The message at a use: `why` ends what was known, or it is not known when it
+// is "".
+fn say(bodyck b, doubt d, string lead, string why) {
+    types.types t = b.c.t;
+    array<int> back = t.members(d.decl).filter(fn(int m) => !t.members(d.ty).contains(m));
+    bool gone = back.length > 0 && back.all(fn(int m) => m == b.index_error_ty() || m == b.key_error_ty());
+    bool map_key = back.contains(b.key_error_ty());
+    string now = back.contains(types.NULL) && !b.has_miss(d.decl) ? "may be `null` again" : gone && map_key ? "may no longer be there" : gone ? "may be out of range" : "may no longer be `" + t.show(d.ty) + "`";
+    string msg = "`" + d.what + "` " + now;
+    if (lead != "") {
+        msg = "`" + d.what + "` may not be `" + t.show(d.ty) + "`: " + lead + ", which " + now;
+    }
+    if (why == "") {
+        msg += "; the compiler cannot follow what changes it here";
+    } else {
+        msg += " after " + why;
+    }
+    b.err_note(d.f, d.lo, d.hi, msg + " (section 7.2)", "test `" + d.what + "` again with `is`, or copy it into a variable before that");
+}
+
+// ------------------------------------------------------------ the pass
+
+// What the functions do to the fields that are asked about.
+class doers {
+    checker c;
+    // What the call of a function value, or of C, may run.
+    runnable open;
+    // Every fact (`gives`), and which functions it is true of.
+    array<int> facts = [];
+    array<bits> has = [];
+    array<array<int>> callees = [];
+    set<int> ctors = set();
+
+    construct(public bodyck b, public notes all, set<int> fields) {
+        checker c = b.c;
+        this.c = c;
+        int n = c.sigs.length;
+        this.open = new runnable(c, all);
+        set<int> every = set();
+        for (int i = 0; i <= n; i++) {
+            note x = all.get(i);
+            foreach (x.sets.keys() as k) {
+                if (fields.has(k >> 8)) {
+                    discard every.add(k);
+                }
+            }
+        }
+        this.facts = every.to_array();
+        this.facts.sort();
+        int words = (this.facts.length + WORD - 1) / WORD;
+        for (int i = 0; i <= n; i++) {
+            note x = all.get(i);
+            bits w = new bits(words);
+            if (!x.sets.is_empty()) {
+                foreach (this.facts as j => k) {
+                    if (x.sets.has(k)) {
+                        w.add(j);
+                    }
+                }
+            }
+            this.has.push(w);
+            array<int> to = x.calls.to_array().filter(fn(int f) => f >= 0 && f <= n);
+            foreach (x.lent_uses.keys() as f) {
+                to.push(f);
+            }
+            foreach (this.open.called(x.runs_types, x.calls_c) as f) {
+                to.push(f);
+            }
+            this.callees.push(to);
+        }
+        foreach (this.open.runs as fs) {
+            this.has.push(new bits(words));
+            this.callees.push(fs.to_array());
+        }
+        if (words > 0) {
+            spread_bits(this.has, this.callees);
+        }
+        foreach (c.classes as k) {
+            discard this.ctors.add(k.ctor);
+        }
+    }
+
+    // The functions that call `e` may run.
+    fn targets(hx e): array<int> {
+        array<int> out = calls_of(this.b, e).filter(fn(int f) => f >= 0);
+        if (e.k == X_CALLVALUE) {
+            out.push(this.open.number(this.b.h(e.a).ty));
+        } elseif (e.k == X_CALL && this.open.from_c && this.c.c_imports.has(e.iv)) {
+            out.push(this.open.first);
+        } elseif (e.k == X_COLL || e.k == X_COLLMUT) {
+            foreach (given_functions(this.b, e) as g) {
+                // `push` runs nothing.
+                if (g.f != KEPT) {
+                    out.push(g.f >= 0 ? g.f : this.open.number(g.ty));
+                }
+            }
+        }
+        return out;
+    }
+
+    // The fact about function `f` that ends what `t` says, or -1.
+    fn ends(int f, trial t, array<step> steps): int {
+        ?bits w = this.has.get(f);
+        if (w is null) {
+            return -1;
+        }
+        foreach (this.facts as j => k) {
+            if (w.has(j) && this.breaks(k, t, steps)) {
+                return k;
+            }
+        }
+        return -1;
+    }
+
+    fn breaks(int k, trial t, array<step> steps): bool {
+        int cls = k >> 34;
+        int i = (k >> 8) & 0x3ffffff;
+        int how = k & 255;
+        foreach (steps as at => s) {
+            if (s.k != "d" || s.cls != cls || s.i != i) {
+                continue;
+            }
+            if (how == G_SHRINK || how == G_MOVE) {
+                if (moved(steps, cls, i, how, t.there)) {
+                    return true;
+                }
+            } elseif (at + 1 < steps.length) {
+                if (how != G_PART || (steps.get(at + 1) ?? s).k == "b") {
+                    return true;
+                }
+            } elseif (how == G_UNKNOWN || how == G_ANY) {
+                return true;
+            } elseif (how != G_PART) {
+                int m = this.c.t.members(field_at(this.c, cls, i).ty).get(how) ?? types.UNKNOWN;
+                if (!fits(this.b, m, t.ty)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Where fact `k` is true first on the way from function `f`, and how it
+    // gets there: the function that does it and the place.
+    fn where(int f, int k): string {
+        array<int> todo = [f];
+        set<int> seen = set(f);
+        int i = 0;
+        while (i < todo.length) {
+            int g = todo.get(i) ?? 0;
+            i++;
+            int at = this.open.is_number(g) ? -1 : this.all.get(g).sets.get(k, -1);
+            if (at >= 0) {
+                int file = at >> 32;
+                string s = this.b.shown_file(file);
+                string l = string(this.c.line_of(file, at & 0xffffffff));
+                string name = this.name(g);
+                return name + "{s}:{l}";
+            }
+            foreach (this.callees.get(g) ?? [] as h) {
+                if (seen.add(h)) {
+                    todo.push(h);
+                }
+            }
+        }
+        return "";
+    }
+
+    fn name(int g): string {
+        string n = this.c.sig(g).name;
+        return n.contains("@") || n == "" ? "" : "`{n}` in ";
+    }
+}
+
+// Judges what `settle` left: whether a call between a check and a use may
+// change the field.
+fn check(bodyck b, notes all) {
+    checker c = b.c;
+    array<doubt> ds = [];
+    for (int i = 0; i < c.sigs.length; i++) {
+        fnbody f = b.fun(i);
+        if (!f.doubts.is_empty()) {
+            foreach (f.doubts as x) {
+                ds.push(x);
+            }
+        }
+    }
+    foreach (b.main.doubts as x) {
+        ds.push(x);
+    }
+    if (ds.is_empty()) {
+        return;
+    }
+    set<int> fields = set();
+    foreach (ds as d) {
+        foreach (d.trials as t) {
+            foreach (steps_of(t.slot) as s) {
+                if (s.k == "d") {
+                    discard fields.add(gives(s.cls, s.i, 0) >> 8);
+                }
+            }
+        }
+    }
+    doers all_do = new doers(b, all, fields);
+    set<string> said = set();
+    foreach (ds as d) {
+        judge_calls(b, all_do, d, said);
+    }
+}
+
+fn judge_calls(bodyck b, doers w, doubt d, set<string> said) {
+    checker c = b.c;
+    foreach (d.trials as t) {
+        array<step> steps = steps_of(t.slot);
+        foreach (t.calls as x) {
+            hx e = b.h(x);
+            string line = string(c.line_of(e.f, e.lo));
+            string turn = t.lead == "" ? when(b, e.f, e.lo, d, t.turns.has(x)) : "";
+            if (e.k == X_CALL && w.ctors.has(e.iv)) {
+                say(b, d, t.lead, "the parent's `construct`{turn}");
+                return;
+            }
+            foreach (w.targets(e) as f) {
+                int k = w.ends(f, t, steps);
+                if (k < 0) {
+                    continue;
+                }
+                string field = field_in(c, k);
+                string does = verb(k);
+                string at = w.where(f, k);
+                string what = called(b, e);
+                say(b, d, t.lead, "{what} in line {line}{turn}, which may {does} `{field}`" + (at == "" ? "" : " ({at})"));
+                return;
+            }
+        }
+        foreach (t.closes as ty) {
+            foreach (destructs(c, ty) as f) {
+                int k = w.ends(f, t, steps);
+                if (k >= 0) {
+                    string field = field_in(c, k);
+                    string does = verb(k);
+                    string at = w.where(f, k);
+                    string res = c.t.show(ty);
+                    say(b, d, t.lead, "a `{res}` closes, whose `destruct` may {does} `{field}`" + (at == "" ? "" : " ({at})"));
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn verb(int k): string {
+    int how = k & 255;
+    return how == G_SHRINK || how == G_MOVE ? "change" : "set";
+}
+
+// A call as a message names it.
+fn called(bodyck b, hx e): string {
+    checker c = b.c;
+    string n = "";
+    if (e.k == X_CALL || e.k == X_SPAWN) {
+        n = c.sig(e.iv).name;
+    } elseif (e.k == X_NEW) {
+        n = "new " + c.cls(e.iv).name;
+    } elseif (e.k == X_COLL || e.k == X_COLLMUT) {
+        n = e.s.ends_with("_fn") ? e.s.slice(0, e.s.length - 3) : e.s;
+    } elseif (e.k == X_VIRTUAL || e.k == X_IFACECALL) {
+        n = c.sig(calls_of(b, e).first() ?? -1).name;
+    }
+    ?int dot = n.find_last(".");
+    if (dot is int) {
+        n = n.slice(dot + 1);
+    }
+    return n == "" || n.contains("@") ? "the call of a function value" : "`{n}()`";
+}

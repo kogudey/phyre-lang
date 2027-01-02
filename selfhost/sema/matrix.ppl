@@ -1,0 +1,251 @@
+// `matrix<T>` (section 5.17), the generic record of `std.matrix`, whose field `cells`
+// has the numbers, a row after the other. `m[i, j]` is lowered to an element of `cells`
+// at the index `mat_at`, which both back ends test against the rows and columns; so what
+// goes for the elements of arrays goes for it too. The operators are those of arrays
+// (`vec_map`), whose result is a matrix when an operand is one.
+import sema.trust;
+import sema.types;
+import sema.types.{ty};
+import sema.checker;
+import sema.checker.{checker, glob, recinfo};
+import sema.body.{bodyck, bcx, pres};
+import sema.hir.{hx, plc, P_FIELD, P_INDEX, X_BUILTIN, X_COLLMUT, X_FIELD};
+import syntax.ast.{node};
+
+const string HOME = "std.matrix";
+// Where the fields of the record are.
+const int ROWS = 0;
+const int COLS = 1;
+const int CELLS = 2;
+static readonly set<string> own_methods = set("dot", "transposed", "row", "column", "set_row", "set_column", "sum", "product", "min", "max");
+public static readonly array<string> METHODS = ["dot", "transposed", "row", "column", "set_row", "set_column", "sum", "product", "min", "max", "map"];
+
+// What the matrix type `t` holds; -1 for any other type.
+fn held(checker c, int t): int {
+    ty x = c.t.get(t);
+    if (x.k != types.K_RECORD || c.matrix_g < 0) {
+        return -1;
+    }
+    recinfo r = c.rec(x.a);
+    return r.inst_g == c.matrix_g ? r.scope.get("T", -1) : -1;
+}
+
+// Whether a matrix can be of `item`.
+fn check_use(checker c, int item, int f, int lo, int hi): bool {
+    int k = c.t.kind(item);
+    if (item == types.UNKNOWN) {
+        return false;
+    }
+    if (!(c.t.is_numeric(item) || k == types.K_DECIMAL || k == types.K_COMPLEX)) {
+        c.error(f, lo, hi, "a matrix holds numbers, not `" + c.t.show(item) + "` (section 5.17)");
+        return false;
+    }
+    return true;
+}
+
+// The type of a matrix of `item`.
+fn of_type(checker c, int item, int f, int lo, int hi): int {
+    return c.use_ty(c.matrix_g, [item], f, lo, hi);
+}
+
+fn inside(bodyck b): bool {
+    return b.c.md(b.c.cur_mod).name == HOME;
+}
+
+fn field(bodyck b, int o, int i): int {
+    hx e = b.h(o);
+    int ty = i == CELLS ? b.c.t.array_t(held(b.c, e.ty)) : types.INT;
+    return b.put(hx(k: X_FIELD, ty: ty, f: e.f, lo: e.lo, hi: e.hi, a: o, iv: i));
+}
+
+// Whether `name` is the type here, and no variable or type of the program.
+fn named(bodyck b, bcx cx, string name): bool {
+    if (name != "matrix" || b.c.matrix_g < 0 || cx.lookup(name) >= 0) {
+        return false;
+    }
+    glob g = b.c.global(name);
+    return g.k == checker.G_GRECORD && g.i == b.c.matrix_g;
+}
+
+// `matrix(rows, cols)`, with `<T>` or the type wanted in its place.
+fn make(bodyck b, bcx cx, int targs, int args, int want, int f, int lo, int hi): int {
+    int r = b.count(cx, targs) > 0 ? b.c.generic_record_use(b.c.matrix_g, cx.f, targs, lo, hi) : b.one_use(b.c.matrix_g, types.K_RECORD, want);
+    if (r < 0) {
+        if (b.count(cx, targs) == 0) {
+            b.err_span(f, lo, hi, "`matrix(rows, cols)` needs to know what it holds: write `matrix<float>(rows, cols)`, or give the variable its type (section 5.17)");
+        }
+        b.eval_args(cx, args);
+        return b.unknown(f, lo, hi);
+    }
+    array<int> xs = b.builtin_args(cx, "matrix", args, [types.INT, types.INT], 2, f, lo, hi);
+    if (xs.length != 2 || xs.any(fn(int x) => b.ty_of(x) == types.UNKNOWN)) {
+        return b.unknown(f, lo, hi);
+    }
+    return b.put(hx(k: X_BUILTIN, ty: b.c.t.record_ty(r), f: f, lo: lo, hi: hi, s: "mat_zero", xs: xs));
+}
+
+// `matrix.of(rows)`; `r` is the record for `matrix<T>.of`, else -1.
+fn of_rows(bodyck b, bcx cx, int r, int args, int want, int f, int lo, int hi): int {
+    types.types t = b.c.t;
+    int on = r >= 0 ? r : b.one_use(b.c.matrix_g, types.K_RECORD, want);
+    if (b.count(cx, args) != 1) {
+        b.err_span(f, lo, hi, "`matrix.of` takes the rows, as in `matrix.of([[1.0, 2.0], [3.0, 4.0]])`");
+        b.eval_args(cx, args);
+        return b.unknown(f, lo, hi);
+    }
+    int an = b.nd(cx, b.item(cx, args, 0)).b;
+    int item = on >= 0 ? held(b.c, t.record_ty(on)) : -1;
+    int x = b.expr(cx, an, item >= 0 ? t.array_t(t.array_t(item)) : -1);
+    int xt = b.ty_of(x);
+    if (xt == types.UNKNOWN) {
+        return b.unknown(f, lo, hi);
+    }
+    ty rows = t.get(xt);
+    ty row = t.get(rows.k == types.K_ARRAY ? rows.a : types.INT);
+    if (row.k != types.K_ARRAY || item >= 0 && row.a != item) {
+        b.err(cx, an, "`matrix.of` takes " + (item >= 0 ? "an `array<array<" + t.show(item) + ">>`" : "an array of rows") + ", found `" + t.show(xt) + "`");
+        return b.unknown(f, lo, hi);
+    }
+    int ty = of_type(b.c, row.a, f, lo, hi);
+    if (ty == types.UNKNOWN) {
+        return b.unknown(f, lo, hi);
+    }
+    return b.put(hx(k: X_BUILTIN, ty: ty, f: f, lo: lo, hi: hi, s: "mat_of", xs: [x]));
+}
+
+// The index of `[i, j]` in `cells`; -1 after an error.
+fn at(bodyck b, bcx cx, int n): int {
+    node e = b.nd(cx, n);
+    if (e.c < 0) {
+        b.err(cx, n, "a matrix has two indexes, a row and a column: `m[i, j]` (section 5.17)");
+        discard b.expr(cx, e.b, -1);
+        return -1;
+    }
+    int i = b.array_index(cx, e.b, -1);
+    int j = b.array_index(cx, e.c, -1);
+    if (b.ty_of(i) == types.UNKNOWN || b.ty_of(j) == types.UNKNOWN) {
+        return -1;
+    }
+    return b.put(hx(k: X_BUILTIN, ty: types.INT, f: cx.f, lo: e.lo, hi: e.hi, s: "mat_at", xs: [b.coerce(i, types.INT), b.coerce(j, types.INT)]));
+}
+
+fn index(bodyck b, bcx cx, int o, int n): int {
+    node e = b.nd(cx, n);
+    int i = at(b, cx, n);
+    if (i < 0) {
+        return b.unknown(cx.f, e.lo, e.hi);
+    }
+    return b.index_result(field(b, o, CELLS), i, held(b.c, b.ty_of(o)), true, -1, types.UNKNOWN, cx.f, e.lo, e.hi);
+}
+
+// `m[i, j]` as a place, in the matrix at place `bp`.
+fn index_place(bodyck b, bcx cx, pres bp, int n): pres {
+    int i = at(b, cx, n);
+    if (i < 0) {
+        return pres(ok: false);
+    }
+    int item = held(b.c, bp.ty);
+    int cells = b.add_place(plc(k: P_FIELD, a: bp.p, b: CELLS));
+    return pres(ok: true, p: b.add_place(plc(k: P_INDEX, a: cells, b: i, elem: item)), ty: item);
+}
+
+fn is_own(string m): bool {
+    return own_methods.has(m);
+}
+
+// The value of argument `i`, of type `want`; -1 after an error.
+fn given(bodyck b, bcx cx, string m, int args, int i, int want): int {
+    int n = b.nd(cx, b.item(cx, args, i)).b;
+    int x = b.expr(cx, n, want);
+    int t = b.ty_of(x);
+    if (t == types.UNKNOWN) {
+        return -1;
+    }
+    if (!b.c.t.assignable(t, want)) {
+        b.err(cx, n, "`{m}` takes `" + b.c.t.show(want) + "` here, found `" + b.c.t.show(t) + "`");
+        return -1;
+    }
+    return b.coerce(x, want);
+}
+
+fn wrong_args(bodyck b, bcx cx, string m, int args, int want, string how, int f, int lo, int hi): bool {
+    bool plain = b.count(cx, args) == want;
+    for (int i = 0; i < b.count(cx, args); i++) {
+        node a = b.nd(cx, b.item(cx, args, i));
+        plain = plain && a.a < 0 && a.f == 0;
+    }
+    if (!plain) {
+        b.err_span(f, lo, hi, "`{m}` is written {how} (section 5.17)");
+        b.eval_args(cx, args);
+    }
+    return !plain;
+}
+
+// A method of the matrix `o`; -1 for one that is not here.
+fn method(bodyck b, bcx cx, int o, int idn, int args, int f, int lo, int hi): int {
+    types.types t = b.c.t;
+    string m = b.nd(cx, idn).text;
+    int ot = b.ty_of(o);
+    int item = held(b.c, ot);
+    if (m == "sum" || m == "product" || m == "min" || m == "max") {
+        return b.vec_method(cx, field(b, o, CELLS), idn, args, f, lo, hi);
+    } elseif (m == "transposed") {
+        if (wrong_args(b, cx, m, args, 0, "`m.transposed()`", f, lo, hi)) {
+            return b.unknown(f, lo, hi);
+        }
+        return b.put(hx(k: X_BUILTIN, ty: ot, f: f, lo: lo, hi: hi, s: "mat_turn", xs: [o]));
+    } elseif (m == "row" || m == "column") {
+        if (wrong_args(b, cx, m, args, 1, "`m.{m}(i)`", f, lo, hi)) {
+            return b.unknown(f, lo, hi);
+        }
+        int i = given(b, cx, m, args, 0, types.INT);
+        return i < 0 ? b.unknown(f, lo, hi) : b.put(hx(k: X_BUILTIN, ty: t.array_t(item), f: f, lo: lo, hi: hi, s: "mat_" + m, xs: [o, i]));
+    } elseif (m == "dot") {
+        if (wrong_args(b, cx, m, args, 1, "`a.dot(b)`", f, lo, hi)) {
+            return b.unknown(f, lo, hi);
+        }
+        int bn = b.nd(cx, b.item(cx, args, 0)).b;
+        int x = b.expr(cx, bn, ot);
+        int xt = b.ty_of(x);
+        if (xt == types.UNKNOWN) {
+            return b.unknown(f, lo, hi);
+        }
+        int other = held(b.c, xt);
+        int r = other >= 0 ? t.common(item, other) : -1;
+        if (r < 0) {
+            b.err(cx, bn, "`dot` of a `" + t.show(ot) + "` takes a matrix whose numbers work with its own, found `" + t.show(xt) + "`; one column of numbers is a matrix with `cols` 1 (section 5.17)");
+            return b.unknown(f, lo, hi);
+        }
+        return b.put(hx(k: X_BUILTIN, ty: of_type(b.c, r, f, lo, hi), f: f, lo: lo, hi: hi, s: "mat_dot", xs: [o, x]));
+    }
+    return -1;
+}
+
+// `m.set_row(i, values)` and `m.set_column(j, values)`.
+fn set_method(bodyck b, bcx cx, int object, int idn, int args, int f, int lo, int hi): int {
+    types.types t = b.c.t;
+    string m = b.nd(cx, idn).text;
+    if (wrong_args(b, cx, m, args, 2, "`m.{m}(i, values)`", f, lo, hi)) {
+        return b.unknown(f, lo, hi);
+    }
+    // The arguments run before the matrix is changed.
+    int first = cx.j.claims.length;
+    pres pr = b.place_before(cx, object, true, b.arg_values(cx, args), true, true);
+    int last = cx.j.claims.length;
+    if (!pr.ok) {
+        return b.unknown(f, lo, hi);
+    }
+    if (b.place_has_unproven(pr.p)) {
+        b.err(cx, object, "this index is not proven in range, so its element cannot be changed in place; test it with `is` first (section 7.8)");
+        return b.unknown(f, lo, hi);
+    }
+    int item = held(b.c, pr.ty);
+    int i = given(b, cx, m, args, 0, types.INT);
+    int v = item < 0 ? -1 : given(b, cx, m, args, 1, t.array_t(item));
+    if (i < 0 || v < 0) {
+        return b.unknown(f, lo, hi);
+    }
+    trust.again(cx, first, last);
+    int cells = b.add_place(plc(k: P_FIELD, a: pr.p, b: CELLS));
+    return b.put(hx(k: X_COLLMUT, ty: types.VOID, f: f, lo: lo, hi: hi, a: cells, s: m == "set_row" ? "mat_set_row" : "mat_set_column", xs: [i, v]));
+}

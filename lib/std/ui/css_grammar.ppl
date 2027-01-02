@@ -1,0 +1,543 @@
+// std.ui.css_grammar: what the value of a property may be, written as the
+// specifications write it: `none | <length>{1,2} || <color>`. The text of each
+// property is in std.ui.css_table; here it is read, the first time that the
+// property is used, and compared with a value.
+
+import std.ui.css;
+import std.ui.css.{kind, unit, value};
+import std.ui.css_color;
+import std.ui.css_math;
+import std.ui.css_table;
+
+enum part {
+    // A word, `,` or `/`, in `text`.
+    word;
+    // A kind of value, as `<length>`.
+    basic;
+    // A function: `text` is its name, and the only part what it takes.
+    call;
+    // The parts one after another.
+    row;
+    // `&&`: all of them, in any order.
+    all;
+    // `||`: one or more of them, in any order.
+    some;
+    // `|`
+    one;
+    // The part several times: from `least` to `most`.
+    many;
+}
+
+class node {
+    construct(public readonly part what, public readonly string text = "", public readonly array<node> parts = [], public readonly int least = 1, public readonly int most = 1, public readonly bool commas = false, public readonly float low = -1.0e300, public readonly float high = 1.0e300) {}
+}
+
+// Those of all properties and types, by their text: read when a program starts,
+// which takes a millisecond or two, so that threads can use them.
+static readonly map<string, node> KNOWN = every();
+
+fn every(): map<string, node> {
+    grammars all = new grammars();
+    foreach (css_table.names() as n) {
+        discard all.of(css_table.syntax_of(n));
+    }
+    return all.known;
+}
+
+fn node_of(string text): node {
+    // Not `get` with a node to give when there is none: that node would be made at
+    // every call, to be thrown away.
+    if (known = KNOWN[text] is) {
+        node: return known;
+        default: return new grammars().of(text);
+    }
+}
+
+class grammars {
+    public map<string, node> known = [];
+
+    fn of(string text): node {
+        if (had = this.known[text] is) {
+            node: return had;
+            default: {}
+        }
+        // One that names itself finds an empty one.
+        this.known[text] = new node(part.one);
+        node made = new grammar_reader(text, this).whole();
+        this.known[text] = made;
+        return made;
+    }
+}
+
+class grammar_reader {
+    array<string> c;
+    int at = 0;
+
+    construct(string text, readonly grammars all) {
+        this.c = text.chars();
+    }
+
+    fn ch(int more = 0): string {
+        return this.c.get(this.at + more) ?? "";
+    }
+
+    fn space() {
+        while (this.ch() == " ") {
+            this.at++;
+        }
+    }
+
+    // `a | b`, up to a `]`, a `)` or the end.
+    fn whole(): node {
+        array<node> each = [];
+        while (true) {
+            each.push(this.level("||"));
+            this.space();
+            if (this.ch() != "|" || this.ch(1) == "|") {
+                break;
+            }
+            this.at++;
+        }
+        return each.length == 1 ? each.first() ?? new node(part.one) : new node(part.one, "", each);
+    }
+
+    fn level(string mark): node {
+        array<node> each = [];
+        while (true) {
+            each.push(mark == "||" ? this.level("&&") : this.row());
+            this.space();
+            if (this.ch() + this.ch(1) != mark) {
+                break;
+            }
+            this.at += 2;
+        }
+        return each.length == 1 ? each.first() ?? new node(part.one) : new node(mark == "||" ? part.some : part.all, "", each);
+    }
+
+    fn row(): node {
+        array<node> each = [];
+        while (true) {
+            this.space();
+            string x = this.ch();
+            if (x == "" || x == "]" || x == ")" || x == "|" || x == "&") {
+                break;
+            }
+            each.push(this.many(this.atom()));
+        }
+        return each.length == 1 ? each.first() ?? new node(part.one) : new node(part.row, "", each);
+    }
+
+    fn until(string end): string {
+        int from = this.at;
+        while (this.at < this.c.length && this.ch() != end) {
+            this.at++;
+        }
+        string out = this.c.slice(from, this.at).join("");
+        this.at++;
+        return out;
+    }
+
+    fn atom(): node {
+        string x = this.ch();
+        if (x == "[") {
+            this.at++;
+            node inner = this.whole();
+            this.at++;
+            return inner;
+        }
+        if (x == "<") {
+            this.at++;
+            string text = this.until(">");
+            float low = -1.0e300;
+            float high = 1.0e300;
+            ?int range = text.find(" [");
+            if (range is int) {
+                array<string> ends = text.slice(range + 2, text.length - 1).split(",");
+                low = end_of(ends.get(0) ?? "", low);
+                high = end_of(ends.get(1) ?? "", high);
+                text = text.slice(0, range);
+            }
+            if (text.starts_with("'")) {
+                // The value of another property.
+                return this.all.of(css_table.syntax_of(text.slice(1, text.length - 1)));
+            }
+            string made = css_table.TYPES.get(text, "");
+            return made == "" ? new node(part.basic, text, [], 1, 1, false, low, high) : this.all.of(made);
+        }
+        if (x == "," || x == "/") {
+            this.at++;
+            return new node(part.word, x);
+        }
+        int from = this.at;
+        while (this.at < this.c.length && !" []<>|&,/()*+?#\{".contains(this.ch())) {
+            this.at++;
+        }
+        string word = this.c.slice(from, this.at).join("");
+        if (this.ch() == "(") {
+            this.at++;
+            node inner = this.whole();
+            this.at++;
+            return new node(part.call, word, [inner]);
+        }
+        return new node(part.word, word);
+    }
+
+    // The marks after a part that say how often it comes.
+    fn many(node one): node {
+        node out = one;
+        while (true) {
+            string x = this.ch();
+            if (x == "*") {
+                out = new node(part.many, "", [out], 0, 1000);
+            } elseif (x == "+") {
+                out = new node(part.many, "", [out], 1, 1000);
+            } elseif (x == "?") {
+                out = new node(part.many, "", [out], 0, 1);
+            } elseif (x == "#" || x == "\{") {
+                bool commas = x == "#";
+                int least = 1;
+                int most = 1000;
+                if (commas && this.ch(1) == "\{") {
+                    this.at++;
+                }
+                if (this.ch() == "\{") {
+                    this.at++;
+                    array<string> ends = this.until("}").split(",");
+                    this.at--;
+                    least = int(end_of(ends.get(0) ?? "", 1.0));
+                    most = ends.length == 1 ? least : int(end_of(ends.get(1) ?? "", 1000.0));
+                }
+                out = new node(part.many, "", [out], least, most, commas);
+            } else {
+                return out;
+            }
+            this.at++;
+        }
+    }
+}
+
+fn end_of(string text, float otherwise): float {
+    if (n = float.parse(text.replace("deg", "")) is) {
+        float: return n;
+        error: return otherwise;
+    }
+}
+
+// ---- comparing ----
+
+// How far the value may go: each place, from `at` on, where the part can end.
+fn ends(node n, array<value> t, int at): array<int> {
+    if (n.what ==) {
+        part.word: {
+            value v = t.get(at) ?? css.word("");
+            return (v.kind == kind.word || v.kind == kind.mark) && (v.word == n.text || v.word.lower() == n.text.lower()) && n.text != "" ? [at + 1] : [];
+        }
+        part.basic: {
+            ?value v = t.get(at);
+            return v is value && fits(v, n) ? [at + 1] : [];
+        }
+        part.call: {
+            ?value v = t.get(at);
+            if (v is value && v.kind == kind.call && v.word == n.text) {
+                node inner = n.parts.first() ?? new node(part.row);
+                return ends(inner, v.parts, 0).contains(v.parts.length) ? [at + 1] : [];
+            }
+            return v is value && v.kind == kind.ppl ? [at + 1] : [];
+        }
+        part.row: {
+            array<int> places = [at];
+            foreach (n.parts as p) {
+                array<int> next = [];
+                foreach (places as from) {
+                    next = joined(next, ends(p, t, from));
+                }
+                if (next.is_empty()) {
+                    return next;
+                }
+                places = next;
+            }
+            return places;
+        }
+        part.one: {
+            array<int> out = [];
+            foreach (n.parts as p) {
+                out = joined(out, ends(p, t, at));
+            }
+            return out;
+        }
+        part.many: {
+            node one = n.parts.first() ?? new node(part.row);
+            array<int> out = n.least == 0 ? [at] : [];
+            array<int> places = [at];
+            for (int i = 1; i <= n.most; i++) {
+                array<int> next = [];
+                foreach (places as from) {
+                    int begin = from;
+                    if (n.commas && i > 1) {
+                        value v = t.get(from) ?? css.word("");
+                        if (v.kind != kind.mark || v.word != ",") {
+                            continue;
+                        }
+                        begin++;
+                    }
+                    foreach (ends(one, t, begin) as e) {
+                        if (e > from && !next.contains(e)) {
+                            next.push(e);
+                        }
+                    }
+                }
+                if (next.is_empty()) {
+                    break;
+                }
+                if (i >= n.least) {
+                    out = joined(out, next);
+                }
+                places = next;
+            }
+            return out;
+        }
+        part.all, part.some: {
+            return mixed(n, t, at, 0);
+        }
+    }
+}
+
+fn joined(array<int> to, array<int> more): array<int> {
+    if (to.is_empty()) {
+        return more;
+    }
+    array<int> out = to;
+    foreach (more as m) {
+        if (!out.contains(m)) {
+            out.push(m);
+        }
+    }
+    return out;
+}
+
+// The parts of `&&` and `||`, of which those in the bits of `used` have been.
+fn mixed(node n, array<value> t, int at, int used): array<int> {
+    int all = (1 << n.parts.length) - 1;
+    array<int> out = used == all || n.what == part.some && used != 0 ? [at] : [];
+    foreach (n.parts as i => p) {
+        if (used & (1 << i) != 0) {
+            continue;
+        }
+        foreach (ends(p, t, at) as e) {
+            // A part that may be empty is left out, and not taken.
+            if (e > at || n.what == part.all) {
+                out = joined(out, mixed(n, t, e, used | (1 << i)));
+            }
+        }
+    }
+    return out;
+}
+
+// The words that mean the same for every property, so no name is one.
+public const array<string> WIDE = ["initial", "inherit", "unset", "revert", "revert-layer", "revert-rule"];
+
+fn in_range(value v, node n): bool {
+    return v.kind != kind.length || v.number >= n.low && v.number <= n.high;
+}
+
+// Whether a value is of the kind that a part names.
+fn fits(value v, node n): bool {
+    if (v.kind == kind.ppl) {
+        return true;
+    }
+    string of = n.text;
+    if (of ==) {
+        "color": return css_color.trouble(v) == "";
+        "string": return v.kind == kind.text;
+        "url": return v.kind == kind.url;
+        "custom-ident": return v.kind == kind.word && v.word.lower() != "default" && !WIDE.contains(v.word.lower());
+        "ident": return v.kind == kind.word;
+        "dashed-ident": return v.kind == kind.word && v.word.starts_with("--");
+        "line-names": return v.kind == kind.names;
+        "declaration-value", "any": return true;
+        "integer": {
+            if (v.kind == kind.length) {
+                return v.unit == unit.number && v.number == v.number.trunc() && in_range(v, n);
+            }
+            return css_math.is_amount(v) && css_math.type_of(v) == "number";
+        }
+        "calc-size", "calc-size-auto", "calc-size-content": {
+            if (!css_math.is_size_call(v) || !(css_math.read(v) is value)) {
+                return false;
+            }
+            string from = ((css_math.based(v) ?? []).first() ?? v).word;
+            return (from != "auto" || of != "calc-size") && (from != "content" || of == "calc-size-content");
+        }
+        default: {}
+    }
+    if (!css_math.is_amount(v)) {
+        return false;
+    }
+    string t = css_math.type_of(v);
+    if (v.kind == kind.length && !in_range(v, n)) {
+        return false;
+    }
+    bool zero = v.kind == kind.length && v.number == 0.0 && v.unit == unit.number;
+    if (of ==) {
+        "length": return t == "length" || zero;
+        "percentage": return t == "percent";
+        "length-percentage": return t == "length" || t == "percent" || t == "length-percentage" || zero;
+        "number": return t == "number";
+        "angle": return t == "angle" || zero;
+        "angle-sum": return t == "angle-percentage";
+        "time": return t == "time";
+        "resolution": return t == "resolution";
+        "flex": return t == "flex";
+        default: return false;
+    }
+}
+
+// ---- what the rest of std.ui.css asks ----
+
+// Whether the pieces are a value of the property `name`.
+public fn accepts(string name, array<value> t): bool {
+    string s = css_table.syntax_of(name);
+    return holds(s, t) && (!asks_anchor(t, true) || inset_like(name, t));
+}
+
+// Whether the pieces ask for the place or the size of an anchor.
+fn asks_anchor(array<value> t, bool sizes): bool {
+    return t.any(fn(value v) => v.kind == kind.call && (v.word == "anchor" || sizes && v.word == "anchor-size") || asks_anchor(v.parts, sizes));
+}
+
+// Only what places an element may ask for it.
+fn inset_like(string name, array<value> t): bool {
+    bool sides = name.starts_with("inset") || ["top", "right", "bottom", "left"].contains(name);
+    return sides || !asks_anchor(t, false) && (name.starts_with("margin") || name.ends_with("width") || name.ends_with("height") || name.ends_with("-size")) && !name.starts_with("border") && !name.starts_with("column") && !name.starts_with("line") && !name.starts_with("font");
+}
+
+// Whether a text is a syntax that `@property` and `attr()` take: `*`, or words and names
+// of kinds with `|` between them, each with a `+` or `#` after it.
+public fn is_syntax(string text): bool {
+    return text.trim() == "*" || text.split("|").all(fn(string part): bool {
+        string one = part.trim();
+        one = one.ends_with("+") || one.ends_with("#") ? one.slice(0, one.length - 1) : one;
+        bool named = one.starts_with("<") && one.ends_with(">") && one.length > 2;
+        one = named ? one.slice(1, one.length - 1) : one;
+        return one != "" && !one.chars().any(fn(string x) => " \t\n[]<>&,/()*+?#\{}'\"".contains(x));
+    });
+}
+
+public fn holds(string syntax, array<value> t): bool {
+    return syntax != "" && !t.is_empty() && ends(node_of(syntax), t, 0).contains(t.length);
+}
+
+// The last place where a value of `syntax` that starts at `at` can end, or -1.
+public fn longest(string syntax, array<value> t, int at): int {
+    int out = -1;
+    foreach (ends(node_of(syntax), t, at) as e) {
+        out = e > out ? e : out;
+    }
+    return out;
+}
+
+// The pieces of a shorthand as those of its properties, which may come in any
+// order; null when they do not all belong to one. One that is not there is not
+// in the result.
+public fn split(array<string> names, array<value> t): ?map<string, array<value>> {
+    array<node> nodes = names.map(fn(string n) => node_of(css_table.syntax_of(n)));
+    ?array<int> cuts = divided(nodes, t, 0, 0);
+    if (cuts is null) {
+        return null;
+    }
+    // A number for the property, and where it ends.
+    map<string, array<value>> out = [];
+    int at = 0;
+    for (int i = 0; i + 1 < cuts.length; i += 2) {
+        int end = cuts.get(i + 1) ?? at;
+        out[names.get(cuts.get(i) ?? 0) ?? ""] = t.slice(at, end);
+        at = end;
+    }
+    return out;
+}
+
+fn divided(array<node> nodes, array<value> t, int at, int used): ?array<int> {
+    if (at == t.length) {
+        return [];
+    }
+    foreach (nodes as i => n) {
+        if (used & (1 << i) != 0) {
+            continue;
+        }
+        foreach (ends(n, t, at).sorted().reversed() as e) {
+            if (e <= at) {
+                continue;
+            }
+            ?array<int> rest = divided(nodes, t, e, used | (1 << i));
+            if (rest is array<int>) {
+                return css_table.chain([i, e], rest);
+            }
+        }
+    }
+    return null;
+}
+
+// The words that a value may have at its top, for an editor, and the
+// functions, as `fit-content(`.
+public fn words(string syntax): array<string> {
+    // Those of the properties are worked out once, when the program starts: reading
+    // a style asks for them at each declaration.
+    if (known = WORDS[syntax] is) {
+        array<string>: return known;
+        default: return words_in(node_of(syntax), 0);
+    }
+}
+
+// The words of each grammar in `KNOWN`, and those of them that may have a color.
+static readonly map<string, array<string>> WORDS = all_words();
+static readonly set<string> COLORED = all_colored();
+
+fn all_words(): map<string, array<string>> {
+    map<string, array<string>> out = [];
+    foreach (KNOWN as text => n) {
+        out[text] = words_in(n, 0);
+    }
+    return out;
+}
+
+fn all_colored(): set<string> {
+    set<string> out = set();
+    foreach (KNOWN as text => n) {
+        if (takes_in(n, "color", 0)) {
+            out.add(text);
+        }
+    }
+    return out;
+}
+
+fn words_in(node n, int depth): array<string> {
+    if (n.what == part.word) {
+        return n.text == "," || n.text == "/" || n.text == "" ? [] : [n.text];
+    }
+    if (n.what == part.call) {
+        return [n.text + "("];
+    }
+    array<string> out = [];
+    if (depth < 24) {
+        foreach (n.parts as p) {
+            foreach (words_in(p, depth + 1) as w) {
+                if (!out.contains(w)) {
+                    out.push(w);
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// Whether a value may be, or have in it, one of the kind `of`, as "color".
+public fn takes(string syntax, string of): bool {
+    if (of == "color" && KNOWN.has(syntax)) {
+        return COLORED.has(syntax);
+    }
+    return takes_in(node_of(syntax), of, 0);
+}
+
+fn takes_in(node n, string of, int depth): bool {
+    return n.what == part.basic && n.text == of || n.what != part.call && depth < 24 && n.parts.any(fn(node p) => takes_in(p, of, depth + 1));
+}

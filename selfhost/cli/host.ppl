@@ -1,0 +1,343 @@
+unsafe;
+
+// What the command line needs from the system and `std` does not have:
+// real paths, stop signals, a private folder and turning into a program.
+import std.io;
+import std.env;
+import std.process;
+import cli.paths;
+
+extern c library "host_sys.c" header "host_sys.h" {
+    fn host_is_terminal(int32 file): int32;
+    fn host_real_path(readonly cstring path): cpointer;
+    noresource fn host_program(): cstring;
+    fn host_make_private_dir(readonly cstring path): int32;
+    fn host_cores(): int32;
+    fn host_may_run(readonly cstring path): int32;
+    fn host_grow_stack(int64 to);
+    fn host_watch_signals();
+    fn host_caught(): int32;
+    fn host_can_read(int32 file, int32 ms): int32;
+    fn host_can_write(int32 file): int32;
+    fn host_read(int32 file, mutates cpointer into, int64 size): int64;
+    fn host_write(int32 file, readonly bytes from, int64 size): int64;
+    fn host_close(int32 file);
+    fn host_room(int64 size): cpointer;
+    fn host_free(mutates cpointer p);
+    fn host_run(readonly bytes args, int64 length): int32;
+    fn host_hold(readonly cstring path): int32;
+    fn host_become(int32 held, readonly bytes args, int64 length);
+    fn host_start_group(readonly bytes args, int64 length, readonly cstring dir, readonly cstring out_, readonly cstring err): int32;
+    fn host_ended(int32 pid): int32;
+    fn host_stop(int32 pid, int32 group);
+    fn host_start_piped(readonly cstring path, int32 show_errors, out int32 pid, out int32 input, out int32 output): int32;
+    noresource fn host_trouble(): cstring;
+    fn host_access(readonly cstring path, out int32 mode, out int32 owner, out int32 group): int32;
+    fn host_finish(readonly cstring path, int32 mode, int32 owner, int32 group): int32;
+    fn strlen(readonly cpointer text): csize;
+}
+
+// Whether file number `file` (2 for standard error) is a terminal.
+fn is_terminal(int file): bool {
+    return host_is_terminal(int32(file)) != int32(0);
+}
+
+// The plugin of a DSL that this compiler has in it, and why there is none for
+// one, or "": those are for the compiler in a page (pide_web/compiler), where a
+// plugin cannot be a program of its own.
+fn built_in(string name): string {
+    return "";
+}
+
+fn missing_plugin(string name): string {
+    return "";
+}
+
+// The file of this program, with links resolved; "" when it cannot tell.
+fn own_path(): string {
+    string said = string(host_program());
+    if (said != "") {
+        return real_path(said) ?? "";
+    }
+    string name = process.args().first() ?? "";
+    if (name.contains("/")) {
+        return real_path(name) ?? "";
+    }
+    foreach ((env.get("PATH") ?? "").split(":") as dir) {
+        string at = paths.joined(dir, name);
+        if (name != "" && dir != "" && paths.is_file(at)) {
+            return real_path(at) ?? "";
+        }
+    }
+    return "";
+}
+
+// The full path with links resolved; nothing when there is no such file.
+fn real_path(string path): ?string {
+    if (path.contains("\u{0}")) {
+        return null;
+    }
+    cpointer r = host_real_path(path);
+    if (r.is_null()) {
+        return null;
+    }
+    bytes b = r.read_bytes(int(strlen(r)));
+    host_free(r);
+    if (s = string.from_utf8(b) is) {
+        string: return s;
+        default: return null;
+    }
+}
+
+// Whether standard input has something to read, or has ended, within `ms`
+// milliseconds.
+fn input_within(int ms): bool {
+    return can_read(0, ms);
+}
+
+// The same for any open file.
+fn can_read(int file, int ms): bool {
+    return host_can_read(int32(file), int32(ms.min(1000000000))) != int32(0);
+}
+
+// What there is to read on standard input, waiting only when there is
+// nothing yet; empty at its end.
+fn input_now(): bytes {
+    return read_now(0);
+}
+
+fn read_now(int file): bytes {
+    int size = 1 << 16;
+    cpointer p = host_room(int64(size));
+    int64 n = host_read(int32(file), p, int64(size));
+    bytes out = n > 0 ? p.read_bytes(n) : b"";
+    host_free(p);
+    return out;
+}
+
+// The pieces one after another. They are joined in pairs, so a long text
+// is not copied over and over.
+fn joined(array<bytes> pieces): bytes {
+    array<bytes> parts = pieces;
+    while (parts.length > 1) {
+        array<bytes> half = [];
+        for (int i = 0; i < parts.length; i += 2) {
+            half.push((parts.get(i) ?? b"") + (parts.get(i + 1) ?? b""));
+        }
+        parts = half;
+    }
+    return parts.first() ?? b"";
+}
+
+// The bytes as text, or "" when they are not UTF-8.
+fn text_of(bytes b): string {
+    if (s = string.from_utf8(b) is) {
+        string: return s;
+        default: return "";
+    }
+}
+
+// The value of a hex digit given as a byte, or -1.
+fn hex_digit(int c): int {
+    if (c >= 48 && c <= 57) {
+        return c - 48;
+    } elseif (c >= 97 && c <= 102) {
+        return c - 87;
+    }
+    return c >= 65 && c <= 70 ? c - 55 : -1;
+}
+
+// The number `s` spells, or nothing.
+fn number(string s): ?int {
+    if (n = int.parse(s) is) {
+        int: return n;
+        default: return null;
+    }
+}
+
+// Makes a folder that only this user can open; whether it did.
+fn make_private_dir(string path): bool {
+    return host_make_private_dir(path) != int32(0);
+}
+
+// The number of processor cores.
+fn cores(): int {
+    return int(host_cores());
+}
+
+// The signal that asked the compiler to stop, or 0.
+fn caught(): int {
+    return int(host_caught());
+}
+
+// From here on a request to stop (Ctrl-C, `kill`, a closed terminal) is
+// noted for `caught`, so temporary files can be removed first; a second one
+// ends the compiler at once. One that is ignored already, as under `nohup`,
+// stays ignored.
+fn watch_signals() {
+    host_watch_signals();
+}
+
+// Room on the stack: the parser and the checker recurse once or more per
+// level of the program they read, and the parser's limits (`MAX_NEST`,
+// `MAX_CHAIN`) allow more levels than the usual 8 MB has room for. Only the
+// part that is used takes memory. The Rust compiler runs on a thread with a
+// stack of its own for the same reason.
+fn grow_stack() {
+    host_grow_stack(1 << 30);
+}
+
+// The arguments as C takes them, each with a 0 after it.
+fn packed(array<string> args): bytes {
+    return (args.join("\u{0}") + "\u{0}").bytes();
+}
+
+// A number for the open file at `path`, which stays open until this
+// program turns into another; -1 where that cannot be done.
+fn hold_open(string path): int {
+    return int(host_hold(path));
+}
+
+// Turns this process into the program that `hold_open` holds; returns only
+// when that fails. `args` starts with the program's name.
+fn become(int held, array<string> args) {
+    discard io.stdout.flush();
+    bytes b = packed(args);
+    host_become(int32(held), b, int64(b.length));
+}
+
+// Runs the program with this one's input and output and waits for it: its
+// exit code, 128 and the signal's number when a signal ended it, or -1
+// when it could not be started.
+fn run_program(array<string> args): int {
+    discard io.stdout.flush();
+    bytes b = packed(args);
+    int s = int(host_run(b, int64(b.length)));
+    if (s < 0) {
+        return -1;
+    }
+    int sig = s & 127;
+    return sig == 0 ? s >> 8 : 128 + sig;
+}
+
+// What `ended` gives for a program that still runs, and for one that can no
+// longer be watched; every other value is a wait status.
+const int RUNNING = -1;
+const int LOST = -2;
+
+// Starts `cmd` in the folder `dir`, as the head of a process group of its
+// own, so it can be stopped together with the programs it starts. It reads
+// nothing and writes its output to the end of the file `out`, and its
+// errors to the end of `err`, which may be the same file. Gives its
+// process number, -1 when it may not be run and -2 when the system cannot
+// start it.
+fn start_group(array<string> cmd, string dir, string out, string err): int {
+    discard io.stdout.flush();
+    discard io.stderr.flush();
+    bytes b = packed(cmd);
+    return int(host_start_group(b, int64(b.length), dir, out, err));
+}
+
+// Whether `path` is a file that this user may run.
+fn may_run(string path): bool {
+    return paths.is_file(path) && host_may_run(path) != int32(0);
+}
+
+// The wait status of a program that has ended, or RUNNING or LOST.
+fn ended(int pid): int {
+    return int(host_ended(int32(pid)));
+}
+
+// Stops a program started by `start_group` and the ones it started.
+fn stop_group(int pid) {
+    host_stop(int32(pid), int32(1));
+}
+
+// The signal that ended a program, or 0; and its exit code otherwise.
+fn end_signal(int status): int {
+    return status & 127;
+}
+
+fn end_code(int status): int {
+    return (status >> 8) & 255;
+}
+
+// ------------------------------------------------------------ programs that answer
+
+// A program whose input and output are pipes to this one: its process
+// number, this program's ends of the pipes, and why it could not be
+// started, or "".
+record piped {
+    int pid = 0;
+    int input = -1;
+    int output = -1;
+    string trouble = "";
+}
+
+fn close_file(int file) {
+    host_close(int32(file));
+}
+
+// Starts the program at `path` without arguments. What it writes to its
+// standard error is shown when `show_errors`, and dropped otherwise.
+fn start_piped(string path, bool show_errors): piped {
+    discard io.stdout.flush();
+    discard io.stderr.flush();
+    int32 pid = int32(0);
+    int32 input = int32(-1);
+    int32 output = int32(-1);
+    if (host_start_piped(path, int32(show_errors ? 1 : 0), pid, input, output) != int32(0)) {
+        return piped(pid: int(pid), trouble: with_number(string(host_trouble())));
+    }
+    return piped(pid: int(pid), input: int(input), output: int(output));
+}
+
+// The system's message with its number, as Rust shows it.
+fn with_number(string text): string {
+    if (text ==) {
+        "No such file or directory": return text + " (os error 2)";
+        "Exec format error": return text + " (os error 8)";
+        "Permission denied": return text + " (os error 13)";
+        "Text file busy": return text + " (os error 26)";
+        default: return text;
+    }
+}
+
+// Whether a pipe takes `write_now` at once, or has no reader any more.
+fn can_write(int file): bool {
+    return host_can_write(int32(file)) != int32(0);
+}
+
+// Writes the start of `b` to a pipe that `can_write`, without waiting: how
+// many bytes, or -1 when the pipe has no reader any more.
+fn write_now(int file, bytes b): int {
+    return int(host_write(int32(file), b, int64(b.length)));
+}
+
+// Stops a program started by `start_piped`.
+fn stop_program(int pid) {
+    host_stop(int32(pid), int32(0));
+}
+
+// A file's permission bits and the numbers of its owner and group, and
+// whether it is a link; null when it is not there.
+record access {
+    int mode;
+    int owner;
+    int group;
+    bool link;
+}
+
+fn access_of(string path): ?access {
+    int32 mode = int32(0);
+    int32 owner = int32(0);
+    int32 group = int32(0);
+    int32 got = host_access(path, mode, owner, group);
+    return got == int32(0) ? null : access(mode: int(mode), owner: int(owner), group: int(group), link: got == int32(2));
+}
+
+// Gives a new file to the same and has it on the disk: 0, or 1 when the
+// owner is wrong and 2 for anything else.
+fn finish(string path, access like): int {
+    return int(host_finish(path, int32(like.mode), int32(like.owner), int32(like.group)));
+}

@@ -1,0 +1,580 @@
+// std.ui.dock: shows another program of std.ui inside this one.
+//
+//   dock d = new dock(["ppl-sqlite", "shop.db"]);
+//   tabs.add("shop.db", d);
+//
+// The program is started as it is, with the variable PPL_UI_DOCK in its
+// environment. Then std.ui opens no window there: it sends what it draws to
+// this side and gets the mouse and the keys from it. The program does not
+// need to know, and `app.is_docked()` tells it. When it stops or crashes,
+// this program goes on.
+import std.ui;
+import std.ui.css;
+import std.ui.dom;
+import std.ui.dom.{element, event, events, extent, key_event, mouse_event, rect, text_event, wheel_event};
+import std.ui.draw;
+import std.ui.draw.{command, op, painter};
+import std.ui.picture.{picture};
+import std.ui.platform;
+import std.ui.platform.{peer, pixels};
+import std.ui.text;
+
+public enum dock_state {
+    // Not started: that comes with its first layout, when its size is known.
+    waiting;
+    running;
+    // It ended by itself, or could not be started.
+    ended;
+}
+
+const array<string> CURSORS = ["default", "text", "pointer", "not-allowed", "wait", "move", "ew-resize", "ns-resize"];
+
+public class dock extends element {
+    public readonly array<string> command;
+    private(set) dock_state state = dock_state.waiting;
+    // The exit code of a program that ended, and why one could not start.
+    private(set) int exit_code = 0;
+    private(set) string trouble = "";
+    // What the program calls its window.
+    private(set) string title = "";
+    ?peer other = null;
+    ?fn(string): void on_title_call = null;
+    ?fn(string, string): void on_message_call = null;
+    ?fn(int): void on_end_call = null;
+    // The frame that shows, and the one that is coming in, with how many
+    // commands it still lacks.
+    array<command> frame_shown = [];
+    int background = 0;
+    array<command> coming = [];
+    int lacking = 0;
+    int next_background = 0;
+    // The same for what it shows over the window: a dialog, a menu, a list;
+    // with the places where that takes the mouse, from the dock's corner.
+    array<command> over_shown = [];
+    array<rect> over_places = [];
+    array<rect> next_places = [];
+    bool coming_over = false;
+    // Its pictures and its fonts, by its numbers.
+    map<int, picture> pictures = [];
+    map<int, array<pixels>> sizes = [];
+    map<int, int> fonts = [];
+    string size_sent = "";
+    string room_sent = "";
+    int cursor = 0;
+
+    construct(array<string> command) {
+        parent.construct("dock");
+        this.command = command;
+        this.tab_index = 0;
+    }
+
+    // ---- the program ----
+
+    // Starts the program, unless it runs.
+    fn start() {
+        if (this.state == dock_state.running) {
+            return;
+        }
+        this.frame_shown = [];
+        this.over_shown = [];
+        this.over_places = [];
+        this.room_sent = "";
+        this.lacking = 0;
+        this.pictures = [];
+        this.sizes = [];
+        this.fonts = [];
+        this.trouble = "";
+        this.size_sent = this.size_text();
+        if (p = peer.start(this.command, this.size_sent) is) {
+            error: {
+                this.state = dock_state.ended;
+                this.exit_code = -1;
+                this.trouble = p.message;
+            }
+            peer: {
+                this.other = p;
+                this.state = dock_state.running;
+                this.send_room();
+                p.send(["focus", this.focused ? "1" : "0"]);
+            }
+        }
+    }
+
+    // Asks the program to close, as the cross of its window does; it may
+    // ask the user first, or stay.
+    fn close() {
+        this.tell(["close"]);
+    }
+
+    // Ends the program at once.
+    fn stop() {
+        ?peer p = this.other;
+        if (p is peer) {
+            p.stop();
+            this.other = null;
+            this.state = dock_state.waiting;
+            this.frame_shown = [];
+            this.over_shown = [];
+            this.over_places = [];
+        }
+    }
+
+    // Sends a message, which the program gets with `app.on_message`.
+    fn send(string name, string value = "") {
+        this.tell(["message", name, value]);
+    }
+
+    // What to do when the program names its window, sends a message with
+    // `app.send`, or ends.
+    fn on_title(fn(string): void call) {
+        this.on_title_call = call;
+    }
+
+    fn on_message(fn(string, string): void call) {
+        this.on_message_call = call;
+    }
+
+    fn on_end(fn(int): void call) {
+        this.on_end_call = call;
+    }
+
+    fn tell(array<string> fields) {
+        ?peer p = this.other;
+        if (p is peer) {
+            p.send(fields);
+        }
+    }
+
+    // ---- what comes from it ----
+
+    fn peer_ready(int id): bool {
+        ?peer p = this.other;
+        if (p is null || p.id != id) {
+            return false;
+        }
+        this.read();
+        return true;
+    }
+
+    fn read() {
+        ?peer p = this.other;
+        if (p is null) {
+            return;
+        }
+        foreach (p.lines() as l) {
+            this.take(l);
+        }
+        ?int code = p.ended();
+        if (code is int) {
+            p.stop();
+            this.other = null;
+            this.state = dock_state.ended;
+            this.exit_code = code;
+            this.cursor = 0;
+            this.over_shown = [];
+            this.over_places = [];
+            ?fn(int): void call = this.on_end_call;
+            if (call is fn(int): void) {
+                call(code);
+            }
+        }
+    }
+
+    fn take(array<string> l) {
+        if (this.lacking > 0) {
+            ?command c = draw.read_command(l);
+            this.lacking--;
+            if (c is command) {
+                this.coming.push(c);
+            }
+            if (this.lacking == 0) {
+                this.coming = draw.nested(this.coming);
+                this.show_frame();
+            }
+            return;
+        }
+        string word = l.get(0) ?? "";
+        if (word == "over") {
+            this.coming = [];
+            this.coming_over = true;
+            this.lacking = number(l, 1);
+            this.next_places = places_of(l.get(2) ?? "");
+            if (this.lacking == 0) {
+                this.show_frame();
+            }
+        } elseif (word == "draw") {
+            this.coming = [];
+            this.coming_over = false;
+            this.lacking = number(l, 1);
+            this.next_background = number(l, 2);
+            if (this.lacking == 0) {
+                this.show_frame();
+            }
+        } elseif (word == "picture") {
+            ?pixels px = platform.picture_of(number(l, 2), number(l, 3), l.get(4) ?? "");
+            if (px is pixels) {
+                array<pixels> all = this.sizes.get(number(l, 1), []);
+                all.push(px);
+                this.sizes[number(l, 1)] = all;
+            }
+        } elseif (word == "font") {
+            ?int f = platform.load_font(l.get(2) ?? "");
+            if (f is int) {
+                this.fonts[number(l, 1)] = f;
+            }
+        } elseif (word == "font-made") {
+            string kind = l.get(2) ?? "";
+            string how = l.get(4) ?? "";
+            if (kind == "chain") {
+                array<string> then = how.trim().split(" ");
+                how = "";
+                for (int i = 0; i < then.length; i++) {
+                    how += string(this.font_of(number(then, i))) + " ";
+                }
+            }
+            this.fonts[number(l, 1)] = platform.font_made(kind, this.font_of(number(l, 3)), how);
+        } elseif (word == "title") {
+            this.title = l.get(1) ?? "";
+            ?fn(string): void call = this.on_title_call;
+            if (call is fn(string): void) {
+                call(this.title);
+            }
+        } elseif (word == "cursor") {
+            this.cursor = number(l, 1);
+        } elseif (word == "copy") {
+            platform.set_clipboard(l.get(1) ?? "");
+        } elseif (word == "paste") {
+            this.tell(["clipboard", platform.clipboard()]);
+        } elseif (word == "dialog") {
+            this.ask_files(l);
+        } elseif (word == "unused") {
+            key_event e = new key_event();
+            e.key = l.get(1) ?? "";
+            int bits = number(l, 2);
+            e.shift = (bits & platform.SHIFT) != 0;
+            e.ctrl = (bits & platform.CTRL) != 0;
+            e.alt = (bits & platform.ALT) != 0;
+            e.meta = (bits & platform.META) != 0;
+            this.pass_on(e);
+        } elseif (word == "message") {
+            ?fn(string, string): void call = this.on_message_call;
+            if (call is fn(string, string): void) {
+                call(l.get(1) ?? "", l.get(2) ?? "");
+            }
+        }
+    }
+
+    fn show_frame() {
+        array<command> all = this.coming;
+        this.coming = [];
+        if (this.coming_over) {
+            this.over_shown = all;
+            this.over_places = this.next_places;
+        } else {
+            this.frame_shown = all;
+            this.background = this.next_background;
+        }
+        this.keep_pictures(all);
+    }
+
+    private fn keep_pictures(array<command> all) {
+        foreach (all as c) {
+            if (c.op == op.group) {
+                this.keep_pictures(c.inner);
+            }
+            if (c.op == op.picture && !this.pictures.has(c.picture) && this.sizes.has(c.picture)) {
+                this.pictures[c.picture] = new picture(this.sizes.get(c.picture, []));
+                discard this.sizes.remove(c.picture);
+            }
+        }
+    }
+
+    // The face here for a number of this program.
+    private fn font_of(int f): int {
+        return this.fonts.get(f, f > platform.MONO ? platform.REGULAR : f);
+    }
+
+    // A command with the fonts and pictures of this program.
+    private fn own_of(painter p, command c): command {
+        command to = c;
+        if (c.op == op.text) {
+            to.font = this.font_of(c.font);
+        } elseif (c.op == op.group) {
+            to.inner = c.inner.map(fn(command i) => this.own_of(p, i));
+        } elseif (c.op == op.picture && this.pictures.has(c.picture)) {
+            if (from = this.pictures[c.picture] is) {
+                picture: {
+                    to.picture = from.id;
+                    p.pictures[from.id] = from;
+                }
+                default: {}
+            }
+        }
+        return to;
+    }
+
+    fn ask_files(array<string> l) {
+        ?ui.window w = ui.window_of(this);
+        string code = l.get(2) ?? "";
+        if (w is null) {
+            this.tell(["chosen", code, ""]);
+            return;
+        }
+        fn(array<string>): void chosen = fn(array<string> paths) {
+            this.tell(["chosen", code, paths.join("\n")]);
+        } using (code);
+        array<ui.file_filter> filters = [];
+        foreach ((l.get(3) ?? "").split("\n") as f) {
+            array<string> parts = f.split("|");
+            if (parts.length == 2) {
+                filters.push(ui.file_filter(name: parts.get(0) ?? "", pattern: parts.get(1) ?? ""));
+            }
+        }
+        string start = l.get(4) ?? "";
+        if ((l.get(1) ?? "") == "0") {
+            w.open_file(chosen, filters, (l.get(5) ?? "") == "1", start);
+        } elseif ((l.get(1) ?? "") == "1") {
+            w.save_file(chosen, filters, start);
+        } else {
+            w.open_folder(chosen, start);
+        }
+    }
+
+    // ---- the element ----
+
+    fn measure(float max): extent {
+        return extent(w: 300.0, h: 200.0);
+    }
+
+    fn min_content(): float {
+        return 0.0;
+    }
+
+    fn size_text(): string {
+        ?dom.shown_in w = this.root().shown_in;
+        float scale = w is dom.shown_in ? w.scale() : 1.0;
+        return string(int(this.content.w)) + " " + string(int(this.content.h)) + " " + string(scale) + (platform.in_cells() ? " cells" : "");
+    }
+
+    // Where the window is from the dock's corner, for what the program shows
+    // over it.
+    fn send_room() {
+        ?dom.shown_in w = this.root().shown_in;
+        if (w is null) {
+            return;
+        }
+        rect r = w.room();
+        array<string> fields = ["room", string(r.x - this.left()), string(r.y - this.above()), string(r.w), string(r.h)];
+        string now = fields.join(" ");
+        if (now != this.room_sent) {
+            this.room_sent = now;
+            this.tell(fields);
+        }
+    }
+
+    fn arrange() {
+        this.lines = [];
+        if (this.content.w < 1.0 || this.content.h < 1.0) {
+            return;
+        }
+        if (this.state == dock_state.waiting) {
+            this.start();
+            return;
+        }
+        string size = this.size_text();
+        if (this.state == dock_state.running && size != this.size_sent) {
+            this.size_sent = size;
+            array<string> fields = ["size"];
+            fields.push(...size.split(" "));
+            this.tell(fields);
+        }
+        if (this.state == dock_state.running) {
+            this.send_room();
+        }
+    }
+
+    // Where its corner is, on a whole pixel.
+    fn left(): float {
+        return float(int(this.content.x));
+    }
+
+    fn above(): float {
+        return float(int(this.content.y));
+    }
+
+    fn paint_content(painter p) {
+        float x = this.left();
+        float y = this.above();
+        if (this.state == dock_state.ended && this.frame_shown.is_empty() || this.state != dock_state.running) {
+            this.paint_note(p);
+            return;
+        }
+        if (this.frame_shown.is_empty()) {
+            return;
+        }
+        p.clip(x, y, this.content.w, this.content.h);
+        p.fill(x, y, this.content.w, this.content.h, this.background);
+        this.replay(p, this.frame_shown);
+        p.unclip();
+    }
+
+    fn has_over(): bool {
+        return this.state == dock_state.running && !this.over_shown.is_empty();
+    }
+
+    fn paint_over(painter p) {
+        this.replay(p, this.over_shown);
+    }
+
+    fn is_over(float x, float y): bool {
+        return this.has_over() && this.over_places.any(fn(rect r) => r.contains(x - this.left(), y - this.above()));
+    }
+
+    // Paints commands of the program from the dock's corner on.
+    fn replay(painter p, array<command> all) {
+        float x = this.left();
+        float y = this.above();
+        int open = 0;
+        foreach (all as c) {
+            if (c.op == op.shape || c.op == op.group || c.op == op.text && c.how != "") {
+                p.add(command(op: op.group, x: c.x + x, y: c.y + y, w: c.w, h: c.h, how: "T 1 0 0 1 " + x + " " + y, inner: [this.own_of(p, c)]));
+                continue;
+            }
+            command to = c;
+            to.x += x;
+            to.y += y;
+            if (c.op == op.line) {
+                to.w += x;
+                to.h += y;
+            } elseif (c.op == op.text) {
+                to.font = this.font_of(c.font);
+            } elseif (c.op == op.picture) {
+                if (!this.pictures.has(c.picture)) {
+                    continue;
+                }
+                if (from = this.pictures[c.picture] is) {
+                    picture: {
+                        to.picture = from.id;
+                        p.pictures[from.id] = from;
+                    }
+                    default: {}
+                }
+            } elseif (c.op == op.clip) {
+                open++;
+            } elseif (c.op == op.unclip) {
+                if (open == 0) {
+                    continue;
+                }
+                open--;
+            }
+            p.add(to);
+        }
+        // What a broken frame left open.
+        for (int i = 0; i < open; i++) {
+            p.unclip();
+        }
+    }
+
+    // What there is to say without a program.
+    fn paint_note(painter p) {
+        css.computed c = this.computed;
+        string name = this.command.first() ?? "";
+        ?int slash = null;
+        foreach (name.chars() as i => ch) {
+            slash = ch == "/" ? i : slash;
+        }
+        name = slash is int ? name.slice(slash + 1) : name;
+        string note = this.trouble != "" ? this.trouble : (this.exit_code == 0 ? __("{name} has ended") : __("{name} has stopped ({this.exit_code})"));
+        array<string> lines = this.state == dock_state.ended ? [note, dock_words.again] : [];
+        float lh = text.line_height(c);
+        float top = this.content.y + (this.content.h - lh * float(lines.length)) / 2.0;
+        p.clip(this.content.x, this.content.y, this.content.w, this.content.h);
+        foreach (lines as i => l) {
+            float w = text.width(c, l);
+            p.text(text.face(c), c.font_size, this.content.x + (this.content.w - w) / 2.0, top + lh * float(i) + text.baseline(c, lh), l, c.color);
+        }
+        p.unclip();
+    }
+
+    fn auto_cursor(): string {
+        return CURSORS.get(this.cursor) ?? "default";
+    }
+
+    fn mouse(string what, mouse_event e, float dx = 0.0, float dy = 0.0) {
+        this.tell(["mouse", what, string(e.x - this.left()), string(e.y - this.above()), string(e.button), string(bits_of(e)), string(dx), string(dy)]);
+    }
+
+    fn default_action(event e) {
+        if (this.state != dock_state.running) {
+            bool again = e is mouse_event && e.of(events.mousedown) || e is key_event && e.of(events.keydown) && e.key == "Enter";
+            if (again && this.state == dock_state.ended) {
+                this.start();
+                e.prevent_default();
+            }
+            return;
+        }
+        if (e is wheel_event) {
+            this.mouse("wheel", e, e.dx, e.dy);
+            e.prevent_default();
+        } elseif (e is mouse_event) {
+            if (e.of(events.mousemove)) {
+                this.mouse("move", e);
+            } elseif (e.of(events.mousedown)) {
+                this.mouse("down", e);
+                e.prevent_default();
+            } elseif (e.of(events.mouseup)) {
+                this.mouse("up", e);
+            } elseif (e.of(events.mouseleave)) {
+                this.mouse("leave", e);
+            }
+        } elseif (e is key_event) {
+            if (platform.in_page() && e.of(events.keydown) && e.key == "v" && e.command()) {
+                // A worker cannot ask for it and wait.
+                this.tell(["clipboard", platform.clipboard()]);
+            }
+            this.tell(["key", e.of(events.keydown) ? "press" : "release", e.key, string(bits_of(e)), e.repeat ? "1" : "0"]);
+            e.prevent_default();
+        } elseif (e is text_event) {
+            this.tell(["text", e.text]);
+            e.prevent_default();
+        } elseif (e.of(events.blur)) {
+            this.tell(["focus", "0"]);
+        }
+    }
+
+    fn show_caret(bool on) {
+        this.tell(["focus", on ? "1" : "0"]);
+    }
+}
+
+// What a dock says; a program in another language sets it.
+public class dock_words {
+    public static string again = __("Press Enter or click to start it again");
+}
+
+fn bits_of(event e): int {
+    return (e.shift ? platform.SHIFT : 0) | (e.ctrl ? platform.CTRL : 0) | (e.alt ? platform.ALT : 0) | (e.meta ? platform.META : 0);
+}
+
+// Four numbers for each place.
+fn places_of(string s): array<rect> {
+    array<float> n = [];
+    foreach (s.split(" ") as f) {
+        if (x = float.parse(f) is) {
+            float: n.push(x);
+            error: {}
+        }
+    }
+    array<rect> out = [];
+    for (int i = 0; i + 3 < n.length; i += 4) {
+        out.push(rect(x: n.get(i) ?? 0.0, y: n.get(i + 1) ?? 0.0, w: n.get(i + 2) ?? 0.0, h: n.get(i + 3) ?? 0.0));
+    }
+    return out;
+}
+
+fn number(array<string> l, int i): int {
+    if (n = int.parse(l.get(i) ?? "") is) {
+        int: return n;
+        error: return 0;
+    }
+}

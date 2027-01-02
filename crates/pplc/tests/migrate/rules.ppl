@@ -1,0 +1,79 @@
+// The rules of std.sql.migrate (section 19.40), on SQLite: `pplc test rules.ppl`.
+import std.sql;
+import std.sql.migrate;
+import std.sql.migrate.{file};
+import std.sql.sqlite;
+import std.test;
+
+fn told(!migrate.report r): string {
+    if (r is) {
+        error: return "error: " + r.message;
+        default: return r.ran.map(fn(migrate.step s) => s.file + ":" + s.line).join(" ") + (r.differences.is_empty() ? "" : " | " + r.differences.join("; "));
+    }
+}
+
+static readonly file A = file(name: "a.sql", text: "-- timestamp: 2026-01-01\n\ncreate table t (id integer primary key, name varchar(100) not null);\ninsert into t (name) values ('x;y');\n");
+static readonly file B = file(name: "b.sql", text: "-- timestamp: 2026-02-01\nalter table t add column n int;\n");
+static readonly file V = file(name: "0v.sql", text: "-- timestamp: 2026-01-01\n-- always run\ndrop view if exists v;\ncreate view v as select n from t;\n");
+
+test "each statement runs once" {
+    sqlite.database db = try sqlite.open(":memory:");
+    test.equal(told(migrate.look(db, [A])), "a.sql:3 a.sql:4 | there is no table `t` in the database");
+    test.equal(told(migrate.run(db, [B, V, A])), "a.sql:3 a.sql:4 b.sql:2 0v.sql:3 0v.sql:4");
+    test.equal(told(migrate.run(db, [A, B, V])), "0v.sql:3 0v.sql:4");
+    test.equal(told(migrate.run(db, [A, B])), "");
+}
+
+test "a file that has run only grows" {
+    sqlite.database db = try sqlite.open(":memory:");
+    discard try migrate.run(db, [A, B]);
+    file more = A with { text: A.text + "insert into t (name) values ('z');\n" };
+    test.equal(told(migrate.look(db, [more, B])), "a.sql:5");
+    test.equal(told(migrate.run(db, [more, B])), "a.sql:5");
+    // The program before this one has a shorter file, or none.
+    test.equal(told(migrate.run(db, [A])), " | `t.n` is in the database, and not in the files");
+    test.equal(try db.get(sql.raw(int, "select count(*) from t")), 2);
+    // Edited, formatted, put between, taken out of the middle; ends of lines are no change.
+    foreach ([["'x;y'", "'x;z'"], ["insert into t (name)", "insert into t(name)"], ["insert into", "delete from t;\ninsert into"], ["create table t (id integer primary key, name varchar(100) not null);", ""]] as e) {
+        !migrate.report r = migrate.run(db, [A with { text: A.text.replace(e.get(0) ?? "", e.get(1) ?? "") }, B]);
+        assert(r is migrate.changed);
+        test.equal(r.in_file, "a.sql");
+    }
+    test.equal(told(migrate.run(db, [more with { text: more.text.replace("\n", "\r\n") }, B])), "");
+    test.equal(told(migrate.run(db, [more with { text: "-- a remark\n" + more.text }, B])), "");
+}
+
+test "another name is told" {
+    sqlite.database db = try sqlite.open(":memory:");
+    discard try migrate.run(db, [A, B]);
+    test.equal(told(migrate.run(db, [A, B with { name: "c.sql" }])), "error: c.sql: this is `b.sql`, which has run in the database, under another name. A file that has run keeps its name");
+    test.equal(told(migrate.run(db, [A, B, file(name: "c.sql", text: "create table c (id int);")])), "c.sql:1");
+}
+
+test "a late file runs, and a file that fails leaves nothing" {
+    sqlite.database db = try sqlite.open(":memory:");
+    discard try migrate.run(db, [B with { name: "z.sql", text: "-- timestamp: 2026-05-01\ncreate table z (id int);" }]);
+    test.equal(told(migrate.run(db, [A, B with { name: "z.sql", text: "-- timestamp: 2026-05-01\ncreate table z (id int);" }])), "a.sql:3 a.sql:4");
+    file bad = file(name: "bad.sql", text: "create table q (id int);\ninsert into nowhere values (1);\n");
+    !migrate.report r = migrate.run(db, [bad]);
+    assert(r is migrate.failed);
+    test.equal(r.in_file + " " + r.at_line, "bad.sql 2");
+    test.equal(try db.get(sql.raw(int, "select count(*) from sqlite_schema where name = 'q'")), 0);
+    test.equal(told(migrate.run(db, [file(name: "c.sql", text: "begin;\ncreate table q (id int);\ncommit;")])), "error: c.sql:1: a file is a transaction by itself and has no `begin`");
+}
+
+test "a trigger is one statement" {
+    sqlite.database db = try sqlite.open(":memory:");
+    file t = file(name: "t.sql", text: "create table a (n int);\ncreate trigger x after insert on a begin update a set n = 1; update a set n = n + 1; end;\ninsert into a values (5);");
+    test.equal(told(migrate.run(db, [t])), "t.sql:1 t.sql:2 t.sql:3");
+    test.equal(try db.get(sql.raw(int, "select n from a")), 2);
+}
+
+test "marking, and what differs" {
+    sqlite.database db = try sqlite.open(":memory:");
+    try db.exec("create table t (id integer primary key, name varchar(50), old int); create table other (id int);");
+    test.equal(told(migrate.mark_done(db, [A, B, V])), "a.sql:3 a.sql:4 b.sql:2 | `t.name` is varchar(50), null in the database, and varchar(100), not null in the files; there is no column `t.n` in the database; `t.old` is in the database, and not in the files; the table `other` is in the database, and not in the files; there is no view `v` in the database");
+    sql.transaction tr = try db.begin();
+    test.equal(told(migrate.run(tr, [A])), "error: `migrate` makes transactions of its own, and one is open already");
+    try tr.rollback();
+}

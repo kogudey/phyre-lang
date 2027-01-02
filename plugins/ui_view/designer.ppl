@@ -1,0 +1,1274 @@
+// The UI designer: the picture of a `<:ui` block and its outline, which an
+// editor shows beside the text (section 14.20). The text is what counts: the
+// picture is made again after each change of it. A click on a component
+// marks it in the text, and the caret in the text marks it here.
+import std.data;
+import std.ui;
+import std.ui.blocks;
+import std.ui.blocks.{block, method};
+import std.ui.code.{text_range};
+import std.ui.css;
+import std.ui.dom;
+import std.ui.dom.{element, events, rect};
+import std.ui.draw.{painter};
+import std.ui.layout;
+import std.ui.look as looks;
+import std.ui.markup;
+import std.ui.markup.{part, reader};
+import std.ui.platform;
+import std.ui.snap;
+import std.ui.text;
+import std.ui.plugin_panel.{dragged_sign, plugin_panel};
+import std.ui.widget;
+import std.ui.widget.{color_var, tabs, tree_node};
+import kinds;
+import kinds.{kind_group};
+import properties.{properties};
+import picture.{picture_maker, shown_part, words};
+import program.{program_reader};
+import screens;
+import screens.{look, own_class, screen_file};
+
+// The surface with the picture. It has the styles of the program and not
+// those of the designer, and nothing on it does anything.
+class stage extends element {
+    readonly element page = new element("body");
+    // The menu bar above it, as in a window.
+    readonly element top = new element("body");
+    // For a dialog: in the middle, as large as it needs.
+    bool in_middle = false;
+    // What has a frame around it, for the picked component and for the one
+    // under the mouse.
+    ?element picked = null;
+    ?element under = null;
+    string says = "";
+    // Where a component that is dragged would go: a line, or the frame of
+    // what it goes into.
+    ?rect goes_to = null;
+    bool goes_in = false;
+    // Where the button was pressed.
+    float press_x = 0.0;
+    float press_y = 0.0;
+    fn(element): void on_press = fn(element e) {};
+    fn(?element): void on_move = fn(?element e) {};
+    fn(element): void on_double = fn(element e) {};
+    // While the button is held, and when it is let go.
+    fn(float, float): void on_drag = fn(float x, float y) {};
+    fn(float, float): void on_drop = fn(float x, float y) {};
+
+    construct() {
+        parent.construct("div");
+        this.add_class("stage");
+        this.inert = true;
+        this.tab_index = 0;
+        this.top.style = css.sheet(own: [css.declaration(property: css.property.padding_top, value: css.px(0.0)), css.declaration(property: css.property.padding_right, value: css.px(0.0)), css.declaration(property: css.property.padding_bottom, value: css.px(0.0)), css.declaration(property: css.property.padding_left, value: css.px(0.0))]);
+        this.append(this.top);
+        this.append(this.page);
+    }
+
+    // What is at a place, or null.
+    fn at(float x, float y): ?element {
+        ?element e = layout.hit(this.top, x, y);
+        return e is element ? e : layout.hit(this.page, x, y);
+    }
+
+    fn places_children(): bool {
+        return true;
+    }
+
+    fn measure(float max): dom.extent {
+        return dom.extent(w: 200.0, h: 100.0);
+    }
+
+    fn arrange() {
+        rect c = this.content;
+        if (this.in_middle) {
+            dom.extent size = layout.natural(this.page, c.w, c.h);
+            layout.place_at(this.page, float(int(c.x + (c.w - size.w) / 2.0)), float(int(c.y + (c.h - size.h) * 0.4)), size.w, size.h);
+            layout.place_at(this.top, c.x, c.y, 0.0, 0.0);
+        } else {
+            float h = this.top.children.is_empty() ? 0.0 : layout.natural(this.top, c.w, c.h).h;
+            layout.place_at(this.top, c.x, c.y, c.w, h);
+            layout.place_at(this.page, c.x, c.y + h, c.w, c.h - h);
+        }
+    }
+
+    fn has_over(): bool {
+        return this.picked is element || this.under is element || this.goes_to is rect;
+    }
+
+    fn paint_over(painter p) {
+        rect c = this.frame;
+        p.clip(c.x, c.y, c.w, c.h);
+        ?element u = this.under;
+        if (u is element) {
+            outline(p, u.frame, color_var(this.computed, "control-edge", 0xFF8C8C8C), 1.0);
+            // What it is, above it or in it.
+            bool cells = platform.in_cells();
+            float w = text.width(this.computed, this.says) + (cells ? 0.0 : 8.0);
+            float h = text.line_height(this.computed) + (cells ? 0.0 : 2.0);
+            float x = u.frame.x + w > c.x + c.w ? c.x + c.w - w : u.frame.x;
+            float y = u.frame.y - h < c.y ? u.frame.y + (cells ? 0.0 : 1.0) : u.frame.y - h;
+            p.fill(x, y, w, h, 0xFF50607F);
+            p.text(text.face(this.computed), this.computed.font_size, x + (cells ? 0.0 : 4.0), y + (cells ? text.baseline(this.computed, h) : 1.0 + text.baseline(this.computed, h - 2.0)), this.says, 0xFFFFFFFF);
+        }
+        ?element e = this.picked;
+        if (e is element) {
+            outline(p, e.frame, color_var(this.computed, "focus", 0xFF0000E5), 2.0);
+        }
+        ?rect to = this.goes_to;
+        if (to is rect) {
+            if (this.goes_in) {
+                p.fill(to.x, to.y, to.w, to.h, 0x3018A058);
+                outline(p, to, 0xFF18A058, 2.0);
+            } elseif (platform.in_cells()) {
+                place_in_cells(p, to);
+            } else {
+                p.fill(to.x, to.y, to.w, to.h, 0xFF18A058);
+            }
+        }
+        p.unclip();
+    }
+
+    fn default_action(dom.event e) {
+        if (!(e is dom.mouse_event)) {
+            return;
+        }
+        fn(?element): void tell = this.on_move;
+        if (e.of(events.mouseleave)) {
+            tell(null);
+            return;
+        }
+        ?element at = this.at(e.x, e.y);
+        if (e.of(events.mousemove) && this.pressed) {
+            fn(float, float): void drag = this.on_drag;
+            drag(e.x, e.y);
+        } elseif (e.of(events.mousemove)) {
+            tell(at);
+        } elseif (e.of(events.mouseup)) {
+            fn(float, float): void drop = this.on_drop;
+            drop(e.x, e.y);
+        } elseif (e.of(events.mousedown) && e.button != 1 && at is element) {
+            this.press_x = e.x;
+            this.press_y = e.y;
+            fn(element): void press = this.on_press;
+            press(at);
+        } elseif (e.of(events.dblclick) && at is element) {
+            fn(element): void twice = this.on_double;
+            twice(at);
+        }
+    }
+}
+
+fn outline(painter p, rect r, int color, float w) {
+    if (r.w <= 0.0 || r.h <= 0.0) {
+        return;
+    }
+    if (platform.in_cells()) {
+        // No line is that thin in a terminal: the color shows through.
+        p.fill(r.x, r.y, r.w, r.h, color & 0xFFFFFF | 0x48000000);
+        return;
+    }
+    p.fill(r.x, r.y, r.w, w, color);
+    p.fill(r.x, r.y + r.h - w, r.w, w, color);
+    p.fill(r.x, r.y, w, r.h, color);
+    p.fill(r.x + r.w - w, r.y, w, r.h, color);
+}
+
+// The line where something would go, at the edge of the cells beside it.
+fn place_in_cells(painter p, rect r) {
+    bool across = r.w < platform.CELL_W;
+    int n = int(across ? r.h / platform.CELL_H : r.w / platform.CELL_W);
+    for (int i = 0; i < n; i++) {
+        float x = snap.x_of(r.x) + (across ? 0.0 : platform.CELL_W * float(i));
+        float y = snap.y_of(r.y) + (across ? platform.CELL_H * float(i) : 0.0);
+        p.text(platform.BOLD, 12.0, x, y + 12.0, across ? "▏" : "▔", 0xFF18A058);
+    }
+}
+
+// How the boxes of what cannot be shown look.
+fn box_style(): css.sheet {
+    return <:css
+        .own-box { border: 1px solid #9aa6c0; background: #eef1f8; padding: 6px; }
+        .own-box > label { color: #50607f; }
+    :>;
+}
+
+class designer extends element {
+    // The talk with the editor: the file and its block.
+    public readonly plugin_panel side;
+    string shown_text = "";
+    array<part> roots = [];
+    // Every component with the way to it, as `0/2/1`, in the order of the
+    // text.
+    map<string, part> ways = [];
+    string picked = "";
+    array<shown_part> made = [];
+    array<tabs> books = [];
+    // The dialog that is on the stage instead of the screen, or "".
+    string on_stage = "";
+    // What the files of the project have for it, by their path.
+    map<string, screen_file> files = [];
+    program_reader reads = new program_reader();
+    // The file whose program that is.
+    string read_for = "";
+    // The field whose text the last change was typed in, to put the next one
+    // of the same field in its place: the way and the name.
+    string typed_in = "";
+    // What is dragged: a kind for a new component, or the way of one that
+    // is there; and where it would go now.
+    bool dragging = false;
+    readonly dragged_sign sign = new dragged_sign();
+    bool gave_up = false;
+    bool held = false;
+    float start_x = 0.0;
+    float start_y = 0.0;
+    string drag_kind = "";
+    string drag_from = "";
+    ?string drop_way = null;
+    int drop_index = 0;
+    // The kinds that the list offers.
+    string offered = "";
+    // True while the designer itself moves the line in the outline.
+    bool busy = false;
+    // The path of the file whose picture shows.
+    string shown_path = "";
+
+    use <:ui
+        splitter both [
+            class: "design-both"
+            stacked: true
+            stage canvas [ context_menu: part_menu keydown: part_key ]
+            splitter low [
+                size: 260
+                least: 60
+                tabs left [
+                    size: 190
+                    least: 60
+                    tab [ text: "Outline" tree outline [ change: line_picked activate: line_opened context_menu: part_menu keydown: part_key ] ]
+                    tab [
+                        text: "Add"
+                        tree offers [ activate: offer_taken mousedown: offer_pressed mousemove: offer_moved mouseup: offer_dropped keydown: drag_key ]
+                    ]
+                ]
+                properties props [ class: "design-props" ]
+            ]
+        ]
+        label note [ class: "design-note" ]
+        menu part_menu [
+            open: before_part_menu
+            item handler [ text: "Go to its handler" click: open_handler ]
+            separator []
+            item up [ text: "Move up" shortcut: "Alt+ArrowUp" click: move_up ]
+            item down [ text: "Move down" shortcut: "Alt+ArrowDown" click: move_down ]
+            item twin [ text: "Duplicate" shortcut: "Ctrl+D" click: duplicate ]
+            separator []
+            item remove_it [ text: "Delete" shortcut: "Delete" click: delete_picked ]
+        ]
+    :>;
+
+    construct(plugin_panel side) {
+        parent.construct("designer");
+        this.side = side;
+        this.append(this.sign);
+        side.on_show(fn() => this.show());
+        side.on_files(fn() {
+            this.read_project();
+            this.show(true);
+        });
+        // As in the text: another name for what is picked.
+        this.on(ui.event.keydown, fn(ui.key_event e) {
+            if (e.key == "F2") {
+                this.edit_name();
+                e.prevent_default();
+            }
+        });
+        this.both.canvas.on_press = fn(element e) {
+            this.start_x = this.both.canvas.press_x;
+            this.start_y = this.both.canvas.press_y;
+            this.gave_up = false;
+            this.pressed_on(e);
+        };
+        this.both.canvas.on_move = fn(?element e) => this.moved_on(e);
+        this.both.canvas.on_double = fn(element e) => this.opened_twice();
+        this.both.canvas.on_drag = fn(float x, float y) {
+            if (this.picked != "") {
+                this.drag_to(x, y, "", this.picked);
+            }
+        };
+        this.both.canvas.on_drop = fn(float x, float y) => this.drop();
+        properties p = this.both.low.props;
+        p.on_handler = fn(string event) => this.go_to_handler(event);
+        p.on_set = fn(string name, ?string written, bool live) => this.set_property(name, written, live);
+        p.on_name = fn(string name) => this.set_name(name);
+        p.on_more = fn() => this.show_properties(false);
+    }
+
+    // ---- the project ----
+
+    // Reads what the files of the program have that the block is of: classes
+    // and styles.
+    fn read_project() {
+        this.read_for = this.side.path;
+        this.files = this.reads.files_of(this.side.path, this.side.folder, this.side.open);
+        this.fill_offers();
+    }
+
+    fn known_classes(): map<string, own_class> {
+        map<string, own_class> out = [];
+        foreach (this.files as f) {
+            foreach (f.classes as c) {
+                out[c.name] = c;
+            }
+        }
+        return out;
+    }
+
+    // The theme, the styles of the program, and those of the file last.
+    fn styles_for(string path): array<css.sheet> {
+        // The look that programs have here, so that it is what the user will see.
+        array<css.sheet> out = [looks.made(looks.chosen()), box_style()];
+        foreach (this.files as p => f) {
+            if (p != path) {
+                out.push(...f.sheets);
+            }
+        }
+        out.push(...this.files.get(path, screen_file()).sheets);
+        return out;
+    }
+
+    // ---- what shows ----
+
+    // Shows the block that the editor says, and picks what the caret is in.
+    // `again` makes the picture again, as after other styles.
+    fn show(bool again = false) {
+        if (this.read_for != this.side.path) {
+            this.read_project();
+        }
+        ?block b = this.side.shows;
+        if (b is null) {
+            this.empty(this.side.path == "" ? "No file is open." : "This file has no <:ui block.");
+            return;
+        }
+        if (again || this.shown_text != b.text || this.shown_path != this.side.path) {
+            this.make(b, again);
+        }
+        if (this.side.caret >= 0 && !again) {
+            this.pick(this.way_at(this.side.caret));
+        }
+    }
+
+    fn empty(string says) {
+        this.shown_text = "";
+        this.roots = [];
+        this.ways = [];
+        this.made = [];
+        this.books = [];
+        this.picked = "";
+        stage s = this.both.canvas;
+        s.picked = null;
+        s.under = null;
+        s.page.clear();
+        s.top.clear();
+        this.both.low.left.outline.clear_nodes();
+        if (says != "") {
+            this.both.low.props.empty();
+        }
+        this.note.text = says;
+    }
+
+    // Whether the block that shows has one.
+    bool has_mistake = false;
+
+    // Makes the picture and the outline of a block.
+    fn make(block b, bool own = false) {
+        // Which tabs were open, by their order.
+        array<int> pages = this.books.map(fn(tabs t) => t.selected);
+        string keep = this.picked;
+        this.empty("");
+        this.shown_text = b.text;
+        this.shown_path = this.side.path;
+        reader r = new reader(b.text.chars());
+        this.roots = r.read();
+        this.number(this.roots, "");
+        int skipped = 0;
+        foreach (this.files as f) {
+            skipped += f.skipped;
+        }
+        this.has_mistake = !r.problems.is_empty();
+        this.note.text = r.problems.first()?.message ?? (skipped > 0 ? "{skipped} style blocks with variables are not used." : "");
+        this.fill_outline();
+        this.draw();
+        foreach (this.books as i => t) {
+            t.show(pages.get(i) ?? 0);
+        }
+        this.pick(this.ways.has(keep) ? keep : "", own);
+    }
+
+    fn number(array<part> all, string way) {
+        foreach (all as i => p) {
+            string here = way == "" ? "{i}" : way + "/{i}";
+            this.ways[here] = p;
+            this.number(p.parts, here);
+        }
+    }
+
+    // Puts the screen on the stage, or the dialog that is wanted there.
+    fn draw() {
+        stage s = this.both.canvas;
+        s.page.clear();
+        s.top.clear();
+        s.sheets = this.styles_for(this.side.path);
+        picture_maker maker = new picture_maker(this.known_classes());
+        part|null box = this.roots.find(fn(part x) => x.kind == "dialog" && x.name == this.on_stage);
+        s.in_middle = box is part;
+        if (box is part) {
+            maker.put(s.page, box);
+        } else {
+            this.on_stage = "";
+            // Its class is the element that holds the block.
+            element screen = this.own_element();
+            maker.screen(this.roots, screen);
+            foreach (this.roots as x) {
+                if (x.kind == "menubar") {
+                    ?shown_part bar = maker.made.find(fn(shown_part m) => m.of == x);
+                    if (bar is shown_part) {
+                        s.top.append(bar.by);
+                    }
+                }
+            }
+            s.page.append(screen);
+        }
+        this.made = maker.made;
+        this.books = maker.books;
+    }
+
+    // The class around the block as an element, as its constructor makes it.
+    fn own_element(): element {
+        ?block b = this.side.shows;
+        ?text_range c = b is block ? blocks.class_around(this.side.lines, b.head_row) : null;
+        ?own_class own = c is text_range ? screens.class_at(this.side.lines, c.from_row) : null;
+        look has = own is own_class ? screens.look_of(this.known_classes(), own) : look();
+        element out = new element(has.tag);
+        foreach (has.classes as k) {
+            out.add_class(k);
+        }
+        return out;
+    }
+
+    fn fill_outline() {
+        this.busy = true;
+        foreach (this.roots as i => p) {
+            tree_node n = this.both.low.left.outline.add(line_of(p), null, "{i}");
+            add_lines(n, p, "{i}");
+        }
+        this.open_lines(this.both.low.left.outline.nodes());
+        this.busy = false;
+    }
+
+    // All lines show at first, but not those of menus.
+    fn open_lines(array<tree_node> all) {
+        foreach (all as n) {
+            if (n.has_arrow() && !n.label.starts_with("menu")) {
+                discard this.both.low.left.outline.open(n);
+                this.open_lines(n.children);
+            }
+        }
+    }
+
+    // ---- what is picked ----
+
+    // The way to the innermost component at a character of the block.
+    fn way_at(int offset): string {
+        string out = "";
+        foreach (this.ways as way => p) {
+            // One further in comes later.
+            if (p.at <= offset && offset <= p.end && !(offset == p.end && p.end > p.at && this.starts_at(offset))) {
+                out = way;
+            }
+        }
+        return out;
+    }
+
+    fn starts_at(int offset): bool {
+        foreach (this.ways as p) {
+            if (p.at == offset) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Marks a component in the picture and in the outline.
+    fn pick(string way, bool own = false) {
+        this.picked = way;
+        stage s = this.both.canvas;
+        // A dialog is shown while something in it is picked.
+        part|null root = way == "" ? null : this.ways.get(way.split("/").first() ?? "", new part("", 0));
+        string wanted = root is part && root.kind == "dialog" ? root.name : "";
+        if (way != "" && wanted != this.on_stage) {
+            this.on_stage = wanted;
+            this.draw();
+        }
+        ?element e = this.element_at(way);
+        s.picked = e;
+        if (e is element) {
+            this.bring(e);
+        }
+        this.busy = true;
+        ?tree_node n = this.both.low.left.outline.find(fn(tree_node x) => way_in(x) == way);
+        this.both.low.left.outline.select(way == "" ? null : n);
+        this.busy = false;
+        this.show_properties(own);
+    }
+
+    // ---- the properties ----
+
+    // Shows those of the picked component; `own` after a change that was
+    // made in the panel.
+    fn show_properties(bool own) {
+        properties panel = this.both.low.props;
+        ?block b = this.side.shows;
+        if (!this.ways.has(this.picked) || b is null) {
+            panel.empty();
+            return;
+        }
+        part x = this.ways.get(this.picked, new part("", 0));
+        array<string> names = [];
+        foreach (this.ways as y) {
+            if (y.name != "" && y.kind != "column") {
+                names.push(y.name);
+            }
+        }
+        array<markup.arg> takes = this.known_classes().get(x.kind, own_class(name: "", base: "")).takes;
+        panel.show(this.picked, x, markup.settings_of(x, this.around(this.picked), panel.all_events, takes), blocks.methods_near(this.side.lines, b.head_row).filter(fn(method m) => m.fits).map(fn(method m) => m.name), names, own);
+    }
+
+    // The component that holds the one at a way.
+    fn around(string way): ?part {
+        array<string> steps = way.split("/");
+        discard steps.pop();
+        string up = steps.join("/");
+        return this.ways.has(up) ? this.ways.get(up, new part("", 0)) : null;
+    }
+
+    // Gives the picked component a property, or takes it out with null.
+    // What is typed in one field becomes one step of Undo: each change of
+    // it is taken back before the next one.
+    fn set_property(string name, ?string written, bool live) {
+        string key = this.picked + " " + name;
+        if (this.typed_in == key && this.side.can_take_back()) {
+            this.side.take_back();
+        }
+        ?block b = this.side.shows;
+        if (b is null) {
+            return;
+        }
+        array<string> chars = b.text.chars();
+        part|null x = find_part((new reader(chars)).read(), this.picked);
+        if (x is null) {
+            return;
+        }
+        ?markup.edit e = written is string ? markup.set_property(chars, x, name, written) : markup.remove_property(chars, x, name);
+        this.change(e);
+        this.typed_in = live && e is markup.edit ? key : "";
+    }
+
+    // Another name goes through the editor, so that the code that uses the
+    // component changes too. A first name, or none any more, is only written
+    // in the block, and so is any where the editor cannot do more.
+    fn set_name(string name) {
+        if (!this.ways.has(this.picked)) {
+            return;
+        }
+        string way = this.picked;
+        string path = this.side.path;
+        part of = this.ways.get(way, new part("", 0));
+        if (of.name == "" || name == "" || of.kind == "column") {
+            this.change(markup.set_name(of, name));
+            return;
+        }
+        this.side.rename(of.name_at, name, fn(bool done, string why) {
+            // Another one may be picked by now.
+            if (this.picked != way || this.side.path != path) {
+                return;
+            }
+            if (!done) {
+                this.change(markup.set_name(this.ways.get(way, of), name));
+            } elseif (why != "") {
+                this.both.low.props.refuse_name(why);
+            }
+        } using (way, path, of, name));
+    }
+
+    // Puts the caret into the field with the name.
+    fn edit_name() {
+        this.both.low.props.edit_name();
+    }
+
+    // Changes the text of the block, and shows it again with the same
+    // component picked.
+    fn change(?markup.edit e, ?string pick_then = null) {
+        this.typed_in = "";
+        string way = pick_then ?? this.picked;
+        if (e is markup.edit) {
+            this.side.edit(e.from, e.to, e.text);
+        }
+        ?block now = this.side.shows;
+        if (now is block) {
+            this.picked = way;
+            this.make(now, true);
+            if (pick_then is string) {
+                this.mark_text(way);
+            }
+        }
+    }
+
+    // What shows a component, or what is around it when it does not show, as
+    // an item of a menu.
+    fn element_at(string way): ?element {
+        array<string> steps = way.split("/");
+        while (!steps.is_empty()) {
+            string here = steps.join("/");
+            if (this.ways.has(here)) {
+                part p = this.ways.get(here, new part("", 0));
+                ?shown_part m = this.made.find(fn(shown_part x) => x.of == p);
+                if (m is shown_part) {
+                    return m.by;
+                }
+            }
+            discard steps.pop();
+        }
+        return null;
+    }
+
+    // Opens the tabs around an element.
+    fn bring(element e) {
+        ?element inner = e;
+        while (inner is element) {
+            foreach (this.books as t) {
+                foreach (t.pages() as i => page) {
+                    if (page == inner && t.selected != i) {
+                        t.show(i);
+                    }
+                }
+            }
+            inner = inner.parent;
+        }
+    }
+
+    // The way to the component that an element of the picture belongs to.
+    fn way_of(?element e): string {
+        ?element x = e;
+        while (x is element) {
+            ?shown_part m = this.made.reversed().find(fn(shown_part s) => s.by == x);
+            if (m is shown_part) {
+                foreach (this.ways as way => p) {
+                    if (p == m.of) {
+                        return way;
+                    }
+                }
+            }
+            x = x.parent;
+        }
+        return "";
+    }
+
+    fn pressed_on(element e) {
+        string way = this.way_of(e);
+        if (way == "") {
+            return;
+        }
+        // The head of a tab opens it.
+        foreach (this.books as t) {
+            foreach (t.pages() as i => page) {
+                ?element head = t.tab_of(page);
+                if (head is element && head == e) {
+                    t.show(i);
+                }
+            }
+        }
+        this.pick(way);
+        this.mark_text(way);
+    }
+
+    fn moved_on(?element e) {
+        string way = this.way_of(e);
+        this.both.canvas.under = way == "" || way == this.picked ? null : this.element_at(way);
+        this.both.canvas.says = way == "" ? "" : line_of(this.ways.get(way, new part("", 0)));
+    }
+
+    fn line_picked(ui.change_event e) {
+        ?tree_node n = this.both.low.left.outline.selected;
+        if (this.busy || n is null) {
+            return;
+        }
+        string way = way_in(n);
+        this.pick(way);
+        this.mark_text(way);
+    }
+
+    // Marks the head of a component in the text, as `button ok`.
+    fn mark_text(string way) {
+        if (!this.ways.has(way)) {
+            return;
+        }
+        text_ends to = head_of(this.ways.get(way, new part("", 0)));
+        this.side.select(to.from, to.to);
+    }
+
+    // ---- adding, moving and deleting ----
+
+    fn fill_offers() {
+        widget.tree t = this.both.low.left.offers;
+        map<string, own_class> own = this.known_classes();
+        array<string> names = [];
+        string here = this.class_here();
+        foreach (own as name => c) {
+            if (name != here && this.is_element(c, own)) {
+                names.push(name);
+            }
+        }
+        names.sort();
+        array<kind_group> groups = kinds.GROUPS;
+        if (!names.is_empty()) {
+            groups.push(kind_group(name: "Of this project", kinds: names));
+        }
+        // The same ones stay as the user left them.
+        string all = groups.map(fn(kind_group g) => g.kinds.join(" ")).join(" ");
+        if (all == this.offered) {
+            return;
+        }
+        this.offered = all;
+        t.clear_nodes();
+        foreach (groups as g) {
+            tree_node n = t.add(g.name);
+            foreach (g.kinds as k) {
+                n.add(k, null, k);
+            }
+            discard t.open(n);
+        }
+    }
+
+    // The class that the block is in, which cannot hold itself.
+    fn class_here(): string {
+        ?block b = this.side.shows;
+        ?text_range c = b is block ? blocks.class_around(this.side.lines, b.head_row) : null;
+        if (c is null) {
+            return "";
+        }
+        array<string> words = (this.side.lines.get(c.from_row) ?? "").split(" ");
+        return words.get((words.index_of("class") ?? 0) + 1) ?? "";
+    }
+
+    // Whether a class extends one of std.ui that can stand in a screen.
+    fn is_element(own_class c, map<string, own_class> all): bool {
+        string base = c.base;
+        for (int i = 0; i < 10; i++) {
+            if (markup.components.has(base)) {
+                return markup.components.get(base, markup.component(cls: "")).element && base != "dialog";
+            }
+            if (base == "element" || !all.has(base)) {
+                return base == "element";
+            }
+            base = all.get(base, c).base;
+        }
+        return false;
+    }
+
+    // Changes the block by what `make` gives, and picks a component after.
+    fn with_block(fn(block, array<string>): void make) {
+        ?block b = this.side.shows;
+        if (b is block) {
+            make(b, b.text.chars());
+        }
+    }
+
+    fn children_of(string way): array<part> {
+        return way == "" ? this.roots : this.ways.get(way, new part("", 0)).parts;
+    }
+
+    fn part_or_null(string way): ?part {
+        return this.ways.has(way) ? this.ways.get(way, new part("", 0)) : null;
+    }
+
+    // A new component of a kind goes into the picked one when that can hold
+    // it, else after it, or after what is around it.
+    fn add_kind(string kind) {
+        string way = this.picked;
+        int index = 1000000;
+        if (kind == "dialog" || kind == "menubar") {
+            way = "";
+        }
+        while (way != "" && !markup.may_stand(kind, this.part_or_null(way))) {
+            index = last_step(way) + 1;
+            way = way_up(way);
+        }
+        if (way == "" && !markup.may_stand(kind, null)) {
+            this.note.text = kind + " cannot stand here: pick " + (kind == "tab" ? "tabs" : (kind == "column" ? "a table" : "a menu")) + " first.";
+            return;
+        }
+        this.add_at(kind, way, index);
+    }
+
+    fn add_at(string kind, string way, int index) {
+        array<string> taken = [];
+        foreach (this.ways as p) {
+            taken.push(p.name);
+        }
+        map<string, own_class> own = this.known_classes();
+        string written = kinds.start_of(kind, way == "", taken, !markup.components.has(kind) && own.has(kind) ? own.get(kind, own_class(name: "", base: "")) : null);
+        this.put_new(written, way, index);
+    }
+
+    fn put_new(string written, string way, int index) {
+        array<part> all = this.children_of(way);
+        int at = index > all.length ? all.length : index;
+        this.with_block(fn(block b, array<string> chars) {
+            string head = this.side.lines.get(b.head_row) ?? "";
+            string outer = head.slice(0, head.length - head.trim_start().length);
+            this.change(markup.insert_part(chars, this.part_or_null(way), all, at, written, outer), way_down(way, at));
+        } using (way, all, at, written));
+    }
+
+    // Moves a component into another one, before the child with this number.
+    fn move_part(string from, string way, int index) {
+        ?part x = this.part_or_null(from);
+        string old = way_up(from);
+        int own = last_step(from);
+        if (x is null || way == from || way.starts_with(from + "/") || old == way && (index == own || index == own + 1)) {
+            return;
+        }
+        array<part> all = this.children_of(way);
+        int at = index > all.length ? all.length : index;
+        // Its way after the move: those behind the place where it was are
+        // one less.
+        string to = way;
+        if (old == "" ? way != "" : way.starts_with(old + "/")) {
+            array<string> steps = way.split("/");
+            int level = old == "" ? 0 : old.split("/").length;
+            int step = last_step(steps.get(level) ?? "0");
+            if (step > own) {
+                discard steps[level] = string(step - 1);
+            }
+            to = steps.join("/");
+        }
+        string then = way_down(to, old == way && at > own ? at - 1 : at);
+        this.with_block(fn(block b, array<string> chars) {
+            markup.edit put = markup.insert_part(chars, this.part_or_null(way), all, at, markup.written_part(chars, x));
+            this.change(markup.joined(chars, put, markup.remove_part(chars, x)), then);
+        } using (way, all, at, x, then));
+    }
+
+    fn move_up() {
+        int i = last_step(this.picked);
+        if (this.picked != "" && i > 0) {
+            this.move_part(this.picked, way_up(this.picked), i - 1);
+        }
+    }
+
+    fn move_down() {
+        int i = last_step(this.picked);
+        if (this.picked != "" && i + 1 < this.children_of(way_up(this.picked)).length) {
+            this.move_part(this.picked, way_up(this.picked), i + 2);
+        }
+    }
+
+    // A second one after it. Names stay with the first one, since a name is
+    // there only once.
+    fn duplicate() {
+        ?part x = this.part_or_null(this.picked);
+        string way = this.picked;
+        ?block b = this.side.shows;
+        if (x is part && b is block) {
+            string twin = without_names(markup.written_part(b.text.chars(), x), way_up(way) == "");
+            this.put_new(twin, way_up(way), last_step(way) + 1);
+        }
+    }
+
+    fn delete_picked() {
+        ?part x = this.part_or_null(this.picked);
+        if (x is null) {
+            return;
+        }
+        // The one after it is picked then, or the one before, or what is
+        // around it.
+        string up = way_up(this.picked);
+        int i = last_step(this.picked);
+        int left = this.children_of(up).length - 1;
+        string then = left == 0 ? up : way_down(up, i < left ? i : left - 1);
+        this.with_block(fn(block b, array<string> chars) {
+            this.change(markup.remove_part(chars, x), then);
+        } using (x, then));
+    }
+
+    fn before_part_menu() {
+        ?part x = this.part_or_null(this.picked);
+        int i = last_step(this.picked);
+        this.part_menu.handler.disabled = x is null || kinds.main_event(x.kind) == "";
+        this.part_menu.up.disabled = x is null || i == 0;
+        this.part_menu.down.disabled = x is null || i + 1 >= this.children_of(way_up(this.picked)).length;
+        this.part_menu.twin.disabled = x is null;
+        this.part_menu.remove_it.disabled = x is null;
+    }
+
+    fn part_key(ui.key_event e) {
+        bool plain = !e.ctrl && !e.alt && !e.meta && !e.shift;
+        if (e.key == "Delete" && plain) {
+            this.delete_picked();
+        } elseif (e.key == "ArrowUp" && e.alt) {
+            this.move_up();
+        } elseif (e.key == "ArrowDown" && e.alt) {
+            this.move_down();
+        } elseif (e.key.lower() == "d" && e.command()) {
+            this.duplicate();
+        } elseif (e.key == "Enter" && plain && this.both.canvas.focused) {
+            this.open_handler();
+        } elseif (e.key == "Escape" && this.dragging) {
+            this.end_drag();
+        } else {
+            return;
+        }
+        e.prevent_default();
+    }
+
+    // ---- dragging ----
+
+    fn offer_pressed(ui.mouse_event e) {
+        this.start_x = e.x;
+        this.start_y = e.y;
+        this.held = e.button == 0;
+        this.gave_up = false;
+    }
+
+    fn offer_moved(ui.mouse_event e) {
+        ?tree_node n = this.both.low.left.offers.selected;
+        if (this.held && n is tree_node && way_in(n) != "") {
+            this.drag_to(e.x, e.y, way_in(n), "");
+        }
+    }
+
+    fn offer_dropped(ui.mouse_event e) {
+        this.held = false;
+        this.drop();
+    }
+
+    fn drag_key(ui.key_event e) {
+        if (e.key == "Escape" && this.dragging) {
+            this.end_drag();
+            this.held = false;
+            e.prevent_default();
+        }
+    }
+
+    // Two clicks on an offer, or Enter, add it.
+    fn offer_taken(ui.change_event e) {
+        ?tree_node n = this.both.low.left.offers.selected;
+        if (n is tree_node && way_in(n) != "") {
+            this.add_kind(way_in(n));
+        }
+    }
+
+    // Shows where a new component of `kind`, or the one at `from`, would go
+    // when it is let go here.
+    fn drag_to(float x, float y, string kind, string from) {
+        this.seek(x, y, kind, from);
+        if (this.dragging) {
+            this.sign.show(x, y, this.drag_from != "" ? line_of(this.ways.get(this.drag_from, new part("", 0))) : this.drag_kind, this.drop_way is string);
+        }
+    }
+
+    fn seek(float x, float y, string kind, string from) {
+        if (!this.dragging) {
+            float dx = x - this.start_x;
+            float dy = y - this.start_y;
+            if (this.gave_up || dx * dx + dy * dy < 25.0) {
+                return;
+            }
+            this.dragging = true;
+        }
+        this.drag_kind = kind == "" ? this.ways.get(from, new part("", 0)).kind : kind;
+        this.drag_from = from;
+        stage s = this.both.canvas;
+        s.under = null;
+        s.goes_to = null;
+        this.drop_way = null;
+        if (!s.frame.contains(x, y)) {
+            return;
+        }
+        string way = this.way_of(s.at(x, y));
+        // Into what the mouse is on, when that can hold it and the mouse is
+        // not at its edge; else beside it.
+        ?element on = this.element_at(way);
+        while (way != "") {
+            bool own = from != "" && (way == from || way.starts_with(from + "/"));
+            ?part p = this.part_or_null(way);
+            if (!own && p is part && markup.may_stand(this.drag_kind, p) && !(on is element && this.at_edge(way, on, x, y) && markup.may_stand(this.drag_kind, this.part_or_null(way_up(way))))) {
+                break;
+            }
+            way = way_up(way);
+            on = this.element_at(way);
+        }
+        if (way == "" && !markup.may_stand(this.drag_kind, null) || (this.drag_kind == "dialog" || this.drag_kind == "menubar") && way != "") {
+            return;
+        }
+        this.drop_way = way;
+        this.find_place(way, x, y);
+    }
+
+    // Whether the mouse is at an edge of the component at `way` where the
+    // next one around it could go: above and below in what goes down, and
+    // left and right in what goes across.
+    fn at_edge(string way, element e, float x, float y): bool {
+        rect r = e.frame;
+        string up = way_up(way);
+        if (this.goes_across(up, this.element_at(up), this.places_in(up).map(fn(shown_place p) => p.at))) {
+            float near = r.w < 24.0 ? r.w / 4.0 : 5.0;
+            return x < r.x + near || x > r.x + r.w - near;
+        }
+        float near = r.h < 24.0 ? r.h / 4.0 : 5.0;
+        return y < r.y + near || y > r.y + r.h - near;
+    }
+
+    // Where the components in what is at `way` are, those that show.
+    fn places_in(string way): array<shown_place> {
+        array<shown_place> out = [];
+        foreach (this.children_of(way) as i => p) {
+            // The last one that shows a part: for a page of tabs its head.
+            ?shown_part m = this.made.reversed().find(fn(shown_part q) => q.of == p);
+            if (m is shown_part && m.by.frame.w > 0.0 && m.by.frame.h > 0.0) {
+                out.push(shown_place(number: i, at: m.by.frame));
+            }
+        }
+        return out;
+    }
+
+    // Finds the number in what is at `way` for the mouse, and the mark that
+    // shows it.
+    fn find_place(string way, float x, float y) {
+        stage s = this.both.canvas;
+        array<part> all = this.children_of(way);
+        array<shown_place> shown = this.places_in(way);
+        array<int> numbers = shown.map(fn(shown_place p) => p.number);
+        array<rect> places = shown.map(fn(shown_place p) => p.at);
+        ?element holder = way == "" ? s.page.children.last() : this.element_at(way);
+        ?rect first = places.first();
+        if (first is null) {
+            this.drop_index = all.length;
+            s.goes_in = true;
+            s.goes_to = holder is element ? holder.frame : s.page.frame;
+            return;
+        }
+        bool across = this.goes_across(way, holder, places);
+        s.goes_in = false;
+        foreach (places as i => r) {
+            if (across ? x < r.x + r.w / 2.0 : y < r.y + r.h / 2.0) {
+                this.drop_index = numbers.get(i) ?? 0;
+                s.goes_to = across ? rect(x: r.x - 2.0, y: r.y, w: 3.0, h: r.h) : rect(x: r.x, y: r.y - 2.0, w: r.w, h: 3.0);
+                return;
+            }
+        }
+        rect last = places.last() ?? first;
+        this.drop_index = (numbers.last() ?? 0) + 1;
+        s.goes_to = across ? rect(x: last.x + last.w - 1.0, y: last.y, w: 3.0, h: last.h) : rect(x: last.x, y: last.y + last.h - 1.0, w: last.w, h: 3.0);
+    }
+
+    // Whether the parts of what is at `way` stand beside each other.
+    fn goes_across(string way, ?element holder, array<rect> places): bool {
+        ?rect a = places.first();
+        ?rect b = places.get(1);
+        if (a is rect && b is rect) {
+            return b.x >= a.x + a.w - 1.0;
+        }
+        string kind = this.ways.get(way, new part("", 0)).kind;
+        if (kind == "tabs" || kind == "menubar") {
+            return true;
+        }
+        if (kind == "splitter") {
+            return words(this.ways.get(way, new part("", 0)), "stacked") != "true";
+        }
+        return holder is element && holder.computed.display == css.display.flex && holder.computed.direction == css.direction.row;
+    }
+
+    fn drop() {
+        if (!this.dragging) {
+            this.gave_up = false;
+            return;
+        }
+        ?string way = this.drop_way;
+        int index = this.drop_index;
+        this.end_drag();
+        this.gave_up = false;
+        if (way is null) {
+            return;
+        }
+        if (this.drag_from != "") {
+            this.move_part(this.drag_from, way, index);
+        } else {
+            this.add_at(this.drag_kind, way, index);
+        }
+    }
+
+    // Nothing more is dragged until the button is pressed again.
+    fn end_drag() {
+        this.sign.hide();
+        this.dragging = false;
+        this.gave_up = true;
+        this.drop_way = null;
+        this.both.canvas.goes_to = null;
+    }
+
+    // ---- handlers ----
+
+    // Two clicks go to what handles the component's main event, and make it
+    // for those that are there for one, but not for boxes and texts.
+    fn opened_twice() {
+        ?part p = this.part_or_null(this.picked);
+        if (p is null) {
+            return;
+        }
+        string event = kinds.main_event(p.kind);
+        bool makes = markup.is_button(p.kind) || p.kind == "item" || markup.usual_events.has(p.kind) && p.kind != "tabs" && p.kind != "details";
+        if (event != "" && (makes || p.find(event) is markup.prop)) {
+            this.go_to_handler(event);
+        }
+    }
+
+    fn line_opened(ui.change_event e) {
+        this.opened_twice();
+    }
+
+    fn open_handler() {
+        ?part p = this.part_or_null(this.picked);
+        string event = p is part ? kinds.main_event(p.kind) : "";
+        if (event != "") {
+            this.go_to_handler(event);
+        }
+    }
+
+    // Goes to the method that handles an event of the picked component, and
+    // makes it when there is none: first its name in the block, then the
+    // editor makes the method in the class.
+    fn go_to_handler(string event) {
+        ?block b = this.side.shows;
+        ?part x = this.part_or_null(this.picked);
+        if (b is null || x is null) {
+            return;
+        }
+        ?markup.prop given = x.find(event);
+        string name = given is markup.prop ? given.value.text : "";
+        if (name.contains(".")) {
+            this.note.text = "`{name}` is a method of a component.";
+            return;
+        }
+        if (name == "") {
+            array<method> all = blocks.methods_near(this.side.lines, b.head_row);
+            name = kinds.method_name(x, words(x, "text"), event, all.map(fn(method m) => m.name));
+            this.set_property(event, name, false);
+        }
+        this.side.method(name, "std.ui", this.event_class(x, event));
+    }
+
+    // The class of what a handler gets, "" for nothing.
+    fn event_class(part p, string event): string {
+        bool plain = p.kind == "item" && event == "click" || p.kind == "menu" && event == "open" || p.kind == "dialog" && event == "cancel";
+        return plain ? "" : markup.events.get(event, "");
+    }
+}
+
+// The last number of a way, and the way without it.
+fn last_step(string way): int {
+    if (n = int.parse(way.split("/").last() ?? "") is) {
+        error: return 0;
+        int: return n;
+    }
+}
+
+fn way_up(string way): string {
+    array<string> steps = way.split("/");
+    discard steps.pop();
+    return steps.join("/");
+}
+
+fn way_down(string way, int i): string {
+    return way == "" ? "{i}" : way + "/{i}";
+}
+
+// The text of a component without the names in it, each of which can be
+// there only once; one that needs its own keeps it with a number.
+fn without_names(string written, bool at_start): string {
+    array<string> chars = written.chars();
+    array<markup.edit> all = [];
+    array<part> now = (new reader(chars)).read();
+    bool outer = true;
+    while (!now.is_empty()) {
+        array<part> next = [];
+        foreach (now as p) {
+            if (p.name != "" && p.kind != "column") {
+                all.push(markup.set_name(p, outer && kinds.needs_name(p.kind, at_start) ? p.name + "_2" : ""));
+            }
+            next.push(...p.parts);
+        }
+        outer = false;
+        now = next;
+    }
+    // From the end, so that the places before stay right.
+    all.sort(fn(markup.edit a, markup.edit b) => b.from <=> a.from);
+    foreach (all as e) {
+        chars = markup.edited(chars, e).chars();
+    }
+    return chars.join("");
+}
+
+// The component at a way through these, as `0/2`.
+fn find_part(array<part> all, string way): ?part {
+    array<part> here = all;
+    ?part out = null;
+    foreach (way.split("/") as step) {
+        int at = -1;
+        if (n = int.parse(step) is) {
+            error: return null;
+            int: at = n;
+        }
+        out = here.get(at);
+        if (out is null) {
+            return null;
+        }
+        here = out.parts;
+    }
+    return out;
+}
+
+// A component of the picture: its number in what holds it, and its frame.
+record shown_place {
+    int number;
+    rect at;
+}
+
+record text_ends {
+    int from;
+    int to;
+}
+
+fn head_of(part p): text_ends {
+    return text_ends(from: p.at, to: p.name == "" ? p.at + p.kind.length : p.name_at + p.name.length);
+}
+
+// A component as a line of the outline: its kind, its name and its text.
+fn line_of(part p): string {
+    string says = words(p, "text");
+    return p.kind + (p.name == "" ? "" : " " + p.name) + (says == "" ? "" : "  “" + says + "”");
+}
+
+// The way to a component that a line of the outline has.
+fn way_in(tree_node n): string {
+    data.value v = n.value;
+    return v is string ? v : "";
+}
+
+fn add_lines(tree_node n, part p, string way) {
+    foreach (p.parts as i => x) {
+        string here = way + "/{i}";
+        add_lines(n.add(line_of(x), null, here), x, here);
+    }
+}

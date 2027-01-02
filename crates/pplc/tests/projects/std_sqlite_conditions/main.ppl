@@ -1,0 +1,133 @@
+// Conditions (std.condition) choose the same rows in memory and in SQLite
+// (`sql.where`): random ones, with groups, nulls and searches.
+import std.collation.{collation};
+import std.condition.{and_or, column_name, condition, condition_list, condition_operator as op, operand};
+import std.data;
+import std.sql;
+import std.sql.sqlite;
+
+// The same numbers on every run.
+class dice {
+    int seed = 99;
+    fn roll(int n): int {
+        this.seed = (this.seed * 1103515245 + 12345) % 2147483648;
+        return this.seed / 65536 % n;
+    }
+}
+
+const array<string> COLS = ["name", "city", "age", "score", "flag"];
+const array<string> TEXTS = ["Ayşe", "ayse", "AYŞE", "Işık", "ışık", "İnci", "inci", "", "50%", "50 5", "a_b", "axb", "straße", "Strasse", "Zoe\u{308}", "Zoë", "10", "9", "back\\slash"];
+
+fn text_of(dice d): string {
+    return TEXTS.get(d.roll(TEXTS.length)) ?? "";
+}
+
+fn value_for(dice d, string col): data.value {
+    if (d.roll(6) == 0) {
+        return null;
+    }
+    if (col ==) {
+        "age": return d.roll(8);
+        "score": return float(d.roll(8)) / 2.0;
+        "flag": return d.roll(2) == 0;
+        default: return text_of(d);
+    }
+}
+
+fn one(dice d): condition {
+    string col = COLS.get(d.roll(COLS.length)) ?? "name";
+    if (d.roll(16) ==) {
+        0: return new condition(op.eq, col, value_for(d, col));
+        1: return new condition(op.ne, col, value_for(d, col));
+        2: return new condition(op.lt, col, value_for(d, col));
+        3: return new condition(op.le, col, value_for(d, col));
+        4: return new condition(op.gt, col, value_for(d, col));
+        5: return new condition(op.ge, col, value_for(d, col));
+        6: return new condition(op.is_null, col);
+        7: return new condition(op.not_null, col);
+        8: return new condition(op.is_in, col, some(d, col));
+        9: return new condition(op.not_in, col, some(d, col));
+        10: return new condition(op.between, col, [value_for(d, col), value_for(d, col)]);
+        11: return new condition(op.contains, "name", part(d));
+        12: return new condition(op.starts_with, "city", part(d));
+        13: return new condition(op.ends_with, "name", part(d));
+        14: return new condition(d.roll(2) == 0 ? op.like : op.not_like, "city", (d.roll(2) == 0 ? "%" : "") + part(d) + (["%", "_", "", "\\%", "\\_%"].get(d.roll(5)) ?? ""));
+        default: {
+            array<op> all = [op.eq, op.ne, op.lt, op.le, op.gt, op.ge];
+            op o = all.get(d.roll(6)) ?? op.eq;
+            return d.roll(2) == 0 ? new condition(o, "name", new column_name("city")) : new condition(o, "age", new column_name("score"));
+        }
+    }
+}
+
+fn part(dice d): string {
+    string s = text_of(d);
+    int a = d.roll(3);
+    return s.slice(a, a + 1 + d.roll(3));
+}
+
+fn some(dice d, string col): array<data.value> {
+    array<data.value> out = [];
+    int n = d.roll(4);
+    for (int i = 0; i < n; i++) {
+        out.push(value_for(d, col));
+    }
+    return out;
+}
+
+fn group(dice d, int deep): condition_list {
+    condition_list l = new condition_list(d.roll(2) == 0 ? and_or.and : and_or.or, d.roll(3) == 0);
+    int n = d.roll(4);
+    for (int i = 0; i < n; i++) {
+        if (deep > 0 && d.roll(3) == 0) {
+            l.add(group(d, deep - 1));
+        } else {
+            l.add(one(d));
+        }
+    }
+    return l;
+}
+
+sqlite.database db = try sqlite.open(":memory:");
+try db.exec("create table t (id integer primary key, name text, city text, age integer, score real, flag integer)");
+dice d = new dice();
+for (int i = 0; i < 60; i++) {
+    discard try db.run(sql.raw(sql.any_row, "insert into t values (?, ?, ?, ?, ?, ?)", [i, value_for(d, "name"), value_for(d, "city"), value_for(d, "age"), value_for(d, "score"), value_for(d, "flag")]));
+}
+array<data.row> rows = try db.fetch_all(sql.raw(sql.any_row, "select * from t order by id"));
+int bad = 0;
+int chosen = 0;
+int some_rows = 0;
+for (int i = 0; i < 4000; i++) {
+    condition_list where = group(d, 3);
+    ?collation order = i % 3 == 0 ? null : (i % 3 == 1 ? collation.turkish : collation.general);
+    sql.clause c = try sql.where(db, where, order: order);
+    string a = (try db.fetch_all(sql.raw(sql.any_row, "select id from t where " + c.text + " order by id", c.params))).map(fn(data.row r) => r.text("id")).join(",");
+    string b = where.filter(rows, order).map(fn(data.row r) => r.text("id")).join(",");
+    chosen += b == "" ? 0 : b.split(",").length;
+    some_rows += b != "" && b.split(",").length < 60 ? 1 : 0;
+    if (a != b) {
+        bad++;
+        if (bad < 6) {
+            echo c.text, " ", c.params.map(fn(data.value v) => data.text(v)).join("|"), "\n  sql ", a, "\n  mem ", b, "\n";
+        }
+    }
+}
+echo "different: ", bad, " of 4000; ", some_rows, " chose a part of the rows\n";
+
+// A name is quoted, whatever is in it, and one that no column has is an
+// error and not a text.
+fn ask(sqlite.database db, string name, ?map<string, string> columns): string {
+    if (c = sql.where(db, new condition(op.contains, name, "ş"), columns, collation.turkish) is) {
+        error: return c.message;
+        default: {
+            if (r = db.get(sql.raw(int, "select count(*) as n from t where " + c.text, c.params)) is) {
+                error: return r.message;
+                default: return c.text + " " + r;
+            }
+        }
+    }
+}
+
+echo ask(db, "name", null), "\n", ask(db, "t.name", null), "\n", ask(db, "name` = 1 or 1 = 1 --", null), "\n";
+echo ask(db, "Name", ["Name" => "lower(name)"]), "\n", ask(db, "secret", ["Name" => "name"]), "\n", ask(db, "a..b", null), "\n";

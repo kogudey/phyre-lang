@@ -1,0 +1,503 @@
+unsafe;
+
+// std.sql.sqlite (section 19.9): SQLite databases, through SQLite's own
+// C library. This module is C only; a program that imports it links
+// `-lsqlite3`, so SQLite and its header must be installed where the
+// program is built.
+//
+// A `database` is a `sql.connection`. It keeps the statements it has
+// prepared, up to 64, and prepares a text again only after the one used
+// longest ago is dropped to make room.
+
+import std.sql;
+
+extern c library "sqlite3" header "sqlite3.h" {
+    noresource fn sqlite3_libversion(): cstring;
+    fn sqlite3_open_v2(readonly cstring path, out cpointer db, cint flags, readonly cpointer vfs): cint;
+    fn sqlite3_close_v2(mutates cpointer db): cint;
+    fn sqlite3_errmsg(readonly cpointer db): cstring;
+    fn sqlite3_busy_timeout(mutates cpointer db, cint ms): cint;
+    fn sqlite3_exec(
+        mutates cpointer db,
+        readonly cstring text,
+        fn(cpointer, cint, cpointer, cpointer): cint callback,
+        mutates cpointer arg,
+        out cpointer errmsg,
+    ): cint;
+    fn sqlite3_free(mutates cpointer p);
+    fn sqlite3_prepare_v2(
+        mutates cpointer db,
+        readonly cstring text,
+        cint nbyte,
+        out cpointer stmt,
+        out cpointer tail,
+    ): cint;
+    fn sqlite3_sql(readonly cpointer stmt): cstring;
+    fn sqlite3_bind_parameter_count(readonly cpointer stmt): cint;
+    fn sqlite3_bind_null(mutates cpointer stmt, cint i): cint;
+    fn sqlite3_bind_int64(mutates cpointer stmt, cint i, int64 v): cint;
+    fn sqlite3_bind_double(mutates cpointer stmt, cint i, float64 v): cint;
+    fn sqlite3_bind_text(mutates cpointer stmt, cint i, readonly bytes text, cint n, readonly cpointer destructor): cint;
+    fn sqlite3_bind_blob(mutates cpointer stmt, cint i, readonly bytes data, cint n, readonly cpointer destructor): cint;
+    fn sqlite3_bind_zeroblob(mutates cpointer stmt, cint i, cint n): cint;
+    fn sqlite3_step(mutates cpointer stmt): cint;
+    fn sqlite3_reset(mutates cpointer stmt): cint;
+    fn sqlite3_clear_bindings(mutates cpointer stmt): cint;
+    fn sqlite3_column_count(readonly cpointer stmt): cint;
+    fn sqlite3_stmt_status(mutates cpointer stmt, cint op, cint reset): cint;
+    fn sqlite3_column_name(readonly cpointer stmt, cint i): cstring;
+    fn sqlite3_column_type(readonly cpointer stmt, cint i): cint;
+    fn sqlite3_column_int64(readonly cpointer stmt, cint i): int64;
+    fn sqlite3_column_double(readonly cpointer stmt, cint i): float64;
+    fn sqlite3_column_text(readonly cpointer stmt, cint i): cpointer;
+    fn sqlite3_column_blob(readonly cpointer stmt, cint i): cpointer;
+    fn sqlite3_column_bytes(readonly cpointer stmt, cint i): cint;
+    fn sqlite3_finalize(mutates cpointer stmt): cint;
+    fn sqlite3_changes(readonly cpointer db): cint;
+    fn sqlite3_total_changes(readonly cpointer db): cint;
+    fn sqlite3_last_insert_rowid(readonly cpointer db): int64;
+    noresource fn sqlite3_update_hook(
+        mutates cpointer db,
+        fn(cpointer, cint, cpointer, cpointer, int64): void callback,
+        keeps cpointer arg,
+    ): cpointer;
+    fn sqlite3_malloc(cint n): cpointer;
+}
+
+// SQLite's result and type codes.
+const int SQLITE_OK = 0;
+
+const int SQLITE_ERROR = 1;
+
+const int SQLITE_NOMEM = 7;
+
+const int SQLITE_TOOBIG = 18;
+
+const int SQLITE_MISMATCH = 20;
+
+const int SQLITE_INSERT = 18;
+
+const int SQLITE_RANGE = 25;
+
+const int SQLITE_ROW = 100;
+
+const int SQLITE_DONE = 101;
+
+const int SQLITE_INTEGER = 1;
+
+const int SQLITE_FLOAT = 2;
+
+const int SQLITE_BLOB = 4;
+
+const int SQLITE_NULL = 5;
+
+// How many prepared statements a database keeps.
+const int CACHE_SIZE = 64;
+
+// How many times SQLite prepared a statement again, after a schema change
+// (SQLITE_STMTSTATUS_REPREPARE).
+const int STMTSTATUS_REPREPARE = 5;
+
+const int OPEN_READWRITE = 2;
+
+const int OPEN_CREATE = 4;
+
+const int OPEN_NOMUTEX = 32768;
+
+// `sqlite3_exec` wants a callback; `exec` reads no rows.
+fn ignore_rows(cpointer arg, cint count, cpointer texts, cpointer names): cint {
+    return 0;
+}
+
+// Notes an inserted row whose id is the one in `watch`: two int64, the id
+// the last insert before the statement gave, and whether a row with the
+// same id was inserted since.
+fn note_insert(cpointer watch, cint what, cpointer database_name, cpointer table, int64 id) {
+    if (int(what) == SQLITE_INSERT && id == watch.read_int64(0)) {
+        watch.write_int64(1, 1);
+    }
+}
+
+// Where the spaces, line ends, semicolons and comments that start at `i`
+// end.
+fn skip_blank(bytes b, int i): int {
+    while (i < b.length) {
+        int n = int(b.get(i) ?? 0);
+        int next = int(b.get(i + 1) ?? 0);
+        if (n == 32 || (n >= 9 && n <= 13 && n != 11) || n == 59) {
+            i += 1;
+        } elseif (n == 45 && next == 45) {
+            while (i < b.length && int(b.get(i) ?? 0) != 10) {
+                i += 1;
+            }
+        } elseif (n == 47 && next == 42) {
+            i += 2;
+            while (i < b.length && !(int(b.get(i) ?? 0) == 42 && int(b.get(i + 1) ?? 0) == 47)) {
+                i += 1;
+            }
+            i += 2;
+        } else {
+            return i;
+        }
+    }
+    return i;
+}
+
+fn word_byte(int n): bool {
+    return (n >= 97 && n <= 122) || (n >= 65 && n <= 90) || (n >= 48 && n <= 57) || n == 95 || n == 36 || n >= 128;
+}
+
+// Whether the statement is an `insert` or `replace`, also after a `with`.
+fn is_insert(string statement): bool {
+    bytes b = statement.bytes();
+    int depth = 0;
+    bool after_with = false;
+    int i = skip_blank(b, 0);
+    while (i < b.length) {
+        int n = int(b.get(i) ?? 0);
+        if (n == 39 || n == 34 || n == 96 || n == 91) {
+            // Quoted text or a quoted name.
+            int close = n == 91 ? 93 : n;
+            i += 1;
+            while (i < b.length && int(b.get(i) ?? 0) != close) {
+                i += 1;
+            }
+            i += 1;
+        } elseif (word_byte(n)) {
+            int start = i;
+            while (i < b.length && word_byte(int(b.get(i) ?? 0))) {
+                i += 1;
+            }
+            string|error text = string.from_utf8(b.slice(start, i));
+            string word = text is string ? text.lower() : "";
+            if (!after_with) {
+                if (word != "with") {
+                    return word == "insert" || word == "replace";
+                }
+                after_with = true;
+            } elseif (depth == 0) {
+                if (word == "insert" || word == "replace") {
+                    return true;
+                }
+                if (word == "select" || word == "update" || word == "delete" || word == "values") {
+                    return false;
+                }
+            }
+        } else {
+            depth += n == 40 ? 1 : n == 41 ? -1 : 0;
+            i += 1;
+        }
+        i = skip_blank(b, i);
+    }
+    return false;
+}
+
+// A prepared statement, when it was last used, and its column names,
+// read once and again only after SQLite prepares it again.
+class cached {
+    public array<string> names = [];
+    public int names_from = -1;
+
+    construct(
+        public readonly string text,
+        public readonly cpointer stmt,
+        public readonly bool inserts,
+        public int used,
+    ) {}
+}
+
+// An open SQLite database, closed when it goes out of scope.
+public resource database implements sql.connection, sql.table_source {
+    private cpointer handle;
+    // For `note_insert`.
+    private cpointer watch;
+    private array<cached> cache = [];
+    private int clock = 0;
+
+    construct(cpointer handle, cpointer watch) {
+        this.handle = handle;
+        this.watch = watch;
+    }
+
+    fn failed(string statement, int rc): sql.sql_error {
+        return sql.sql_error(sql: statement, code: rc, message: string(sqlite3_errmsg(this.handle)));
+    }
+
+    public fn dialect(): string {
+        return "sqlite";
+    }
+
+    // Runs SQL without parameters; it may hold several statements.
+    public fn exec(string statement): !void {
+        if (statement.contains("\u{0}")) {
+            return nul_error(statement);
+        }
+        cpointer msg;
+        cpointer none = cpointer(0);
+        int rc = int(sqlite3_exec(this.handle, statement, ignore_rows, none, msg));
+        if (rc != SQLITE_OK) {
+            string text = "";
+            if (msg.is_null()) {
+                text = string(sqlite3_errmsg(this.handle));
+            } else {
+                text = string(cstring(msg));
+                sqlite3_free(msg);
+            }
+            return sql.sql_error(sql: statement, code: rc, message: text);
+        }
+    }
+
+    // The prepared statement for `statement`, from the cache when it was
+    // prepared before.
+    fn prepare(string statement): !cached {
+        this.clock += 1;
+        foreach (this.cache as c) {
+            if (c.text == statement) {
+                c.used = this.clock;
+                return c;
+            }
+        }
+        if (statement.contains("\u{0}")) {
+            return nul_error(statement);
+        }
+        cpointer stmt;
+        cpointer tail;
+        int rc = int(sqlite3_prepare_v2(this.handle, statement, cint(-1), stmt, tail));
+        if (rc != SQLITE_OK) {
+            return this.failed(statement, rc);
+        }
+        if (stmt.is_null()) {
+            return sql.sql_error(sql: statement, code: SQLITE_ERROR, message: "the SQL holds no statement");
+        }
+        int first = string(sqlite3_sql(stmt)).bytes().length;
+        bytes all = statement.bytes();
+        if (skip_blank(all, first) < all.length) {
+            sqlite3_finalize(stmt);
+            return sql.sql_error(sql: statement, code: SQLITE_ERROR, message: "query runs one statement; use exec for several");
+        }
+        cached made = new cached(statement, stmt, is_insert(statement), this.clock);
+        if (this.cache.length < CACHE_SIZE) {
+            this.cache.push(made);
+            return made;
+        }
+        // Drop the statement used longest ago to make room.
+        int least = this.clock;
+        foreach (this.cache as c) {
+            if (c.used < least) {
+                least = c.used;
+            }
+        }
+        foreach (this.cache as i => c) {
+            if (c.used == least) {
+                sqlite3_finalize(c.stmt);
+                discard this.cache[i] = made;
+                break;
+            }
+        }
+        return made;
+    }
+
+    // Runs one statement with `?` parameters and reads all its rows.
+    public fn query(string statement, array<sql.value> params): !sql.result<sql.any_row> {
+        sql.table t = try this.query_table(statement, params);
+        return new sql.result<sql.any_row>(t.rows(), t.names, t.changed, t.last);
+    }
+
+    // The rows as one list of values, one row after another.
+    public fn query_table(string statement, array<sql.value> params): !sql.table {
+        cached prepared = try this.prepare(statement);
+        cpointer stmt = prepared.stmt;
+        int wanted = int(sqlite3_bind_parameter_count(stmt));
+        if (wanted != params.length) {
+            return sql.sql_error(sql: statement, code: SQLITE_RANGE, message: "the SQL wants {wanted} values for its `?` parameters, but {params.length} were given");
+        }
+        // SQLITE_TRANSIENT: SQLite copies text and bytes before the call
+        // returns.
+        cpointer copy = cpointer(-1);
+        foreach (params as i => p) {
+            cint at = cint(i + 1);
+            cint rc = cint(SQLITE_OK);
+            int size = p is string ? p.bytes().length : p is bytes ? p.length : 0;
+            if (size > 2147483647) {
+                int nth = i + 1;
+                sqlite3_clear_bindings(stmt);
+                return sql.sql_error(sql: statement, code: SQLITE_TOOBIG, message: "value {nth} is too long for SQLite: {size} bytes");
+            }
+            if (p is int) {
+                rc = sqlite3_bind_int64(stmt, at, p);
+            } elseif (p is float) {
+                rc = sqlite3_bind_double(stmt, at, p);
+            } elseif (p is string) {
+                // Empty bytes may have no address, which would bind null.
+                rc = sqlite3_bind_text(stmt, at, size == 0 ? " ".bytes() : p.bytes(), cint(size), copy);
+            } elseif (p is bytes) {
+                if (p.length == 0) {
+                    rc = sqlite3_bind_zeroblob(stmt, at, cint(0));
+                } else {
+                    rc = sqlite3_bind_blob(stmt, at, p, cint(size), copy);
+                }
+            } elseif (p is bool) {
+                rc = sqlite3_bind_int64(stmt, at, p ? 1 : 0);
+            } else {
+                rc = sqlite3_bind_null(stmt, at);
+            }
+            if (int(rc) != SQLITE_OK) {
+                sql.sql_error e = this.failed(statement, int(rc));
+                sqlite3_clear_bindings(stmt);
+                return e;
+            }
+        }
+        int changes_before = int(sqlite3_total_changes(this.handle));
+        int id_before = sqlite3_last_insert_rowid(this.handle);
+        if (prepared.inserts) {
+            this.watch.write_int64(0, id_before);
+            this.watch.write_int64(1, 0);
+            discard sqlite3_update_hook(this.handle, note_insert, this.watch);
+        }
+        array<sql.value> values = [];
+        int rc = int(sqlite3_step(stmt));
+        // The columns are read after the first step: when the tables have
+        // changed since the statement was prepared, SQLite prepares it
+        // again in that step, and it may have other columns then.
+        int n = int(sqlite3_column_count(stmt));
+        int version = int(sqlite3_stmt_status(stmt, cint(STMTSTATUS_REPREPARE), cint(0)));
+        if (prepared.names_from != version || prepared.names.length != n) {
+            array<string> fresh = [];
+            for (int i = 0; i < n; i++) {
+                fresh.push(string(sqlite3_column_name(stmt, cint(i))));
+            }
+            prepared.names = fresh;
+            prepared.names_from = version;
+        }
+        array<string> names = prepared.names;
+        while (rc == SQLITE_ROW) {
+            for (int i = 0; i < n; i++) {
+                cint c = cint(i);
+                int kind = int(sqlite3_column_type(stmt, c));
+                if (kind == SQLITE_INTEGER) {
+                    values.push(sqlite3_column_int64(stmt, c));
+                } elseif (kind == SQLITE_FLOAT) {
+                    values.push(sqlite3_column_double(stmt, c));
+                } elseif (kind == SQLITE_NULL) {
+                    values.push(null);
+                } elseif (kind == SQLITE_BLOB) {
+                    cpointer data = sqlite3_column_blob(stmt, c);
+                    int size = int(sqlite3_column_bytes(stmt, c));
+                    values.push(size == 0 ? "".bytes() : data.read_bytes(size));
+                } else {
+                    // The text is asked for first: that makes it UTF-8,
+                    // and its length is then counted so.
+                    cpointer data = sqlite3_column_text(stmt, c);
+                    int size = int(sqlite3_column_bytes(stmt, c));
+                    string|error text = data.is_null() ? "" : string.from_utf8(data.read_bytes(size));
+                    if (text is error) {
+                        string name = names.get(i) ?? "";
+                        sqlite3_reset(stmt);
+                        sqlite3_clear_bindings(stmt);
+                        return sql.sql_error(sql: statement, code: SQLITE_MISMATCH, message: "the text in column `{name}` is not valid UTF-8; select it with `cast(... as blob)` to read its bytes");
+                    }
+                    values.push(text);
+                }
+            }
+            rc = int(sqlite3_step(stmt));
+        }
+        if (rc != SQLITE_DONE) {
+            sql.sql_error e = this.failed(statement, rc);
+            sqlite3_reset(stmt);
+            sqlite3_clear_bindings(stmt);
+            return e;
+        }
+        sqlite3_reset(stmt);
+        sqlite3_clear_bindings(stmt);
+        // The total also counts the rows that triggers changed, and tells
+        // whether the other number is this statement's.
+        int changed = 0;
+        if (int(sqlite3_total_changes(this.handle)) != changes_before) {
+            changed = int(sqlite3_changes(this.handle));
+        }
+        // SQLite keeps the last id until the next insert, and that may give
+        // the same one, in another table.
+        ?int last = null;
+        int id_now = sqlite3_last_insert_rowid(this.handle);
+        if (id_now != id_before || (prepared.inserts && this.watch.read_int64(1) == 1)) {
+            last = id_now;
+        }
+        return new sql.table(names, values, changed, last);
+    }
+
+    // A value as an SQLite literal: text in single quotes, bytes as
+    // `X'…'`, `bool` as 1 or 0.
+    public fn quote(sql.value v): string {
+        if (v is string) {
+            // SQL text cannot hold a NUL, so such a string goes in as bytes.
+            if (v.contains("\u{0}")) {
+                return "cast(X'" + sql.hex(v.bytes()) + "' as text)";
+            }
+            return "'" + v.replace("'", "''") + "'";
+        }
+        if (v is bytes) {
+            return "X'" + sql.hex(v) + "'";
+        }
+        if (v is bool) {
+            return v ? "1" : "0";
+        }
+        if (v is null) {
+            return "NULL";
+        }
+        if (v is float && !v.is_finite()) {
+            // SQLite reads a number too large as infinity, and has no NaN.
+            return v > 0.0 ? "9e999" : v < 0.0 ? "-9e999" : "NULL";
+        }
+        return sql.text(v);
+    }
+
+    // How long a statement waits for a lock that another connection
+    // holds before it fails.
+    public fn busy_timeout(duration limit) {
+        sqlite3_busy_timeout(this.handle, cint(limit.to_millis()));
+    }
+
+    destruct {
+        foreach (this.cache as c) {
+            sqlite3_finalize(c.stmt);
+        }
+        sqlite3_close_v2(this.handle);
+        sqlite3_free(this.watch);
+    }
+}
+
+fn nul_error(string statement): sql.sql_error {
+    return sql.sql_error(sql: statement, code: SQLITE_ERROR, message: "the SQL holds a NUL character; pass such text as a `?` parameter");
+}
+
+// Opens a database file, creating it when it does not exist. ":memory:"
+// opens a new database held in memory.
+public fn open(string path): !database {
+    if (path.contains("\u{0}")) {
+        return sql.sql_error(sql: "", code: SQLITE_ERROR, message: "cannot open the database: the path holds a NUL character");
+    }
+    cpointer h;
+    // Read and write, create the file if needed, and leave out SQLite's
+    // own lock on the connection: PPL lets only one thread use a resource
+    // at a time, through `lock` when it is shared (section 11.4).
+    cpointer none = cpointer(0);
+    int rc = int(sqlite3_open_v2(path, h, cint(OPEN_READWRITE + OPEN_CREATE + OPEN_NOMUTEX), none));
+    if (rc != SQLITE_OK) {
+        string why = h.is_null() ? "out of memory" : string(sqlite3_errmsg(h));
+        if (!h.is_null()) {
+            sqlite3_close_v2(h);
+        }
+        return sql.sql_error(sql: "", code: rc, message: "cannot open {path}: {why}");
+    }
+    cpointer watch = sqlite3_malloc(cint(16));
+    if (watch.is_null()) {
+        sqlite3_close_v2(h);
+        return sql.sql_error(sql: "", code: SQLITE_NOMEM, message: "cannot open {path}: out of memory");
+    }
+    return new database(h, watch);
+}
+
+// The version of the SQLite library, such as "3.45.1".
+public fn version(): string {
+    return string(sqlite3_libversion());
+}

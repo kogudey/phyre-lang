@@ -1,0 +1,293 @@
+// A block as a page: HTML is made of its parts, in which each element says which part it is
+// of, and the browser's own engine reads and shows it.
+import files;
+import files.{frame, site_files};
+import program;
+import program.{own_element};
+import engine.dom.node.{document};
+import engine.html.parser;
+import engine.page.view.{shows, view};
+import std.html.markup;
+import std.html.markup.{part, reader};
+import std.ui.dom;
+
+// The attribute that holds the way to a part, as `0/2`.
+const string MARK = "data-ppl-way";
+// How often something shows that is there once for each item.
+const int TIMES = 3;
+
+// What is left without its own text when it has none: other things stand in these.
+const array<string> NO_WORDS = ["table", "tbody", "thead", "tfoot", "tr", "colgroup", "ul", "ol", "dl", "select", "datalist", "optgroup", "textarea", "picture", "video", "audio", "canvas", "iframe", "svg", "template", "html", "head", "title"];
+
+// What a part of a page has to stand in for the parser to keep it.
+const map<string, string> INSIDE = [
+    "tr" => "<table><tbody>",
+    "td" => "<table><tbody><tr>",
+    "th" => "<table><tbody><tr>",
+    "tbody" => "<table>",
+    "thead" => "<table>",
+    "tfoot" => "<table>",
+    "caption" => "<table>",
+    "col" => "<table><colgroup>",
+    "option" => "<select>",
+    "optgroup" => "<select>",
+];
+
+fn way_down(string way, int i): string {
+    return way == "" ? "{i}" : way + "/{i}";
+}
+
+// The name of a prop without its mark, "" for none.
+fn name_of(part p): string {
+    if (!(p.find("prop") is markup.given)) {
+        return "";
+    }
+    string name = p.get("prop").slice(p.mark().length);
+    return name != "" ? name : (p.get("id") != "" ? p.get("id") : p.get("name"));
+}
+
+// Whether a block is a whole page and not a part of one.
+fn is_whole(array<part> all): bool {
+    return all.any(fn(part p) => p.tag == "html" || p.tag == "head" || p.tag == "body");
+}
+
+class page_writer {
+    array<string> out = [];
+    // The way to the part that shows even if it is hidden at first.
+    readonly string shown;
+    // The text of the block.
+    readonly array<string> chars;
+    // The elements of the program.
+    readonly map<string, own_element> own;
+
+    construct(array<string> chars, string shown, map<string, own_element> own) {
+        this.chars = chars;
+        this.shown = shown;
+        this.own = own;
+    }
+
+    // The page of a block in what it has around it.
+    fn page(array<part> all, frame around): string {
+        bool whole = is_whole(all);
+        this.out.push("<!doctype html>");
+        if (!whole) {
+            string first = all.find(fn(part p) => p.sort == markup.kind.element)?.tag ?? "";
+            this.out.push("<html" + around.of_html + "><body" + around.of_body + ">" + INSIDE.get(first, ""));
+        }
+        this.parts(all, "", 0, this.chars.length, false);
+        return this.out.join("");
+    }
+
+    // What stands between two places of the text, with the blanks as they are there.
+    fn parts(array<part> all, string way, int from, int to, bool repeated) {
+        int at = from;
+        foreach (all as i => p) {
+            this.out.push(this.chars.slice(at, p.at).join(""));
+            this.write(p, way_down(way, i), repeated);
+            at = p.end;
+        }
+        this.out.push(this.chars.slice(at, to).join(""));
+    }
+
+    fn write(part p, string way, bool repeated) {
+        if (p.sort == markup.kind.text) {
+            this.out.push(p.text);
+            return;
+        }
+        bool wanted = this.shown == way || this.shown.starts_with(way + "/");
+        if (p.sort != markup.kind.element || p.tag == "script" || p.mark() == "!" && !wanted) {
+            return;
+        }
+        int times = p.mark() == "*" && !repeated ? TIMES : 1;
+        for (int n = 0; n < times; n++) {
+            this.element(p, way, wanted, repeated || times > 1);
+        }
+    }
+
+    // An element of the program: what its class has, with its attributes in place of the
+    // values. All of it belongs to the one part; only what stands in it is of the block.
+    fn expand(own_element e, map<string, string> values, string way, int depth, fn(): void content) {
+        // That of the class which it extends comes first.
+        string base = e.base.split(".").last() ?? "";
+        if (this.own.has(base) && depth < program.DEEPEST) {
+            this.expand(this.own.get(base, e), values, way, depth + 1, fn() {});
+        }
+        foreach (e.texts as t) {
+            array<string> cs = t.chars();
+            array<part> all = (new reader(cs)).read();
+            bool bare = !all.any(fn(part p) => p.sort == markup.kind.element);
+            if (bare) {
+                this.out.push("<span ", MARK, "=\"", way, "\">");
+            }
+            this.copy(all, cs, 0, cs.length, values, way, depth, content);
+            if (bare) {
+                this.out.push("</span>");
+            }
+        }
+    }
+
+    // Parts of such a class. Those at its top have the way of the element.
+    fn copy(array<part> all, array<string> cs, int from, int to, map<string, string> values, string way, int depth, fn(): void content) {
+        int at = from;
+        foreach (all as p) {
+            this.out.push(cs.slice(at, p.at).join(""));
+            at = p.end;
+            if (p.sort == markup.kind.text) {
+                this.out.push(filled(p.text, values));
+                continue;
+            }
+            if (p.sort != markup.kind.element || p.tag == "script" || p.mark() == "!") {
+                continue;
+            }
+            fn(): void inner = fn() => this.copy(p.parts, cs, p.open_end, p.close_at, values, "", depth, content);
+            if (p.tag == "slot") {
+                int before = this.out.length;
+                content();
+                if (this.out.length == before) {
+                    inner();
+                }
+                continue;
+            }
+            if (this.own.has(p.written) && depth < program.DEEPEST) {
+                map<string, string> given = [];
+                foreach (p.attrs as a) {
+                    given[a.name] = filled(a.value, values);
+                }
+                this.expand(this.own.get(p.written, new own_element("", "", "")), given, way, depth + 1, inner);
+                continue;
+            }
+            this.out.push("<", p.tag);
+            if (way != "") {
+                this.out.push(" ", MARK, "=\"", way, "\"");
+            }
+            foreach (p.attrs as a) {
+                if (a.name != "prop") {
+                    this.out.push(" ", a.name, a.bare ? "" : "=\"" + filled(a.value, values).replace("\"", "&quot;") + "\"");
+                }
+            }
+            this.out.push(">");
+            if (p.holds()) {
+                string name = name_of(p);
+                if (p.parts.is_empty() && name != "" && !NO_WORDS.contains(p.tag)) {
+                    this.out.push("\{", name, "}");
+                }
+                inner();
+                this.out.push("</", p.tag, ">");
+            }
+        }
+        this.out.push(cs.slice(at, to).join(""));
+    }
+
+    fn element(part p, string way, bool wanted, bool repeated) {
+        if (this.own.has(p.written)) {
+            own_element e = this.own.get(p.written, new own_element("", "", ""));
+            map<string, string> values = [];
+            foreach (p.attrs as a) {
+                values[a.name] = a.value;
+            }
+            fn(): void content = fn() {
+                if (!p.parts.is_empty()) {
+                    this.parts(p.parts, way, p.open_end, p.close_at, repeated);
+                }
+            } using (p, way, repeated);
+            this.expand(e, values, way, 0, content);
+            if (!e.slot) {
+                content();
+            }
+            return;
+        }
+        this.out.push("<", p.tag, " ", MARK, "=\"", way, "\"");
+        foreach (p.attrs as a) {
+            if (a.name != "prop" && !(wanted && a.name == "hidden")) {
+                this.out.push(" ", a.name, a.bare ? "" : "=\"" + a.value.replace("\"", "&quot;") + "\"");
+            }
+        }
+        if (wanted && (p.tag == "dialog" || p.tag == "details") && !(p.find("open") is markup.given)) {
+            this.out.push(" open");
+        }
+        this.out.push(">");
+        if (!p.holds()) {
+            return;
+        }
+        string name = name_of(p);
+        if (p.parts.is_empty() && name != "" && !NO_WORDS.contains(p.tag)) {
+            this.out.push("\{", name, "}");
+        } elseif (p.parts.is_empty() && p.tag == "slot") {
+            this.out.push("\{the content}");
+        }
+        this.parts(p.parts, way, p.open_end, p.close_at, repeated);
+        this.out.push("</", p.tag, ">");
+    }
+}
+
+// A text with these values in place of their names in braces.
+fn filled(string text, map<string, string> values): string {
+    string out = text;
+    foreach (values as name => v) {
+        out = out.replace("\{" + name + "}", v);
+    }
+    return out;
+}
+
+class drawn_block {
+    readonly site_files files = new site_files();
+    // The elements of the program, as they were when the page was made.
+    map<string, own_element> own = [];
+    ?view shown = null;
+    bool whole = false;
+
+    construct() {}
+
+    // Makes the page of a block.
+    fn make(array<part> all, array<string> chars, string picked, float w, float h, float scale) {
+        this.whole = is_whole(all);
+        this.own = this.files.elements();
+        frame around = this.whole ? files.frame_from(all) : this.files.layout();
+        // A part may bring styles of its own.
+        array<files.sheet_of> sheets = around.sheets;
+        if (!this.whole) {
+            sheets.push(...files.frame_from(all).sheets);
+        }
+        document d = parser.parse((new page_writer(chars, picked, this.own)).page(all, around), false, "file://" + this.files.path);
+        view v = new view(d, this.files);
+        v.width = w;
+        v.height = h;
+        v.scale = scale;
+        v.use_styles(this.files.texts_of(sheets));
+        v.show();
+        this.shown = v;
+    }
+
+    // The boxes of each part, the first ones first.
+    fn places(): map<string, array<dom.element>> {
+        box_finder f = new box_finder();
+        ?view v = this.shown;
+        if (v is view) {
+            f.note(v.root);
+        }
+        return f.found;
+    }
+}
+
+// The way to the part that an element of the layout is of itself, or "".
+fn way_at(dom.element e): string {
+    return e is shows ? (e.shown_node().get_attribute(MARK) ?? "") : "";
+}
+
+class box_finder {
+    map<string, array<dom.element>> found = [];
+
+    construct() {}
+
+    fn note(dom.element e) {
+        string way = way_at(e);
+        if (way != "") {
+            array<dom.element> had = this.found.get(way, []);
+            had.push(e);
+            this.found[way] = had;
+        }
+        foreach (e.children as c) {
+            this.note(c);
+        }
+    }
+}

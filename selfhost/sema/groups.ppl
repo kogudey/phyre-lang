@@ -1,0 +1,851 @@
+// Groups of linked objects that never leave the function that makes them
+// (section 12.2, tiers 1 and 2).
+//
+// Inside one function every value that can lead to an object or a function
+// value is in a group. Two groups become one when something in one of them
+// may be stored in, or read from, something in the other. What a function
+// does to the groups of its arguments and of its result is its `effect`,
+// which its callers use. The order of the statements does not matter, so a
+// group may be bigger than needed, but never smaller.
+//
+// A group that holds no parameter, no result and nothing that lives
+// outside the function (static properties, other threads, C) never leaves
+// it. The objects that the function itself makes for such a group need no
+// counts and no separate frees: they go together when the block ends that
+// holds all the group's variables.
+import sema.types;
+import sema.types.{ty};
+import sema.checker.{checker};
+import sema.body.{bodyck};
+import sema.owned.{ownership, callees_first};
+import sema.walk.{parts};
+import sema.effects.{calls_of};
+import sema.keeps.{inner_types};
+import sema.hir.{hx, plc, sx, lcl, fnbody, selx, armx, X_LOCAL, X_CONST, X_TERNARY, X_COALESCE, X_FIELD, X_CALL, X_BUILTIN, X_RECORD, X_WITH, X_TRY, X_MOVE, X_MATCH, X_CHECK, X_COERCE, X_ARRAY, X_MAP, X_SET, X_INDEX, X_COLL, X_COLLMUT, X_INCDEC, X_NARROW, X_OBJFIELD, X_STATIC, X_NEW, X_VIRTUAL, X_IFACECALL, X_CLOSURE, X_FNREF, X_CALLVALUE, X_FILL, X_PLACEADDR, X_SPAWN, X_WAIT, X_DEREF, X_LOCKTRY, X_SYNC, P_LOCAL, P_FIELD, P_INDEX, P_OBJFIELD, S_LET, S_ASSIGN, S_ASSIGNOP, S_EXPR, S_BLOCK, S_IF, S_LOOP, S_FORRANGE, S_FORSTRING, S_FORCOLL, S_BREAK, S_CONTINUE, S_RETURN, S_ECHO, S_MATCH, S_CHECK, S_LOCK, S_SELECT};
+
+// What a function does to the groups of its arguments. The slots are its
+// parameters, then its result, then everything outside.
+class effect {
+    // The first slot of the group that each slot is in.
+    array<int> to = [];
+    // For each slot, whether the function, or one it calls, makes an object
+    // that can be in a cycle and puts it in that group.
+    array<bool> cycles = [];
+
+    construct(int n) {
+        for (int i = 0; i < n + 2; i++) {
+            this.to.push(i);
+            this.cycles.push(false);
+        }
+    }
+}
+
+// A group that never leaves its function.
+record group {
+    int f;
+    // The block at whose end the group goes.
+    int block;
+    // The `new`s and the function values made with captures that are in it.
+    array<int> news = [];
+    array<int> closures = [];
+    // Those of `news` that run again and again while the group lives.
+    set<int> repeats = set();
+    // Whether something other than a variable or a statement holds a value
+    // of it.
+    bool held = false;
+}
+
+class groups {
+    array<?effect> effects = [];
+    array<group> found = [];
+    // For each function, those whose effects it used, and those whose
+    // effect changed since it did.
+    array<set<int>> uses = [];
+    map<int, bool> tracks = [];
+    map<int, bool> waits = [];
+
+    construct(public ownership o, public bodyck b) {}
+
+    // Whether a value of type `t` can lead to an object or to what a
+    // function value captured.
+    fn tracked(int t): bool {
+        if (!this.tracks.has(t)) {
+            this.tracks[t] = !this.o.reach(t).is_empty() || this.has_fn(t, []);
+        }
+        return this.tracks.get(t, false);
+    }
+
+    fn has_fn(int t, array<int> seen): bool {
+        if (seen.contains(t)) {
+            return false;
+        }
+        ty x = this.b.c.t.get(t);
+        array<int> inside = seen;
+        inside.push(t);
+        return x.k == types.K_FUNC || inner_types(this.b.c, x).any(fn(int y) => this.has_fn(y, inside));
+    }
+
+    // Whether letting go of an object of class `k` can be seen from
+    // outside: it may wait for a thread, or close something.
+    fn shows(int k): bool {
+        if (this.waits.has(k)) {
+            return this.waits.get(k, true);
+        }
+        bool out = false;
+        foreach (this.o.with_held(set(k)) as i) {
+            int at = i;
+            while (at >= 0 && !out) {
+                foreach (this.b.c.cls(at).fields as f) {
+                    out = out || f.lent || this.has_handle(f.ty) || this.b.c.t.holds_resource(f.ty);
+                }
+                at = this.b.c.cls(at).parent;
+            }
+        }
+        this.waits[k] = out;
+        return out;
+    }
+
+    // Whether a value of type `t` holds a handle; each type is looked at
+    // once, as in `ownership.classes_in`.
+    fn has_handle(int t): bool {
+        set<int> seen = set();
+        array<int> todo = [t];
+        while (!todo.is_empty()) {
+            int at = todo.pop() ?? types.VOID;
+            if (!seen.add(at)) {
+                continue;
+            }
+            ty x = this.b.c.t.get(at);
+            if (x.k == types.K_HANDLE) {
+                return true;
+            }
+            if (x.k == types.K_FUNC) {
+                // It may have captured anything that a function value can.
+                foreach (this.o.captured_types as y) {
+                    todo.push(y);
+                }
+            } else {
+                foreach (inner_types(this.b.c, x) as y) {
+                    todo.push(y);
+                }
+            }
+        }
+        return false;
+    }
+
+    fn run() {
+        int n = this.b.c.sigs.length;
+        set<int> changed = set();
+        for (int i = 0; i <= n; i++) {
+            this.effects.push(null);
+            this.uses.push(set());
+            discard changed.add(i);
+        }
+        bool first = true;
+        while (!changed.is_empty()) {
+            // Called functions come before their callers where possible.
+            set<int> now = set();
+            foreach (callees_first(this.o, n) as i) {
+                set<int> used = this.uses.get(i) ?? changed;
+                if ((first || !used.intersect(changed).is_empty() || !used.intersect(now).is_empty()) && this.one(i, n, false)) {
+                    discard now.add(i);
+                }
+            }
+            first = false;
+            changed = now;
+        }
+        for (int i = 0; i <= n; i++) {
+            this.one(i, n, true);
+        }
+    }
+
+    // Finds the effect of function `i`, and gives whether it changed; with
+    // `last`, finds its groups instead.
+    fn one(int i, int n, bool last): bool {
+        fnbody f = i == n ? this.b.main : this.b.fun(i);
+        if (f.block < 0) {
+            return false;
+        }
+        linker w = new linker(this, f);
+        w.block(f.block);
+        if (last) {
+            w.gather(i);
+            return false;
+        }
+        discard this.uses[i] = w.used;
+        effect e = w.effect_of();
+        ?effect was = this.effects.get(i);
+        if (was is effect && same(was, e)) {
+            return false;
+        }
+        discard this.effects[i] = e;
+        return true;
+    }
+}
+
+fn same(effect a, effect b): bool {
+    foreach (a.to as i => x) {
+        if ((b.to.get(i) ?? -1) != x) {
+            return false;
+        }
+    }
+    return a.cycles == b.cycles;
+}
+
+// Puts the values of one function in groups.
+class linker {
+    // For each value, the group it is in, as the number of another value
+    // or its own.
+    array<int> up = [];
+    // The groups, by their first values, for which functions called here make
+    // an object that can be in a cycle.
+    set<int> cycles = set();
+    // For a group that is only a function value: the group of what it
+    // captured. The two become one when the value goes anywhere else than
+    // into a call that does nothing but run it.
+    map<int, int> inner = [];
+    // The functions called.
+    set<int> used = set();
+    map<int, int> at_local = [];
+    map<int, int> at_new = [];
+    map<int, int> at_closure = [];
+    // The block and the loop around each `new`, function value and local.
+    map<int, int> block_of = [];
+    map<int, int> loop_of = [];
+    map<int, int> local_block = [];
+    map<int, int> over = [];
+    map<int, int> block_loop = [];
+    int cur = -1;
+    int loop = -1;
+    int loops = 0;
+    // The `new`s whose object goes straight into a collection, and the
+    // locals that do, with the block where that happens.
+    set<int> pushed = set();
+    map<int, int> pushes = [];
+    map<int, int> let_new = [];
+    // Values that are in a group from which objects are dropped in a loop.
+    array<int> dropped = [];
+    // Values that go into an object, a record or a collection.
+    array<int> held = [];
+    // How many `continue`s came before here, and before each `let`.
+    int jumps = 0;
+    map<int, int> let_jumps = [];
+    map<int, int> push_jumps = [];
+
+    int ret;
+    int outside;
+
+    construct(public groups g, public fnbody fun) {
+        int n = fun.params.length;
+        for (int i = 0; i < n + 2; i++) {
+            this.up.push(i);
+        }
+        this.ret = n;
+        this.outside = n + 1;
+        foreach (fun.params as i => p) {
+            if (g.tracked(p.ty)) {
+                this.at_local[p.local] = i;
+            }
+        }
+    }
+
+    fn node(): int {
+        this.up.push(this.up.length);
+        return this.up.length - 1;
+    }
+
+    fn first(int a): int {
+        int at = a;
+        int next = this.up.get(at) ?? at;
+        while (next != at) {
+            at = next;
+            next = this.up.get(at) ?? at;
+        }
+        // The way there is shorter the next time.
+        discard this.up[a] = at;
+        return at;
+    }
+
+    // Puts `a` and `b` in one group; either may be -1, for no group.
+    fn join(int a, int b): int {
+        if (a < 0 || b < 0) {
+            return a.max(b);
+        }
+        int x = this.first(a);
+        int y = this.first(b);
+        if (x != y) {
+            int keep = x.min(y);
+            int gone = x.max(y);
+            discard this.up[gone] = keep;
+            if (this.cycles.has(gone)) {
+                discard this.cycles.add(keep);
+            }
+            foreach ([x, y] as z) {
+                int c = this.inner.get(z, -1);
+                if (c >= 0) {
+                    discard this.inner.remove(z);
+                    discard this.join(keep, c);
+                }
+            }
+        }
+        return this.first(a);
+    }
+
+    fn h(int x): hx {
+        return this.g.b.h(x);
+    }
+
+    fn local(int l): int {
+        if (!this.at_local.has(l)) {
+            lcl x = this.fun.locals.get(l) ?? lcl(name: "", ty: types.UNKNOWN);
+            if (!this.g.tracked(x.ty)) {
+                return -1;
+            }
+            this.at_local[l] = this.node();
+        }
+        return this.at_local.get(l, -1);
+    }
+
+    // A call of function `f` with the groups `args`; the result's group.
+    fn call(int f, array<int> args, int back) {
+        ?effect e = this.g.effects.get(f);
+        discard this.used.add(f);
+        if (this.g.b.fun(f).block < 0) {
+            if (!this.g.b.c.extern_c.has(f) && !this.g.b.c.c_imports.has(f)) {
+                // An abstract method: never called itself.
+                return;
+            }
+            foreach (args as a) {
+                discard this.join(a, this.outside);
+            }
+            discard this.join(back, this.outside);
+            return;
+        }
+        if (!(e is effect)) {
+            // Not looked at yet; this function gets another turn.
+            return;
+        }
+        int n = e.to.length;
+        array<int> at = [];
+        for (int i = 0; i < n; i++) {
+            at.push(i == n - 1 ? this.outside : i == n - 2 ? back : args.get(i) ?? -1);
+        }
+        foreach (at as i => a) {
+            if (a < 0) {
+                continue;
+            }
+            int to = e.to.get(i) ?? i;
+            discard this.join(a, at.get(to) ?? -1);
+            if (e.cycles.get(i) ?? false) {
+                discard this.cycles.add(this.first(a));
+            }
+        }
+    }
+
+    // A call of the function value `x`, in group `fv`.
+    fn call_value(int x, int fv, array<int> args, int back) {
+        int held = fv < 0 ? -1 : this.inner.get(this.first(fv), fv);
+        foreach (this.g.o.targets(x) as f => n) {
+            array<int> all = [];
+            for (int i = 0; i < n; i++) {
+                all.push(held);
+            }
+            foreach (args as a) {
+                all.push(a);
+            }
+            this.call(f, all, back);
+        }
+        // A value that came from outside may be anything.
+        if (fv >= 0 && this.first(fv) == this.first(this.outside)) {
+            foreach (args as a) {
+                discard this.join(a, this.outside);
+            }
+            discard this.join(back, this.outside);
+        }
+    }
+
+    // Runs `x` and gives its group, or -1 when it cannot lead to an object.
+    fn expr(int x): int {
+        if (x < 0) {
+            return -1;
+        }
+        hx e = this.h(x);
+        int at = this.inside(x, e);
+        if (!this.g.tracked(e.ty)) {
+            return -1;
+        }
+        return at < 0 ? this.node() : at;
+    }
+
+    fn exprs(array<int> xs): array<int> {
+        return xs.map(fn(int x) => this.expr(x));
+    }
+
+    fn inside(int x, hx e): int {
+        int k = e.k;
+        bool here = this.g.tracked(e.ty);
+        if (k == X_LOCAL) {
+            return this.local(e.iv);
+        } elseif (k == X_CONST || k == X_STATIC || k == X_WAIT || k == X_DEREF) {
+            return this.outside;
+        } elseif (k == X_TRY || k == X_MOVE || k == X_COERCE || k == X_NARROW || k == X_FILL || k == X_OBJFIELD) {
+            return this.expr(e.a);
+        } elseif (k == X_FIELD || k == X_INDEX) {
+            int a = this.expr(e.a);
+            if (k == X_INDEX) {
+                discard this.expr(e.b);
+            }
+            return a;
+        } elseif (k == X_TERNARY) {
+            discard this.expr(e.a);
+            int a = this.expr(e.b);
+            return this.join(a, this.expr(e.c));
+        } elseif (k == X_COALESCE) {
+            int a = this.expr(e.a);
+            return this.join(a, this.expr(e.b));
+        } elseif (k == X_NEW) {
+            array<int> args = [-1];
+            foreach (e.xs as a) {
+                args.push(this.expr(a));
+            }
+            int s = this.node();
+            discard args[0] = s;
+            this.made(x);
+            this.at_new[x] = s;
+            foreach (args as i => a) {
+                if (i > 0) {
+                    this.held.push(a);
+                }
+            }
+            this.call(this.g.b.c.cls(e.iv).ctor, args, -1);
+            // A resource's `destruct` runs where nothing is written.
+            int up = e.iv;
+            while (up >= 0) {
+                int d = this.g.b.c.cls(up).dtor;
+                if (d >= 0) {
+                    this.call(d, [s], -1);
+                }
+                up = this.g.b.c.cls(up).parent;
+            }
+            return s;
+        } elseif (k == X_RECORD || k == X_WITH || k == X_ARRAY || k == X_SET || k == X_MAP) {
+            int s = here ? this.node() : -1;
+            foreach (parts(e) as a) {
+                int v = this.expr(a);
+                this.held.push(v);
+                s = this.join(s, v);
+            }
+            return s;
+        } elseif (k == X_CALL || k == X_VIRTUAL || k == X_IFACECALL) {
+            array<int> args = this.exprs(e.xs);
+            int back = here ? this.node() : -1;
+            foreach (calls_of(this.g.b, e) as f) {
+                this.call(f, args, back);
+            }
+            return back;
+        } elseif (k == X_CALLVALUE) {
+            int fv = this.expr(e.a);
+            array<int> args = this.exprs(e.xs);
+            int back = here ? this.node() : -1;
+            this.call_value(e.a, fv, args, back);
+            return back;
+        } elseif (k == X_COLL) {
+            return this.method(e.xs, here ? this.node() : -1, calls_of(this.g.b, e));
+        } elseif (k == X_COLLMUT) {
+            int p = this.place(e.a);
+            // A function among the arguments is one that the method calls,
+            // as `sort` does, unless the collection holds functions: then
+            // it may be an item that `push` puts in, which stays there.
+            bool keeps = this.g.has_fn(this.g.o.place_ty(this.fun, e.a), []);
+            foreach (e.xs as a) {
+                if (e.s != "push_all" && (keeps || this.g.b.c.t.kind(this.h(a).ty) != types.K_FUNC)) {
+                    this.stored(a);
+                }
+            }
+            if (e.s == "pop" || e.s == "remove" || e.s == "clear" || e.s == "truncate") {
+                this.drops(p);
+            }
+            int s = this.method(e.xs, p, calls_of(this.g.b, e), keeps);
+            if (!e.xs.is_empty() && (keeps || this.g.b.c.t.kind(this.h(e.xs.first() ?? -1).ty) != types.K_FUNC)) {
+                this.held.push(s);
+            }
+            return s;
+        } elseif (k == X_INCDEC || k == X_PLACEADDR) {
+            int p = this.place(e.a);
+            return k == X_PLACEADDR ? this.join(p, this.outside) : p;
+        } elseif (k == X_CLOSURE) {
+            int s = this.node();
+            int c = -1;
+            foreach (e.xs as a) {
+                c = this.join(c, this.expr(a));
+            }
+            if (c >= 0) {
+                this.inner[s] = c;
+            }
+            this.made(x);
+            this.at_closure[x] = s;
+            return s;
+        } elseif (k == X_FNREF) {
+            return this.node();
+        } elseif (k == X_MATCH || k == X_CHECK) {
+            int s = this.expr(e.a);
+            if (k == X_CHECK && e.b >= 0) {
+                this.declare(e.b);
+                discard this.join(this.local(e.b), s);
+            }
+            int out = -1;
+            foreach (e.xs as i) {
+                armx a = this.g.b.ar(i);
+                discard this.exprs(a.values);
+                out = this.join(out, this.expr(a.x));
+                this.block(a.b);
+            }
+            return out;
+        } elseif (k == X_LOCKTRY) {
+            discard this.join(this.expr(e.a), this.outside);
+            this.block(e.b);
+            return this.outside;
+        } elseif (k == X_SPAWN || k == X_SYNC || (k == X_BUILTIN && e.s != "identity")) {
+            foreach (parts(e) as a) {
+                discard this.join(this.expr(a), this.outside);
+            }
+            return this.outside;
+        }
+        int s = -1;
+        foreach (parts(e) as a) {
+            s = this.join(s, this.expr(a));
+        }
+        return s;
+    }
+
+    // A method of a collection, whose elements are in the group `at`: the
+    // functions it is given get elements and may give back new ones.
+    // `keeps`: a function among `xs` may become an item of the collection.
+    fn method(array<int> xs, int at, array<int> calls, bool keeps = false): int {
+        int s = at;
+        array<int> fns = [];
+        array<int> fvs = [];
+        foreach (xs as x) {
+            int a = this.expr(x);
+            if (this.g.b.c.t.kind(this.h(x).ty) == types.K_FUNC) {
+                fns.push(x);
+                fvs.push(a);
+                if (keeps) {
+                    s = this.join(s, a);
+                }
+            } else {
+                s = this.join(s, a);
+            }
+        }
+        foreach (fns as i => x) {
+            array<int> args = this.g.b.c.t.get(this.h(x).ty).list.map(fn(int t) => this.g.tracked(t) ? s : -1);
+            this.call_value(x, fvs.get(i) ?? -1, args, s);
+        }
+        foreach (calls as f) {
+            this.call(f, [s, s], -1);
+        }
+        return s;
+    }
+
+    fn place(int p): int {
+        plc x = this.g.b.pl(p);
+        if (x.k == P_LOCAL) {
+            return this.local(x.a);
+        } elseif (x.k == P_FIELD || x.k == P_INDEX) {
+            int a = this.place(x.a);
+            if (x.k == P_INDEX) {
+                discard this.expr(x.b);
+            }
+            return a;
+        } elseif (x.k == P_OBJFIELD) {
+            return this.expr(x.a);
+        }
+        return this.outside;
+    }
+
+    fn made(int x) {
+        this.block_of[x] = this.cur;
+        this.loop_of[x] = this.loop;
+    }
+
+    fn declare(int l) {
+        if (l >= 0) {
+            this.local_block[l] = this.cur;
+        }
+    }
+
+    fn core(int x): int {
+        int at = x;
+        hx e = this.h(at);
+        while (e.k == X_COERCE || e.k == X_NARROW) {
+            at = e.a;
+            e = this.h(at);
+        }
+        return at;
+    }
+
+    // Value `x` goes into a collection.
+    fn stored(int x) {
+        int at = this.core(x);
+        hx e = this.h(at);
+        if (e.k == X_NEW) {
+            discard this.pushed.add(at);
+        } elseif (e.k == X_LOCAL) {
+            this.pushes[e.iv] = this.cur;
+            this.push_jumps[e.iv] = this.jumps;
+        }
+    }
+
+    // Something of group `s` may lose its last holder here.
+    fn drops(int s) {
+        if (s >= 0 && this.loop >= 0) {
+            this.dropped.push(s);
+        }
+    }
+
+    // ------------------------------------------------------------ statements
+
+    fn block(int i) {
+        if (i < 0) {
+            return;
+        }
+        int was = this.cur;
+        this.over[i] = was;
+        this.block_loop[i] = this.loop;
+        this.cur = i;
+        foreach (this.g.b.blk(i) as s) {
+            this.stmt(this.g.b.st(s));
+        }
+        this.cur = was;
+    }
+
+    fn turns(array<int> xs, array<int> blocks) {
+        int was = this.loop;
+        this.loops++;
+        this.loop = this.loops;
+        discard this.exprs(xs);
+        foreach (blocks as i) {
+            this.block(i);
+        }
+        this.loop = was;
+    }
+
+    fn stmt(sx s) {
+        int k = s.k;
+        if (k == S_LET) {
+            this.declare(s.a);
+            int v = this.expr(s.b);
+            discard this.join(this.local(s.a), v);
+            int at = s.b < 0 ? -1 : this.core(s.b);
+            if (at >= 0 && this.h(at).k == X_NEW) {
+                this.let_new[at] = s.a;
+                this.let_jumps[at] = this.jumps;
+            }
+        } elseif (k == S_ASSIGN) {
+            int p = this.place(s.a);
+            int v = this.expr(s.b);
+            discard this.join(p, v);
+            plc x = this.g.b.pl(s.a);
+            if (x.k != P_LOCAL) {
+                this.held.push(v);
+                this.drops(p);
+            } elseif (!this.keeps_old(x.a, s.b)) {
+                this.drops(p);
+            }
+        } elseif (k == S_ASSIGNOP) {
+            discard this.place(s.a);
+            discard this.expr(s.b);
+        } elseif (k == S_EXPR || k == S_MATCH || k == S_CHECK) {
+            discard this.expr(s.a);
+        } elseif (k == S_RETURN) {
+            discard this.join(this.expr(s.a), this.ret);
+        } elseif (k == S_BLOCK || k == S_LOCK) {
+            this.block(s.a);
+        } elseif (k == S_IF) {
+            discard this.expr(s.a);
+            this.block(s.b);
+            this.block(s.c);
+        } elseif (k == S_LOOP) {
+            this.turns([s.a], [s.b, s.c]);
+        } elseif (k == S_FORRANGE) {
+            discard this.expr(s.b);
+            discard this.expr(s.c);
+            this.turns([], [s.d]);
+        } elseif (k == S_FORSTRING) {
+            discard this.expr(s.c);
+            this.turns([], [s.d]);
+        } elseif (k == S_FORCOLL) {
+            int c = this.expr(s.c);
+            foreach ([s.a, s.b] as l) {
+                if (l >= 0) {
+                    this.declare(l);
+                    discard this.join(this.local(l), c);
+                }
+            }
+            this.turns([], [s.d]);
+        } elseif (k == S_CONTINUE || k == S_BREAK) {
+            this.jumps++;
+        } elseif (k == S_ECHO) {
+            discard this.exprs(s.xs);
+        } elseif (k == S_SELECT) {
+            foreach (s.xs as j) {
+                selx a = this.g.b.sel(j);
+                discard this.expr(a.guard);
+                discard this.join(this.expr(a.chan), this.outside);
+                discard this.join(this.expr(a.value), this.outside);
+                if (a.bind >= 0) {
+                    this.declare(a.bind);
+                    discard this.join(this.local(a.bind), this.outside);
+                }
+                this.block(a.b);
+            }
+        }
+    }
+
+    // Whether local `l` gets a new object that holds the one it had, as in
+    // `head = new node(head)`.
+    fn keeps_old(int l, int x): bool {
+        int at = this.core(x);
+        hx e = this.h(at);
+        if (e.k != X_NEW) {
+            return false;
+        }
+        ?effect c = this.g.effects.get(this.g.b.c.cls(e.iv).ctor);
+        if (!(c is effect)) {
+            return false;
+        }
+        foreach (e.xs as i => a) {
+            hx y = this.h(this.core(a));
+            // The constructor puts it in the group of the new object.
+            if (y.k == X_LOCAL && y.iv == l && (c.to.get(i + 1) ?? -1) == 0) {
+                discard this.pushed.add(at);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // ------------------------------------------------------------ results
+
+    fn effect_of(): effect {
+        int n = this.fun.params.length;
+        effect e = new effect(n);
+        set<int> all = this.cycles;
+        foreach (this.at_new as x => s) {
+            if (this.g.o.cyclic(this.h(x).iv)) {
+                discard all.add(this.first(s));
+            }
+        }
+        for (int i = 0; i < n + 2; i++) {
+            int at = this.first(i);
+            // Slots come before all other values, so the first value of a
+            // group with a slot in it is a slot.
+            discard e.to[i] = at;
+            discard e.cycles[i] = all.has(at);
+        }
+        return e;
+    }
+
+    // The block around both `a` and `b`.
+    fn around(int a, int b): int {
+        if (a < 0) {
+            return b;
+        }
+        set<int> seen = set();
+        int at = a;
+        while (at >= 0) {
+            discard seen.add(at);
+            at = this.over.get(at, -1);
+        }
+        at = b;
+        while (at >= 0 && !seen.has(at)) {
+            at = this.over.get(at, -1);
+        }
+        return at;
+    }
+
+    // Notes the groups that stay in function `f`.
+    fn gather(int f) {
+        int slots = this.fun.params.length + 2;
+        map<int, group> all = [];
+        map<int, int> both = this.at_new;
+        foreach (this.at_closure as x => s) {
+            both[x] = s;
+        }
+        foreach (both as x => s) {
+            int at = this.first(s);
+            if (at < slots) {
+                continue;
+            }
+            group y = all.get(at, group(f: f, block: -1));
+            y.block = this.around(y.block, this.block_of.get(x, -1));
+            if (this.at_new.has(x)) {
+                y.news.push(x);
+            } else {
+                y.closures.push(x);
+            }
+            all[at] = y;
+        }
+        foreach (this.at_local as l => s) {
+            int at = this.first(s);
+            if (all.has(at) && this.local_block.has(l)) {
+                group y = all.get(at, group(f: f, block: -1));
+                y.block = this.around(y.block, this.local_block.get(l, -1));
+                all[at] = y;
+            }
+        }
+        set<int> drops = set();
+        foreach (this.dropped as s) {
+            discard drops.add(this.first(s));
+        }
+        set<int> holds = set();
+        foreach (this.held as s) {
+            if (s >= 0) {
+                discard holds.add(this.first(s));
+            }
+        }
+        foreach (all as at => y) {
+            if (y.block < 0) {
+                continue;
+            }
+            group out = y;
+            out.held = holds.has(at);
+            int loop = this.block_loop.get(y.block, -1);
+            bool fits = true;
+            foreach (y.news as x) {
+                int k = this.h(x).iv;
+                fits = fits && !this.g.b.c.cls(k).is_res && !this.g.shows(k);
+                if (this.loop_of.get(x, -1) != loop) {
+                    discard out.repeats.add(x);
+                }
+            }
+            if (!out.repeats.is_empty()) {
+                // Objects made again and again stay until the group goes,
+                // so none of them may be let go of before that.
+                fits = fits && !drops.has(at);
+                foreach (out.repeats as x) {
+                    int l = this.let_new.get(x, -1);
+                    bool kept = this.pushed.has(x) || (l >= 0 && this.pushes.get(l, -2) == this.block_of.get(x, -1) && this.push_jumps.get(l, -1) == this.let_jumps.get(x, 0));
+                    fits = fits && kept;
+                }
+            }
+            // An object that another function makes for the group is
+            // counted. When it can be in a cycle, a check could still look
+            // at it after the group is gone.
+            fits = fits && !this.cycles.has(at);
+            if (!fits) {
+                out.news = [];
+                out.repeats = set();
+            }
+            // A function value that something holds may be made again while
+            // the one before it still lives.
+            if (out.held) {
+                out.closures = [];
+            }
+            out.closures = out.closures.filter(fn(int x) => this.loop_of.get(x, -1) == loop);
+            if (!out.news.is_empty() || !out.closures.is_empty()) {
+                this.g.found.push(out);
+            }
+        }
+    }
+}

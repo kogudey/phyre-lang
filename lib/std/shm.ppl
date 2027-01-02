@@ -1,0 +1,229 @@
+// std.shm (section 19.10): memory that several processes share.
+//
+// A `block` is a piece of memory the operating system can hand to other
+// processes: children made with fork after it was created see it at
+// once, and a program that knows its name can open one that has a name. The
+// block is counted in bytes, and also as 8-byte slots that hold `int`
+// counters changed with atomic operations, so processes never need a lock
+// between them. `std.os.unix` has links that carry blocks. C only.
+
+import std.fs;
+
+// The runtime's number for a block of shared memory (section 9.6).
+@rule.resource_only
+type block_handle = int;
+
+// A piece of shared memory. Bytes are read and written with `read` and
+// `write`; slot `i` is the 8 bytes from `i * 8`, changed atomically with
+// `add`, `load`, `store` and `compare_exchange`. A position outside the
+// block, or a write to a block that is not writable, panics.
+public resource block {
+    block_handle handle;
+
+    construct(int handle) {
+        this.handle = block_handle(handle);
+    }
+
+    // The size in bytes.
+    public fn size(): int {
+        return size_c(int(this.handle));
+    }
+
+    // How many whole 8-byte slots the block holds.
+    public fn slots(): int {
+        return size_c(int(this.handle)) / 8;
+    }
+
+    // False for a read-only view, a sealed block, or one received without
+    // write access.
+    public fn is_writable(): bool {
+        return writable_c(int(this.handle));
+    }
+
+    // Whether the block is sealed, by this process or another one.
+    public fn is_sealed(): bool {
+        return sealed_c(int(this.handle));
+    }
+
+    // The operating system's number for the block, for C code such as
+    // sendfile. The block still owns it.
+    @not_on_windows
+    public fn fd(): int {
+        return fd_c(int(this.handle));
+    }
+
+    // A copy of `count` bytes from position `at`.
+    public fn read(int at, int count): bytes {
+        this.range(at, count, "read");
+        return read_c(int(this.handle), at, count);
+    }
+
+    // Copies `data` into the block from position `at`.
+    public fn write(int at, bytes data) {
+        this.can_write("write");
+        this.range(at, data.length, "write");
+        write_c(int(this.handle), at, data);
+    }
+
+    // Adds `amount` to slot `slot` and gives the new value. Overflow
+    // panics, as for `atomic<int>`.
+    public fn add(int slot, int amount): int {
+        this.can_write("add");
+        this.slot(slot, "add");
+        int now = add_c(int(this.handle), slot, amount);
+        if (overflowed_c()) {
+            panic("shm: integer overflow in add to slot " + slot);
+        }
+        return now;
+    }
+
+    public fn load(int slot): int {
+        this.slot(slot, "load");
+        return load_c(int(this.handle), slot);
+    }
+
+    public fn store(int slot, int value) {
+        this.can_write("store");
+        this.slot(slot, "store");
+        store_c(int(this.handle), slot, value);
+    }
+
+    // Sets slot `slot` to `new_value` when it holds `old_value`, and says
+    // whether it did.
+    public fn compare_exchange(int slot, int old_value, int new_value): bool {
+        this.can_write("compare_exchange");
+        this.slot(slot, "compare_exchange");
+        return cas_c(int(this.handle), slot, old_value, new_value);
+    }
+
+    // Fixes the contents and the size for good: nobody can write to the
+    // block or resize it any more, in any process, so a receiver can trust
+    // what it reads. Fails while another holder still has it writable, and
+    // for a block with a name.
+    @not_on_windows
+    public fn seal(): !void {
+        if (!seal_c(int(this.handle))) {
+            return error(last_message());
+        }
+    }
+
+    // A second view of the same memory that cannot write, with its own
+    // read-only descriptor, so a process it is sent to gets no way to write
+    // by mistake. It opens the block again through /proc, so only a process
+    // that has /proc can call it: in ocak, the router, never a worker. It is
+    // no protection from a hostile program of the same user, which can open
+    // the descriptor again for writing; `seal` is.
+    @not_on_windows
+    public fn read_only(): !block {
+        int h = read_only_c(int(this.handle));
+        if (h == 0) {
+            return error(last_message());
+        }
+        return new block(h);
+    }
+
+    fn range(int at, int count, string what) {
+        int size = size_c(int(this.handle));
+        if (at < 0 || count < 0 || at > size || count > size - at) {
+            panic("shm: {what} of {count} bytes at {at} is outside the block of {size} bytes");
+        }
+    }
+
+    fn slot(int slot, string what) {
+        int slots = size_c(int(this.handle)) / 8;
+        if (slot < 0 || slot >= slots) {
+            panic("shm: {what} of slot {slot} is outside the block's {slots} slots");
+        }
+    }
+
+    fn can_write(string what) {
+        if (!writable_c(int(this.handle))) {
+            panic("shm: {what} on a block that is not writable");
+        }
+    }
+
+    destruct {
+        free_c(int(this.handle));
+    }
+}
+
+// A new block of `size` bytes, all zero, writable.
+public fn create(int size): !block {
+    if (size <= 0) {
+        return error("a shared block needs a size of at least 1 byte");
+    }
+    int h = create_c(size);
+    if (h == 0) {
+        return error(last_message());
+    }
+    return new block(h);
+}
+
+// A new block that other programs of this user can open by its name: letters,
+// digits, `_`, `-` and `.`, 64 at most. `fs.already_exists` when there is one with
+// that name. The name goes when this block is closed or its program ends, however it
+// ends; who has it open keeps the memory.
+public fn create_named(string name, int size): !block {
+    if (size <= 0) {
+        return error("a shared block needs a size of at least 1 byte");
+    }
+    return try named(name, size);
+}
+
+// The block that another program made with `create_named`; `fs.not_found` when there
+// is none.
+public fn open_named(string name): !block {
+    return try named(name, 0);
+}
+
+fn named(string name, int size): !block {
+    if (name == "" || name.length > 64 || name.starts_with(".") || !name.chars().all(fn(string c) => c >= "a" && c <= "z" || c >= "A" && c <= "Z" || c >= "0" && c <= "9" || c == "_" || c == "-" || c == ".")) {
+        return error("`{name}` cannot be the name of a shared block: it has letters, digits, `_`, `-` and `.`, and at most 64");
+    }
+    int h = named_c(name, size);
+    if (h != 0) {
+        return new block(h);
+    }
+    string message = last_message();
+    int kind = last_kind();
+    if (kind == 1) {
+        return fs.not_found(path: name, message: message);
+    } elseif (kind == 2) {
+        return fs.permission_denied(path: name, message: message);
+    } elseif (kind == 3) {
+        return fs.already_exists(path: name, message: message);
+    }
+    return error(message);
+}
+
+// The block that came as descriptor `fd` over a link.
+fn received(int fd): !block {
+    int h = block_from_c(fd);
+    if (h == 0) {
+        return error(last_message());
+    }
+    return new block(h);
+}
+
+extern c {
+    fn last_kind(): int;
+    fn last_message(): string;
+    fn create_c(int size): int;
+    // Opens one when `size` is 0.
+    fn named_c(string name, int size): int;
+    fn size_c(int handle): int;
+    fn writable_c(int handle): bool;
+    fn sealed_c(int handle): bool;
+    fn fd_c(int handle): int;
+    fn read_c(int handle, int at, int count): bytes;
+    fn write_c(int handle, int at, bytes data);
+    fn add_c(int handle, int slot, int amount): int;
+    fn overflowed_c(): bool;
+    fn load_c(int handle, int slot): int;
+    fn store_c(int handle, int slot, int value);
+    fn cas_c(int handle, int slot, int old_value, int new_value): bool;
+    fn seal_c(int handle): bool;
+    fn read_only_c(int handle): int;
+    fn free_c(int handle);
+    fn block_from_c(int fd): int;
+}

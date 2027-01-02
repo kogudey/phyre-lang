@@ -1,0 +1,2720 @@
+// std.ui.lines: text and what stands in it, on lines (CSS's inline layout).
+//
+// What is in a block is first taken apart: words, spaces, the starts and ends
+// of elements, and boxes that stand in the text. Then it goes on lines, each as
+// wide as the block and what floats beside it let it be, and each line is
+// put in order from left to right and by its baselines.
+
+import std.ui.boxes;
+import std.ui.boxes.{facts, facts_of, place, way};
+import std.ui.css;
+import std.ui.css.{property, size, unit, value};
+import std.ui.css_math;
+import std.ui.dom;
+import std.ui.dom.{element};
+import std.ui.flow;
+import std.ui.fragments;
+import std.ui.flow.{floats, inset, laid, laid_of, margins, piece, text_run, widths};
+import std.ui.hyphens;
+import std.ui.letters;
+import std.ui.platform;
+import std.ui.ruby;
+import std.ui.letters.{bidi};
+import std.ui.text;
+import std.ui.text.{look, look_of};
+
+// One line of a block: `b` is where it starts, `base` how far its baseline is
+// below that.
+public record line_box {
+    float l;
+    float b;
+    float w;
+    float h;
+    float base;
+}
+
+enum sort {
+    word;
+    space;
+    tab;
+    newline;
+    // The start and the end of an element.
+    open;
+    close;
+    // A box in the text.
+    atom;
+    // What floats beside it, and what is out of the flow.
+    float_box;
+    out;
+    // A block in the middle of a text.
+    block;
+    // What `unicode-bidi` puts there.
+    turn;
+}
+
+// One thing of a text: a word, a space, the start of an element. A text has one for
+// each, so it is a record, a value in the array `items` of the line maker, and no
+// object: a hundred thousand of them in a page are then one block of memory, with
+// nothing to count. What is known of one is said by its place in that array, and what
+// changes it writes there, as `this.items[i].gone = true`; a copy that is read, as
+// `item t = this.at(i)`, does not change with it.
+//
+// A record holds no object, so its element and its look are places too, in `els` and
+// `looks` of the line maker (`el` and `lk` give them).
+record item {
+    // The numbers with a point first, then the whole ones, then what is yes or no:
+    // fields keep their order, and so nothing stands empty between them. The whole
+    // numbers are of 32 bits, which is more than a text has of anything; an item
+    // takes 64 bytes so, where it took 128 with `int` and the two numbers that say
+    // where it stands on its line, which the line keeps itself now.
+    //
+    // What the loops over many items ask of its look is here too, so that they need
+    // not ask for the look itself: the size of its letters, its font, and whether
+    // its spaces are all kept (`white-space: break-spaces`).
+    float size = 0.0;
+    float w = 0.0;
+    sort sort;
+    int32 e = 0;
+    int32 look = 0;
+    // Its text: a place in `texts` of the line maker, or -1 for none; and how many
+    // characters that has. The text itself is not in the record, so that a copy of
+    // one is some numbers and counts nothing.
+    int32 text = -1;
+    int32 chars = 0;
+    int32 face = 0;
+    int32 level = 0;
+    bidi turn = bidi.other;
+    // Which look of its element it has: 0 its own, or `UP` or `SMALL`.
+    int32 how = 0;
+    bool keeps_spaces = false;
+    // Whether a line may end before it.
+    bool cut = false;
+    // Whether its lines are broken at all, and a word that is too long too.
+    bool wraps = true;
+    bool splits = false;
+    // A space that is one with others, and gone at the end of a line.
+    bool soft = false;
+    // A place where a word may be cut with a hyphen after it.
+    bool hyphen = false;
+    // Whether its paragraph goes from right to left, with `plaintext`.
+    bool back = false;
+    bool gone = false;
+    // For what floats: whether it has its place.
+    bool placed = false;
+    // Whether what comes next stands apart from it.
+    bool ends = false;
+    // Whether the start or the end of an element is at the other side than those of the line.
+    bool flips = false;
+}
+
+// The looks beside its own that a part of a word may have, and how a `text_run`
+// names them.
+const int32 UP = 1;
+const int32 SMALL = 2;
+const array<string> HOWS = ["", "up", "small"];
+
+// How many lines some items make, and how many words the last one has.
+record tally {
+    int lines = 0;
+    int last = 0;
+}
+
+fn lines_at(array<item> all, float room, float indent): tally {
+    tally out = tally(lines: 1);
+    float used = indent;
+    // Since the last place where the line may end.
+    float since = 0.0;
+    float spaces = 0.0;
+    int words = 0;
+    int pending = 0;
+    foreach (all as t) {
+        if (t.sort == sort.out || t.sort == sort.turn) {
+            continue;
+        }
+        if (t.sort == sort.space) {
+            spaces += t.w;
+            continue;
+        }
+        bool cut = t.cut && (t.sort == sort.word || t.sort == sort.atom);
+        if (cut || spaces > 0.0) {
+            used += since;
+            words += pending;
+            since = 0.0;
+            pending = 0;
+        }
+        if (used + spaces + since + t.w > room + 0.01 && words > 0) {
+            out.lines++;
+            used = 0.0;
+            words = 0;
+            spaces = 0.0;
+        }
+        since += spaces + t.w;
+        spaces = 0.0;
+        pending = t.sort == sort.word || t.sort == sort.atom ? 1 : pending;
+    }
+    out.last = words + pending;
+    return out;
+}
+
+// The stop or comma at the end of a word that may stand outside of the line.
+fn hanging_end(string s): string {
+    string c = s.slice(s.length < 1 ? 0 : s.length - 1);
+    return c != "" && ",.،۔、。，．﹐﹑﹒｡､".contains(c) ? c : "";
+}
+
+// How much is in some items: letters, and each other thing as one.
+fn units_of(array<item> all): int {
+    int out = 0;
+    foreach (all as t) {
+        out += t.sort == sort.word ? t.chars : 1;
+    }
+    return out;
+}
+
+// Which of the looks beside its own a letter has: that of small capitals or of
+// letters that stand upright.
+fn way_of(look o, string x): string {
+    if (o.stand is look && letters.stands_up(x)) {
+        return "up";
+    }
+    return is_small(o, x) ? "small" : "";
+}
+
+fn is_small(look o, string x): bool {
+    if (o.caps ==) {
+        "every": return true;
+        "low": return x.upper() != x;
+        "high": return x.lower() != x;
+        "all": return x.upper() != x || x.lower() != x;
+        default: return false;
+    }
+}
+
+// `text-autospace`: a letter of East Asia beside one of another script.
+fn stands_apart(look o, string a, string b): bool {
+    if (letters.is_ideograph(a) == letters.is_ideograph(b)) {
+        return false;
+    }
+    string other = letters.is_ideograph(a) ? b : a;
+    return "0123456789".contains(other) ? o.apart_numbers : o.apart_letters && other.is_letter();
+}
+
+// Whether what is between two blocks makes no line.
+// What a text has that keeps margins apart: null for something on a line, and
+// the blocks in its elements.
+public fn parts_of(array<element> group): array<?element> {
+    array<?element> out = [];
+    foreach (group as e) {
+        facts f = facts_of(e);
+        if (f.is_out() || f.floats != 0) {
+            continue;
+        }
+        if (e.tag != "#text" && e.computed.display == css.display.inline && !flow.is_atom(e)) {
+            array<element> kids = flow.kids_of(e);
+            if (kids.any(fn(element k) => !flow.is_on_line(k, true) || k.computed.display == css.display.inline)) {
+                if (e.tag == "br" || has_edge(f, f.way.left)) {
+                    out.push(null);
+                }
+                out.push(...parts_of(kids));
+                if (has_edge(f, f.way.right)) {
+                    out.push(null);
+                }
+                continue;
+            }
+        } elseif (!flow.is_on_line(e, true)) {
+            out.push(e);
+            continue;
+        }
+        if (!is_blank([e])) {
+            out.push(null);
+        }
+    }
+    return out;
+}
+
+public fn is_blank(array<element> group): bool {
+    foreach (group as e) {
+        facts f = facts_of(e);
+        if (f.is_out() || f.floats != 0) {
+            continue;
+        }
+        if (e.tag == "#text" || e.computed.display == css.display.inline && !flow.is_atom(e)) {
+            if (e.text != "" && !(text.look_of(e).keep == "collapse" && text.is_blank(e.text))) {
+                if (!text.is_blank(e.text) || text.look_of(e).keep != "preserve-breaks" || e.text.contains("\n")) {
+                    return false;
+                }
+            }
+            if (e.tag != "#text") {
+                if (e.tag == "br" || has_edge(f, f.way.left) || has_edge(f, f.way.right)) {
+                    return false;
+                }
+                if (!is_blank(flow.kids_of(e))) {
+                    return false;
+                }
+            }
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Whether an element on lines has its edges on each of them.
+fn is_cloned(facts f): bool {
+    return f.word_of(property.box_decoration_break, "slice") == "clone";
+}
+
+// Whether an element on a line has something at a side of it along the line, which makes a
+// line of it though there is nothing in it. What it has over and under it does not.
+fn has_edge(facts f, int side): bool {
+    return f.margin(side).px(0.0) != 0.0 || f.border(side) != 0.0 || f.padding(side, 0.0) != 0.0;
+}
+
+// Whether letters do not join over a side of an element: something stands there, or its text
+// has a way of its own.
+fn is_apart_at(facts f, int side): bool {
+    string own = f.word_of(property.unicode_bidi, "normal");
+    return own.starts_with("isolate") || own == "plaintext" || has_edge(f, side);
+}
+
+// The margin, the border and the padding of an element at one side.
+fn edge(facts f, int side, float of): float {
+    return f.margin(side).px(of) + f.border(side) + f.padding(side, of);
+}
+
+// How narrow and how wide a text is.
+public fn widths_in(element e, facts f, array<element> group): widths {
+    laid place = new laid(dom.tree_of(e).no_more);
+    floats ctx = new floats();
+    line_maker m = new line_maker(e, f, place, ctx, 0.0, -1.0, 0.0, 0.0, new flow.block_stack(e, f, place, ctx, 0.0, -1.0, 0.0, 0.0));
+    m.asks = true;
+    m.take(group);
+    widths out = widths();
+    float now = m.indent(1.0e9, true);
+    float word = now;
+    float floated = 0.0;
+    // Spaces at the end of a line do not count.
+    float hangs = 0.0;
+    // The same for all on one line, where kept spaces count.
+    float over = 0.0;
+    foreach (m.items as t) {
+        float least = 0.0;
+        float most = 0.0;
+        if (t.sort == sort.atom) {
+            widths x = flow.part_widths(m.el(t), f.way);
+            least = x.least;
+            most = x.most;
+        } elseif (t.sort == sort.float_box) {
+            widths x = flow.part_widths(m.el(t), f.way);
+            out.least = x.least > out.least ? x.least : out.least;
+            // One that clears the others is below them.
+            floated = facts_of(m.el(t)).clears != 0 ? x.most : floated + x.most;
+            out.most = now - over + floated > out.most ? now - over + floated : out.most;
+            continue;
+        } elseif (t.sort == sort.block) {
+            widths x = flow.part_widths(m.el(t), f.way);
+            out.least = x.least > out.least ? x.least : out.least;
+            out.most = x.most > out.most ? x.most : out.most;
+            now = 0.0;
+            word = 0.0;
+            hangs = 0.0;
+            over = 0.0;
+            continue;
+        } elseif (t.sort == sort.newline) {
+            out.least = word - hangs > out.least ? word - hangs : out.least;
+            out.most = now - over + floated > out.most ? now - over + floated : out.most;
+            now = m.indent(1.0e9, false);
+            word = now;
+            hangs = 0.0;
+            over = 0.0;
+            continue;
+        } elseif (t.sort == sort.out || t.sort == sort.turn) {
+            continue;
+        } else {
+            least = t.w;
+            most = t.w;
+        }
+        if (t.cut) {
+            out.least = word - hangs > out.least ? word - hangs : out.least;
+            word = 0.0;
+            hangs = 0.0;
+        }
+        if (t.sort == sort.space && t.soft) {
+            if (now <= 0.0 && word <= 0.0 && now - hangs <= 0.0) {
+                continue;
+            }
+            hangs += t.w;
+            over += t.w;
+        } elseif (t.sort == sort.space && t.wraps && !t.keeps_spaces && f.web) {
+            hangs += t.w;
+            over = m.lk(t).keep == "collapse" || m.lk(t).keep == "preserve-breaks" ? over + t.w : 0.0;
+        } elseif (t.sort != sort.open && t.sort != sort.close) {
+            hangs = 0.0;
+            over = 0.0;
+        }
+        if (t.sort == sort.word && t.splits && m.lk(t).anywhere) {
+            foreach (m.sx(t).chars() as c) {
+                float w = m.lk(t).width(c);
+                least = w > out.least ? w : out.least;
+                out.least = least;
+            }
+            word = 0.0;
+        } else {
+            word += least;
+        }
+        now += most;
+    }
+    out.least = word - hangs > out.least ? word - hangs : out.least;
+    out.most = now - over + floated > out.most ? now - over + floated : out.most;
+    return out;
+}
+
+// An element whose start is on a line, and how it stands there. A record in `seats`
+// of the line maker, known by its place there: 0 is the line itself. Its element is
+// at the same place in `seat_els`.
+record seat {
+    // How far its baseline is above that of the line's own text, and how high it
+    // is above and below that.
+    float shift = 0.0;
+    float up = 0.0;
+    float down = 0.0;
+    // Of its letters, for its background.
+    float font_up = 0.0;
+    float font_down = 0.0;
+    // The place of the seat that it is in, or -1 for the line itself.
+    int32 parent = -1;
+    // One that is at the top or the bottom of the line, with what is in it, by
+    // the number of that; 0 for the line itself.
+    int32 group = 0;
+    // Which items of the line are in it: from the first to the last.
+    int32 from = 0;
+    int32 to = 0;
+}
+
+// How high some seats of a line are together.
+record line_group {
+    float up = 0.0;
+    float down = 0.0;
+    // Whether they stand at the top of the line, not at its bottom.
+    bool top = false;
+}
+
+// The marks of `text-emphasis` make a line higher when they do not fit.
+fn with_room(seat s, look o): seat {
+    seat out = s;
+    if (o.mark_up > 0.0 && s.up < o.up + o.mark_up) {
+        out.up = o.up + o.mark_up;
+    }
+    if (o.mark_down > 0.0 && s.down < o.down + o.mark_down) {
+        out.down = o.down + o.mark_down;
+    }
+    return out;
+}
+
+// Whether an element would be on a line if it was not out of the flow.
+public fn was_on_line(element k): bool {
+    return k.css_box.was_inline || flow.is_on_line(k, true) || !k.css_box.flows;
+}
+
+// Whether lines that are aligned so stand where lines start.
+public fn is_at_start(string how, bool backward): bool {
+    return how == "start" || how == "justify" || how == (backward ? "right" : "left");
+}
+
+// Where something that takes no room would be on an empty line.
+public fn empty_at(string how, bool backward, float l0, float l1): float {
+    bool end = how == "right" || how == (backward ? "start" : "end") || how == "justify" && backward;
+    return how == "center" ? (l0 + l1) / 2.0 : (end ? l1 : l0);
+}
+
+public class line_maker {
+    readonly element e;
+    readonly facts f;
+    readonly laid x;
+    readonly floats ctx;
+    readonly way w;
+    float cw;
+    float ch;
+    float ol;
+    float ob;
+    look look;
+    // Whether it is about the first line, which has a style of its own; whether
+    // the content is taken apart once more for that; and what was in it.
+    bool on_first = false;
+    bool again = false;
+    array<array<element>> lists = [];
+    int next_list = 0;
+    // Whether there were lines at all.
+    public bool has_lines = false;
+    // Only the widths are asked for: nothing is laid out.
+    public bool asks = false;
+    public array<item> items = [];
+    // The elements and the looks of the items, by the places that the items have.
+    array<element> els = [];
+    array<look> looks = [];
+    // Their texts.
+    array<string> texts = [];
+    array<element> joined = [];
+    // Whether the last character was a space that takes the next ones in.
+    bool spaced = false;
+    string last_letter = "";
+    // The letters of a word that the texts before this one end with, as far as
+    // `hyphens: auto` asks for them.
+    string begun = "";
+    bool turns = false;
+    // Whether each of its paragraphs goes as its first letter does.
+    bool by_letters = false;
+    // Whether `text-box-trim` cuts what is over the letters of the first line,
+    // and under those of the last one.
+    public bool cuts_first = false;
+    // The line that starts a new column, or -1.
+    public int breaks_at = -1;
+    public bool cuts_last = false;
+    int line_number = 0;
+    array<item> plain = [];
+    ?look plain_look = null;
+    // Lines are no wider than this, when it is not 0.
+    float limit = 0.0;
+    // The elements that are open at the start of a line.
+    array<element> held = [];
+    // The parts of a line that `vertical-align: top` and `bottom` move by
+    // themselves; the first is all the rest.
+    array<line_group> groups = [];
+    // The seats of the line that is set now, and their elements.
+    array<seat> seats = [];
+    array<element> seat_els = [];
+
+    // `stack` is where the blocks around are, and those in the text go.
+    construct(element e, facts f, laid x, floats ctx, float cw, float ch, float ol, float ob, readonly flow.block_stack stack) {
+        this.e = e;
+        this.f = f;
+        this.x = x;
+        this.ctx = ctx;
+        this.w = f.way;
+        this.cw = cw;
+        this.ch = ch;
+        this.ol = ol;
+        this.ob = ob;
+        this.look = look_of(e);
+    }
+
+    // The look of an element on the line that is made now.
+    private fn look_for(element k): look {
+        ?element other = this.on_first ? k.css_box.rare?.on_first : null;
+        return look_of(other ?? k);
+    }
+
+    // ---- taking it apart ----
+
+    fn take(array<element> group) {
+        foreach (group as k) {
+            if (k == this.e) {
+                this.take_text(k, k.text);
+            } else {
+                this.take_one(k);
+            }
+        }
+    }
+
+    // The item at place `i`: a copy, which a change of the item does not change.
+    // With `get`: an item has nothing in it that is counted, so the value that may
+    // be an item or nothing costs nothing either, while `this.items[i]` holds on to
+    // the array for the time of the read, which is two counts at each call.
+    fn at(int i): item {
+        return this.items.get(i) ?? item(sort: sort.word);
+    }
+
+    // The element and the look of an item.
+    fn el(item t): element {
+        int i = t.e;
+        if (i >= 0 && i < this.els.length) {
+            return this.els[i];
+        }
+        return this.e;
+    }
+
+    fn lk(item t): look {
+        int i = t.look;
+        if (i >= 0 && i < this.looks.length) {
+            return this.looks[i];
+        }
+        return this.look;
+    }
+
+    // The text of an item.
+    fn sx(item t): string {
+        int i = t.text;
+        if (i >= 0 && i < this.texts.length) {
+            return this.texts[i];
+        }
+        return "";
+    }
+
+    // Gives the item at place `i` another text.
+    private fn set_text(int i, string said) {
+        this.texts.push(said);
+        discard this.items[i].text = int32(this.texts.length - 1);
+        discard this.items[i].chars = int32(said.length);
+    }
+
+    // The place of an element among `els`, and of a look among `looks`: that of the
+    // last one when it is the same, as it is for the words of one text.
+    private fn el_place(element k): int32 {
+        ?element last = this.els.last();
+        if (!(last is element && last == k)) {
+            this.els.push(k);
+        }
+        return int32(this.els.length - 1);
+    }
+
+    private fn look_place(look o): int32 {
+        ?look last = this.looks.last();
+        if (!(last is look && last == o)) {
+            this.looks.push(o);
+        }
+        return int32(this.looks.length - 1);
+    }
+
+    // Puts a new item at the end; returns its place.
+    private fn add(sort s, element k, float w): int {
+        look o = this.look_for(k);
+        this.items.push(item(sort: s, e: this.el_place(k), look: this.look_place(o), face: int32(o.face), size: o.size, keeps_spaces: o.keep == "break-spaces", w: w, wraps: o.wraps));
+        return this.items.length - 1;
+    }
+
+    private fn take_one(element k) {
+        laid y = laid_of(k);
+        facts kf = facts_of(k);
+        if (!this.asks && !this.again) {
+            y.pieces = [];
+            y.runs = [];
+            if (kf.floats == 0 && !kf.is_out() && !flow.stands_alone(k)) {
+                // Another one keeps what it was laid out with.
+                y.inside = [];
+            }
+            y.on_line = false;
+            y.loose_in = null;
+            this.joined.push(k);
+        }
+        if (k.tag == "#text") {
+            y.on_line = true;
+            this.take_loose(k);
+            return;
+        }
+        if (kf.is_out()) {
+            discard this.add(sort.out, k, 0.0);
+            return;
+        }
+        if (kf.floats != 0) {
+            discard this.add(sort.float_box, k, 0.0);
+            return;
+        }
+        css.display d = k.computed.display;
+        if (d == css.display.contents) {
+            y.on_line = true;
+            this.take_loose(k);
+            return;
+        }
+        if (k.tag == "br" || d == css.display.inline && !flow.is_atom(k) || (d == css.display.ruby || d == css.display.ruby_base)) {
+            y.on_line = true;
+            if (k.tag == "br") {
+                discard this.add(sort.newline, k, 0.0);
+                this.spaced = true;
+                this.last_letter = "";
+                return;
+            }
+            float before = edge(kf, this.w.from, this.cw);
+            float after = edge(kf, this.w.to, this.cw);
+            string plain = kf.word_of(property.unicode_bidi, "normal");
+            if (plain != "normal") {
+                this.turn(k, plain, true);
+            }
+            this.clones = this.clones || (before != 0.0 || after != 0.0) && is_cloned(kf);
+            discard this.add(sort.open, k, before);
+            if (k.css_box.rare?.words is null) {
+                this.take_text(k, k.text);
+            }
+            array<element> kids = [];
+            if (this.again) {
+                kids = this.lists.get(this.next_list) ?? [];
+                this.next_list++;
+            } else {
+                kids = flow.whole_tables(k, flow.kids_of(k), this.x, true);
+                kids = d == css.display.ruby ? ruby.columns(k, kids) : kids;
+                this.lists.push(kids);
+            }
+            foreach (kids as c) {
+                this.take_one(c);
+                if (!this.asks && !this.again) {
+                    // It has its place in this element.
+                    discard this.joined.pop();
+                    y.inside.push(c);
+                }
+            }
+            discard this.add(sort.close, k, after);
+            if (plain != "normal") {
+                this.turn(k, plain, false);
+            }
+            return;
+        }
+        if (!flow.is_on_line(k, true)) {
+            discard this.add(sort.block, k, 0.0);
+            this.spaced = true;
+            this.last_letter = "";
+            return;
+        }
+        int t = this.add(sort.atom, k, 0.0);
+        look around = this.parent_look();
+        discard this.items[t].wraps = around.wraps;
+        discard this.items[t].cut = around.wraps && this.last_letter != "" && this.parts_atom(this.last_letter);
+        this.spaced = false;
+        if (k.tag == "#ruby") {
+            array<string> c = ruby.words_in(k).trim().chars();
+            string a = this.last_letter;
+            discard this.items[t].cut = around.wraps && a != "" && (a == " " || letters.may_break(a, c.first() ?? "", around.breaks, around.strict));
+            this.last_letter = c.last() ?? "";
+            return;
+        }
+        this.last_letter = "\u{FFFC}";
+    }
+
+    private fn parent_look(): look {
+        return this.look;
+    }
+
+    private fn turn(element k, string how, bool start) {
+        this.turns = true;
+        bool back = boxes.way_of(k).backward;
+        array<bidi> all = [];
+        if (how == "embed") {
+            all = start ? [back ? bidi.right_embed : bidi.left_embed] : [bidi.pop];
+        } elseif (how == "bidi-override") {
+            all = start ? [back ? bidi.right_force : bidi.left_force] : [bidi.pop];
+        } elseif (how == "isolate") {
+            all = start ? [back ? bidi.right_apart : bidi.left_apart] : [bidi.pop_apart];
+        } elseif (how == "plaintext") {
+            all = start ? [bidi.first_apart] : [bidi.pop_apart];
+        } else {
+            all = start ? [bidi.first_apart, back ? bidi.right_force : bidi.left_force] : [bidi.pop, bidi.pop_apart];
+        }
+        foreach (all as b) {
+            int t = this.add(sort.turn, k, 0.0);
+            discard this.items[t].turn = b;
+        }
+    }
+
+    // The words and spaces of a text.
+    // Text that stands in an element without a box, which may still make the
+    // line higher than the text around it does.
+    private fn take_loose(element k) {
+        element p = k.tag == "#text" ? k.parent ?? k : k;
+        element from = p;
+        while (from.computed.display == css.display.contents) {
+            from = from.parent ?? this.e;
+            if (from == this.e) {
+                break;
+            }
+        }
+        css.computed c = p.computed;
+        css.computed around = from.computed;
+        bool other = !text.is_blank(k.text) && (c.font_size != around.font_size || c.line_height != around.line_height || c.font_family != around.font_family);
+        if (other) {
+            discard this.add(sort.open, p, 0.0);
+        }
+        this.take_text(k, k.text);
+        if (other) {
+            discard this.add(sort.close, p, 0.0);
+        }
+    }
+
+    private fn take_text(element k, string given) {
+        if (given == "") {
+            return;
+        }
+        look o = this.look_for(k);
+        if (o.one) {
+            string all = o.keep == "collapse" ? given.replace("\n", " ").replace("\t", " ").split(" ").filter(fn(string x) => x != "").join(" ") : given.trim();
+            if (all != "") {
+                int t = this.add(sort.word, k, o.size);
+                this.set_text(t, all);
+                discard this.items[t].cut = this.last_letter == " " ? this.space_wraps() : this.last_letter != "";
+                this.last_letter = "水";
+                this.spaced = false;
+            }
+            return;
+        }
+        string s = o.transformed(given, this.last_letter, o.cases.is_empty() ? "" : letters.main_language(dom.inherited_attribute(k, "lang")));
+        if (o.cuts_words) {
+            s = this.with_cuts(k, o, s);
+        } else {
+            this.begun = "";
+        }
+        if (o.keep == "collapse" || o.keep == "preserve-spaces") {
+            s = s.contains("\n") ? joined_lines(s) : s;
+        }
+        if (letters.goes_back(s)) {
+            this.turns = true;
+            if (letters.has_joined(s) && platform.font_covers(o.face, 0xFE8E)) {
+                bool goes_on = this.f.web && this.is_close() && this.last_letter != "" && this.last_letter != " " && this.last_letter != "\u{FFFC}";
+                s = letters.joined(s, goes_on ? this.last_text?.text ?? "" : "", this.f.web ? this.letters_after(k, true) : "");
+            }
+        }
+        array<string> c = s.chars();
+        if (this.f.web && letters.has_controls(s)) {
+            // They are seen, so that nobody hides something with them.
+            string sign = platform.font_covers(o.face, 0xFFFD) ? "\u{FFFD}" : "?";
+            c = c.map(fn(string x) => letters.is_control(x) ? sign : x);
+        }
+        int from = 0;
+        int i = 0;
+        while (i < c.length) {
+            string x = c.get(i) ?? "";
+            bool space = x == " " || x == "\t" || x == "\n" || x == "\r";
+            if (letters.is_other_space(x)) {
+                // Not one with others, but over the end of a line.
+                int t = this.add(sort.space, k, o.width(x));
+                this.set_text(t, x);
+                discard this.items[t].cut = this.cuts_space(o);
+                this.last_letter = " ";
+                this.spaced = false;
+                i++;
+                continue;
+            }
+            if (!space) {
+                // To the end of a word, or to where a line may end in it.
+                int j = i + 1;
+                bool soft = false;
+                while (j < c.length) {
+                    string a = c.get(j - 1) ?? "";
+                    string b = c.get(j) ?? "";
+                    if (b == " " || b == "\t" || b == "\n" || b == "\r" || letters.is_other_space(b)) {
+                        break;
+                    }
+                    if (a == "\u{AD}") {
+                        soft = true;
+                        break;
+                    }
+                    if (letters.may_break(a, b, o.breaks, o.strict)) {
+                        break;
+                    }
+                    j++;
+                }
+                if ((c.get(j - 1) ?? "") == "\u{AD}") {
+                    soft = o.hyphens && (o.cuts.is_empty() || this.may_cut(o, c, j));
+                }
+                string end = c.get(j - 1) ?? "";
+                this.word(k, o, c.slice(i, j).join(""), x, end == "\u{AD}" && !soft ? "\u{2060}" : end, soft);
+                i = j;
+                continue;
+            }
+            if (x == "\n" && (o.keep == "preserve" || o.keep == "break-spaces" || o.keep == "preserve-breaks")) {
+                discard this.add(sort.newline, k, 0.0);
+                this.spaced = o.keep == "preserve-breaks";
+                this.last_letter = "";
+            } elseif (o.keep == "collapse" || o.keep == "preserve-breaks") {
+                if (!this.spaced) {
+                    this.near(o, " ");
+                    int t = this.add(sort.space, k, o.width(" "));
+                    this.set_text(t, " ");
+                    discard this.items[t].soft = true;
+                    this.spaced = true;
+                    this.held_space = !o.wraps;
+                    this.last_letter = " ";
+                } elseif (this.held_space && o.wraps && this.at(this.items.length - 1).sort == sort.space) {
+                    // One with the space before it, which may end a line now.
+                    discard this.items[this.items.length - 1].wraps = true;
+                }
+            } else {
+                this.near(o, " ");
+                int t = this.add(x == "\t" && o.keep != "preserve-spaces" ? sort.tab : sort.space, k, o.width(" "));
+                this.set_text(t, " ");
+                discard this.items[t].cut = this.cuts_space(o);
+                this.last_letter = " ";
+                this.spaced = false;
+            }
+            i++;
+        }
+    }
+
+    // A text with soft hyphens where its words may be cut, also those that start or
+    // end in another element.
+    private fn with_cuts(element k, look o, string s): string {
+        string had = this.last_letter == "" || this.last_letter == "\u{FFFC}" ? "" : this.begun;
+        string after = is_letter_of(s.slice(s.length - 1)) ? this.letters_after(k) : "";
+        string all = had + s;
+        this.begun = last_letters(all);
+        string language = dom.inherited_attribute(k, "lang");
+        hyphens.kept known = dom.tree_of(k).hyphens;
+        if (all.contains("\u{AD}") || had == "" && after == "") {
+            return known.cut(s, language, o.cuts);
+        }
+        return begun_part(known.cut(all + after, language, o.cuts), had.length, s.length);
+    }
+
+    // Whether nothing stands between the last word and what comes now, such as the padding
+    // of an element.
+    private fn is_close(): bool {
+        for (int i = this.items.length - 1; i >= 0; i--) {
+            item t = this.at(i);
+            if (t.sort != sort.open && t.sort != sort.close) {
+                return t.sort != sort.turn;
+            }
+            if (t.w != 0.0 || is_apart_at(facts_of(this.el(t)), this.w.left)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // The letters that go on a word in the texts after this one; with `close` only as far
+    // as nothing stands between them.
+    private fn letters_after(element k, bool close = false): string {
+        string out = "";
+        element at = k;
+        while (true) {
+            element p = at.parent ?? this.e;
+            ?element next = p.children.get(at.css_box.at + 1);
+            if (next is null) {
+                if (p == this.e || p.computed.display != css.display.inline && p.computed.display != css.display.contents) {
+                    return out;
+                }
+                if (close && is_apart_at(facts_of(p), this.w.right)) {
+                    return out;
+                }
+                at = p;
+                continue;
+            }
+            at = next;
+            while (at.tag != "#text") {
+                facts af = facts_of(at);
+                if (at.computed.display == css.display.none || af.is_out() || af.floats != 0) {
+                    break;
+                }
+                if (at.computed.display != css.display.inline && at.computed.display != css.display.contents || at.tag == "br" || at.tag == "img") {
+                    return out;
+                }
+                if (close && is_apart_at(af, this.w.left)) {
+                    return out;
+                }
+                ?element inner = at.children.first();
+                if (inner is null) {
+                    break;
+                }
+                at = inner;
+            }
+            if (at.tag == "#text") {
+                foreach (at.text.chars() as c) {
+                    if (!is_letter_of(c)) {
+                        return out;
+                    }
+                    out += c;
+                }
+            }
+        }
+    }
+
+    // Whether a line may end before a space that is kept.
+    private fn cuts_space(look o): bool {
+        if (o.keep != "break-spaces" || !o.wraps) {
+            return false;
+        }
+        return this.last_letter == " " || this.last_letter != "" && o.strict == "anywhere";
+    }
+
+    // Whether `hyphenate-limit-chars` lets a word be cut before letter `at`.
+    private fn may_cut(look o, array<string> c, int at): bool {
+        int a = at;
+        while (a > 0 && !text.is_blank(c.get(a - 1) ?? " ")) {
+            a--;
+        }
+        int z = at;
+        while (z < c.length && !text.is_blank(c.get(z) ?? " ")) {
+            z++;
+        }
+        int before = c.slice(a, at).filter(fn(string x) => x != "\u{AD}").length;
+        int after = c.slice(at, z).filter(fn(string x) => x != "\u{AD}").length;
+        return before + after >= (o.cuts.get(0) ?? 0) && before >= (o.cuts.get(1) ?? 0) && after >= (o.cuts.get(2) ?? 0);
+    }
+
+    // Lets the next letter stand as near to the last one as in one word, also when
+    // that is of another word or element, or a space.
+    private fn near(look o, string next) {
+        string a = this.last_letter;
+        if (!o.nears || a == "" || a == "\u{FFFC}" || a == "\u{AD}") {
+            return;
+        }
+        int i = this.items.length - 1;
+        while (i >= 0) {
+            item over = this.at(i);
+            if (!((over.sort == sort.open || over.sort == sort.close) && over.w == 0.0 && facts_of(this.el(over)).word_of(property.vertical_align, "baseline") == "baseline")) {
+                break;
+            }
+            i--;
+        }
+        if (i < 0) {
+            return;
+        }
+        item had = this.at(i);
+        if ((had.sort == sort.word || had.sort == sort.space) && !had.ends && had.how == 0 && had.face == o.face && had.size == o.size) {
+            float nearer = platform.text_width(o.face, o.size, a + next) - platform.text_width(o.face, o.size, a) - platform.text_width(o.face, o.size, next);
+            discard this.items[i].w = had.w + nearer;
+        }
+    }
+
+    // The text before.
+    private ?element last_text = null;
+    // Whether some element has its edges on each of its lines (`box-decoration-break`), and
+    // the elements that go on over the start of the line, and over its end.
+    private bool clones = false;
+    private array<element> over_start = [];
+    private array<element> over_end = [];
+    // The elements that are open before the item `open_at`.
+    private int open_at = 0;
+    private array<element> opened = [];
+    // Whether no line may end at the last space.
+    private bool held_space = false;
+
+    private fn word(element k, look o, string s, string first, string last, bool soft) {
+        string shown = s.contains("\u{AD}") || s.contains("\u{200B}") ? s.replace("\u{AD}", "").replace("\u{200B}", "") : s;
+        string a = this.last_letter;
+        this.near(o, first);
+        int t = this.add(sort.word, k, 0.0);
+        this.set_text(t, shown);
+        discard this.items[t].splits = o.splits;
+        if (o.caps != "" || o.apart != 0.0 || o.stand is look) {
+            if (o.apart != 0.0 && a != "" && stands_apart(o, a, first)) {
+                int before = this.items.length - 2;
+                item had = this.at(before);
+                if (before >= 0 && had.sort == sort.word) {
+                    discard this.items[before].w = had.w + o.apart;
+                    discard this.items[before].ends = true;
+                }
+            }
+            int last_part = this.in_parts(t, o);
+            discard this.items[last_part].hyphen = soft;
+        } else {
+            discard this.items[t].w = o.width(shown);
+            discard this.items[t].hyphen = soft;
+        }
+        if (a == " ") {
+            discard this.items[t].cut = this.space_wraps();
+        } elseif (a != "") {
+            discard this.items[t].cut = this.wraps_between(k, o) && (a == "\u{FFFC}" ? this.parts_atom(first) : a == "\u{AD}" && o.hyphens || letters.may_break(a, first, o.breaks, o.strict));
+        }
+        this.last_letter = last;
+        this.last_text = k;
+        this.spaced = false;
+    }
+
+    // Whether a line may end before a text: between two elements that is what the
+    // one around both of them says.
+    private fn wraps_between(element k, look o): bool {
+        ?element had = this.last_text;
+        if (had is null || had == k || look_of(had).wraps == o.wraps) {
+            return o.wraps;
+        }
+        ?element a = had.parent;
+        while (a is element && a != this.e) {
+            ?element b = k.parent;
+            while (b is element && b != this.e) {
+                if (a == b) {
+                    return look_of(a).wraps;
+                }
+                b = b.parent;
+            }
+            a = a.parent;
+        }
+        return this.look.wraps;
+    }
+
+    // Makes several items of a word that has small capitals, letters that stand
+    // upright, or some apart from the others; returns the last one.
+    private fn in_parts(int first, look o): int {
+        array<string> c = this.sx(this.at(first)).chars();
+        element of = this.el(this.at(first));
+        int now = first;
+        int from = 0;
+        string how = way_of(o, c.first() ?? "");
+        for (int i = 1; i <= c.length; i++) {
+            string x = c.get(i) ?? "";
+            string before = c.get(i - 1) ?? "";
+            bool apart = i < c.length && o.apart != 0.0 && stands_apart(o, before, x);
+            bool changes = i < c.length && !letters.is_mark(x) && way_of(o, x) != how;
+            if (i < c.length && !apart && !changes) {
+                continue;
+            }
+            string s = c.slice(from, i).join("");
+            ?look other = how == "" ? null : (how == "up" ? o.stand : o.small);
+            look mine = this.lk(this.at(now));
+            if (other is look) {
+                discard this.items[now].look = this.look_place(other);
+                discard this.items[now].face = int32(other.face);
+                discard this.items[now].size = other.size;
+                discard this.items[now].keeps_spaces = other.keep == "break-spaces";
+                discard this.items[now].how = how == "up" ? UP : SMALL;
+                mine = other;
+                s = how == "small" && o.caps != "every" ? s.upper() : s;
+            }
+            this.set_text(now, s);
+            discard this.items[now].w = mine.width(s) + (apart ? o.apart : 0.0);
+            discard this.items[now].ends = apart;
+            if (i < c.length) {
+                from = i;
+                how = way_of(o, x);
+                now = this.add(sort.word, of, 0.0);
+                discard this.items[now].splits = o.splits;
+            }
+        }
+        return now;
+    }
+
+    // Whether a line may end between a box in the text and a character.
+    private fn parts_atom(string c): bool {
+        return c == "\u{A0}" ? this.f.web : c < "\u{100}" || !letters.is_glue(c);
+    }
+
+    // Whether a line may end after the last space.
+    private fn space_wraps(): bool {
+        for (int i = this.items.length - 2; i >= 0; i--) {
+            item t = this.at(i);
+            if (t.sort == sort.space || t.sort == sort.tab) {
+                return t.wraps;
+            }
+        }
+        return true;
+    }
+
+    // ---- lines ----
+
+    fn indent(float of, bool first): float {
+        look o = this.look;
+        if (o.indent.unit == unit.px && o.indent.value == 0.0 || this.e.css_box.indented) {
+            return 0.0;
+        }
+        bool on = first || o.indent_each;
+        return on != o.indent_hangs ? o.indent.px(of >= 1.0e8 ? 0.0 : of) : 0.0;
+    }
+
+    // How wide the lines from `from` to the end of a paragraph may be, so that
+    // they are about as long (`text-wrap-style: balance`), or the last one is not
+    // only a word (`pretty`); 0 for as wide as there is room.
+    private fn even_width(int from, float room, float indent): float {
+        array<item> all = [];
+        for (int i = from; i < this.items.length; i++) {
+            item t = this.at(i);
+            if (t.sort == sort.newline || t.sort == sort.block) {
+                break;
+            }
+            if (t.sort == sort.float_box || t.sort == sort.tab || !t.wraps || t.w > room) {
+                return 0.0;
+            }
+            if (t.sort == sort.atom) {
+                // It is as wide as its box now.
+                this.lay_atom(i);
+            }
+            all.push(this.at(i));
+        }
+        tally whole = lines_at(all, room, indent);
+        bool even = this.look.even == "balance";
+        if (whole.lines < 2 || even && whole.lines > 10) {
+            return 0.0;
+        }
+        if (!even && whole.last > 1) {
+            return 0.0;
+        }
+        float low = 0.0;
+        float high = room;
+        while (high - low > 0.5) {
+            float mid = (low + high) / 2.0;
+            tally now = lines_at(all, mid, indent);
+            if (even ? now.lines <= whole.lines : now.last > 1) {
+                high = mid;
+                if (!even && now.lines > whole.lines) {
+                    low = mid;
+                    high = room;
+                }
+                if (!even) {
+                    // The widest that will do.
+                    float a = mid;
+                    float b = room;
+                    while (b - a > 0.5) {
+                        float c = (a + b) / 2.0;
+                        if (lines_at(all, c, indent).last > 1) {
+                            a = c;
+                        } else {
+                            b = c;
+                        }
+                    }
+                    return lines_at(all, a, indent).lines == whole.lines ? a : 0.0;
+                }
+            } else {
+                low = mid;
+            }
+        }
+        return even || high < room - 0.5 ? high.ceil() : 0.0;
+    }
+
+    // Puts all on lines after what is there.
+    fn run(array<element> group) {
+        this.take(group);
+        foreach (this.joined as k) {
+            this.x.inside.push(k);
+        }
+        if (group.length == 1 && (group.first() ?? this.e) == this.e) {
+            this.x.runs = [];
+            this.x.inside.push(this.e);
+        }
+        this.set_levels();
+        ?element line = this.e.css_box.rare?.on_first;
+        if (line is element && this.x.line_boxes.is_empty()) {
+            this.first_line(group, line);
+        }
+        float at = this.stack.top();
+        int i = 0;
+        bool first = this.x.line_boxes.is_empty();
+        bool start = true;
+        bool evens = this.look.even == "balance" || this.look.even == "pretty";
+        while (i < this.items.length) {
+            item t = this.at(i);
+            if (this.ctx.is_over()) {
+                // What is after the last line that shows is left out.
+                if (t.sort == sort.block || t.sort == sort.atom || t.sort == sort.float_box || t.sort == sort.out && facts_of(this.el(t)).inset(this.w.first).is_auto() && facts_of(this.el(t)).inset(this.w.last).is_auto()) {
+                    this.drop(this.el(t));
+                }
+                discard this.items[i].gone = true;
+                i++;
+                continue;
+            }
+            if (t.sort == sort.block) {
+                if (this.on_first) {
+                    i = this.after_first(units_of(this.items.slice(0, i)), null);
+                }
+                this.stack.put(this.el(t));
+                at = this.stack.top();
+                this.move_block(this.el(t));
+                i++;
+                start = true;
+                continue;
+            }
+            if (evens && start) {
+                this.limit = this.even_width(i, this.cw, this.indent(this.cw, first || this.look.indent_each));
+            }
+            filled got = this.fill(i, at, first && start, start);
+            i = got.end;
+            int used = this.on_first ? units_of(this.items.slice(0, i)) : 0;
+            if (!got.empty) {
+                this.ctx.count++;
+                bool clamped = this.ctx.is_over();
+                at = this.set_line(got, at, clamped);
+                this.has_lines = true;
+                this.stack.filled(at);
+                first = false;
+            } else {
+                this.leave(got, at);
+            }
+            start = got.forced;
+            if (this.on_first && !got.empty) {
+                i = this.after_first(used, got);
+            }
+        }
+    }
+
+    // How much stands from `i` on up to where a line may end.
+    private fn goes_on(int i): float {
+        float out = 0.0;
+        for (int j = i; j < this.items.length; j++) {
+            item t = this.at(j);
+            if (t.cut || t.sort == sort.newline || t.sort == sort.block) {
+                break;
+            }
+            out += t.sort == sort.float_box || t.sort == sort.out || t.sort == sort.space && t.wraps ? 0.0 : t.w;
+        }
+        return out;
+    }
+
+    // What a margin below 0 at the end of the elements that end at `i` gives back.
+    private fn taken_back(int i): float {
+        float out = 0.0;
+        for (int j = i; j < this.items.length; j++) {
+            item t = this.at(j);
+            if (t.sort != sort.close) {
+                break;
+            }
+            out += t.w;
+        }
+        return out < 0.0 ? out : 0.0;
+    }
+
+    // Leaves out an element that does not show.
+    private fn drop(element k) {
+        flow.gone(k);
+        this.x.inside = this.x.inside.filter(fn(element c) => c != k);
+        foreach (this.joined as j) {
+            laid y = laid_of(j);
+            y.inside = y.inside.filter(fn(element c) => c != k);
+        }
+    }
+
+    // Takes the content apart once more as it looks on the first line.
+    private fn first_line(array<element> group, element line) {
+        this.plain = this.items;
+        this.plain_look = this.look;
+        this.items = [];
+        this.on_first = true;
+        this.again = true;
+        this.next_list = 0;
+        this.look = look_of(line);
+        this.spaced = false;
+        this.last_letter = "";
+        this.take(group);
+        this.again = false;
+        this.set_levels();
+    }
+
+    // Goes on after the first line, or before a block, with the usual look: where
+    // the next item is that is no part of `used` letters and the like.
+    private fn after_first(int used, ?filled got): int {
+        if (got is filled) {
+            float up = this.look.up;
+            line_box l = this.x.line_boxes.last() ?? line_box(l: 0.0, b: 0.0, w: 0.0, h: 0.0, base: 0.0);
+            this.x.mine().first_piece = piece(l: got.start, b: l.b + l.base - up, w: got.width - got.indent, h: up + this.look.down);
+        }
+        this.items = this.plain;
+        this.look = this.plain_look ?? this.look;
+        this.on_first = false;
+        int n = 0;
+        int i = 0;
+        while (i < this.items.length && n < used) {
+            item t = this.at(i);
+            int more = units_of([t]);
+            if (n + more > used) {
+                this.split(i, used - n);
+                return i + 1;
+            }
+            n += more;
+            i++;
+        }
+        return i;
+    }
+
+    private fn any_left(int from): bool {
+        return this.items.slice(from).any(fn(item t) => t.sort == sort.word || t.sort == sort.atom);
+    }
+
+    // `position: relative` of the elements of the text around a block moves it.
+    private fn move_block(element k) {
+        ?element over = k.parent;
+        while (over is element && over != this.e) {
+            over.css_box.parted = true;
+            over = over.parent;
+        }
+        this.move_along(k);
+    }
+
+    // Moves a block or what floats with the elements on lines that it is in.
+    private fn move_along(element k) {
+        laid y = laid_of(k);
+        ?element at = k.parent;
+        while (at is element && at != this.e && laid_of(at).on_line) {
+            facts f = facts_of(at);
+            if (f.place == boxes.place.relative) {
+                laid p = new laid(dom.tree_of(this.e).no_more);
+                flow.moved(p, f, this.w, this.cw, this.ch);
+                y.dl += p.dl;
+                y.db += p.db;
+            }
+            at = at.parent;
+        }
+    }
+
+    // The elements that started before item `n` and end after it, the outer ones first.
+    private fn open_before(int n): array<element> {
+        if (n < this.open_at) {
+            this.open_at = 0;
+            this.opened = [];
+        }
+        for (int i = this.open_at; i < n && i < this.items.length; i++) {
+            item t = this.at(i);
+            if (t.sort == sort.open) {
+                this.opened.push(this.el(t));
+            } elseif (t.sort == sort.close) {
+                discard this.opened.pop();
+            }
+        }
+        this.open_at = n;
+        return this.opened;
+    }
+
+    // What those of these elements that have their edges on each line have at a side.
+    private fn cloned_edges(array<element> all, int side): float {
+        float out = 0.0;
+        foreach (all as k) {
+            facts f = facts_of(k);
+            out += is_cloned(f) ? edge(f, side, this.cw) : 0.0;
+        }
+        return out;
+    }
+
+    // The edges at a side of `k` and what is in it, of these open elements, without its margin.
+    private fn edges_from(array<element> all, element k, int side): float {
+        ?int at = all.index_of(k);
+        if (at is null) {
+            return 0.0;
+        }
+        facts f = facts_of(k);
+        return this.cloned_edges(all.slice(at), side) - (is_cloned(f) ? f.margin(side).px(this.cw) : 0.0);
+    }
+
+    // Finds what fits on the next line, from item `from` on.
+    private fn fill(int from, float b, bool first, bool after_break): filled {
+        filled out = new filled(from);
+        out.back = this.by_letters ? this.at(from).back : this.w.backward;
+        float high = this.look.line;
+        float at = b;
+        // A float that does not fit beside what is on the line goes below it: the
+        // places of those.
+        array<int> later = [];
+        float l0 = this.ctx.left_in(this.ob + at, high, this.ol) - this.ol;
+        float l1 = this.ctx.right_in(this.ob + at, high, this.ol + this.cw) - this.ol;
+        float x = this.indent(this.cw, first && after_break || after_break && this.look.indent_each);
+        // The edges of elements that go on from the line before, and what has to stay free for
+        // those of the open ones at its end.
+        float tails = 0.0;
+        if (this.clones) {
+            array<element> open = this.open_before(from);
+            x += this.cloned_edges(open, this.w.from);
+            tails = this.cloned_edges(open, this.w.to);
+        }
+        float used = x;
+        if (this.look.hangs_first && first) {
+            x -= this.first_hangs(from);
+            used = x;
+        }
+        out.indent = x;
+        // The last place where the line may end, and what it held then.
+        int cut = -1;
+        float cut_used = 0.0;
+        float cut_l0 = l0;
+        float cut_l1 = l1;
+        // The sides before what may not fit any more, which can be higher.
+        float had_l0 = l0;
+        float had_l1 = l1;
+        bool any = false;
+        // Whether there is a letter yet, or something else to see.
+        bool seen = false;
+        // The elements that start right before what comes now.
+        int opens = -1;
+        float opens_used = 0.0;
+        float trail = 0.0;
+        // The place of the last thing that is no start or end of an element, or -1.
+        int before = -1;
+        int i = from;
+        while (i < this.items.length) {
+            // A copy: what is written to the item below is written to it too, where
+            // it is read again.
+            item t = this.at(i);
+            if (t.sort == sort.block) {
+                break;
+            }
+            if (t.sort == sort.newline) {
+                i++;
+                out.forced = true;
+                out.empty = false;
+                any = true;
+                break;
+            }
+            if (t.sort == sort.float_box) {
+                if (t.placed) {
+                    // On the line before, which had no room for what is after it.
+                    i++;
+                    continue;
+                }
+                if (!any || used <= x) {
+                    discard this.items[i].placed = !this.asks;
+                    flow.put_float(this.e, this.f, this.el(t), this.ctx, this.cw, this.ch, this.ol, this.ob, at);
+                    this.move_along(this.el(t));
+                    flow.reach(this.x, laid_of(this.el(t)));
+                    l0 = this.ctx.left_in(this.ob + at, high, this.ol) - this.ol;
+                    l1 = this.ctx.right_in(this.ob + at, high, this.ol + this.cw) - this.ol;
+                } else {
+                    float need = flow.part_widths(this.el(t), this.w).most;
+                    if (later.is_empty() && facts_of(this.el(t)).clears == 0 && used - trail + need + this.goes_on(i + 1) <= l1 - l0 + 0.01) {
+                        discard this.items[i].placed = !this.asks;
+                        flow.put_float(this.e, this.f, this.el(t), this.ctx, this.cw, this.ch, this.ol, this.ob, at);
+                        this.move_along(this.el(t));
+                        flow.reach(this.x, laid_of(this.el(t)));
+                        l0 = this.ctx.left_in(this.ob + at, high, this.ol) - this.ol;
+                        l1 = this.ctx.right_in(this.ob + at, high, this.ol + this.cw) - this.ol;
+                    } else {
+                        later.push(i);
+                    }
+                }
+                i++;
+                continue;
+            }
+            if (t.sort == sort.out || t.sort == sort.turn) {
+                i++;
+                continue;
+            }
+            had_l0 = l0;
+            had_l1 = l1;
+            if (t.sort == sort.atom) {
+                this.lay_atom(i);
+                // It is as wide as its box now.
+                t = this.at(i);
+                float tall = laid_of(this.el(t)).h + flow.margins_of(facts_of(this.el(t)), this.w, this.cw).down();
+                if (tall > high && !this.asks) {
+                    // The floats beside all of it count.
+                    high = tall;
+                    l0 = this.ctx.left_in(this.ob + at, high, this.ol) - this.ol;
+                    l1 = this.ctx.right_in(this.ob + at, high, this.ol + this.cw) - this.ol;
+                }
+            }
+            bool space = t.sort == sort.space || t.sort == sort.tab;
+            if (space && t.soft && !seen) {
+                // At the start of a line.
+                discard this.items[i].gone = true;
+                i++;
+                continue;
+            }
+            t.gone = false;
+            discard this.items[i].gone = false;
+            if (t.cut && seen && this.after_dash(before, used, l1 - l0) && cut < 0 && !this.asks && (l0 > 0.0 || l1 < this.cw) && used + t.w > l1 - l0 + 0.01 && this.only_words(from, i)) {
+                // Not even the first part of a word with its hyphen beside what
+                // floats: lower.
+                float next = this.ctx.next_in(this.ob + at) - this.ob;
+                if (next < 1.0e8 && next > at) {
+                    return this.fill(from, next, first, after_break);
+                }
+            }
+            if (t.cut && seen && (cut < 0 || !this.after_dash(before, used, l1 - l0))) {
+                cut = opens >= 0 ? opens : i;
+                cut_used = opens >= 0 ? opens_used : used;
+                cut_l0 = had_l0;
+                cut_l1 = had_l1;
+            }
+            if (t.sort == sort.open) {
+                opens_used = opens < 0 ? used : opens_used;
+                opens = opens < 0 ? i : opens;
+            } else {
+                opens = -1;
+            }
+            float wide = t.w;
+            if (t.sort == sort.tab) {
+                wide = this.lk(t).tab_after(used);
+                t.w = wide;
+                discard this.items[i].w = wide;
+            }
+            bool counts = !space || !t.soft && !t.wraps || t.keeps_spaces;
+            float room = this.limit > 0.0 && this.limit < l1 - l0 ? this.limit : l1 - l0;
+            if (this.clones) {
+                if (t.sort == sort.close && is_cloned(facts_of(this.el(t)))) {
+                    tails -= edge(facts_of(this.el(t)), this.w.to, this.cw);
+                }
+                room -= tails;
+                if (t.sort == sort.open && is_cloned(facts_of(this.el(t)))) {
+                    tails += edge(facts_of(this.el(t)), this.w.to, this.cw);
+                }
+            }
+            if (this.look.hangs_end != "" && t.sort == sort.word) {
+                room += this.lk(t).width(hanging_end(this.sx(t)));
+            }
+            if (t.sort == sort.close && t.w > 0.0 && cut > from && used - trail + wide > room + 0.01 && !this.asks) {
+                // The margin, border and padding at the end of an element stay
+                // with its last word.
+                out.end = cut;
+                out.used = cut_used;
+                out.empty = false;
+                return this.filled_with(out, at, cut_l0, cut_l1, later);
+            }
+            // An element that starts after a space goes with what is in it.
+            bool starts = t.sort == sort.open && (t.w == 0.0 || trail > 0.0);
+            if (counts && !starts && t.sort != sort.close && used + wide > room + 0.01 && !this.asks && used + wide + this.taken_back(i + 1) > room + 0.01) {
+                if (cut < 0 && !any && (l0 > 0.0 || l1 < this.cw)) {
+                    // Not even one word beside what floats: lower.
+                    float next = this.ctx.next_in(this.ob + at) - this.ob;
+                    if (next < 1.0e8 && next > at) {
+                        at = next;
+                        l0 = this.ctx.left_in(this.ob + at, high, this.ol) - this.ol;
+                        l1 = this.ctx.right_in(this.ob + at, high, this.ol + this.cw) - this.ol;
+                        continue;
+                    }
+                }
+                if (cut >= 0) {
+                    // Back to the last place where it may end.
+                    out.end = cut;
+                    out.used = cut_used;
+                    out.empty = false;
+                    return this.filled_with(out, at, cut_l0, cut_l1, later);
+                }
+                if (space && any && t.wraps && t.keeps_spaces && this.lk(t).splits) {
+                    // Rather before a space than over the edge.
+                    out.end = i;
+                    out.used = used;
+                    out.empty = false;
+                    return this.filled_with(out, at, l0, l1, later);
+                }
+                if (t.sort == sort.word && t.splits && t.wraps) {
+                    int n = this.fits(t, room - used, !any || used <= x + 0.001);
+                    if (n > 0 && n < t.chars) {
+                        this.split(i, n);
+                        out.end = i + 1;
+                        out.empty = false;
+                        return this.filled_with(out, at, l0, l1, later);
+                    }
+                    if (n == 0 && any) {
+                        out.end = i;
+                        out.empty = false;
+                        return this.filled_with(out, at, l0, l1, later);
+                    }
+                }
+            }
+            used += wide;
+            if (t.sort == sort.word || t.sort == sort.atom || space && !t.soft) {
+                any = true;
+                seen = true;
+                out.empty = false;
+            } elseif ((t.sort == sort.open || t.sort == sort.close) && (t.w != 0.0 || has_edge(facts_of(this.el(t)), t.sort == sort.open ? this.w.from : this.w.to))) {
+                out.empty = false;
+                any = any || t.w != 0.0;
+            }
+            trail = space && t.soft ? trail + wide : (t.sort == sort.word || t.sort == sort.atom ? 0.0 : trail);
+            before = t.sort == sort.open || t.sort == sort.close ? before : i;
+            if (t.sort == sort.word && t.hyphen && t.wraps) {
+                // With room for the hyphen.
+                float dash = this.lk(t).width(this.lk(t).hyphen);
+                if (used + dash <= l1 - l0 + 0.01) {
+                    cut = i + 1;
+                    cut_used = used;
+                    cut_l0 = l0;
+                    cut_l1 = l1;
+                }
+            }
+            i++;
+        }
+        out.end = i;
+        out.used = used;
+        out.last = !out.forced;
+        return this.filled_with(out, at, l0, l1, later);
+    }
+
+    private fn only_words(int from, int to): bool {
+        for (int i = from; i < to; i++) {
+            item t = this.at(i);
+            if (t.sort == sort.float_box || t.sort == sort.atom) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private fn filled_with(filled out, float at, float l0, float l1, array<int> later): filled {
+        out.b = at;
+        out.l0 = l0;
+        out.l1 = l1;
+        // Not those that are on the next line then.
+        out.later = later.filter(fn(int f) => f >= out.from && f < out.end);
+        return out;
+    }
+
+    // Whether the last thing on a line, at place `last`, is a part of a word that has
+    // no room for its hyphen.
+    private fn after_dash(int last, float used, float room): bool {
+        if (last < 0) {
+            return false;
+        }
+        item t = this.at(last);
+        if (t.sort != sort.word || !t.hyphen) {
+            return false;
+        }
+        look o = this.lk(t);
+        return used + o.width(o.hyphen) > room + 0.01;
+    }
+
+    // How far the bracket or quote at the start of a text sticks out.
+    private fn first_hangs(int from): float {
+        for (int i = from; i < this.items.length; i++) {
+            item t = this.at(i);
+            if (t.sort == sort.word) {
+                string c = this.sx(t).slice(0, 1);
+                return "\"'“‘„«‹([\{「『（【〈《〔［｛".contains(c) ? this.lk(t).width(c) : 0.0;
+            }
+            if (t.sort == sort.atom) {
+                break;
+            }
+        }
+        return 0.0;
+    }
+
+    // How many letters of a word fit in some room, one at least with `force`.
+    private fn fits(item t, float room, bool force): int {
+        array<string> c = this.sx(t).chars();
+        int n = 0;
+        float w = 0.0;
+        while (n < c.length) {
+            string x = c.get(n) ?? "";
+            float more = this.lk(t).width(x);
+            if (w + more > room + 0.01 && (n > 0 || !force) && !letters.is_mark(x)) {
+                break;
+            }
+            w += more;
+            n++;
+        }
+        return n;
+    }
+
+    // Cuts a word in two items.
+    private fn split(int i, int n) {
+        if (i < 0 || i >= this.items.length) {
+            return;
+        }
+        item t = this.at(i);
+        look o = this.lk(t);
+        string whole = this.sx(t);
+        string head = whole.slice(0, n);
+        string tail = whole.slice(n);
+        item rest = item(sort: sort.word, e: t.e, look: t.look, face: t.face, size: t.size, keeps_spaces: t.keeps_spaces);
+        rest.ends = t.ends;
+        rest.how = t.how;
+        t.ends = false;
+        rest.w = o.width(tail);
+        rest.wraps = t.wraps;
+        rest.splits = t.splits;
+        rest.hyphen = t.hyphen;
+        rest.level = t.level;
+        t.w = o.width(head);
+        t.hyphen = false;
+        // Both are copies until here: the first part goes back to its place, and the
+        // rest after it. What has the places of later items counts one more from here.
+        discard this.items[i] = t;
+        this.items.insert(i + 1, rest);
+        this.set_text(i, head);
+        this.set_text(i + 1, tail);
+    }
+
+    private fn lay_atom(int i) {
+        element k = this.el(this.at(i));
+        facts kf = facts_of(k);
+        laid y = laid_of(k);
+        margins m = flow.margins_of(kf, this.w, this.cw);
+        size s = kf.wide(this.w.vertical);
+        float wide = 0.0;
+        if (kf.way.vertical != this.w.vertical && !s.is_length() && k.css_box.flows) {
+            wide = flow.part_widths(k, this.w).most - m.along();
+        } elseif (s.is_auto()) {
+            inset p = flow.inset_of(kf, this.w, this.cw);
+            float g = flow.given(kf, kf.wide(!this.w.vertical), this.ch, p.down());
+            g = g >= 0.0 ? flow.limited(k, kf, g, false, this.w, this.ch, p.down(), -1.0) : g;
+            float by = flow.ratio_along(k, kf, this.w, g);
+            wide = by >= 0.0 && (g >= 0.0 || kf.ratio > 0.0) ? by : flow.shrunk(k, this.cw - m.along());
+            wide = flow.limited(k, kf, wide, true, this.w, this.cw, p.along(), this.cw - m.along());
+        } else {
+            wide = flow.width_in(k, kf, this.w, this.cw - m.along(), this.cw, this.ch);
+        }
+        float h = kf.way.vertical == this.w.vertical ? flow.height_given(k, kf, this.w, wide, this.cw, this.ch) : -1.0;
+        discard flow.lay(k, this.w, wide, h, this.cw, this.ch);
+        y.on_line = false;
+        discard this.items[i].w = wide + m.along();
+    }
+
+    // ---- which way ----
+
+    private fn set_levels() {
+        this.by_letters = facts_of(this.e).word_of(property.unicode_bidi, "") == "plaintext";
+        int base = this.w.backward ? 1 : 0;
+        if (!this.turns && base == 0) {
+            return;
+        }
+        // Each paragraph by itself: up to a line that is broken by force.
+        int from = 0;
+        while (from < this.items.length) {
+            int to = from;
+            while (to < this.items.length && this.at(to).sort != sort.newline && this.at(to).sort != sort.block) {
+                to++;
+            }
+            to = this.set_part(from, to, base);
+            from = to + 1;
+        }
+        this.set_edges(base);
+    }
+
+    // The start of an element stands where the text after it does, and its end where the text
+    // before that does, see `turned_order`. When that text goes the other way than the line,
+    // its start is at the other side, and has the edge of that side; but not when the
+    // element itself goes from the right as the line does.
+    private fn set_edges(int base) {
+        array<int> open = [];
+        // The level of what comes after an item, from the end on.
+        array<int> after = [];
+        int level = base;
+        for (int i = this.items.length - 1; i >= 0; i--) {
+            item t = this.at(i);
+            level = t.sort == sort.word || t.sort == sort.atom || t.sort == sort.space ? int(t.level) : level;
+            after.push(level);
+        }
+        after.reverse();
+        int before = base;
+        for (int i = 0; i < this.items.length; i++) {
+            item t = this.at(i);
+            if (t.sort == sort.open) {
+                open.push(i);
+            } elseif (t.sort == sort.close) {
+                int from = open.pop() ?? 0;
+                item o = this.at(from);
+                int first = after.get(from) ?? base;
+                facts f = facts_of(this.el(t));
+                if (first % 2 == before % 2 && first % 2 != base % 2 && !(base == 1 && f.way.backward) && (o.w != 0.0 || t.w != 0.0)) {
+                    discard this.items[from].w = edge(f, this.w.to, this.cw);
+                    discard this.items[i].w = edge(f, this.w.from, this.cw);
+                    discard this.items[from].flips = true;
+                    discard this.items[i].flips = true;
+                }
+            } elseif (t.sort == sort.word || t.sort == sort.atom || t.sort == sort.space) {
+                before = int(t.level);
+            }
+        }
+    }
+
+    // Returns where the part ends now: a word of two ways becomes two.
+    private fn set_part(int from, int to, int base): int {
+        array<bidi> all = [];
+        array<int> of = [];
+        for (int i = from; i < to; i++) {
+            item t = this.at(i);
+            if (t.sort == sort.turn) {
+                all.push(t.turn);
+                of.push(i);
+            } elseif (t.sort == sort.word) {
+                foreach (this.sx(t).chars() as c) {
+                    all.push(letters.way_of(c));
+                    of.push(i);
+                }
+            } elseif (t.sort == sort.space || t.sort == sort.tab) {
+                all.push(t.sort == sort.space ? bidi.space : bidi.tab);
+                of.push(i);
+            } elseif (t.sort == sort.atom) {
+                all.push(bidi.other);
+                of.push(i);
+            }
+        }
+        if (facts_of(this.e).word_of(property.unicode_bidi, "").ends_with("-override")) {
+            all = all.map(fn(bidi b) => b == bidi.tab ? b : (base == 1 ? bidi.right : bidi.left));
+        }
+        if (this.w.vertical && this.look.stands && !this.look.one) {
+            // Upright letters go down, those of Hebrew too.
+            all = all.map(fn(bidi b) => b == bidi.right || b == bidi.arabic || b == bidi.arabic_digit ? bidi.left : b);
+        }
+        if (this.by_letters) {
+            base = all.any(fn(bidi b) => b == bidi.left || b == bidi.right || b == bidi.arabic) ? letters.level_of(all, 0) : base;
+            for (int i = from; i < to || i == to && i < this.items.length; i++) {
+                discard this.items[i].back = base == 1;
+            }
+        }
+        array<int> made = letters.levels(all, base);
+        int moved = 0;
+        int k = 0;
+        int n = of.length;
+        while (k < n) {
+            int i = of.get(k) ?? 0;
+            int z = k;
+            while (z < n && (of.get(z) ?? -1) == i) {
+                z++;
+            }
+            int at = i + moved;
+            if (at >= 0 && at < this.items.length) {
+                discard this.items[at].level = int32(made.get(k) ?? base);
+                int cut = k + 1;
+                while (cut < z) {
+                    if ((made.get(cut) ?? base) != (made.get(cut - 1) ?? base)) {
+                        // The rest of the word goes another way.
+                        this.split(at, cut - k);
+                        moved++;
+                        at++;
+                        if (at < this.items.length) {
+                            discard this.items[at].level = int32(made.get(cut) ?? base);
+                        }
+                        k = cut;
+                    }
+                    cut++;
+                }
+            }
+            k = z;
+        }
+        return to + moved;
+    }
+
+    // ---- setting a line ----
+
+    // What is on a line that has nothing to show: only places of what is out
+    // of the flow.
+    private fn leave(filled got, float b) {
+        for (int i = got.from; i < got.end; i++) {
+            item t = this.at(i);
+            discard this.items[i].gone = true;
+            if (t.sort == sort.out) {
+                bool block = !was_on_line(this.el(t));
+                this.static_at(this.el(t), block ? (this.w.backward ? this.cw : 0.0) : this.start_of(got), b);
+            } elseif (t.sort == sort.open) {
+                laid_of(this.el(t)).pieces.push(piece(l: got.l0, b: b, w: 0.0, h: 0.0));
+                // It goes on in the next line.
+                this.held.push(this.el(t));
+            } elseif (t.sort == sort.close) {
+                discard this.held.pop();
+            }
+        }
+        foreach (got.later as i) {
+            element k = this.el(this.at(i));
+            flow.put_float(this.e, this.f, k, this.ctx, this.cw, this.ch, this.ol, this.ob, b);
+            this.move_along(k);
+            flow.reach(this.x, laid_of(k));
+        }
+    }
+
+    // Where a line without anything on it starts, with its indent.
+    private fn start_of(filled got): float {
+        string how = this.look.align;
+        float at = empty_at(how, got.back, got.l0, got.l1);
+        return is_at_start(how, got.back) ? (got.back ? at - got.indent : at + got.indent) : at;
+    }
+
+    private fn static_at(element k, float l, float b) {
+        laid y = laid_of(k);
+        y.mine().static_in = this.e;
+        y.mine().static_l = l;
+        y.mine().static_b = b;
+        if (!y.more.is_none) {
+            y.more.static_w = 0.0;
+            y.more.static_h = 0.0;
+        }
+        y.on_line = false;
+    }
+
+    // Puts the items of one line in their places; returns where the next line
+    // starts.
+    private fn set_line(filled got, float at, bool clamped): float {
+        float b = got.b;
+        this.line_number++;
+        // The items of the line are those from place `first` on, `count` of them; what
+        // is said of one on the line is said by how far it is from the first.
+        int first = got.from;
+        int count = got.end > got.from ? got.end - got.from : 0;
+        // The spaces at its end are gone.
+        for (int i = count - 1; i >= 0; i--) {
+            item t = this.at(first + i);
+            if (t.sort == sort.space && t.soft) {
+                discard this.items[first + i].gone = true;
+            } elseif (t.sort == sort.word || t.sort == sort.atom || t.sort == sort.space || t.sort == sort.tab) {
+                if (t.sort == sort.word && t.hyphen && !got.last && !got.forced) {
+                    string with_dash = this.sx(t) + this.lk(t).hyphen;
+                    this.set_text(first + i, with_dash);
+                    discard this.items[first + i].w = this.lk(t).width(with_dash);
+                }
+                break;
+            }
+        }
+        // A copy of the items of the line, made once, for all that follows: it reads
+        // them many times, and from a copy that costs a tenth of asking the line
+        // maker's array for each. Nothing after this changes an item; what is worked
+        // out for each, how much wider it is and where it stands, is in arrays of its
+        // own (`more` and `places`).
+        array<item> on = this.items.slice(first, first + count);
+        // How high it is, and where the baselines are.
+        seat root = seat();
+        root.font_up = this.look.up;
+        root.font_down = this.look.down;
+        root.up = this.look.half + root.font_up;
+        root.down = this.look.line - root.up;
+        root = with_room(root, this.look);
+        this.seats = [root];
+        this.seat_els = [this.e];
+        this.groups = [line_group(up: root.up, down: root.down)];
+        // Those of elements, in the order of their starts, and those that are open.
+        array<int> shown = [];
+        array<int> open = [0];
+        foreach (this.held as k) {
+            int n = this.seat_for(k, open.last() ?? 0);
+            open.push(n);
+            shown.push(n);
+        }
+        // The seat of each item.
+        array<int> of = [];
+        foreach (on as i => t) {
+            int now = open.last() ?? 0;
+            if (t.sort == sort.open) {
+                now = this.seat_for(this.el(t), now);
+                discard this.seats[now].from = int32(i);
+                open.push(now);
+                shown.push(now);
+            } elseif (t.sort == sort.close) {
+                if (open.length > 1) {
+                    discard this.seats[now].to = int32(i);
+                    discard open.pop();
+                }
+            } elseif (t.sort == sort.atom && !t.gone) {
+                now = this.seat_for_atom(this.el(t), now);
+            }
+            of.push(now);
+        }
+        // Without a function that holds `this`: what such a one holds may be in a cycle,
+        // as far as the compiler can tell, and so all that the line maker has.
+        this.held = [];
+        foreach (open as i => n) {
+            if (i > 0) {
+                this.held.push(this.seat_el(n));
+            }
+        }
+        foreach (open as n) {
+            // It goes on in the next line.
+            discard this.seats[n].to = int32(count - 1);
+        }
+        line_group main = this.groups.first() ?? line_group();
+        float up = main.up;
+        float down = main.down;
+        foreach (this.groups as i => g) {
+            float high = g.up + g.down;
+            if (i > 0 && high > up + down) {
+                if (g.top) {
+                    down = high - up;
+                } else {
+                    up = high - down;
+                }
+            }
+        }
+        float high = up + down;
+        ?fragments.paging page = this.ctx.page;
+        if (page is fragments.paging) {
+            float start = this.ctx.origin + this.ob;
+            b = page.fit(start + b, high) - start;
+            if (this.x.line_boxes.length == this.breaks_at) {
+                b = page.next(start + b) - start;
+            }
+        }
+        float less = 0.0;
+        if (this.cuts_first && this.x.line_boxes.is_empty()) {
+            b -= up - text.edge_of(this.look, true);
+        }
+        if (this.cuts_last && !this.any_left(got.end)) {
+            less = down - text.edge_of(this.look, false);
+        }
+        // The parts of the line from left to right.
+        float room = got.l1 - got.l0;
+        float dots = clamped ? this.look.width("…") : 0.0;
+        float tails = 0.0;
+        if (this.clones) {
+            this.over_start = this.open_before(got.from);
+            this.over_end = this.open_before(got.end);
+            tails = this.cloned_edges(this.over_end, this.w.to);
+        }
+        array<float> more = this.across(on, got, (room > dots ? room - dots : room) - tails);
+        float x = got.start + (got.back ? dots + tails : 0.0);
+        float base = b + up;
+        got.start = x;
+        array<float> places = this.place_all(on, more, got, of, shown, x, b, up, high);
+        this.x.line_boxes.push(line_box(l: got.l0, b: b, w: room, h: high, base: up));
+        this.x.base = this.x.base < 0.0 ? base : this.x.base;
+        this.x.base_last = base;
+        this.x.reach_b = b + high - less > this.x.reach_b ? b + high - less : this.x.reach_b;
+        this.x.far_b = b + high - less > this.x.far_b ? b + high - less : this.x.far_b;
+        if (clamped || (this.plain_look ?? this.look).ellipsis != "") {
+            this.shorten(on, places, got, clamped);
+        }
+        foreach (got.later as i) {
+            element k = this.el(this.at(i));
+            flow.put_float(this.e, this.f, k, this.ctx, this.cw, this.ch, this.ol, this.ob, b + high);
+            this.move_along(k);
+            flow.reach(this.x, laid_of(k));
+        }
+        return b + high - less;
+    }
+
+    // The seat at place `n`, a copy, and its element.
+    private fn seat_at(int n): seat {
+        return this.seats.get(n) ?? seat();
+    }
+
+    private fn seat_el(int n): element {
+        return this.seat_els.get(n) ?? this.e;
+    }
+
+    // Puts a new seat after the others; returns its place.
+    private fn sit(seat s, element k): int {
+        this.seats.push(s);
+        this.seat_els.push(k);
+        return this.seats.length - 1;
+    }
+
+    private fn seat_for(element k, int parent): int {
+        seat s = seat(parent: int32(parent));
+        look o = this.look_for(k);
+        s.font_up = o.up;
+        s.font_down = o.down;
+        s.up = o.half + o.up;
+        s.down = o.line - s.up;
+        s = with_room(s, o);
+        return this.sit(this.aligned(s, k, parent, o, o.line), k);
+    }
+
+    private fn seat_for_atom(element k, int parent): int {
+        seat s = seat(parent: int32(parent));
+        laid y = laid_of(k);
+        facts kf = facts_of(k);
+        margins m = flow.margins_of(kf, this.w, this.cw);
+        bool cuts = kf.over_x != "visible" && kf.over_x != "clip" && k.computed.display == css.display.inline_block && k.css_box.flows && !flow.is_atom(k);
+        float line = k.computed.display == css.display.inline_block && !flow.is_atom(k) ? y.base_last : y.base;
+        float base = line >= 0.0 && !cuts && kf.way.vertical == this.w.vertical ? m.first + line : m.first + y.h + m.last;
+        if (this.w.vertical && this.look.central) {
+            base = (m.down() + y.h) / 2.0;
+        } elseif (this.w.over_last && (line < 0.0 || cuts || kf.way.vertical != this.w.vertical)) {
+            // What is under its letters is where the lines start.
+            base = 0.0;
+        }
+        s.up = base;
+        s.down = m.down() + y.h - base;
+        return this.sit(this.aligned(s, k, parent, this.look_for(k), s.up + s.down), k);
+    }
+
+    // A seat of `k` in the one at place `around`, at its height by `vertical-align`.
+    private fn aligned(seat given, element k, int around, look own, float high): seat {
+        seat s = given;
+        seat parent = this.seat_at(around);
+        s.group = parent.group;
+        ?value v = facts_of(k).value_of(property.vertical_align);
+        look p = this.look_for(this.seat_el(around));
+        float shift = 0.0;
+        if (v is value) {
+            string word = v.kind == css.kind.list ? (v.parts.last() ?? v).word : v.word;
+            // Lines that go to the right have what is over their letters at
+            // their far side.
+            bool other = this.w.over_last;
+            float to = other ? -1.0 : 1.0;
+            if (other) {
+                word = ["text-top" => "text-bottom", "text-bottom" => "text-top", "top" => "bottom", "bottom" => "top"].get(word, word);
+            }
+            if (v.kind == css.kind.length || v.kind == css.kind.call) {
+                shift = to * css.size_of(v).px(own.line);
+            } elseif (word == "sub") {
+                shift = to * (-(p.size / 5.0).floor() - 1.0);
+            } elseif (word == "super") {
+                shift = to * ((p.size / 3.0).floor() + 1.0);
+            } elseif (word == "middle") {
+                shift = to * p.x_height / 2.0 - (s.up - s.down) / 2.0;
+            } elseif (word == "text-top") {
+                shift = parent.font_up - s.up;
+            } elseif (word == "text-bottom") {
+                shift = s.down - parent.font_down;
+            } elseif (word == "top" || word == "bottom") {
+                s.group = int32(this.groups.length);
+                s.shift = 0.0;
+                this.groups.push(line_group(up: s.up, down: s.down, top: word == "top"));
+                return s;
+            }
+        }
+        s.shift = parent.shift + shift;
+        ?line_group g = this.groups.get(s.group);
+        if (g is line_group) {
+            float up = s.up + s.shift;
+            float down = s.down - s.shift;
+            if (up > g.up) {
+                discard this.groups[s.group].up = up;
+            }
+            if (down > g.down) {
+                discard this.groups[s.group].down = down;
+            }
+        }
+        return s;
+    }
+
+    // How much room is left of the line, by `text-align`; spaces get wider for
+    // `justify`.
+    private fn across(array<item> on, filled got, float room): array<float> {
+        int count = on.length;
+        float used = got.indent;
+        int spaces = 0;
+        // How much wider each item is than its own width.
+        array<float> more = [];
+        foreach (on as t) {
+            more.push(0.0);
+            if (!t.gone) {
+                used += t.w;
+            }
+        }
+        // Spaces that are kept hang over the end.
+        float hangs = 0.0;
+        for (int i = count - 1; i >= 0; i--) {
+            item t = (on.get(i) ?? item(sort: sort.word));
+            if (t.sort == sort.space && !t.gone && t.wraps && !t.keeps_spaces) {
+                hangs += t.w;
+            } elseif (t.sort == sort.word || t.sort == sort.atom || t.sort == sort.tab || t.sort == sort.space && !t.gone) {
+                break;
+            }
+        }
+        if (got.forced && this.f.web && hangs > 0.0) {
+            // Before a forced end of a line, only what does not fit.
+            hangs = used <= room ? 0.0 : (used - room < hangs ? used - room : hangs);
+        }
+        for (int i = count - 1; i >= 0; i--) {
+            item t = (on.get(i) ?? item(sort: sort.word));
+            if (t.sort == sort.word && !t.gone) {
+                string end = this.sx(t).slice(t.chars - 1);
+                if (this.look.hangs_last && got.last && "\"'”’»›)]}」』）】〉》〕］｝".contains(end)) {
+                    hangs += this.lk(t).width(end);
+                } elseif (this.look.hangs_end == "force-end" || this.look.hangs_end == "allow-end" && used - hangs > room + 0.01) {
+                    hangs += this.lk(t).width(hanging_end(this.sx(t)));
+                }
+                break;
+            }
+            if (t.sort == sort.atom) {
+                break;
+            }
+        }
+        got.width = used - hangs;
+        float free = room - used + hangs;
+        string how = this.look.align;
+        bool last = got.last || got.forced;
+        if (last && this.look.align_last != "auto") {
+            how = this.look.align_last;
+        } elseif (last && how == "justify") {
+            how = "start";
+        }
+        bool back = got.back;
+        if (how == "justify" && free > 0.0 && this.look.justify != "none") {
+            int tab = -1;
+            for (int i = 0; i < count; i++) {
+                item t = (on.get(i) ?? item(sort: sort.word));
+                tab = t.sort == sort.tab && !t.gone ? i : tab;
+            }
+            // The spaces that get wider, by how far they are from the first item. What is
+            // before a tab stays, so that the tab ends where it did.
+            array<int> wide = [];
+            for (int i = tab + 1; i < count; i++) {
+                item t = (on.get(i) ?? item(sort: sort.word));
+                if (!t.gone && t.sort == sort.space && this.sx(t) == " ") {
+                    wide.push(i);
+                }
+            }
+            // Not those that hang.
+            int n = wide.length;
+            for (int i = count - 1; i >= 0 && hangs > 0.0; i--) {
+                item t = (on.get(i) ?? item(sort: sort.word));
+                if (t.sort == sort.word || t.sort == sort.atom) {
+                    break;
+                }
+                n -= t.sort == sort.space && !t.gone ? 1 : 0;
+            }
+            if (tab >= 0 && n <= 0) {
+                n = 0;
+            } elseif (this.look.justify == "inter-character" || n == 0) {
+                array<int> between = this.spread_letters(on);
+                n = between.length;
+                foreach (between as i) {
+                    discard more[i] = free / float(n);
+                }
+                got.width = n > 0 ? room : got.width;
+                free = n > 0 ? 0.0 : free;
+            } elseif (n > 0) {
+                foreach (wide.slice(0, n) as i) {
+                    discard more[i] = free / float(n);
+                }
+                got.width = room;
+                free = 0.0;
+                got.spread = true;
+            }
+        }
+        if (free < 0.0) {
+            got.start = back ? got.l0 + free - hangs : got.l0 + got.indent;
+            return more;
+        }
+        float before = how == "center" ? free / 2.0 : (how == "right" || how == (back ? "start" : "end") || how == "justify" && back ? free : 0.0);
+        // What hangs from right to left stands before the rest.
+        got.start = got.l0 + before + (back ? -hangs : got.indent);
+        return more;
+    }
+
+    // Between letters of East Asia, which have no spaces.
+    // The places on the line of the words that get wider for that.
+    private fn spread_letters(array<item> on): array<int> {
+        // The words of the line, by how far they are from its first item.
+        array<int> all = [];
+        foreach (on as i => t) {
+            if (!t.gone && t.sort == sort.word) {
+                all.push(i);
+            }
+        }
+        array<int> out = [];
+        foreach (all as k => i) {
+            item t = (on.get(i) ?? item(sort: sort.word));
+            if (k < all.length - 1 && (this.look.justify == "inter-character" || letters.is_ideograph(this.sx(t).slice(t.chars - 1)))) {
+                out.push(i);
+            }
+        }
+        return out;
+    }
+
+    // Returns where each item of the line stands.
+    private fn place_all(array<item> on, array<float> more, filled got, array<int> of, array<int> shown, float from, float b, float up, float high): array<float> {
+        int count = on.length;
+        float base = b + up;
+        bool turned = got.back;
+        array<int> order = [];
+        array<float> places = [];
+        foreach (on as i => t) {
+            order.push(i);
+            places.push(0.0);
+            turned = turned || t.level != 0;
+        }
+        if (turned) {
+            order = this.turned_order(on, got.back);
+        }
+        float x = from;
+        map<int, float> starts = [];
+        // Where each element starts and ends on this line, by its seat.
+        foreach (order as i) {
+            item t = (on.get(i) ?? item(sort: sort.word));
+            discard places[i] = x;
+            if (!t.gone) {
+                x += t.w + (more.get(i) ?? 0.0);
+            }
+        }
+        // The parts of each element.
+        foreach (shown as n) {
+            this.place_piece(n, on, more, places, of, turned ? order : [], b, up, high, from);
+        }
+        // The place on the line of the item before, when it was text, or -1.
+        int had_at = -1;
+        ?text_run run = null;
+        element owner = this.e;
+        bool apart = got.spread || turned;
+        foreach (order as i) {
+            item t = (on.get(i) ?? item(sort: sort.word));
+            float l = places.get(i) ?? 0.0;
+            int its = of.get(i) ?? 0;
+            if (t.sort == sort.out) {
+                if (!was_on_line(this.el(t))) {
+                    // A block would be on a line of its own.
+                    bool any = false;
+                    for (int j = 0; j < count && j != i; j++) {
+                        item o = (on.get(j) ?? item(sort: sort.word));
+                        any = any || !o.gone && (o.sort == sort.word || o.sort == sort.atom || o.sort == sort.space || o.sort == sort.tab);
+                    }
+                    this.static_at(this.el(t), this.w.backward ? this.cw : 0.0, any ? b + high : b);
+                } else {
+                    this.static_at(this.el(t), l, b);
+                }
+                continue;
+            }
+            if (t.gone) {
+                continue;
+            }
+            if (t.sort == sort.atom) {
+                laid y = laid_of(this.el(t));
+                facts kf = facts_of(this.el(t));
+                margins m = flow.margins_of(kf, this.w, this.cw);
+                y.l = l + m.from;
+                y.b = this.top_of(this.seat_at(its), b, up, high) + m.first;
+                flow.moved(y, kf, this.w, this.cw, this.ch);
+                this.move_with(y, this.seat_at(its).parent);
+                flow.reach(this.x, y);
+                continue;
+            }
+            if (t.sort == sort.word || (t.sort == sort.space || t.sort == sort.tab) && !t.gone) {
+                float line = this.base_of(this.seat_at(its), b, up, high);
+                ?text_run now = run;
+                item had = (on.get(had_at) ?? item(sort: sort.word));
+                // The same element and the same look, not only the same places of them.
+                bool same = had_at >= 0 && had.level == t.level && (more.get(had_at) ?? 0.0) == 0.0 && !had.ends && t.sort != sort.tab && had.sort != sort.tab && (had.e == t.e || this.el(had) == this.el(t)) && (had.look == t.look || this.lk(had) == this.lk(t));
+                if (now is text_run && same && !apart) {
+                    run = now with { s: now.s + this.sx(t), w: now.w + t.w };
+                } else {
+                    this.end_run(run, owner);
+                    owner = this.el(t);
+                    if (owner.tag == "#text") {
+                        // It moves with the element that it is in.
+                        laid z = laid_of(owner);
+                        z.dl = its == 0 ? 0.0 : laid_of(this.seat_el(its)).dl;
+                        z.db = its == 0 ? 0.0 : laid_of(this.seat_el(its)).db;
+                    }
+                    string how = HOWS.get(t.how) ?? "";
+                    run = text_run(s: t.sort == sort.tab ? "" : (t.level % 2 == 1 ? letters.mirrored(this.sx(t)) : this.sx(t)), l: l, b: line - this.lk(t).rise, w: t.w, line: this.line_number, backward: t.level % 2 == 1, how: this.on_first ? "line" + how : how);
+                }
+                had_at = i;
+                continue;
+            }
+            // The start or the end of an element, which cuts the text.
+            this.end_run(run, owner);
+            run = null;
+            had_at = -1;
+        }
+        this.end_run(run, owner);
+        float far = from + got.width;
+        this.x.reach_l = far > this.x.reach_l ? far : this.x.reach_l;
+        this.x.far_l = far > this.x.far_l ? far : this.x.far_l;
+        return places;
+    }
+
+    private fn end_run(?text_run run, element owner) {
+        if (run is text_run && run.s != "") {
+            laid_of(owner).runs.push(run);
+        }
+    }
+
+    // `position: relative` of the elements around a box in a text moves it too.
+    private fn move_with(laid y, int seat_at) {
+        int at = seat_at;
+        while (at > 0) {
+            laid p = laid_of(this.seat_el(at));
+            y.dl += p.dl;
+            y.db += p.db;
+            at = this.seat_at(at).parent;
+        }
+    }
+
+    private fn base_of(seat s, float b, float up, float high): float {
+        ?line_group g = this.groups.get(s.group);
+        if (s.group == 0 || g is null) {
+            return b + up - s.shift;
+        }
+        return g.top ? b + g.up - s.shift : b + high - g.down - s.shift;
+    }
+
+    private fn top_of(seat s, float b, float up, float high): float {
+        return this.base_of(s, b, up, high) - s.up;
+    }
+
+    // `order` is that of the items from left to right where some are turned, else [].
+    private fn place_piece(int me, array<item> on, array<float> more, array<float> places, array<int> of, array<int> order, float b, float up, float high, float from) {
+        seat s = this.seat_at(me);
+        element k = this.seat_el(me);
+        facts kf = facts_of(k);
+        laid y = laid_of(k);
+        k.css_box.shift = s.shift;
+        flow.moved(y, kf, this.w, this.cw, this.ch);
+        if (s.parent > 0) {
+            laid above = laid_of(this.seat_el(s.parent));
+            y.dl += above.dl;
+            y.db += above.db;
+        }
+        // From its first item to its last one, as they stand.
+        float line = this.base_of(s, b, up, high);
+        float top = line - s.font_up - kf.padding(this.w.first, this.cw) - kf.border(this.w.first);
+        float tall = s.font_up + s.font_down + kf.padding(this.w.first, this.cw) + kf.border(this.w.first) + kf.padding(this.w.last, this.cw) + kf.border(this.w.last);
+        bool starts = false;
+        bool ends = false;
+        bool in = false;
+        float l = 0.0;
+        float r = 0.0;
+        float at = from;
+        // Whether its start is at the right.
+        bool backward = this.w.backward;
+        array<piece> made = [];
+        // Those that are not turned are beside each other.
+        int first_in = order.is_empty() ? s.from : 0;
+        int after = order.is_empty() ? s.to + 1 : order.length;
+        for (int n = first_in; n < after; n++) {
+            int i = order.get(n) ?? n;
+            item t = (on.get(i) ?? item(sort: sort.word));
+            int its = of.get(i) ?? me;
+            bool mine = i >= s.from && i <= s.to && (t.sort != sort.atom || its != me);
+            if (t.sort == sort.out || t.sort == sort.turn || t.sort == sort.float_box || t.sort == sort.newline) {
+                continue;
+            }
+            if (!mine) {
+                if (in && !t.gone) {
+                    made.push(piece(l: l, b: top, w: r - l, h: tall, first: false, last: false, line: this.line_number));
+                    in = false;
+                }
+                continue;
+            }
+            float a = places.get(i) ?? 0.0;
+            float z = a + (t.gone ? 0.0 : t.w + (more.get(i) ?? 0.0));
+            if (its == me && t.sort == sort.open) {
+                starts = true;
+                backward = this.w.backward != t.flips;
+                if (backward) {
+                    z -= kf.margin(this.w.right).px(this.cw);
+                } else {
+                    a += kf.margin(this.w.left).px(this.cw);
+                }
+            } elseif (its == me && t.sort == sort.close) {
+                ends = true;
+                backward = this.w.backward != t.flips;
+                if (backward) {
+                    a += kf.margin(this.w.left).px(this.cw);
+                } else {
+                    z -= kf.margin(this.w.right).px(this.cw);
+                }
+            } elseif (t.gone) {
+                continue;
+            }
+            if (!in) {
+                in = true;
+                l = a;
+                r = z;
+            } else {
+                l = a < l ? a : l;
+                r = z > r ? z : r;
+            }
+        }
+        if (in) {
+            made.push(piece(l: l, b: top, w: r - l, h: tall, first: false, last: false, line: this.line_number));
+        }
+        if (made.is_empty()) {
+            return;
+        }
+        int first = backward ? made.length - 1 : 0;
+        int last = backward ? 0 : made.length - 1;
+        if (this.clones) {
+            // It goes over the edges that are on this line too: those of what is in it, and its
+            // own.
+            float before = starts ? 0.0 : this.edges_from(this.over_start, k, this.w.from);
+            float behind = ends ? 0.0 : this.edges_from(this.over_end, k, this.w.to);
+            foreach ([before, behind] as i => by) {
+                int which = i == 0 ? first : last;
+                piece p = made.get(which) ?? piece(l: 0.0, b: 0.0, w: 0.0, h: 0.0);
+                bool to_left = (i == 0) != this.w.backward;
+                discard made[which] = p with { l: to_left ? p.l - by : p.l, w: p.w + by };
+            }
+        }
+        foreach (made as i => p) {
+            y.pieces.push(p with { first: starts && i == first, last: ends && i == last });
+        }
+    }
+
+    // The order from left to right of the items, by their levels. The start and
+    // the end of an element stay at what is in it.
+    private fn turned_order(array<item> on, bool back): array<int> {
+        int count = on.length;
+        int base = back ? 1 : 0;
+        array<int> levels = [];
+        foreach (on as i => t) {
+            int level = t.level;
+            if (t.sort == sort.open || t.sort == sort.close || t.sort == sort.out || t.sort == sort.turn || t.sort == sort.float_box) {
+                // That of the next thing in it, or the last one.
+                level = base;
+                bool ends = t.sort == sort.close || t.sort == sort.turn && (t.turn == bidi.pop || t.turn == bidi.pop_apart);
+                int step = ends ? -1 : 1;
+                int k = i + step;
+                while (k >= 0 && k < count) {
+                    item o = (on.get(k) ?? item(sort: sort.word));
+                    if ((o.sort == sort.word || o.sort == sort.atom || o.sort == sort.space) && !o.gone) {
+                        level = o.level;
+                        break;
+                    }
+                    k += step;
+                }
+            } elseif (t.gone || t.sort == sort.newline) {
+                level = base;
+            }
+            levels.push(level);
+        }
+        // Spaces at the end go as the line does.
+        for (int i = count - 1; i >= 0; i--) {
+            item t = (on.get(i) ?? item(sort: sort.word));
+            if (t.sort == sort.word || t.sort == sort.atom) {
+                break;
+            }
+            if (t.sort == sort.space || t.sort == sort.tab) {
+                discard levels[i] = base;
+            }
+        }
+        return letters.order_of(levels);
+    }
+
+    // `text-overflow` and `line-clamp`: what is over the end gives way to `…`.
+    private fn shorten(array<item> on, array<float> places, filled got, bool clamped) {
+        float room = got.l1 - got.l0;
+        if (!clamped && got.width <= room + 0.5) {
+            return;
+        }
+        // They look as the block does, also on a first line that has a style of its own.
+        look plain = this.plain_look ?? this.look;
+        string dots = clamped ? "…" : plain.ellipsis;
+        float wide = plain.width(dots);
+        bool back = got.back;
+        float end = back ? got.l0 + wide : got.l1 - wide;
+        float reach = back ? got.l1 : got.l0;
+        // Whether something is left out: then all that comes after it is too. And whether
+        // anything is there: the first on a line is cut by the box, and does not give way.
+        bool full = false;
+        bool any = clamped;
+        set<int32> seen = set();
+        // In the order of their places, from where the line starts.
+        array<int> order = [];
+        for (int i = 0; i < on.length; i++) {
+            order.push(i);
+        }
+        order.sort(fn(int one, int two): int {
+            float l = places.get(one) ?? 0.0;
+            float r = places.get(two) ?? 0.0;
+            return l == r ? one <=> two : (back ? r <=> l : l <=> r);
+        } using (places, back));
+        foreach (order as at) {
+            item t = on.get(at) ?? item(sort: sort.word, gone: true);
+            if (t.gone) {
+                continue;
+            }
+            if (t.sort == sort.atom) {
+                float l = places.get(at) ?? 0.0;
+                bool fits = back ? l >= end - 0.01 : l + t.w <= end + 0.01;
+                if (full || !fits && any) {
+                    full = true;
+                    this.drop(this.el(t));
+                    continue;
+                }
+                full = !fits;
+                any = true;
+                reach = back ? (l < reach ? l : reach) : (l + t.w > reach ? l + t.w : reach);
+                continue;
+            }
+            // The runs of an element are of all its words on the line.
+            if (t.sort != sort.word && t.sort != sort.space || !seen.add(t.e)) {
+                continue;
+            }
+            laid y = laid_of(this.el(t));
+            array<text_run> kept = [];
+            foreach (y.runs as r) {
+                if (r.line != this.line_number) {
+                    kept.push(r);
+                    continue;
+                }
+                if (full) {
+                    continue;
+                }
+                if (back ? r.l >= end - 0.01 : r.l + r.w <= end + 0.01) {
+                    kept.push(r);
+                    any = true;
+                    reach = back ? (r.l < reach ? r.l : reach) : (r.l + r.w > reach ? r.l + r.w : reach);
+                    continue;
+                }
+                full = true;
+                look o = this.lk(t);
+                array<string> c = wholes(r.s);
+                // From its side where the line starts; its letters are in the order of their
+                // places.
+                bool turned = back;
+                float w = 0.0;
+                int n = 0;
+                float most = back ? r.l + r.w - end : end - r.l;
+                while (n < c.length) {
+                    float one = o.width(c.get(turned ? c.length - 1 - n : n) ?? "");
+                    if (w + one > most + 0.01 && (n > 0 || any)) {
+                        break;
+                    }
+                    w += one;
+                    n++;
+                    if (w > most + 0.01) {
+                        break;
+                    }
+                }
+                if (n > 0) {
+                    any = true;
+                    text_run cut = r with { s: (turned ? c.slice(c.length - n) : c.slice(0, n)).join(""), w: w };
+                    if (back) {
+                        cut.l = r.l + r.w - w;
+                    }
+                    kept.push(cut);
+                    reach = back ? (cut.l < reach ? cut.l : reach) : (cut.l + w > reach ? cut.l + w : reach);
+                }
+            }
+            y.runs = kept;
+        }
+        float base = (this.x.line_boxes.last() ?? line_box(l: 0.0, b: 0.0, w: 0.0, h: 0.0, base: 0.0)).b + (this.x.line_boxes.last() ?? line_box(l: 0.0, b: 0.0, w: 0.0, h: 0.0, base: 0.0)).base;
+        this.x.mine().dots.push(text_run(s: dots, l: back ? reach - wide : reach, b: base, w: wide, line: this.line_number));
+        this.x.reach_l = got.l1 < this.x.reach_l && !clamped ? this.x.reach_l : this.x.reach_l;
+    }
+}
+
+// The letters of a text, each with the marks that belong to it.
+fn wholes(string s): array<string> {
+    array<string> out = [];
+    foreach (s.chars() as c) {
+        // Of Thai and Lao one vowel stands after its letter and is part of it.
+        if (!out.is_empty() && (letters.is_mark(c) || c == "\u{E33}" || c == "\u{EB3}" || c == "\u{200D}")) {
+            discard out[out.length - 1] = (out.last() ?? "") + c;
+        } else {
+            out.push(c);
+        }
+    }
+    return out;
+}
+
+// What the search for the end of a line found.
+class filled {
+    public int end = 0;
+    public float used = 0.0;
+    public float width = 0.0;
+    public float indent = 0.0;
+    // Where what is on it starts.
+    public float start = 0.0;
+    public float b = 0.0;
+    public float l0 = 0.0;
+    public float l1 = 0.0;
+    public bool empty = true;
+    // Whether it ends because it has to, or because nothing is left.
+    public bool forced = false;
+    public bool last = false;
+    // Whether its spaces are wider, so that each word has its own place.
+    public bool spread = false;
+    // The floats that go below the line: the places of their items.
+    public array<int> later = [];
+    // Whether it goes from right to left.
+    public bool back = false;
+
+    construct(public readonly int from) {}
+}
+
+// Lines of a text that is written over several: one space for each end, and
+// none between characters of East Asia.
+fn is_letter_of(string c): bool {
+    return c.is_letter() || c == "\u{AD}";
+}
+
+// The letters that a text ends with.
+fn last_letters(string s): string {
+    array<string> c = s.chars();
+    int from = c.length;
+    while (from > 0 && is_letter_of(c.get(from - 1) ?? "")) {
+        from--;
+    }
+    return c.slice(from).join("");
+}
+
+// A part of a text with soft hyphens: `n` letters after `skip` others.
+fn begun_part(string whole, int skip, int n): string {
+    array<string> out = [];
+    int at = 0;
+    foreach (whole.chars() as c) {
+        if (at >= skip && at < skip + n) {
+            out.push(c);
+        }
+        at += c == "\u{AD}" ? 0 : 1;
+    }
+    return out.join("");
+}
+
+fn joined_lines(string s): string {
+    if (s.bytes().length == s.length) {
+        return s;
+    }
+    array<string> c = s.chars();
+    string out = "";
+    int i = 0;
+    while (i < c.length) {
+        string x = c.get(i) ?? "";
+        if (x != " " && x != "\n" && x != "\t") {
+            out += x;
+            i++;
+            continue;
+        }
+        int j = i;
+        bool line = false;
+        while (j < c.length && [" ", "\n", "\t"].contains(c.get(j) ?? "")) {
+            line = line || (c.get(j) ?? "") == "\n";
+            j++;
+        }
+        string a = c.get(i - 1) ?? "";
+        string b = c.get(j) ?? "";
+        out += line && a != "" && b != "" && (letters.is_joined(a) && letters.is_joined(b) || a == "\u{200B}" || b == "\u{200B}") ? "" : c.slice(i, j).join("");
+        i = j;
+    }
+    return out;
+}

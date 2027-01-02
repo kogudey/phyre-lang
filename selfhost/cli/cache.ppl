@@ -1,0 +1,394 @@
+// Compiled C files of earlier builds (section 15.9).
+//
+// An entry is an object file and a note beside it. Its name comes from all
+// that the C compiler was given: the text of the file, of the runtime and
+// of the C headers that the compiler carries, the options, and which C
+// compiler it was. The note lists the other headers that were read, those
+// of the system and of the program's C libraries, with their size and
+// time, and an entry whose headers changed is not used.
+//
+// Compiled files also come with pplc and with libraries (section 15.13), in
+// folders that a build only reads. They may be from another computer, so
+// their names have what the C compiler says of itself in place of its file's
+// time, and their notes what is in the headers in place of theirs.
+//
+// Several builds may use the folder at the same time: an entry is written
+// under a name of its own and renamed when it is whole, its note last.
+import std.env;
+import std.fs;
+import std.process;
+import std.time;
+import cli.host;
+import cli.paths;
+
+// What a change to the form of the entries or the notes counts up.
+const string FORM = "pplc objects 2";
+
+// The folder may take this much; then the entries not used for longest go,
+// down to three quarters of it.
+const int MOST = 1024 * 1024 * 1024;
+
+// How old the time on a note may be before a use writes it again.
+const int DAY = 24 * 3600 * 1_000_000_000;
+
+// A fingerprint of texts: three remainders by primes, 93 bits together.
+// It tells texts apart that differ by accident; it is no protection against
+// someone who makes two texts alike, who could as well write into the
+// folder.
+class print {
+    int a = 1;
+    int b = 2;
+    int c = 3;
+    construct() {}
+
+    fn add_bytes(bytes x) {
+        int p = this.a;
+        int q = this.b;
+        int r = this.c;
+        int n = x.length;
+        int i = 0;
+        while (i + 2 < n) {
+            int v = int(x[i]) | (int(x[i + 1]) << 8) | (int(x[i + 2]) << 16);
+            p = ((p << 24) + v) % 2147483647;
+            q = ((q << 24) + v) % 2147483629;
+            r = ((r << 24) + v) % 2147483587;
+            i += 3;
+        }
+        while (i < n) {
+            int v = int(x[i]);
+            p = ((p << 24) + v) % 2147483647;
+            q = ((q << 24) + v) % 2147483629;
+            r = ((r << 24) + v) % 2147483587;
+            i++;
+        }
+        // The length, so that a text and the next do not run together.
+        this.a = ((p << 24) + (n & 0xFFFFFF)) % 2147483647;
+        this.b = ((q << 24) + (n & 0xFFFFFF)) % 2147483629;
+        this.c = ((r << 24) + (n >> 24)) % 2147483587;
+    }
+
+    fn add(string x) {
+        this.add_bytes(x.bytes());
+    }
+
+    fn name(): string {
+        return this.a.to_base(16).pad_start(8, "0") + this.b.to_base(16).pad_start(8, "0") + this.c.to_base(16).pad_start(8, "0");
+    }
+}
+
+// The folder for the entries, or "" when there is none: what `PPLC_CACHE`
+// says, else `pplc` in the user's folder for such files.
+fn folder(): string {
+    ?string said = env.get("PPLC_CACHE");
+    if (said is string && said != "") {
+        return said == "off" ? "" : said;
+    }
+    string base = env.get("XDG_CACHE_HOME") ?? "";
+    if (env.os() == env.os_kind.windows) {
+        string local = paths.typed(env.get("LOCALAPPDATA") ?? "");
+        return local == "" ? "" : paths.joined(local, "pplc/cache");
+    }
+    if (!paths.is_absolute(base)) {
+        string home = env.get("HOME") ?? "";
+        base = paths.is_absolute(home) ? paths.joined(home, ".cache") : "";
+    }
+    return base == "" ? "" : paths.joined(base, "pplc");
+}
+
+// The two names of an entry: in the cache, and in a folder that came with pplc
+// or a library.
+record names {
+    string here;
+    string anywhere;
+}
+
+class cache {
+    string dir;
+    // The folders with files that came with pplc and with the libraries.
+    array<string> brought = [];
+    print same_anywhere = new print();
+    // The fingerprints of headers, once for each build.
+    map<string, string> sums = [];
+    // What is the same for every file of the build.
+    print same = new print();
+    // The size and time of the files that notes name, once for each build.
+    map<string, string> stamps = [];
+    bool wrote = false;
+    // When the build began, in nanoseconds since 1970.
+    int began = time.now().unix_nanos();
+
+    // `common` is all that every file of the build depends on; `compiler` is
+    // what the C compiler says of itself.
+    construct(string dir, string program, array<string> common, string compiler) {
+        this.dir = dir;
+        this.same_anywhere.add(FORM);
+        this.same_anywhere.add(compiler);
+        this.same.add(FORM);
+        this.same.add(paths.file_key(program) + " " + this.stamp(program));
+        foreach (["CPATH", "C_INCLUDE_PATH", "GCC_EXEC_PREFIX", "COMPILER_PATH"] as v) {
+            this.same.add(env.get(v) ?? "");
+            this.same_anywhere.add(env.get(v) ?? "");
+        }
+        print p = new print();
+        foreach (common as x) {
+            p.add(x);
+        }
+        this.same.add(p.name());
+        this.same_anywhere.add(p.name());
+        if (!paths.is_dir(dir)) {
+            // Its parents as usual, and itself for this user only.
+            discard fs.make_dir(paths.folder_of(dir));
+            discard host.make_private_dir(dir);
+        }
+    }
+
+    // The names of the entry for a file with this text, compiled by `cmd`.
+    fn entry(array<string> cmd, bytes text): names {
+        print p = new print();
+        foreach (cmd as x) {
+            p.add(x);
+        }
+        p.add_bytes(text);
+        string own = p.name();
+        return names(here: under(this.same, own), anywhere: under(this.same_anywhere, own));
+    }
+
+    // The fingerprint of what is in a file, or "" when there is none.
+    fn sum(string path): string {
+        if (!this.sums.has(path)) {
+            print p = new print();
+            if (b = fs.read_bytes(path) is) {
+                error: this.sums[path] = "";
+                bytes: {
+                    p.add_bytes(b);
+                    this.sums[path] = p.name();
+                }
+            }
+        }
+        return this.sums.get(path, "");
+    }
+
+    // Puts the object file `name` that came with pplc or a library at `out`;
+    // false when there is none, or a header is another one here.
+    fn use_brought(string name, string out): bool {
+        foreach (this.brought as dir) {
+            string base = paths.joined(dir, name);
+            string note = "";
+            if (t = fs.read_text(base + ".d") is) {
+                error: continue;
+                string: note = t;
+            }
+            bool fits = true;
+            foreach (note.lines() as l) {
+                ?int gap = l.find("\t");
+                if (gap is int && this.sum(l.slice(gap + 1) == "object" ? base + ".o" : l.slice(gap + 1)) != l.slice(0, gap)) {
+                    fits = false;
+                    break;
+                }
+            }
+            if (!fits) {
+                continue;
+            }
+            if (e = fs.copy(base + ".o", out) is) {
+                error: {}
+                default: return true;
+            }
+        }
+        return false;
+    }
+
+    // Writes the object file `obj` as `name` into a folder that goes with pplc
+    // or a library; `deps` and `made` are as for `keep`.
+    fn bring(string dir, string name, string obj, string deps, string made): !void {
+        string note = this.sum(obj) + "\tobject\n";
+        foreach (files_in(try fs.read_text(deps)) as p) {
+            if (!inside(p, made)) {
+                note += this.sum(p) + "\t" + p + "\n";
+            }
+        }
+        string base = paths.joined(dir, name);
+        try fs.copy(obj, base + ".o");
+        try fs.write_text(base + ".d", note);
+    }
+
+    // The size and time of a file, or "" when there is none.
+    fn stamp(string path): string {
+        if (!this.stamps.has(path)) {
+            if (i = fs.info(path) is) {
+                error: this.stamps[path] = "";
+                default: this.stamps[path] = i.size + " " + i.modified;
+            }
+        }
+        return this.stamps.get(path, "");
+    }
+
+    // Puts the object file of `entry` at `out`; false when there is none
+    // that can be used.
+    fn use(string entry, string out): bool {
+        string base = paths.joined(this.dir, entry);
+        string note = "";
+        if (t = fs.read_text(base + ".d") is) {
+            error: return false;
+            string: note = t;
+        }
+        array<string> lines = note.split("\n");
+        foreach (lines as i => l) {
+            ?int gap = l.find("\t");
+            if (gap is null) {
+                continue;
+            }
+            string path = i == 0 ? base + ".o" : l.slice(gap + 1);
+            string now = this.stamp(path);
+            // The object file itself has only its size in the note.
+            if (i == 0 ? (now.split(" ").first() ?? "") != l.slice(0, gap) : now != l.slice(0, gap)) {
+                return false;
+            }
+        }
+        if (e = fs.copy(base + ".o", out) is) {
+            error: return false;
+            default: {}
+        }
+        if (i = fs.info(base + ".d") is) {
+            error: {}
+            default: {
+                if (time.now().unix_nanos() - i.modified > DAY) {
+                    discard fs.write_text(base + ".d", note);
+                }
+            }
+        }
+        return true;
+    }
+
+    // Keeps the object file `obj` as `entry`; `deps` is the C compiler's
+    // list of the files it read. Those in `made`, the build's own folder,
+    // are in the entry's name. What goes wrong here only means that the
+    // next build compiles the file again.
+    fn keep(string entry, string obj, string deps, string made) {
+        string text = "";
+        if (t = fs.read_text(deps) is) {
+            error: return;
+            string: text = t;
+        }
+        int size = 0;
+        if (i = fs.info(obj) is) {
+            error: return;
+            default: size = i.size;
+        }
+        string note = "{size}\tobject\n";
+        foreach (files_in(text) as p) {
+            if (inside(p, made)) {
+                continue;
+            }
+            string full = paths.joined(process.current_dir(), p);
+            string s = this.stamp(full);
+            if (s == "" || full.contains("\n") || full.contains("\t")) {
+                return;
+            }
+            if (i = fs.info(full) is) {
+                error: return;
+                default: {
+                    if (i.modified >= this.began) {
+                        // Written while the C compiler may have read it.
+                        return;
+                    }
+                }
+            }
+            note += "{s}\t{full}\n";
+        }
+        string base = paths.joined(this.dir, entry);
+        string own = base + "." + process.id();
+        if (e = fs.copy(obj, own) is) {
+            error: {
+                discard fs.remove(own);
+                return;
+            }
+            default: {}
+        }
+        if (e = fs.rename(own, base + ".o") is) {
+            error: {
+                discard fs.remove(own);
+                return;
+            }
+            default: {}
+        }
+        discard fs.write_text(own, note);
+        discard fs.rename(own, base + ".d");
+        this.wrote = true;
+    }
+
+    // Makes room when the folder has grown too large.
+    fn tidy() {
+        if (!this.wrote) {
+            return;
+        }
+        array<string> names = [];
+        if (ns = fs.list(this.dir) is) {
+            error: return;
+            default: names = ns;
+        }
+        int all = 0;
+        array<kept> found = [];
+        foreach (names as n) {
+            if (i = fs.info(paths.joined(this.dir, n)) is) {
+                error: {}
+                default: {
+                    all += i.size;
+                    if (n.ends_with(".d")) {
+                        found.push(kept(name: n.slice(0, n.length - 2), used: i.modified));
+                    } elseif (!n.ends_with(".o") && time.now().unix_nanos() - i.modified > DAY) {
+                        // Left by a build that was stopped.
+                        discard fs.remove(paths.joined(this.dir, n));
+                    }
+                }
+            }
+        }
+        if (all <= MOST) {
+            return;
+        }
+        found.sort(fn(kept a, kept b): int => a.used <=> b.used);
+        foreach (found as k) {
+            if (all <= MOST / 4 * 3) {
+                break;
+            }
+            string base = paths.joined(this.dir, k.name);
+            if (i = fs.info(base + ".o") is) {
+                error: {}
+                default: all -= i.size;
+            }
+            // The note first: without it the entry is not used.
+            discard fs.remove(base + ".d");
+            discard fs.remove(base + ".o");
+        }
+    }
+}
+
+fn inside(string p, string dir): bool {
+    return p == dir || p.starts_with(dir.ends_with("/") ? dir : dir + "/");
+}
+
+// The name of `own` among all that `same` stands for.
+fn under(print same, string own): string {
+    print p = new print();
+    p.a = same.a;
+    p.b = same.b;
+    p.c = same.c;
+    p.add(own);
+    return p.name();
+}
+
+// An entry and when it was last used.
+record kept {
+    string name;
+    int used;
+}
+
+// The files that a C compiler lists after `target:` with `-MD`, where a
+// space in a name has a backslash before it.
+fn files_in(string deps): array<string> {
+    ?int at = deps.find(": ");
+    if (at is null) {
+        return [];
+    }
+    string rest = deps.slice(at + 2).replace("\r", "").replace("\\\n", " ").replace("\\ ", "\u{1}").replace("\\#", "#").replace("$$", "$").replace("\n", " ");
+    return rest.split(" ").filter(fn(string p) => p != "").map(fn(string p): string => paths.typed(p.replace("\u{1}", " ")));
+}

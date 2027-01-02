@@ -1,0 +1,717 @@
+// std.ui.layout: places every element of a window, from the computed
+// styles.
+//
+// This is the quick pass for what most of a window is: blocks one below
+// another, and flex boxes of one line, sized as with `box-sizing: border-box`
+// and with margins that do not collapse. An element whose style asks for more,
+// as for a grid, text in lines with other elements, floats or `--defaults: web`,
+// goes to std.ui.flow, which has all of CSS (`css_box.flows` says which).
+// - display: block stacks children from top to bottom, each as wide as the
+//   block unless it has a width.
+// - display: flex lays children out in one line, a row or a column, with
+//   flex-grow, flex-shrink, flex-basis, gap, justify-content, align-items,
+//   align-self and auto margins.
+// - An element shows either its text or its children; text breaks into lines
+//   by white-space.
+
+import std.ui.boxes;
+import std.ui.css;
+import std.ui.dom;
+import std.ui.dom.{element, extent, rect};
+import std.ui.flow as flows;
+import std.ui.layers;
+import std.ui.platform;
+import std.ui.scrolling;
+import std.ui.snap;
+
+public const float INF = 1.0e9;
+
+record edges {
+    float top = 0.0;
+    float right = 0.0;
+    float bottom = 0.0;
+    float left = 0.0;
+    bool auto_top = false;
+    bool auto_right = false;
+    bool auto_bottom = false;
+    bool auto_left = false;
+}
+
+fn margins(css.computed c, float cb): edges {
+    return edges(
+        top: c.margin_top.px(cb),
+        right: c.margin_right.px(cb),
+        bottom: c.margin_bottom.px(cb),
+        left: c.margin_left.px(cb),
+        auto_top: c.margin_top.is_auto(),
+        auto_right: c.margin_right.is_auto(),
+        auto_bottom: c.margin_bottom.is_auto(),
+        auto_left: c.margin_left.is_auto(),
+    );
+}
+
+// Padding and border together.
+fn inset(css.computed c, float cb): edges {
+    return edges(
+        top: c.padding_top.px(cb) + c.border_top,
+        right: c.padding_right.px(cb) + c.border_right,
+        bottom: c.padding_bottom.px(cb) + c.border_bottom,
+        left: c.padding_left.px(cb) + c.border_left,
+    );
+}
+
+public fn shown(element e): array<element> {
+    return e.children.filter(fn(element c) => c.computed.display != css.display.none);
+}
+
+fn clamp_w(css.computed c, float w, float cb): float {
+    float out = c.width.is_mixed() ? css.mixed_px(c.width, w, cb) : w;
+    float max = c.max_width.px(cb, INF);
+    if (out > max) {
+        out = max;
+    }
+    float min = c.min_width.is_mixed() ? css.mixed_px(c.min_width, 0.0, cb) : c.min_width.px(cb, 0.0);
+    if (out < min) {
+        out = min;
+    }
+    return out < 0.0 ? 0.0 : out;
+}
+
+fn clamp_h(css.computed c, float h, float cb): float {
+    float out = c.height.is_mixed() ? css.mixed_px(c.height, h, cb) : h;
+    float max = c.max_height.px(cb, INF);
+    if (out > max) {
+        out = max;
+    }
+    float min = c.min_height.is_mixed() ? css.mixed_px(c.min_height, 0.0, cb) : c.min_height.px(cb, 0.0);
+    if (out < min) {
+        out = min;
+    }
+    return out < 0.0 ? 0.0 : out;
+}
+
+fn is_row(css.computed c): bool {
+    return c.display == css.display.flex && c.direction == css.direction.row;
+}
+
+fn is_column(css.computed c): bool {
+    return c.display == css.display.flex && c.direction == css.direction.column;
+}
+
+// A width that is given: a length, or a percentage of a known width.
+fn given_w(css.computed c, float cb): bool {
+    return !c.width.is_auto() && !(c.width.unit == css.unit.percent && cb < 0.0);
+}
+
+fn given_h(css.computed c, float cb): bool {
+    return !c.height.is_auto() && !(c.height.unit == css.unit.percent && cb < 0.0);
+}
+
+// The width of `e`'s border box at its narrowest (`min`) or widest.
+fn intrinsic(element e, bool min, float cb): float {
+    css.computed c = e.computed;
+    if (e.css_box.flows) {
+        flows.widths x = flows.part_widths(e, boxes.USUAL);
+        edges m = margins(c, 0.0);
+        return (min ? x.least : x.most) - m.left - m.right;
+    }
+    if (given_w(c, cb)) {
+        return clamp_w(c, c.width.px(cb), cb);
+    }
+    edges p = inset(c, cb);
+    return clamp_w(c, content_width(e, min) + p.left + p.right, cb);
+}
+
+// That of its content alone.
+public fn content_width(element e, bool min): float {
+    css.computed c = e.computed;
+    float content = 0.0;
+    array<element> kids = shown(e);
+    if (kids.is_empty() || e.places_children()) {
+        content = min ? e.min_content() : e.measure(INF).w;
+    } elseif (is_row(c)) {
+        foreach (kids as k) {
+            content += outer(k, min, -1.0);
+        }
+        content += c.gap * float(kids.length - 1);
+    } else {
+        foreach (kids as k) {
+            float w = outer(k, min, -1.0);
+            if (w > content) {
+                content = w;
+            }
+        }
+    }
+    return content;
+}
+
+fn outer(element e, bool min, float cb): float {
+    edges m = margins(e.computed, cb);
+    return intrinsic(e, min, cb) + m.left + m.right;
+}
+
+// The width that fits `avail`: no narrower than the content allows and no
+// wider than the content needs.
+fn fit(element e, float avail, float cb): float {
+    float lo = intrinsic(e, true, cb);
+    float hi = intrinsic(e, false, cb);
+    float w = avail < hi ? avail : hi;
+    return w < lo ? lo : w;
+}
+
+// The height of `e`'s border box when it is `w` wide; `cb` is the height
+// of the box it is in, or -1 when that depends on its content.
+public fn height_for(element e, float w, float cb): float {
+    css.computed c = e.computed;
+    if (e.css_box.flows) {
+        boxes.facts f = boxes.facts_of(e);
+        return flows.lay(e, boxes.USUAL, w, flows.height_given(e, f, boxes.USUAL, w, w, cb), w, cb);
+    }
+    if (given_h(c, cb)) {
+        return clamp_h(c, c.height.px(cb), cb);
+    }
+    edges p = inset(c, w);
+    float cw = w - p.left - p.right;
+    if (cw < 0.0) {
+        cw = 0.0;
+    }
+    float content = 0.0;
+    if (e.places_children() || shown(e).is_empty()) {
+        content = e.measure(cw).h;
+    } else {
+        content = flow(e, 0.0, 0.0, cw, -1.0, false);
+    }
+    return clamp_h(c, content + p.top + p.bottom, cb);
+}
+
+// Lays out the whole tree of a window, `w` by `h`, from (`x`, `y`).
+public fn run(element root, float w, float h, float x = 0.0, float y = 0.0) {
+    place_at(root, x, y, w, h);
+    dom.tree_state tree = dom.tree_of(root);
+    if (tree.holds_place) {
+        if (stay(root, tree.holds)) {
+            place_at(root, x, y, w, h);
+        }
+        tree.holds = held_in(root);
+    }
+}
+
+fn anchors(element e): string {
+    ?css.own_style o = e.css_box.own;
+    ?css.value v = o is css.own_style ? o.value_of(css.property.overflow_anchor) : null;
+    return v is css.value ? v.word : "";
+}
+
+// `overflow-anchor`: what is in view stays where it is when something before it
+// grows. Whether a box had to scroll for that.
+fn stay(element root, array<dom.scroll_hold> holds): bool {
+    bool out = false;
+    foreach (holds as i => h) {
+        element box = h.box;
+        ?element up = h.anchor;
+        while (up is element && up != box) {
+            up = up.computed.display == css.display.none ? null : up.parent;
+        }
+        if (up is null || box.scroll_y <= 0.0) {
+            continue;
+        }
+        float by = h.anchor.frame.y - box.content.y + box.scroll_y - h.at;
+        float to = clamp(box.scroll_y + by, 0.0, box.scroll_h - box.content.h > 0.0 ? box.scroll_h - box.content.h : 0.0);
+        if ((to - box.scroll_y).abs() > 0.5) {
+            scrolling.moved(box, 0.0, to - box.scroll_y);
+            box.scroll_y = to;
+            out = true;
+        }
+    }
+    return out;
+}
+
+// The boxes that are scrolled down, each with what is first in view.
+fn held_in(element e): array<dom.scroll_hold> {
+    array<dom.scroll_hold> out = [];
+    ?css.passed_style p = e.css_box.passed;
+    string how = e.scroll_y > 0.0 ? anchors(e) : "none";
+    if ((how == "auto" || how == "" && p is css.passed_style && p.web) && !e.places_children()) {
+        ?element first = first_seen(e, e);
+        if (first is element) {
+            out.push(new dom.scroll_hold(e, first, first.frame.y - e.content.y + e.scroll_y));
+        }
+    }
+    foreach (e.children as k) {
+        if (k.computed.display != css.display.none) {
+            out.push(...held_in(k));
+        }
+    }
+    return out;
+}
+
+fn first_seen(element box, element e): ?element {
+    foreach (e.children as k) {
+        if (k.computed.display == css.display.none || anchors(k) == "none" || is_apart(k)) {
+            continue;
+        }
+        rect r = k.frame;
+        if (r.y + r.h <= box.content.y + 0.5 || r.y >= box.content.y + box.content.h) {
+            continue;
+        }
+        // What moves in one that is scrolled by itself does not count.
+        return r.y >= box.content.y || k.computed.overflow != css.overflow.visible ? k : first_seen(box, k) ?? k;
+    }
+    return null;
+}
+
+fn is_apart(element k): bool {
+    ?css.own_style o = k.css_box.own;
+    ?css.value at = o is css.own_style ? o.value_of(css.property.position) : null;
+    return at is css.value && ["fixed", "absolute", "sticky"].contains(at.word);
+}
+
+// How wide a scrollbar is that goes up and down.
+public fn bar_wide(): float {
+    return platform.in_cells() ? snap.W : 14.0;
+}
+
+// How high one is that goes from left to right.
+public fn bar_high(): float {
+    return platform.in_cells() ? snap.H : 14.0;
+}
+
+// Gives `e` its border box and lays out what is inside.
+public fn place(element e, float x, float y, float w, float h) {
+    css.computed c = e.computed;
+    if (e.css_box.flows && !flows.is_atom(e)) {
+        flows.place_in(e, x, y, w, h);
+        return;
+    }
+    e.frame = rect(x: x, y: y, w: w, h: h);
+    if (platform.in_cells()) {
+        // Each side on its own, so what touches goes on to touch.
+        float left = snap.x_of(x);
+        float top = snap.y_of(y);
+        e.frame = rect(x: left, y: top, w: snap.x_of(x + w) - left, h: snap.y_of(y + h) - top);
+        if (e.frame.x != x || e.frame.y != y || e.frame.w != w || e.frame.h != h) {
+            place(e, e.frame.x, e.frame.y, e.frame.w, e.frame.h);
+            return;
+        }
+    }
+    edges p = inset(c, w);
+    float cw = w - p.left - p.right;
+    float ch = h - p.top - p.bottom;
+    e.content = rect(x: x + p.left, y: y + p.top, w: cw < 0.0 ? 0.0 : cw, h: ch < 0.0 ? 0.0 : ch);
+    array<element> kids = shown(e);
+    foreach (e.children as k) {
+        if (k.computed.display == css.display.none) {
+            k.frame = rect();
+            k.content = rect();
+        }
+    }
+    bool leaf = kids.is_empty() || e.places_children();
+    if (c.overflow != css.overflow.scroll) {
+        e.bar_v = false;
+        e.bar_h = false;
+        inside(e, kids, leaf);
+        return;
+    }
+    // The bars take room from the content. It is laid out with those of the
+    // last time, and again when that was wrong; in one layout a bar that
+    // was needed stays, as each can make the other necessary.
+    rect all = e.content;
+    for (int i = 0; i < 4; i++) {
+        float iw = all.w - (e.bar_v ? bar_wide() : 0.0);
+        float ih = all.h - (e.bar_h ? bar_high() : 0.0);
+        e.content = rect(x: all.x, y: all.y, w: iw < 0.0 ? 0.0 : iw, h: ih < 0.0 ? 0.0 : ih);
+        inside(e, kids, leaf);
+        bool down = e.scroll_h > e.content.h + 0.5 && all.h > 0.0 && all.w > bar_wide() || i > 0 && e.bar_v;
+        bool across = e.scroll_w > e.content.w + 0.5 && all.w > 0.0 && all.h > bar_high() || i > 0 && e.bar_h;
+        if (down == e.bar_v && across == e.bar_h) {
+            break;
+        }
+        e.bar_v = down;
+        e.bar_h = across;
+    }
+}
+
+// Lays out what is inside the content box of `e`.
+fn inside(element e, array<element> kids, bool leaf) {
+    css.computed c = e.computed;
+    if (leaf) {
+        if (c.overflow == css.overflow.visible) {
+            e.scroll_x = 0.0;
+            e.scroll_y = 0.0;
+            e.scroll_w = 0.0;
+            e.scroll_h = 0.0;
+            e.arrange();
+            return;
+        }
+        // An element that scrolls its own content, as a text view, says in
+        // `arrange` how large it is (scroll_w and scroll_h), and where it is
+        // scrolled to.
+        scrolling.begin(e, true);
+        e.arrange();
+        if (scrolling.finish(e, true) && (e.css_box.rare?.glide?.runs ?? false)) {
+            e.arrange();
+        }
+        return;
+    }
+    e.prepare();
+    bool scrolls = c.overflow != css.overflow.visible;
+    if (!scrolls) {
+        e.scroll_x = 0.0;
+        e.scroll_y = 0.0;
+    } else {
+        scrolling.begin(e, false);
+    }
+    discard flow(e, e.content.x - e.scroll_x, e.content.y - e.scroll_y, e.content.w, e.content.h, true);
+    if (scrolls) {
+        // How far the children reach, and the scroll kept inside it.
+        float right = 0.0;
+        float bottom = 0.0;
+        foreach (kids as k) {
+            edges m = margins(k.computed, e.content.w);
+            float r = k.frame.x + k.frame.w + m.right - (e.content.x - e.scroll_x);
+            float b = k.frame.y + k.frame.h + m.bottom - (e.content.y - e.scroll_y);
+            right = r > right ? r : right;
+            bottom = b > bottom ? b : bottom;
+        }
+        e.scroll_w = right;
+        e.scroll_h = bottom;
+        if (scrolling.finish(e, false)) {
+            discard flow(e, e.content.x - e.scroll_x, e.content.y - e.scroll_y, e.content.w, e.content.h, true);
+        }
+    }
+}
+
+fn clamp(float v, float lo, float hi): float {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+// Lays out the children of `e` in a content box at (x, y), `cw` wide and
+// `ch` high (-1: as high as they need). Places them when `placing`;
+// returns the height they take.
+fn flow(element e, float x, float y, float cw, float ch, bool placing): float {
+    css.computed c = e.computed;
+    if (is_row(c)) {
+        return row(e, x, y, cw, ch, placing);
+    }
+    if (is_column(c)) {
+        return column(e, x, y, cw, ch, placing);
+    }
+    return block(e, x, y, cw, ch, placing);
+}
+
+fn block(element e, float x, float y, float cw, float ch, bool placing): float {
+    float at = y;
+    foreach (shown(e) as k) {
+        css.computed kc = k.computed;
+        edges m = margins(kc, cw);
+        float avail = cw - m.left - m.right;
+        bool shrinks = kc.display == css.display.inline_block;
+        float w = given_w(kc, cw) ? clamp_w(kc, kc.width.px(cw), cw) : (shrinks ? clamp_w(kc, fit(k, avail, cw), cw) : clamp_w(kc, avail, cw));
+        float left = m.left;
+        float room = avail - w;
+        if (room > 0.0) {
+            if (m.auto_left && m.auto_right) {
+                left += room / 2.0;
+            } elseif (m.auto_left) {
+                left += room;
+            } elseif (shrinks && !m.auto_right && e.computed.text_align == css.text_align.center) {
+                left += room / 2.0;
+            } elseif (shrinks && !m.auto_right && e.computed.text_align == css.text_align.right) {
+                left += room;
+            }
+        }
+        float h = height_for(k, w, ch);
+        if (placing) {
+            place(k, x + left, at + m.top, w, h);
+        }
+        at += m.top + h + m.bottom;
+    }
+    return at - y;
+}
+
+// Grows or shrinks sizes to take up `free` pixels by their factors, within
+// their limits.
+fn share(array<float> sizes, array<float> grow, array<float> shrink, array<float> lo, array<float> hi, float free): array<float> {
+    array<float> out = sizes;
+    if (free > 0.0) {
+        float total = grow.reduce(0.0, fn(float s, float g) => s + g);
+        if (total <= 0.0) {
+            return out;
+        }
+        for (int i = 0; i < out.length; i++) {
+            float v = (out.get(i) ?? 0.0) + free * (grow.get(i) ?? 0.0) / total;
+            float h = hi.get(i) ?? INF;
+            out[i] = v > h ? h : v;
+        }
+    } elseif (free < 0.0) {
+        float total = 0.0;
+        for (int i = 0; i < out.length; i++) {
+            total += (shrink.get(i) ?? 0.0) * (sizes.get(i) ?? 0.0);
+        }
+        if (total <= 0.0) {
+            return out;
+        }
+        for (int i = 0; i < out.length; i++) {
+            float base = sizes.get(i) ?? 0.0;
+            float v = base + free * (shrink.get(i) ?? 0.0) * base / total;
+            float l = lo.get(i) ?? 0.0;
+            out[i] = v < l ? l : v;
+        }
+    }
+    return out;
+}
+
+// Where each item starts along the main axis, after `start`, for sizes
+// that leave `room` pixels.
+fn spread(css.justify j, int n, float room, float gap): array<float> {
+    // The space before the first item and between two items.
+    float first = 0.0;
+    float between = gap;
+    if (room > 0.0) {
+        if (j == css.justify.center) {
+            first = room / 2.0;
+        } elseif (j == css.justify.end) {
+            first = room;
+        } elseif (j == css.justify.space_between && n > 1) {
+            between += room / float(n - 1);
+        } elseif (j == css.justify.space_around) {
+            first = room / float(n) / 2.0;
+            between += room / float(n);
+        } elseif (j == css.justify.space_evenly) {
+            first = room / float(n + 1);
+            between += room / float(n + 1);
+        }
+    }
+    return [first, between];
+}
+
+fn align_of(css.computed parent, css.computed item): css.align {
+    return item.align_self == css.align.auto ? parent.align_items : item.align_self;
+}
+
+fn row(element e, float x, float y, float cw, float ch, bool placing): float {
+    css.computed c = e.computed;
+    array<element> kids = shown(e);
+    int n = kids.length;
+    array<edges> ms = [];
+    array<float> sizes = [];
+    array<float> grow = [];
+    array<float> shrink = [];
+    array<float> lo = [];
+    array<float> hi = [];
+    float used = c.gap * float(n - 1);
+    foreach (kids as k) {
+        css.computed kc = k.computed;
+        edges m = margins(kc, cw);
+        ms.push(m);
+        float base = !kc.basis.is_auto() && !(kc.basis.unit == css.unit.percent && cw < 0.0) ? kc.basis.px(cw) : (given_w(kc, cw) ? kc.width.px(cw) : intrinsic(k, false, cw));
+        float min = kc.min_width.unit == css.unit.px && kc.min_width.value > 0.0 ? kc.min_width.value : (given_w(kc, cw) ? 0.0 : intrinsic(k, true, cw));
+        float max = kc.max_width.px(cw, INF);
+        base = clamp(base, min, max);
+        sizes.push(base);
+        grow.push(kc.grow);
+        shrink.push(kc.shrink);
+        lo.push(min);
+        hi.push(max);
+        used += base + m.left + m.right;
+    }
+    sizes = share(sizes, grow, shrink, lo, hi, cw - used);
+    float total = c.gap * float(n - 1);
+    int autos = 0;
+    foreach (kids as i => k) {
+        edges m = ms.get(i) ?? edges();
+        total += (sizes.get(i) ?? 0.0) + m.left + m.right;
+        autos += (m.auto_left ? 1 : 0) + (m.auto_right ? 1 : 0);
+    }
+    float room = cw - total;
+    float auto_each = autos > 0 && room > 0.0 ? room / float(autos) : 0.0;
+    array<float> sp = spread(c.justify, n, autos > 0 ? 0.0 : room, c.gap);
+    // The cross size of each item, and of the line.
+    array<float> heights = [];
+    float line = 0.0;
+    foreach (kids as i => k) {
+        float h = height_for(k, sizes.get(i) ?? 0.0, ch);
+        heights.push(h);
+        edges m = ms.get(i) ?? edges();
+        float o = h + m.top + m.bottom;
+        line = o > line ? o : line;
+    }
+    if (ch >= 0.0) {
+        line = ch;
+    }
+    if (placing) {
+        float at = x + (sp.get(0) ?? 0.0);
+        foreach (kids as i => k) {
+            css.computed kc = k.computed;
+            edges m = ms.get(i) ?? edges();
+            float w = sizes.get(i) ?? 0.0;
+            float h = heights.get(i) ?? 0.0;
+            css.align a = align_of(c, kc);
+            if (a == css.align.stretch && !given_h(kc, ch) && !m.auto_top && !m.auto_bottom) {
+                h = clamp_h(kc, line - m.top - m.bottom, ch);
+            }
+            float top = m.top;
+            float room_y = line - h - m.top - m.bottom;
+            if (m.auto_top && m.auto_bottom) {
+                top += room_y / 2.0;
+            } elseif (m.auto_top) {
+                top += room_y;
+            } elseif (a == css.align.center) {
+                top += room_y / 2.0;
+            } elseif (a == css.align.end) {
+                top += room_y;
+            }
+            at += m.left + (m.auto_left ? auto_each : 0.0);
+            place(k, at, y + top, w, h);
+            at += w + m.right + (m.auto_right ? auto_each : 0.0) + (sp.get(1) ?? 0.0);
+        }
+    }
+    return line;
+}
+
+fn column(element e, float x, float y, float cw, float ch, bool placing): float {
+    css.computed c = e.computed;
+    array<element> kids = shown(e);
+    int n = kids.length;
+    array<edges> ms = [];
+    array<float> widths = [];
+    array<float> sizes = [];
+    array<float> grow = [];
+    array<float> shrink = [];
+    array<float> lo = [];
+    array<float> hi = [];
+    float used = c.gap * float(n - 1);
+    foreach (kids as k) {
+        css.computed kc = k.computed;
+        edges m = margins(kc, cw);
+        ms.push(m);
+        float avail = cw - m.left - m.right;
+        css.align a = align_of(c, kc);
+        float w = 0.0;
+        if (given_w(kc, cw)) {
+            w = clamp_w(kc, kc.width.px(cw), cw);
+        } elseif (a == css.align.stretch && !m.auto_left && !m.auto_right) {
+            w = clamp_w(kc, avail, cw);
+        } else {
+            w = clamp_w(kc, fit(k, avail, cw), cw);
+        }
+        widths.push(w);
+        bool sized = !kc.basis.is_auto() || given_h(kc, ch);
+        float base = !kc.basis.is_auto() && !(kc.basis.unit == css.unit.percent && ch < 0.0) ? kc.basis.px(ch) : height_for(k, w, ch);
+        if (ch < 0.0 && !given_h(kc, ch)) {
+            // In a column as high as its content, an item is at least as
+            // high as its own content, whatever its basis, as in CSS.
+            float own = height_for(k, w, ch);
+            base = own > base ? own : base;
+            sized = false;
+        }
+        float min = kc.min_height.unit == css.unit.px && kc.min_height.value > 0.0 ? kc.min_height.value : (sized ? 0.0 : base);
+        float max = kc.max_height.px(ch, INF);
+        base = clamp(base, min, max);
+        sizes.push(base);
+        grow.push(kc.grow);
+        shrink.push(kc.shrink);
+        lo.push(min);
+        hi.push(max);
+        used += base + m.top + m.bottom;
+    }
+    if (ch >= 0.0) {
+        sizes = share(sizes, grow, shrink, lo, hi, ch - used);
+    }
+    float total = c.gap * float(n - 1);
+    int autos = 0;
+    foreach (kids as i => k) {
+        edges m = ms.get(i) ?? edges();
+        total += (sizes.get(i) ?? 0.0) + m.top + m.bottom;
+        autos += (m.auto_top ? 1 : 0) + (m.auto_bottom ? 1 : 0);
+    }
+    float room = ch >= 0.0 ? ch - total : 0.0;
+    float auto_each = autos > 0 && room > 0.0 ? room / float(autos) : 0.0;
+    array<float> sp = spread(c.justify, n, autos > 0 ? 0.0 : room, c.gap);
+    if (placing) {
+        float at = y + (sp.get(0) ?? 0.0);
+        foreach (kids as i => k) {
+            css.computed kc = k.computed;
+            edges m = ms.get(i) ?? edges();
+            float w = widths.get(i) ?? 0.0;
+            float h = sizes.get(i) ?? 0.0;
+            css.align a = align_of(c, kc);
+            float left = m.left;
+            float room_x = cw - w - m.left - m.right;
+            if (m.auto_left && m.auto_right) {
+                left += room_x / 2.0;
+            } elseif (m.auto_left) {
+                left += room_x;
+            } elseif (a == css.align.center) {
+                left += room_x / 2.0;
+            } elseif (a == css.align.end) {
+                left += room_x;
+            }
+            at += m.top + (m.auto_top ? auto_each : 0.0);
+            place(k, x + left, at, w, h);
+            at += h + m.bottom + (m.auto_bottom ? auto_each : 0.0) + (sp.get(1) ?? 0.0);
+        }
+    }
+    return ch >= 0.0 ? ch : total;
+}
+
+// The widest `e`'s border box needs to be, with nothing broken into lines.
+public fn max_content(element e): float {
+    return intrinsic(e, false, -1.0);
+}
+
+// The narrowest `e`'s border box can be.
+public fn min_content(element e): float {
+    return intrinsic(e, true, -1.0);
+}
+
+// The size `e` takes on its own when it may be at most `max_w` by `max_h`:
+// as wide as its content needs, within its min- and max-width.
+public fn natural(element e, float max_w, float max_h): extent {
+    flows.start(e);
+    css.computed c = e.computed;
+    float w = given_w(c, max_w) ? clamp_w(c, c.width.px(max_w), max_w) : clamp_w(c, fit(e, max_w, max_w), max_w);
+    w = w > max_w ? max_w : w;
+    float h = height_for(e, w, -1.0);
+    flows.end(e);
+    return extent(w: w, h: h > max_h ? max_h : h);
+}
+
+// Lays out `e` with its border box at (x, y), `w` by `h`.
+public fn place_at(element e, float x, float y, float w, float h) {
+    for (int i = 0; i < 4; i++) {
+        flows.start(e);
+        place(e, x, y, w, h);
+        flows.end(e);
+        if (!flows.has_new_views(e)) {
+            break;
+        }
+    }
+}
+
+// The deepest element at (x, y) that is shown there, or null.
+public fn hit(element e, float x, float y): ?element {
+    if (e.css_box.flows || e.css_box.layered) {
+        return layers.hit(e, x, y);
+    }
+    if (e.computed.display == css.display.none || !e.frame.contains(x, y)) {
+        return null;
+    }
+    if (e.inert) {
+        return e;
+    }
+    bool clips = e.computed.overflow != css.overflow.visible;
+    for (int i = e.children.length - 1; i >= 0; i--) {
+        ?element k = e.children.get(i);
+        if (k is element) {
+            if (clips && !e.frame.contains(x, y)) {
+                continue;
+            }
+            ?element found = hit(k, x, y);
+            if (found is element) {
+                return found;
+            }
+        }
+    }
+    return e;
+}

@@ -1,0 +1,295 @@
+// The plugin of the `regex` DSL (section 14.13): checks the pattern while
+// the program is compiled and makes it once, when the program starts.
+//
+//   pplc build plugins/regex.ppl -o regex
+//   pplc run -dsl:regex regex program.ppl
+import protocol;
+import protocol.{insert, inserted, answer, colored, dsl, helpful, offered, tip, word, literal, marks, mode, place, position, problem, serve, token};
+import std.regex.{bad_pattern, regex};
+
+class regex_dsl implements dsl, colored, helpful, inserted {
+    fn inserts(): array<insert> {
+        return [insert(title: "Regular expression", shortcut: "Shift+Alt+R")];
+    }
+
+    // Every set of flags is a mode, with the flags in this order.
+    fn modes(): array<mode> {
+        return ["", "i", "m", "s", "im", "is", "ms", "ims"].map(fn(string m) => mode(name: m, gives: "std.regex.regex"));
+    }
+
+    // After a `\`, a `(`, a `(?` and a `[:`.
+    fn offer(protocol.spot p): offered {
+        array<string> c = p.text.chars();
+        string before = c.slice(p.at < 4 ? 0 : p.at - 4, p.at).join("");
+        bool set = in_set(c, p.at);
+        array<word> out = [];
+        int back = 0;
+        if (slash_at(c, p.at - 1)) {
+            foreach (ESCAPES as k => about) {
+                if (!set || !"bBAz".contains(k)) {
+                    out.push(word(label: "\\" + k, insert: "\\" + k, detail: about, kind: "value"));
+                }
+            }
+            back = 1;
+        } elseif (set && before.ends_with("[:")) {
+            foreach (CLASSES as k => about) {
+                out.push(word(label: "[:" + k + ":]", insert: "[:" + k + ":]", detail: about, kind: "value"));
+            }
+            back = 2;
+        } elseif (!set && before.ends_with("(?")) {
+            foreach (GROUPS as k => about) {
+                out.push(word(label: k, insert: k, detail: about, kind: "value"));
+            }
+            back = 2;
+        }
+        return offered(words: out, back: back);
+    }
+
+    fn tip(protocol.spot p): ?tip {
+        array<string> c = p.text.chars();
+        string here = c.get(p.at) ?? "";
+        string next = c.get(p.at + 1) ?? "";
+        int slash = here == "\\" && !slash_at(c, p.at - 1) ? p.at : (slash_at(c, p.at - 1) ? p.at - 1 : -1);
+        if (slash >= 0) {
+            string k = c.get(slash + 1) ?? "";
+            if (k == "") {
+                return null;
+            }
+            string says = ESCAPES.get(k, k >= "0" && k <= "9" ? "" : (k.is_letter() ? "" : "The character `" + k + "` itself."));
+            return says == "" ? null : tip(head: "\\" + k, about: says, from: slash, to: slash + 2);
+        }
+        if (in_set(c, p.at) || here == "[") {
+            int from = p.at;
+            while (from > 0 && (c.get(from) ?? "") != "[" || in_set(c, from)) {
+                from--;
+            }
+            int to = p.at + 1;
+            while (to < c.length && in_set(c, to)) {
+                to++;
+            }
+            string all = c.slice(from, to).join("");
+            return tip(head: all, about: all.starts_with("[^") ? "One character that is none of these." : "One of these characters.", from: from, to: to);
+        }
+        if (here == "(") {
+            string start = c.slice(p.at, p.at + 4).join("");
+            foreach (GROUPS as k => about) {
+                if (start.starts_with(k)) {
+                    return tip(head: k, about: about, from: p.at, to: p.at + k.length);
+                }
+            }
+            int number = 1;
+            for (int i = 0; i < p.at; i++) {
+                bool counts = (c.get(i) ?? "") == "(" && !slash_at(c, i - 1) && !in_set(c, i);
+                bool named = counts && (c.get(i + 1) ?? "") == "?" && ((c.get(i + 2) ?? "") == "<" || (c.get(i + 2) ?? "") == "P");
+                number += counts && ((c.get(i + 1) ?? "") != "?" || named) ? 1 : 0;
+            }
+            return tip(head: "( … )", about: "Group {number}: `group({number})` of a match, and `${number}` in `replace`.", from: p.at, to: p.at + 1);
+        }
+        if (here == "\{") {
+            int to = p.at;
+            while (to < c.length && (c.get(to) ?? "") != "}") {
+                to++;
+            }
+            array<string> of = c.slice(p.at + 1, to).join("").split(",");
+            string low = of.first() ?? "";
+            string high = of.last() ?? "";
+            return tip(head: c.slice(p.at, to + 1).join(""), about: "What is before it, " + (of.length == 1 ? low + " times." : (high == "" ? low + " times or more." : low + " to " + high + " times.")), from: p.at, to: to + 1);
+        }
+        string says = SIGNS.get(here, "");
+        if (says == "" || here == "?" && (c.get(p.at - 1) ?? "") == "(") {
+            return null;
+        }
+        if ("*+?".contains(here) && next == "?") {
+            return tip(head: here + "?", about: says + " As few as will do.", from: p.at, to: p.at + 2);
+        }
+        if (here == "?" && "*+?}".contains(c.get(p.at - 1) ?? "x")) {
+            return tip(head: "?", about: "What is before it takes as few characters as will do.", from: p.at, to: p.at + 1);
+        }
+        return tip(head: here, about: says, from: p.at, to: p.at + 1);
+    }
+
+    // Groups and `|` are operators, and what repeats is a number.
+    fn tokens(string mode, string text): array<token> {
+        array<string> cs = text.chars();
+        marks m = new marks(cs);
+        bool set = false;
+        int i = 0;
+        while (i < cs.length) {
+            int from = i;
+            string c = cs.get(i) ?? "";
+            i++;
+            if (c == "\\") {
+                i++;
+                m.add(from, i, "keyword");
+            } elseif (set) {
+                set = c != "]" || (cs.get(from - 1) ?? "") == "[";
+                m.add(from, i, "string");
+            } elseif (c == "[") {
+                set = true;
+                m.add(from, i, "string");
+            } elseif (c == "(" || c == ")" || c == "|") {
+                if (c == "(" && (cs.get(i) ?? "") == "?") {
+                    // `(?:`, `(?=` or `(?<name>`.
+                    i += 2;
+                    if ((cs.get(i - 1) ?? "") == "<" && !"=!".contains(cs.get(i) ?? "=")) {
+                        while (i < cs.length && (cs.get(i) ?? "") != ">") {
+                            i++;
+                        }
+                        i++;
+                        m.add(from + 3, i - 1, "variable");
+                    }
+                    m.add(from, from + 3, "operator");
+                } else {
+                    m.add(from, i, "operator");
+                }
+            } elseif (c == "*" || c == "+" || c == "?") {
+                m.add(from, i, "number");
+            } elseif (c == "\{") {
+                while (i < cs.length && (cs.get(i - 1) ?? "") != "}") {
+                    i++;
+                }
+                m.add(from, i, "number");
+            } elseif (c == "^" || c == "$" || c == ".") {
+                m.add(from, i, "keyword");
+            }
+        }
+        return m.tokens();
+    }
+
+    fn expand(string mode, string text): answer {
+        array<string> chars = text.chars();
+        if (r = regex.compile(text, mode) is) {
+            error: {
+                int at = 0;
+                int length = 1;
+                if (r is bad_pattern) {
+                    at = r.at;
+                    length = r.length;
+                }
+                position p = place(chars, at);
+                return answer(problems: [problem(line: p.line, column: p.column, length: length, message: r.message)]);
+            }
+            default: {}
+        }
+        array<problem> problems = [];
+        int end = last_space(chars);
+        if (end >= 0) {
+            position p = place(chars, end);
+            problems.push(problem(
+                line: p.line,
+                column: p.column,
+                message: "the pattern ends in a space or a newline, which is part of it; take it away, or write `\\x20` or `\\n` if it is meant",
+                warning: true,
+            ));
+        }
+        string flags = mode == "" ? "" : ", " + literal(mode);
+        return answer(
+            code: "_.pattern",
+            declares: "final class _ \{ public static readonly std.regex.regex pattern = std.regex.regex.checked(" + literal(text) + flags + "); }",
+            problems: problems,
+        );
+    }
+}
+
+// Where a space, tab or newline at the end of the pattern is, or -1. One
+// with a `\` before it is there on purpose.
+fn last_space(array<string> chars): int {
+    int last = chars.length - 1;
+    if (!" \t\r\n".contains(chars.get(last) ?? "x")) {
+        return -1;
+    }
+    int slashes = 0;
+    while ((chars.get(last - 1 - slashes) ?? "") == "\\") {
+        slashes++;
+    }
+    return slashes % 2 == 1 ? -1 : last;
+}
+
+// ---------------------------------------------------------- for editors
+
+const map<string, string> ESCAPES = [
+    "d" => "A digit, 0 to 9.",
+    "D" => "No digit.",
+    "w" => "A letter, a digit or `_`, of ASCII.",
+    "W" => "None of the characters of `\\w`.",
+    "s" => "A space, a tab or an end of a line.",
+    "S" => "No space, tab or end of a line.",
+    "b" => "The start or the end of a word.",
+    "B" => "A place inside a word, or outside of any.",
+    "A" => "The start of the text.",
+    "z" => "The end of the text.",
+    "n" => "A new line.",
+    "t" => "A tab.",
+    "r" => "A carriage return.",
+    "p" => "A character of a kind: `\\pL` a letter, `\\p\{Lu}` a capital one, `\\pN` a digit.",
+    "x" => "A character by its number: `\\x41` or `\\x\{1F600}`.",
+];
+
+const map<string, string> CLASSES = [
+    "alpha" => "A letter.",
+    "digit" => "A digit.",
+    "alnum" => "A letter or a digit.",
+    "upper" => "A capital letter.",
+    "lower" => "A small letter.",
+    "space" => "A space, a tab or an end of a line.",
+    "blank" => "A space or a tab.",
+    "punct" => "A sign, as a comma.",
+    "xdigit" => "A digit of a hexadecimal number.",
+    "word" => "A letter, a digit or `_`.",
+];
+
+const map<string, string> GROUPS = [
+    "(?:" => "A group without a number.",
+    "(?<" => "A group with a name, as `(?<year>\\d+)`: `named(\"year\")` of a match.",
+    "(?i" => "Capital and small letters are the same from here on: `(?i)`.",
+];
+
+const map<string, string> SIGNS = [
+    "." => "Any character but a new line; with the mode `s` that too.",
+    "^" => "The start of the text; with the mode `m`, of a line.",
+    "$" => "The end of the text; with the mode `m`, of a line.",
+    "|" => "What is before it, or what is after it.",
+    "*" => "What is before it, any number of times, or not at all.",
+    "+" => "What is before it, once or more often.",
+    "?" => "What is before it, once or not at all.",
+];
+
+// Whether the character at `at` is a `\` that takes the next one.
+fn slash_at(array<string> c, int at): bool {
+    int n = 0;
+    while (at - n >= 0 && (c.get(at - n) ?? "") == "\\") {
+        n++;
+    }
+    return n % 2 == 1;
+}
+
+// Whether the character at `at` is in brackets, after the `[`.
+fn in_set(array<string> c, int at): bool {
+    bool set = false;
+    int from = 0;
+    int i = 0;
+    while (i < at && i < c.length) {
+        string x = c.get(i) ?? "";
+        if (x == "\\") {
+            i += 2;
+            continue;
+        }
+        if (set) {
+            if (x == "[" && (c.get(i + 1) ?? "") == ":") {
+                i += 2;
+                while (i < at && (c.get(i) ?? "") != "]") {
+                    i++;
+                }
+            } elseif (x == "]" && i > from + 1 && !(i == from + 2 && (c.get(from + 1) ?? "") == "^")) {
+                set = false;
+            }
+        } elseif (x == "[") {
+            set = true;
+            from = i;
+        }
+        i++;
+    }
+    return set;
+}
+
+try serve(new regex_dsl());

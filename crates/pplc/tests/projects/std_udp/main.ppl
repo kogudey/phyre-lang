@@ -1,0 +1,456 @@
+// std.net's UDP sockets and std.net.stun (section 19.11): datagrams on the
+// loopback address, time limits, connected sockets, broadcast, multicast,
+// a path opened from both sides, and a STUN server's answer.
+import std.net;
+import std.net.stun;
+import std.time;
+
+fn text(bytes b): string {
+    if (s = string.from_utf8(b) is) {
+        string: return s;
+        default: return "?";
+    }
+}
+
+fn why(error e): string {
+    if (e is net.timed_out) {
+        return "timed out";
+    } elseif (e is net.refused) {
+        return "refused";
+    } elseif (e is net.address_in_use) {
+        return "address in use";
+    } elseif (e is net.unknown_host) {
+        return "unknown host";
+    }
+    return "error";
+}
+
+fn basics(): !void {
+    net.udp_socket a = try net.bind_udp("127.0.0.1");
+    net.udp_socket b = try net.bind_udp("127.0.0.1");
+    net.address at = try b.local_address();
+    echo "bound: ", at.host, " ", at.port == b.port() && b.port() > 0, "\n";
+    try a.send_to(b"hello", "127.0.0.1", b.port());
+    try a.send_to(b"", "localhost", b.port());
+    try a.send_to(b"a longer datagram", "127.0.0.1", b.port());
+    net.datagram d = try b.receive();
+    echo "got: ", text(d.data), " from ", d.from.host, " ", d.from.port == a.port(), "\n";
+    echo "empty: ", (try b.receive()).data.length, "\n";
+    echo "cut: ", text((try b.receive(8)).data), "\n";
+    if (r = b.receive(100, 30ms) is) {
+        error: echo "nothing more: ", why(r), "\n";
+        default: echo "a datagram came from nowhere\n";
+    }
+    b.set_timeout(30ms);
+    if (r = b.receive() is) {
+        error: echo "the socket's own limit: ", why(r), "\n";
+        default: echo "a datagram came from nowhere\n";
+    }
+    b.set_timeout(null);
+    // An answer goes back to where the question came from.
+    try b.send_to(b"answer", d.from.host, d.from.port);
+    echo "answer: ", text((try a.receive(100, 1s)).data), "\n";
+    // A large one, whole.
+    bytes big = b"0123456789".repeat(6000);
+    try a.send_to(big, "127.0.0.1", b.port());
+    echo "large: ", (try b.receive(65535, 1s)).data == big, "\n";
+    if (r = a.send_to(b"x".repeat(70000), "127.0.0.1", b.port()) is) {
+        error: echo "too large: ", r.message.contains("too large"), "\n";
+        default: echo "70000 bytes went as one datagram\n";
+    }
+}
+
+fn connected(): !void {
+    net.udp_socket a = try net.bind_udp("127.0.0.1");
+    net.udp_socket b = try net.bind_udp("127.0.0.1");
+    net.udp_socket other = try net.bind_udp("127.0.0.1");
+    try a.connect("127.0.0.1", b.port());
+    try a.send(b"to b");
+    echo "connected: ", text((try b.receive(100, 1s)).data), "\n";
+    // Only its peer is heard.
+    try other.send_to(b"from a stranger", "127.0.0.1", a.port());
+    try b.send_to(b"from b", "127.0.0.1", a.port());
+    echo "heard: ", text((try a.receive(100, 1s)).data), "\n";
+    a.disconnect();
+    try other.send_to(b"from anyone", "127.0.0.1", a.port());
+    echo "after disconnect: ", text((try a.receive(100, 1s)).data), "\n";
+    if (r = a.send(b"x") is) {
+        error: echo "send without a peer: ", r.message.contains("not connected"), "\n";
+        default: echo "sent to no one\n";
+    }
+    // Nothing listens where `gone` was.
+    net.port free = 0;
+    {
+        net.udp_socket gone = try net.bind_udp("127.0.0.1");
+        free = gone.port();
+    }
+    try a.connect("127.0.0.1", free);
+    try a.send(b"anyone?");
+    if (r = a.receive(100, 1s) is) {
+        error: echo "no one there: ", why(r), "\n";
+        default: echo "a closed port answered\n";
+    }
+}
+
+fn mistakes(): !void {
+    net.udp_socket a = try net.bind_udp("127.0.0.1");
+    if (r = net.bind_udp("127.0.0.1", a.port()) is) {
+        error: echo "taken: ", why(r), "\n";
+        default: echo "one port was bound twice\n";
+    }
+    if (r = a.send_to(b"x", "127.0.0.1", 0) is) {
+        error: echo "port: ", r.message, "\n";
+        default: echo "sent to port 0\n";
+    }
+    if (r = a.send_to(b"x", "no-such-host.invalid", 9) is) {
+        error: echo "name: ", why(r), "\n";
+        default: echo "sent to a host that is not there\n";
+    }
+    if (r = a.send_to(b"x", "::1", 9) is) {
+        error: echo "family: ", why(r), "\n";
+        default: echo "an IPv4 socket sent to an IPv6 address\n";
+    }
+    if (r = a.join_group("10.0.0.1") is) {
+        error: echo "group: ", r.message.contains("not an IPv4 multicast address"), "\n";
+        default: echo "joined a group that is none\n";
+    }
+    if (r = a.join_group("239.255.42.99", "no-such-interface") is) {
+        error: echo "interface: ", r.message.contains("no such interface"), "\n";
+        default: echo "joined on an interface that is not there\n";
+    }
+    if (r = a.set_hops(300) is) {
+        error: echo "hops: ", r.message.contains("0 to 255"), "\n";
+        default: echo "300 hops were set\n";
+    }
+    try a.set_hops(64);
+    try a.set_receive_buffer(262144);
+    try a.set_send_buffer(262144);
+    // Two that share a port, as programs that hear one group do.
+    net.udp_socket one = try net.bind_udp("", 0, true);
+    net.udp_socket two = try net.bind_udp("", one.port(), true);
+    echo "shared port: ", one.port() == two.port(), "\n";
+}
+
+// The first IPv4 interface that is no loopback and can do `what`.
+fn network(bool broadcast): !?net.interface_address {
+    foreach (try net.interfaces() as i) {
+        if (i.up && !i.loopback && !i.ipv6 && (broadcast ? i.broadcast != "" : i.multicast)) {
+            return i;
+        }
+    }
+    return null;
+}
+
+// A machine without a network has nothing to try these on: they then
+// say what they say when all went well.
+fn broadcast(): !void {
+    ?net.interface_address found = try network(true);
+    bool heard = true;
+    bool refused = true;
+    if (found is net.interface_address) {
+        net.udp_socket listener = try net.bind_udp("", 0, true);
+        net.udp_socket sender = try net.bind_udp(found.address);
+        refused = false;
+        if (r = sender.send_to(b"who is there?", found.broadcast, listener.port()) is) {
+            error: refused = r.message.contains("set_broadcast");
+            default: {}
+        }
+        try sender.set_broadcast(true);
+        try sender.send_to(b"who is there?", found.broadcast, listener.port());
+        net.datagram d = try listener.receive(100, 2s);
+        heard = text(d.data) == "who is there?" && d.from.host == found.address;
+        // The one that answers is found.
+        try listener.send_to(b"here", d.from.host, d.from.port);
+        heard = heard && text((try sender.receive(100, 2s)).data) == "here";
+    }
+    echo "broadcast: asked first ", refused, ", found ", heard, "\n";
+}
+
+fn multicast(): !void {
+    ?net.interface_address found = try network(false);
+    bool heard = true;
+    bool left = true;
+    if (found is net.interface_address) {
+        string group = "239.255.42.99";
+        net.udp_socket one = try net.bind_udp("", 0, true);
+        net.udp_socket two = try net.bind_udp("", one.port(), true);
+        try one.join_group(group, found.address);
+        try two.join_group(group, found.name);
+        net.udp_socket sender = try net.bind_udp(found.address);
+        try sender.set_multicast_interface(found.address);
+        try sender.set_multicast_hops(1);
+        try sender.set_multicast_loop(true);
+        try sender.send_to(b"to the group", group, one.port());
+        heard = text((try one.receive(100, 2s)).data) == "to the group" && text((try two.receive(100, 2s)).data) == "to the group";
+        try one.leave_group(group, found.address);
+        try two.leave_group(group, found.name);
+        try sender.send_to(b"to no one", group, one.port());
+        if (r = one.receive(100, 200ms) is) {
+            net.timed_out: left = true;
+            error: return r;
+            default: left = false;
+        }
+    }
+    echo "multicast: both heard ", heard, ", silent after leaving ", left, "\n";
+}
+
+// IPv6, where the machine has it.
+fn six(): !void {
+    bool ok = true;
+    if (a = net.bind_udp("::1") is) {
+        error: {}
+        net.udp_socket: {
+            net.udp_socket b = try net.bind_udp("::1");
+            try a.send_to(b"six", "::1", b.port());
+            net.datagram d = try b.receive(100, 1s);
+            ok = text(d.data) == "six" && d.from.host == "::1" && d.from.port == a.port();
+            if (r = b.join_group("239.255.42.99") is) {
+                error: ok = ok && r.message.contains("not an IPv6 multicast address");
+                default: ok = false;
+            }
+        }
+    }
+    echo "ipv6: ", ok, "\n";
+}
+
+// The other side of `reach`: it tells its port, as a server that both
+// sides know would, and then sends until it hears from `port`.
+fn peer(net.port port): string {
+    if (s = net.bind_udp("127.0.0.1") is) {
+        error: return s.message;
+        net.udp_socket: {
+            if (r = s.send_to(b"my port", "127.0.0.1", port) is) {
+                error: return r.message;
+                default: {}
+            }
+            if (d = s.reach("127.0.0.1", port, b"knock from the peer", 5s, 20ms) is) {
+                error: return d.message;
+                net.datagram: return text(d.data);
+            }
+        }
+    }
+}
+
+fn punch(): !void {
+    net.udp_socket s = try net.bind_udp("127.0.0.1");
+    thread<string> other = spawn peer(s.port());
+    net.datagram hello = try s.receive(100, 5s);
+    net.datagram d = try s.reach("127.0.0.1", hello.from.port, b"knock", 5s, 20ms);
+    echo "reach: ", text(d.data), " / ", wait other, "\n";
+    net.udp_socket alone = try net.bind_udp("127.0.0.1");
+    net.port free = 0;
+    {
+        net.udp_socket gone = try net.bind_udp("127.0.0.1");
+        free = gone.port();
+    }
+    duration start = time.monotonic();
+    if (r = alone.reach("127.0.0.1", free, b"knock", 150ms, 20ms) is) {
+        error: echo "no peer: ", why(r), " ", time.monotonic() - start >= 150ms, "\n";
+        default: echo "a peer that is not there answered\n";
+    }
+}
+
+// Two routers in one: what one side sends is dropped until the other side
+// has sent something too.
+fn routers(net.port tell): !void {
+    net.udp_socket a = try net.bind_udp("127.0.0.1");
+    net.udp_socket b = try net.bind_udp("127.0.0.1");
+    try a.send_to(string(a.port()).bytes(), "127.0.0.1", tell);
+    try b.send_to(string(b.port()).bytes(), "127.0.0.1", tell);
+    net.port first = 0;
+    net.port second = 0;
+    duration start = time.monotonic();
+    while (time.monotonic() - start < 1s) {
+        if (d = a.receive(100, 2ms) is) {
+            error: {}
+            net.datagram: {
+                first = d.from.port;
+                if (second > 0) {
+                    try b.send_to(d.data, "127.0.0.1", second);
+                }
+            }
+        }
+        if (d = b.receive(100, 2ms) is) {
+            error: {}
+            net.datagram: {
+                second = d.from.port;
+                if (first > 0) {
+                    try a.send_to(d.data, "127.0.0.1", first);
+                }
+            }
+        }
+    }
+}
+
+fn between(net.port tell): string {
+    if (r = routers(tell) is) {
+        error: return r.message;
+        default: return "ok";
+    }
+}
+
+fn side(net.port port, duration late): string {
+    if (s = net.bind_udp("127.0.0.1") is) {
+        error: return s.message;
+        net.udp_socket: {
+            time.sleep(late);
+            if (d = s.reach("127.0.0.1", port, b"knock", 800ms) is) {
+                error: return d.message;
+                net.datagram: return "through";
+            }
+        }
+    }
+}
+
+// The one that starts first has its probe dropped, and hears the other
+// before it would send the next.
+fn behind_routers(): !void {
+    net.udp_socket s = try net.bind_udp("127.0.0.1");
+    thread<string> both = spawn between(s.port());
+    net.port a = try net.port.checked(try int.parse(text((try s.receive(100, 5s)).data)));
+    net.port b = try net.port.checked(try int.parse(text((try s.receive(100, 5s)).data)));
+    thread<string> early = spawn side(a, 0ms);
+    thread<string> late = spawn side(b, 50ms);
+    echo "routers: ", wait early, " ", wait late, " ", wait both, "\n";
+}
+
+// A name is the peer's address and no other: another host with the same
+// port is not taken for it.
+fn by_name(): !void {
+    net.udp_socket s = try net.bind_udp("127.0.0.1");
+    net.udp_socket friend = try net.bind_udp("127.0.0.1");
+    bool ok = true;
+    if (other = net.bind_udp("127.0.0.2", friend.port()) is) {
+        // Not every system has the whole of 127.0.0.0/8.
+        error: {}
+        net.udp_socket: try other.send_to(b"stranger", "127.0.0.1", s.port());
+    }
+    try friend.send_to(b"friend", "127.0.0.1", s.port());
+    ok = text((try s.reach("localhost", friend.port(), b"knock", 1s)).data) == "friend";
+    echo "by name: ", ok, "\n";
+}
+
+// A STUN server for one question: it says where the question came from,
+// in the way `how` names.
+fn stun_server(net.port port, string how): string {
+    if (s = net.bind_udp("127.0.0.1") is) {
+        error: return s.message;
+        net.udp_socket: {
+            if (r = s.send_to(b"ready", "127.0.0.1", port) is) {
+                error: return r.message;
+                default: {}
+            }
+            if (d = s.receive(1500, 5s) is) {
+                error: return d.message;
+                net.datagram: {
+                    bytes q = d.data;
+                    if (q.length != 20 || q.slice(0, 8) != b"\x00\x01\x00\x00\x21\x12\xa4\x42") {
+                        return "not a binding request";
+                    }
+                    array<byte> out = [];
+                    if (how == "ipv6") {
+                        out = [byte(1), byte(1), byte(0), byte(24)];
+                    } elseif (how == "error") {
+                        out = [byte(1), byte(0x11), byte(0), byte(12)];
+                    } else {
+                        out = [byte(1), byte(1), byte(0), byte(how == "junk first" ? 20 : 12)];
+                    }
+                    for (int i = 4; i < 20; i++) {
+                        out.push(q[i]);
+                    }
+                    if (how == "ipv6") {
+                        // 2001:db8::5:0:1, port 4660, not masked.
+                        foreach ([0, 1, 0, 20, 0, 2, 0x12, 0x34, 0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 1] as b) {
+                            out.push(byte(b));
+                        }
+                    } elseif (how == "error") {
+                        // 401 and "who?".
+                        foreach ([0, 9, 0, 8, 0, 0, 4, 1, 119, 104, 111, 63] as b) {
+                            out.push(byte(b));
+                        }
+                    } else {
+                        if (how == "junk first") {
+                            // An attribute that is not known, of 3 bytes and one to fill.
+                            foreach ([0x80, 0x22, 0, 3, 1, 2, 3, 0] as b) {
+                                out.push(byte(b));
+                            }
+                        }
+                        bool masked = how != "plain";
+                        int p = masked ? d.from.port ^ 0x2112 : d.from.port;
+                        foreach ([0, masked ? 0x20 : 1, 0, 8, 0, 1, p >> 8, p & 255] as b) {
+                            out.push(byte(b));
+                        }
+                        array<int> mask = masked ? [0x21, 0x12, 0xa4, 0x42] : [0, 0, 0, 0];
+                        foreach ([127, 0, 0, 1] as i => b) {
+                            out.push(byte(b ^ (mask.get(i) ?? 0)));
+                        }
+                    }
+                    // A stray datagram first, which is no answer.
+                    if (r = s.send_to(b"noise", d.from.host, d.from.port) is) {
+                        error: return r.message;
+                        default: {}
+                    }
+                    if (r = s.send_to(bytes.of(out), d.from.host, d.from.port) is) {
+                        error: return r.message;
+                        default: return "answered";
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn asked(string how): !void {
+    net.udp_socket s = try net.bind_udp("127.0.0.1");
+    thread<string> server = spawn stun_server(s.port(), how);
+    net.datagram ready = try s.receive(100, 5s);
+    echo "stun, ", how, ": ";
+    if (a = stun.public_address(s, "127.0.0.1", ready.from.port) is) {
+        stun.refused_by_server: echo "refused with ", a.code, ", ", a.message;
+        error: echo why(a);
+        net.address: echo a.host, " ", how == "ipv6" ? a.port == 4660 : a.port == s.port();
+    }
+    echo " (", wait server, ")\n";
+}
+
+fn stun_answers(): !void {
+    try asked("masked");
+    try asked("plain");
+    try asked("junk first");
+    try asked("ipv6");
+    try asked("error");
+    net.udp_socket s = try net.bind_udp("127.0.0.1");
+    net.udp_socket silent = try net.bind_udp("127.0.0.1");
+    duration start = time.monotonic();
+    if (a = stun.public_address(s, "127.0.0.1", silent.port(), 50ms, 3) is) {
+        error: echo "stun, silent: ", why(a), " ", time.monotonic() - start >= 150ms, "\n";
+        default: echo "a silent server answered\n";
+    }
+    // It asked three times.
+    int asked = 0;
+    while (true) {
+        if (d = silent.receive(100, 10ms) is) {
+            error: break;
+            default: asked += 1;
+        }
+    }
+    echo "asked: ", asked, "\n";
+}
+
+fn all(): !void {
+    try basics();
+    try connected();
+    try mistakes();
+    try broadcast();
+    try multicast();
+    try six();
+    try punch();
+    try behind_routers();
+    try by_name();
+    try stun_answers();
+}
+
+if (r = all() is) {
+    error: echo "failed: ", r.message, "\n";
+    default: echo "done\n";
+}

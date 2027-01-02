@@ -1,0 +1,684 @@
+// Prints a syntax tree and its errors exactly as `pplc ast` does in the
+// Rust compiler (crates/pplc/src/ast.rs), so the two parsers can be
+// compared byte for byte.
+//
+// Each node is one line, `tag lo-hi` and then any plain values, with its
+// children on the lines after it, indented two more spaces. A missing
+// optional child is the line `-`; a list is the line `name N` with its
+// items under it.
+import syntax.token.{a_token, kind, token, token_extra, dsl_block, lexed, diag};
+import syntax.ast.{nk, node, tree};
+import syntax.parser.{parser};
+import syntax.dump;
+
+// What is still to be printed at an indent: a node, or with `node` -1 a
+// line of text.
+record job {
+    int ind;
+    int node;
+    string text;
+}
+
+// `expand` does not print a node's children itself, since a tree may be
+// thousands of levels deep and each level would need room on the stack.
+// It lists what to print in `next`, and `print` works through that.
+class printer {
+    int ind = 0;
+    array<job> next = [];
+    construct(public tree t, public lexed lx) {}
+
+    fn print(int root) {
+        this.node(root);
+        // The last item is the next one to print.
+        array<job> todo = [];
+        while (true) {
+            ?job n = this.next.pop();
+            while (n is job) {
+                todo.push(n);
+                n = this.next.pop();
+            }
+            ?job j = todo.pop();
+            if (j is null) {
+                return;
+            }
+            if (j.node < 0) {
+                echo " ".repeat(j.ind), j.text, "\n";
+            } else {
+                this.ind = j.ind;
+                this.expand(j.node);
+            }
+        }
+    }
+
+    fn line(string s) {
+        this.next.push(job(ind: this.ind, node: -1, text: s));
+    }
+
+    fn node(int i) {
+        this.next.push(job(ind: this.ind, node: i, text: ""));
+    }
+
+    fn at(node n, string tag, string extra): string {
+        return tag + " " + string(n.lo) + "-" + string(n.hi) + extra;
+    }
+
+    // A node with a span, its children printed by `kids`.
+    fn open(string head) {
+        this.line(head);
+        this.ind += 2;
+    }
+
+    fn close() {
+        this.ind -= 2;
+    }
+
+    fn opt(int i) {
+        if (i < 0) {
+            this.line("-");
+        } else {
+            this.node(i);
+        }
+    }
+
+    // `name N` and the items under it.
+    fn list(string name, int l) {
+        int n = this.t.count(l);
+        this.line(name + " " + string(n));
+        this.ind += 2;
+        this.each(l);
+        this.ind -= 2;
+    }
+
+    // The items of a list, at this indent.
+    fn each(int l) {
+        int n = this.t.count(l);
+        for (int i = 0; i < n; i += 1) {
+            this.node(this.t.item(l, i));
+        }
+    }
+
+    fn doc(node n) {
+        if ((n.f & 2) != 0) {
+            this.line("doc " + dump.quote(n.text));
+        } else {
+            this.line("-");
+        }
+    }
+
+    fn mods(int l) {
+        string s = "mods";
+        int n = this.t.count(l);
+        for (int i = 0; i < n; i += 1) {
+            node m = this.t.get(this.t.item(l, i));
+            s += " " + m.text + "@" + string(m.lo) + "-" + string(m.hi);
+        }
+        this.line(s);
+    }
+
+    fn tok(int i): token {
+        return this.lx.tokens.get(i) ?? a_token(kind.eof, lo: 0, hi: 0);
+    }
+
+    fn extra(token t): token_extra {
+        if (t.extra >= 0) {
+            ?token_extra x = this.lx.extras.get(t.extra);
+            if (x is token_extra) {
+                return x;
+            }
+        }
+        return new token_extra();
+    }
+
+    fn dsl_of(token t): string {
+        ?dsl_block b = this.extra(t).block;
+        if (b is dsl_block) {
+            return dump.dsl_text(b);
+        }
+        return "";
+    }
+
+    fn or_dash(string s): string {
+        return s.is_empty() ? "-" : s;
+    }
+
+    fn expand(int i) {
+        node n = this.t.get(i);
+        if (n.k ==) {
+            nk.list: this.each(i);
+            nk.id: this.line(this.at(n, "id", " " + n.text));
+            nk.qual: {
+                this.open(this.at(n, "qual", ""));
+                this.each(n.a);
+                this.close();
+            }
+            nk.file: {
+                this.open("file");
+                this.opt(n.a);
+                this.opt(n.b);
+                this.list("imports", n.c);
+                this.list("items", n.d);
+                this.close();
+            }
+            nk.unsafe_mod: this.line(this.at(n, "unsafe", ""));
+            nk.import_decl: {
+                this.open(this.at(n, "import", ""));
+                this.node(n.a);
+                if (n.b < 0) {
+                    this.line("-");
+                } else {
+                    this.list("names", n.b);
+                }
+                this.opt(n.c);
+                this.close();
+            }
+            nk.iname: {
+                this.open("name");
+                this.node(n.a);
+                this.opt(n.b);
+                this.close();
+            }
+            nk.annot: {
+                this.open(this.at(n, "annot", ""));
+                this.node(n.a);
+                if (n.d >= 0) {
+                    this.node(n.d);
+                }
+                if (n.b < 0) {
+                    this.line("-");
+                } else {
+                    this.list("args", n.b);
+                }
+                this.list("names", n.c);
+                this.close();
+            }
+            nk.item: {
+                this.open(this.at(n, "item", (n.f & 1) != 0 ? " pub" : ""));
+                this.doc(n);
+                this.list("annots", n.a);
+                this.opt(n.b);
+                this.node(n.c);
+                this.close();
+            }
+            nk.exportc: this.line(this.at(n, "exportc", ""));
+            nk.record_decl: {
+                string k = " plain";
+                if (n.f == 1) {
+                    k = " error";
+                } elseif (n.f == 2) {
+                    k = " attribute";
+                }
+                this.open(this.at(n, "record", k));
+                this.node(n.a);
+                this.list("tparams", n.b);
+                this.list("members", n.c);
+                this.close();
+            }
+            nk.class_decl: {
+                string k = (n.f & 1) != 0 ? " resource" : " class";
+                if ((n.f & 2) != 0) {
+                    k += " abstract";
+                }
+                if ((n.f & 4) != 0) {
+                    k += " final";
+                }
+                if ((n.f & 8) != 0) {
+                    k += " shared";
+                }
+                this.open(this.at(n, "class", k));
+                this.node(n.a);
+                this.list("tparams", n.b);
+                this.opt(n.c);
+                this.list("implements", n.d);
+                this.list("members", n.e);
+                this.close();
+            }
+            nk.interface_decl: {
+                this.open(this.at(n, "interface", ""));
+                this.node(n.a);
+                this.list("tparams", n.b);
+                this.list("methods", n.c);
+                this.close();
+            }
+            nk.fninterface: {
+                this.open(this.at(n, "fninterface", ""));
+                this.node(n.a);
+                this.list("tparams", n.b);
+                this.list("params", n.c);
+                this.opt(n.d);
+                this.close();
+            }
+            nk.enum_decl: {
+                this.open(this.at(n, "enum", ""));
+                this.node(n.a);
+                this.opt(n.b);
+                this.list("cases", n.c);
+                this.close();
+            }
+            nk.case_decl: {
+                this.open("case");
+                this.node(n.a);
+                this.opt(n.b);
+                this.close();
+            }
+            nk.alias: this.kids(this.at(n, "alias", ""), n.a, n.b);
+            nk.extern_block: {
+                this.open(this.at(n, "extern", ""));
+                this.text_val("library", n.a);
+                this.text_val("header", n.b);
+                this.list("fns", n.c);
+                this.close();
+            }
+            nk.text_val: this.line(dump.quote(n.text));
+            nk.externfn: {
+                this.open(this.at(n, "externfn", n.f == 1 ? " noresource" : ""));
+                this.node(n.a);
+                this.close();
+            }
+            nk.extend_decl: {
+                this.open(this.at(n, "extend", ""));
+                this.list("tparams", n.a);
+                this.node(n.b);
+                this.list("methods", n.c);
+                this.close();
+            }
+            nk.test_decl: {
+                this.open("test " + dump.quote(n.text));
+                this.node(n.a);
+                this.close();
+            }
+            nk.static_item: {
+                this.open("static");
+                this.node(n.a);
+                this.close();
+            }
+            nk.mod_word: this.line(n.text);
+            nk.tparam: {
+                this.open("tparam");
+                this.node(n.a);
+                this.opt(n.b);
+                this.close();
+            }
+            nk.param: {
+                this.open(this.at(n, "param", n.f == 1 ? " variadic" : ""));
+                this.mods(n.a);
+                this.node(n.b);
+                this.node(n.c);
+                this.opt(n.d);
+                this.close();
+            }
+            nk.fn_decl: {
+                this.open(this.at(n, "fn", ""));
+                this.node(n.a);
+                this.list("tparams", n.b);
+                this.list("params", n.c);
+                this.opt(n.d);
+                this.opt(n.e);
+                this.close();
+            }
+            nk.const_decl: {
+                this.open(this.at(n, "const", ""));
+                this.node(n.a);
+                this.node(n.b);
+                this.opt(n.c);
+                this.close();
+            }
+            nk.member: {
+                this.open(this.at(n, "member", ""));
+                this.doc(n);
+                this.list("annots", n.a);
+                this.mods(n.b);
+                this.node(n.c);
+                this.close();
+            }
+            nk.field: {
+                this.open("field");
+                this.node(n.a);
+                this.node(n.b);
+                this.opt(n.c);
+                this.close();
+            }
+            nk.construct_m: {
+                this.open("construct");
+                this.list("params", n.a);
+                if (n.c >= 0) {
+                    this.node(n.c);
+                }
+                this.node(n.b);
+                this.close();
+            }
+            nk.init_m: this.kids("init", n.a, -2);
+            nk.staticblock: this.kids("staticblock", n.a, -2);
+            nk.destruct_m: this.kids("destruct", n.a, -2);
+            nk.use_m: this.line("use " + this.dsl_of(this.tok(n.a)));
+            nk.named: {
+                this.open(this.at(n, "named", ""));
+                this.node(n.a);
+                this.list("args", n.b);
+                this.close();
+            }
+            nk.fixed: {
+                this.open(this.at(n, "fixed", n.f == 1 ? " const" : " " + n.text));
+                this.node(n.a);
+                if (n.f == 1) {
+                    this.node(n.b);
+                }
+                this.close();
+            }
+            nk.union_t: {
+                this.open(this.at(n, "union", ""));
+                this.each(n.a);
+                this.close();
+            }
+            nk.prefix: this.kids(this.at(n, "prefix", " " + n.text), n.a, -2);
+            nk.fnty: {
+                this.open(this.at(n, "fnty", ""));
+                this.list("params", n.a);
+                this.node(n.b);
+                this.close();
+            }
+            nk.tnull: this.line(this.at(n, "tnull", ""));
+            nk.tundefined: this.line(this.at(n, "tundefined", ""));
+            nk.terror: this.line(this.at(n, "terror", ""));
+            nk.tvoid: this.line(this.at(n, "tvoid", ""));
+            nk.telided: this.line(this.at(n, "telided", ""));
+            nk.tparen: this.kids(this.at(n, "tparen", ""), n.a, -2);
+            nk.block: {
+                this.open(this.at(n, "block", ""));
+                this.each(n.a);
+                this.close();
+            }
+            nk.var_s: {
+                this.open(this.at(n, "var", n.f == 1 ? " shared" : ""));
+                this.opt(n.a);
+                this.node(n.b);
+                this.opt(n.c);
+                this.close();
+            }
+            nk.if_s: {
+                this.open(this.at(n, "if", ""));
+                this.each(n.a);
+                this.opt(n.b);
+                this.close();
+            }
+            nk.branch: this.kids("branch", n.a, n.b);
+            nk.while_s: this.kids(this.at(n, "while", ""), n.a, n.b);
+            nk.do_s: this.kids(this.at(n, "do", ""), n.a, n.b);
+            nk.for_s: {
+                this.open(this.at(n, "for", ""));
+                this.opt(n.a);
+                this.opt(n.b);
+                this.opt(n.c);
+                this.node(n.d);
+                this.close();
+            }
+            nk.foreach_s: {
+                this.open(this.at(n, "foreach", ""));
+                this.node(n.a);
+                this.opt(n.b);
+                this.node(n.c);
+                this.node(n.d);
+                this.close();
+            }
+            nk.return_s: {
+                this.open(this.at(n, "return", ""));
+                this.opt(n.a);
+                this.close();
+            }
+            nk.break_s: this.line(this.at(n, "break", n.f < 0 ? " -" : " " + string(n.f)));
+            nk.continue_s: this.line(this.at(n, "continue", n.f < 0 ? " -" : " " + string(n.f)));
+            nk.echo_s: {
+                this.open(this.at(n, "echo", ""));
+                this.each(n.a);
+                this.close();
+            }
+            nk.wait_s: {
+                this.open(this.at(n, "wait", ""));
+                this.each(n.a);
+                this.close();
+            }
+            nk.discard_s: this.kids(this.at(n, "discard", ""), n.a, -2);
+            nk.close_s: this.kids(this.at(n, "close", ""), n.a, -2);
+            nk.assign: this.kids(this.at(n, "assign", " " + n.text), n.a, n.b);
+            nk.discardassign: this.kids(this.at(n, "discardassign", " " + n.text), n.a, n.b);
+            nk.wrapping_s: this.kids(this.at(n, "wrapping", ""), n.a, -2);
+            nk.sexpr: this.kids(this.at(n, "sexpr", ""), n.a, -2);
+            nk.lock_s: this.kids(this.at(n, "lock", ""), n.a, n.b);
+            nk.lockx: this.kids(this.at(n, "lockx", ""), n.a, n.b);
+            nk.lockhead: {
+                string k = "";
+                if ((n.f & 1) != 0) {
+                    k += " try";
+                }
+                if ((n.f & 2) != 0) {
+                    k += " read";
+                }
+                if ((n.f & 4) != 0) {
+                    k += " paren";
+                }
+                this.open(this.at(n, "lockhead", k));
+                this.opt(n.a);
+                this.list("targets", n.b);
+                this.close();
+            }
+            nk.select_s: {
+                this.open(this.at(n, "select", ""));
+                this.each(n.a);
+                this.close();
+            }
+            nk.selarm: this.kids(this.at(n, "selarm", ""), n.a, n.b);
+            nk.op_arm: {
+                this.open("op");
+                this.opt(n.a);
+                this.opt(n.b);
+                this.node(n.c);
+                this.close();
+            }
+            nk.bind: {
+                this.open("bind");
+                this.opt(n.a);
+                this.node(n.b);
+                this.close();
+            }
+            nk.timeout_arm: this.kids("timeout", n.a, -2);
+            nk.default_arm, nk.default_label: this.line("default");
+            nk.elided_s, nk.elided_e: this.line(this.at(n, "elided", ""));
+            nk.int_e: {
+                token t = this.tok(n.a);
+                string v = this.extra(t).big;
+                if (v.is_empty()) {
+                    v = string(t.value);
+                }
+                this.line(this.at(n, "int", " " + v + " " + this.or_dash(t.suffix())));
+            }
+            nk.float_e: {
+                token t = this.tok(n.a);
+                this.line(this.at(n, "float", " " + t.text + " " + this.or_dash(t.suffix())));
+            }
+            nk.dur: {
+                token t = this.tok(n.a);
+                string v = this.extra(t).big;
+                if (v.is_empty()) {
+                    v = string(t.value);
+                }
+                this.line(this.at(n, "dur", " " + v + " " + t.suffix()));
+            }
+            nk.bool_e: this.line(this.at(n, "bool", n.f == 1 ? " true" : " false"));
+            nk.null_e: this.line(this.at(n, "null", ""));
+            nk.undefined_e: this.line(this.at(n, "undefined", ""));
+            nk.str_e: this.line(this.at(n, "str", dump.str_parts(this.extra(this.tok(n.a)).parts)));
+            nk.raw: this.line(this.at(n, "raw", " " + dump.quote(this.tok(n.a).text)));
+            nk.bytes_e: this.line(this.at(n, "bytes", " " + dump.bytes_hex(this.extra(this.tok(n.a)).data)));
+            nk.ident: this.line(this.at(n, "ident", " " + n.text));
+            nk.this_e: this.line(this.at(n, "this", ""));
+            nk.parent_e: this.line(this.at(n, "parent", ""));
+            nk.array_e: {
+                this.open(this.at(n, "array", ""));
+                this.each(n.a);
+                this.close();
+            }
+            nk.map_e: {
+                this.open(this.at(n, "map", ""));
+                this.each(n.a);
+                this.close();
+            }
+            nk.pair: this.kids("pair", n.a, n.b);
+            nk.unary: this.kids(this.at(n, "unary", " " + n.text), n.a, -2);
+            nk.binary: this.kids(this.at(n, "binary", " " + n.text), n.a, n.b);
+            nk.is_e: this.kids(this.at(n, "is", ""), n.a, n.b);
+            nk.ternary: {
+                this.open(this.at(n, "ternary", ""));
+                this.node(n.a);
+                this.node(n.b);
+                this.node(n.c);
+                this.close();
+            }
+            nk.member_e: this.kids(this.at(n, "member", ""), n.a, n.b);
+            nk.generic: {
+                this.open(this.at(n, "generic", ""));
+                this.node(n.a);
+                this.list("targs", n.b);
+                this.close();
+            }
+            nk.call, nk.new_e: {
+                this.open(this.at(n, n.k == nk.call ? "call" : "new", ""));
+                this.node(n.a);
+                this.list("targs", n.b);
+                this.list("args", n.c);
+                this.close();
+            }
+            nk.index_e: {
+                this.open(this.at(n, "index", ""));
+                this.node(n.a);
+                this.node(n.b);
+                if (n.c >= 0) {
+                    this.node(n.c);
+                }
+                this.close();
+            }
+            nk.optchain: this.kids(this.at(n, "optchain", ""), n.a, n.b);
+            nk.chainhole: this.line(this.at(n, "hole", ""));
+            nk.slice_e: {
+                this.open(this.at(n, "slice", ""));
+                this.node(n.a);
+                this.opt(n.b);
+                this.opt(n.c);
+                this.close();
+            }
+            nk.bound: {
+                node x = this.t.get(n.a);
+                this.open(this.at(x, n.f == 1 ? "fromend" : "bound", ""));
+                this.node(n.a);
+                this.close();
+            }
+            nk.with_e: {
+                this.open(this.at(n, "with", ""));
+                this.node(n.a);
+                this.list("fields", n.b);
+                this.close();
+            }
+            nk.try_e: {
+                this.open(this.at(n, "try", ""));
+                this.node(n.a);
+                if (n.b >= 0) {
+                    this.open(this.at(this.t.get(n.b), n.f == 2 ? "as" : "wrap", ""));
+                    this.node(n.b);
+                    this.close();
+                }
+                this.close();
+            }
+            nk.move_e: this.kids(this.at(n, "move", ""), n.a, -2);
+            nk.waitx: this.kids(this.at(n, "waitx", ""), n.a, -2);
+            nk.spawn: this.kids(this.at(n, "spawn", ""), n.a, -2);
+            nk.paren: this.kids(this.at(n, "paren", ""), n.a, -2);
+            nk.spawnblock: {
+                this.open(this.at(n, "spawnblock", ""));
+                this.node(n.a);
+                this.list("captures", n.b);
+                this.close();
+            }
+            nk.capture: this.kids(n.f == 1 ? "capture move" : "capture", n.a, -2);
+            nk.closure: {
+                this.open(this.at(n, "closure", ""));
+                this.list("params", n.a);
+                this.opt(n.b);
+                this.node(n.c);
+                this.list("captures", n.d);
+                this.close();
+            }
+            nk.match_e: {
+                this.open(this.at(n, "match", ""));
+                this.node(n.a);
+                this.list("arms", n.b);
+                this.close();
+            }
+            nk.check_e: {
+                this.open(this.at(n, "check", ""));
+                this.opt(n.a);
+                this.node(n.b);
+                this.list("arms", n.c);
+                this.close();
+            }
+            nk.arm: this.kids(this.at(n, "arm", ""), n.a, n.b);
+            nk.types_label: {
+                this.open("types");
+                this.each(n.a);
+                this.close();
+            }
+            nk.values_label: {
+                this.open("values");
+                this.each(n.a);
+                this.close();
+            }
+            nk.dsl_e: this.line(this.at(n, "dsl", " " + this.dsl_of(this.tok(n.a))));
+            nk.error_e: this.line(this.at(n, "error", ""));
+            nk.arg: {
+                this.open(this.at(n, "arg", n.f == 1 ? " move" : (n.f == 2 ? " spread" : "")));
+                this.opt(n.a);
+                this.node(n.b);
+                this.close();
+            }
+            nk.finit: this.kids("finit", n.a, n.b);
+        }
+    }
+
+    // `head` and one or two children; -2 for no second child.
+    fn kids(string head, int a, int b) {
+        this.open(head);
+        this.node(a);
+        if (b != -2) {
+            this.node(b);
+        }
+        this.close();
+    }
+
+    fn text_val(string name, int i) {
+        if (i < 0) {
+            this.line("-");
+        } else {
+            this.line(name + " " + dump.quote(this.t.get(i).text));
+        }
+    }
+}
+
+// Every lexer and parser error, ordered by place as the Rust compiler
+// orders them.
+fn errors(lexed l, parser p): array<diag> {
+    array<diag> all = [];
+    foreach (l.diags as d) {
+        all.push(d);
+    }
+    foreach (p.diags as d) {
+        all.push(d);
+    }
+    all.sort(fn(diag a, diag b) => a.lo != b.lo ? a.lo <=> b.lo : a.hi <=> b.hi);
+    return all;
+}
+
+// Writes the tree and the errors to standard output.
+fn print(lexed l, parser p) {
+    printer w = new printer(p.t, l);
+    w.print(p.t.root);
+    foreach (errors(l, p) as d) {
+        echo "error ", d.lo, " ", d.hi, " ", dump.quote(d.message), "\n";
+    }
+}

@@ -1,0 +1,461 @@
+@hosting_safe;
+
+// std.xml (section 19.37): reads and writes XML 1.0 as a tree. Nothing outside of the text is
+// ever read, and entities that a document makes itself are errors, so neither files of the
+// server nor all of its memory can be had with one.
+import std.encoding;
+
+// The text is no XML: `at_line` is where, from 1.
+public error record bad_xml {
+    int at_line;
+}
+
+// What stands in an element: another one, or text.
+public type node = element|string;
+
+// How deep elements may stand in each other.
+const int DEEPEST = 1000;
+
+public class element {
+    // As it is written, with its prefix: `atom:link`.
+    public string name;
+    public map<string, string> attributes = [];
+    public array<node> children = [];
+    // The address of the namespace that the name is in, or "", for one that was read.
+    public string space = "";
+
+    construct(string name, map<string, string> attributes = [], string text = "") {
+        this.name = name;
+        this.attributes = attributes;
+        if (text != "") {
+            this.children.push(text);
+        }
+    }
+
+    // The name without its prefix.
+    public fn local_name(): string {
+        return this.name.split(":").last() ?? "";
+    }
+
+    // The elements in it, or those with a name: written as it is, or without its prefix.
+    public fn elements(string name = ""): array<element> {
+        array<element> out = [];
+        foreach (this.children as c) {
+            if (c is element && (name == "" || c.name == name || c.local_name() == name)) {
+                out.push(c);
+            }
+        }
+        return out;
+    }
+
+    // The first of them; null when there is none.
+    public fn child(string name): ?element {
+        return this.elements(name).first();
+    }
+
+    // The first element on a way of names, as `channel/item/title`.
+    public fn find(string way): ?element {
+        ?element at = this;
+        foreach (way.split("/") as name) {
+            at = at?.child(name);
+        }
+        return at;
+    }
+
+    // All text in it and in the elements in it.
+    public fn text(): string {
+        array<string> out = [];
+        foreach (this.children as c) {
+            out.push(c is element ? c.text() : c);
+        }
+        return out.join("");
+    }
+
+    public fn attribute(string name): ?string {
+        return this.attributes.has(name) ? this.attributes.get(name, "") : null;
+    }
+
+    // Puts an element, or text, at the end.
+    public fn add(node what) {
+        this.children.push(what);
+    }
+
+    // As text, without a head. With `indent`, an element that has only elements in it has them
+    // on lines of their own.
+    public fn to_string(int indent = 0): string {
+        return written(this, 0, indent);
+    }
+}
+
+fn written(element e, int depth, int indent): string {
+    if (!is_name(e.name)) {
+        string name = e.name;
+        panic("std.xml: `{name}` cannot be the name of an element");
+    }
+    array<string> out = ["<" + e.name];
+    foreach (e.attributes as k => v) {
+        if (!is_name(k)) {
+            panic("std.xml: `{k}` cannot be the name of an attribute");
+        }
+        out.push(" " + k + "=\"" + escape(v, true) + "\"");
+    }
+    bool rows = indent > 0 && e.children.any(fn(node c) => c is element) && e.children.all(fn(node c) => c is element || is_blank(c));
+    if (e.children.is_empty()) {
+        out.push("/>");
+        return out.join("");
+    }
+    out.push(">");
+    foreach (e.children as c) {
+        if (c is element) {
+            out.push((rows ? "\n" + " ".repeat((depth + 1) * indent) : "") + written(c, depth + 1, indent));
+        } elseif (!rows) {
+            out.push(escape(c, false));
+        }
+    }
+    out.push((rows ? "\n" + " ".repeat(depth * indent) : "") + "</" + e.name + ">");
+    return out.join("");
+}
+
+fn is_blank(node c): bool {
+    return c is string && c.trim() == "";
+}
+
+// A text as it stands in XML. A character that XML cannot have becomes U+FFFD.
+public fn escape(string s, bool quoted = true): string {
+    string out = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\r", "&#13;");
+    if (quoted) {
+        out = out.replace("\"", "&quot;").replace("\n", "&#10;").replace("\t", "&#9;");
+    }
+    return has_controls(out) ? out.chars().map(fn(string c) => c < " " && c != "\n" && c != "\t" ? "\u{FFFD}" : c).join("") : out;
+}
+
+fn has_controls(string s): bool {
+    foreach (s.bytes() as b) {
+        if (b < 32 && b != 9 && b != 10 && b != 13) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn is_name(string s): bool {
+    bytes b = s.bytes();
+    if (b.is_empty() || !name_byte(int(b[0])) || b[0] == 45 || b[0] == 46 || b[0] >= 48 && b[0] <= 57) {
+        return false;
+    }
+    foreach (b as c) {
+        if (!name_byte(int(c))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Of what is not ASCII all goes into a name here.
+fn name_byte(int c): bool {
+    return c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 58 || c == 95 || c == 45 || c == 46 || c >= 128;
+}
+
+// A whole document: with the line that says what it is, and its first element.
+public fn document(element root, int indent = 2): string {
+    return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" + root.to_string(indent) + "\n";
+}
+
+// Reads a document that is text already; what its first line says of a charset is not looked at.
+public fn parse(string text): !element {
+    reader r = new reader(text.bytes());
+    return try r.document();
+}
+
+// Reads the bytes of a document, in the charset that its first line names, or in UTF-8.
+public fn parse_bytes(bytes data): !element {
+    string charset = "utf-8";
+    bytes b = data;
+    if (b.length > 2 && (b[0] == 0xff && b[1] == 0xfe || b[0] == 0xfe && b[1] == 0xff)) {
+        charset = "utf-16";
+    } else {
+        string head = try encoding.decode(b.slice(0, 200), "iso-8859-1");
+        int end = head.starts_with("<?xml") ? head.find("?>") ?? 0 : 0;
+        string said = head.slice(0, end);
+        int at = said.find("encoding") ?? -1;
+        if (at >= 0) {
+            string rest = said.slice(at + 8).trim_start();
+            rest = rest.starts_with("=") ? rest.slice(1).trim_start() : "";
+            charset = rest.slice(1).split(rest.slice(0, 1) == "'" ? "'" : "\"").first() ?? charset;
+        }
+    }
+    return try parse(try encoding.decode(b, charset));
+}
+
+class reader {
+    bytes b;
+    int at = 0;
+
+    construct(bytes b) {
+        this.b = b;
+    }
+
+    fn wrong(string what): bad_xml {
+        int line = 1;
+        foreach (this.b.slice(0, this.at) as c) {
+            line += c == 10 ? 1 : 0;
+        }
+        return bad_xml(at_line: line, message: "line {line}: " + what);
+    }
+
+    fn now(): int {
+        return this.at < this.b.length ? int(this.b[this.at]) : -1;
+    }
+
+    fn is_at(string what): bool {
+        return this.b.slice(this.at, this.at + what.bytes().length) == what.bytes();
+    }
+
+    fn blanks(): bool {
+        int from = this.at;
+        while ([32, 9, 10, 13].contains(this.now())) {
+            this.at++;
+        }
+        return this.at > from;
+    }
+
+    // The text up to `end`, which is passed over too.
+    fn up_to(string end, string what): !string {
+        int from = this.at;
+        ?int found = this.b.slice(from).find(end.bytes());
+        if (found is null) {
+            return this.wrong("{what} has no end");
+        }
+        this.at = from + found + end.length;
+        return try this.piece(from, from + found);
+    }
+
+    // Ends of lines are `\n` for who reads it, whatever the text has.
+    fn piece(int from, int to): !string {
+        string s = try string.from_utf8(this.b.slice(from, to));
+        return s.contains("\r") ? s.replace("\r\n", "\n").replace("\r", "\n") : s;
+    }
+
+    fn name(): !string {
+        int from = this.at;
+        while (name_byte(this.now())) {
+            this.at++;
+        }
+        string s = try this.piece(from, this.at);
+        if (!is_name(s)) {
+            return this.wrong("a name is missing");
+        }
+        return s;
+    }
+
+    // Remarks, `<?…?>` and blanks around the first element.
+    fn between(): !void {
+        while (true) {
+            discard this.blanks();
+            if (this.is_at("<!--")) {
+                try this.remark();
+            } elseif (this.is_at("<?")) {
+                discard try this.up_to("?>", "`<?`");
+            } else {
+                return;
+            }
+        }
+    }
+
+    fn remark(): !void {
+        this.at += 4;
+        string s = try this.up_to("--", "a remark");
+        if (this.now() != 62) {
+            return this.wrong("a remark has `--` in it");
+        }
+        this.at++;
+        discard s;
+    }
+
+    fn document(): !element {
+        if (this.is_at("\u{feff}")) {
+            this.at += 3;
+        }
+        try this.between();
+        if (this.is_at("<!DOCTYPE")) {
+            // What it names is not read, and what it declares is not known.
+            int depth = 0;
+            while (this.now() >= 0 && !(this.now() == 62 && depth == 0)) {
+                int c = this.now();
+                if (c == 34 || c == 39) {
+                    this.at++;
+                    discard try this.up_to(c == 34 ? "\"" : "'", "a quote");
+                    continue;
+                }
+                if (this.is_at("<!--")) {
+                    try this.remark();
+                    continue;
+                }
+                depth += c == 91 ? 1 : (c == 93 ? -1 : 0);
+                this.at++;
+            }
+            this.at++;
+            try this.between();
+        }
+        if (this.now() != 60) {
+            return this.wrong("the first element is missing");
+        }
+        element root = try this.element(["xml" => "http://www.w3.org/XML/1998/namespace"], 0);
+        try this.between();
+        if (this.at < this.b.length) {
+            return this.wrong("something stands behind the last end tag");
+        }
+        return root;
+    }
+
+    // The element that begins here; `spaces` has the namespace of each prefix.
+    fn element(map<string, string> spaces, int depth): !element {
+        if (depth > DEEPEST) {
+            return this.wrong("elements stand more than {DEEPEST} deep in each other");
+        }
+        this.at++;
+        string name = try this.name();
+        map<string, string> own = spaces;
+        map<string, string> given = [];
+        while (true) {
+            bool gap = this.blanks();
+            int c = this.now();
+            if (c == 62 || c == 47) {
+                break;
+            }
+            if (!gap) {
+                return this.wrong("the tag `<{name}` is not closed");
+            }
+            string key = try this.name();
+            discard this.blanks();
+            if (this.now() != 61) {
+                return this.wrong("the attribute `{key}` has no value");
+            }
+            this.at++;
+            discard this.blanks();
+            int quote = this.now();
+            if (quote != 34 && quote != 39) {
+                return this.wrong("the value of `{key}` has no quotes");
+            }
+            this.at++;
+            string raw = try this.up_to(quote == 34 ? "\"" : "'", "the value of `{key}`");
+            if (raw.contains("<")) {
+                return this.wrong("the value of `{key}` has a `<` in it");
+            }
+            if (given.has(key)) {
+                return this.wrong("the attribute `{key}` is there twice");
+            }
+            string value = try this.plain(raw.replace("\n", " ").replace("\t", " "));
+            given[key] = value;
+            if (key == "xmlns") {
+                own[""] = value;
+            } elseif (key.starts_with("xmlns:")) {
+                own[key.slice(6)] = value;
+            }
+        }
+        element e = new element(name, given);
+        string prefix = name.contains(":") ? name.split(":").first() ?? "" : "";
+        if (prefix != "" && !own.has(prefix)) {
+            return this.wrong("the prefix `{prefix}` stands for no namespace");
+        }
+        e.space = own.get(prefix, "");
+        if (this.now() == 47) {
+            this.at++;
+            if (this.now() != 62) {
+                return this.wrong("the tag `<{name}` is not closed");
+            }
+            this.at++;
+            return e;
+        }
+        this.at++;
+        // Text, with what was in `<![CDATA[…]]>`, is one child up to the next element.
+        array<string> text = [];
+        while (true) {
+            int from = this.at;
+            while (this.now() >= 0 && this.now() != 60) {
+                this.at++;
+            }
+            if (this.at > from) {
+                text.push(try this.plain(try this.piece(from, this.at)));
+            }
+            if (this.now() < 0) {
+                return this.wrong("`<{name}>` has no end tag");
+            }
+            if (this.is_at("<!--")) {
+                try this.remark();
+            } elseif (this.is_at("<![CDATA[")) {
+                this.at += 9;
+                text.push(try this.up_to("]]>", "`<![CDATA[`"));
+            } elseif (this.is_at("<?")) {
+                discard try this.up_to("?>", "`<?`");
+            } else {
+                string all = text.join("");
+                if (all != "") {
+                    e.children.push(all);
+                    text = [];
+                }
+                if (!this.is_at("</")) {
+                    e.children.push(try this.element(own, depth + 1));
+                    continue;
+                }
+                this.at += 2;
+                string end = try this.name();
+                discard this.blanks();
+                if (end != name || this.now() != 62) {
+                    return this.wrong("`<{name}>` ends with `</{end}>`");
+                }
+                this.at++;
+                return e;
+            }
+        }
+    }
+
+    // A text without its `&amp;` and `&#65;`.
+    fn plain(string s): !string {
+        if (!s.contains("&")) {
+            return s;
+        }
+        array<string> out = [];
+        foreach (s.split("&") as i => part) {
+            if (i == 0) {
+                out.push(part);
+                continue;
+            }
+            int end = part.find(";") ?? -1;
+            string name = part.slice(0, end.max(0));
+            ?string meant = if (name ==) {
+                "amp": "&";
+                "lt": "<";
+                "gt": ">";
+                "quot": "\"";
+                "apos": "'";
+                default: name.starts_with("#") ? by_number(name.slice(1)) : null;
+            };
+            if (meant is null) {
+                return this.wrong(end < 0 ? "a `&` that is no entity is written `&amp;`" : "the entity `&{name};` is not known");
+            }
+            out.push(meant);
+            out.push(part.slice(end + 1));
+        }
+        return out.join("");
+    }
+}
+
+fn by_number(string s): ?string {
+    bool hex = s.starts_with("x");
+    int n = 0;
+    foreach ((hex ? s.slice(1) : s).bytes() as c) {
+        int d = c >= 48 && c <= 57 ? int(c) - 48 : (hex && c >= 97 && c <= 102 ? int(c) - 87 : (hex && c >= 65 && c <= 70 ? int(c) - 55 : -1));
+        if (d < 0 || n > 0x10FFFF) {
+            return null;
+        }
+        n = n * (hex ? 16 : 10) + d;
+    }
+    if (n < 32 && n != 9 && n != 10 && n != 13 || n == 0xFFFE || n == 0xFFFF) {
+        return null;
+    }
+    if (c = string.from_code_point(n) is) {
+        string: return c;
+        error: return null;
+    }
+}

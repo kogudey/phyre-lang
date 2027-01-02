@@ -1,0 +1,416 @@
+// Classes and interfaces (sections 9.2 to 9.5).
+//
+// An object is a pointer to a struct that starts with its parent's struct,
+// or with `ppl_obj` for a class with no parent, so a pointer to an object
+// is also a pointer to each of its parents. Its first word points to the
+// class's descriptor, which holds the table of virtual methods and the
+// tables for interfaces. A slot's entry is called through the signature of
+// the method that first declared the slot; an override whose return type
+// is narrower has a small "thunk" that widens the value.
+import sema.types;
+import sema.types.{ty};
+import sema.checker.{clsinfo, isig, psig};
+import sema.hir.{hx, X_VIRTUAL, fnbody};
+import cgen.gen.{gen, two, opnds, text, ct, ident, c_text, with_pre, conv_o, eq};
+import cgen.coll.{lendable, seen_types};
+import cgen.plan;
+import cgen.mem.{managed, rt_val, rl_code, class_mem_fns, rt_fn, rl_fn};
+import cgen.func.{call_target, target, pass, by_ref, c_size};
+import cgen.expr.{operands_in, operands_first, written_order};
+import cgen.resource.{close_fn, inner_fn, undo_fn};
+
+fn class_c(gen g, int c): string {
+    return "c" + g.cls_number(c) + "_" + ident(g.cls(c).name);
+}
+
+fn class_desc(gen g, int c): string {
+    return "ppl_cls_" + g.cls_number(c);
+}
+
+fn obj_field_c(gen g, int c, int i): string {
+    return "f{i}_" + ident(g.cls_field(c, i).name);
+}
+
+fn static_c(gen g, int c, int i): string {
+    return "s" + g.cls_number(c) + "_{i}_" + ident(g.cls_static(c, i).name);
+}
+
+// Defines the struct of a class, after its parent's.
+fn ensure_class(gen g, int c) {
+    if (!g.first("c{c}")) {
+        return;
+    }
+    clsinfo cls = g.cls(c);
+    string body = "";
+    if (cls.parent >= 0) {
+        ensure_class(g, cls.parent);
+        body = "    struct " + class_c(g, cls.parent) + " base;\n";
+    } else {
+        body = "    ppl_obj h;\n" + (cls.is_shared ? "    __attribute__((aligned(16))) unsigned char lk_[sizeof(ppl_shared)];\n" : "");
+    }
+    foreach (cls.fields as i => f) {
+        if (!g.voidish(f.ty)) {
+            body += "    " + ct(g, f.ty) + (shares(g, f.ty) ? " *" : " ") + obj_field_c(g, c, i) + ";\n";
+        }
+    }
+    string name = class_c(g, c);
+    g.types_out += "/* class {cls.name} */\ntypedef struct {name} \{\n{body}} {name};\n\n";
+}
+
+// What the struct of class `c` has for field `i`, on the object `obj`, as an lvalue: the
+// value, or a pointer to it for one that `shares`.
+fn obj_slot(gen g, string obj, int c, int i): string {
+    ensure_class(g, c);
+    return "((" + class_c(g, c) + " *)({obj}))->" + obj_field_c(g, c, i);
+}
+
+// Field `i` of class `c` on the object `obj`, to read it.
+fn obj_field(gen g, string obj, int c, int i): string {
+    string slot = obj_slot(g, obj, c, i);
+    return shares(g, g.cls_field(c, i).ty) ? "(*{slot})" : slot;
+}
+
+// ------------------------------------------------------- records that are shared
+
+// From how many bytes on a record in a field of an object is kept in a block of its own.
+const int SHARED_RECORD = 256;
+
+// Whether a field of type `t` of an object is a pointer to a counted block with the value
+// (section 9.1): a large record. Another field that is given the same value then takes the
+// block too, and a write to one of them makes a block of its own first. Only for records
+// that hold no object, function or resource, so the check for cycles need not look there.
+fn shares(gen g, int t): bool {
+    if (g.kind(t) != types.K_RECORD) {
+        return false;
+    }
+    if (!g.shares_memo.has(t)) {
+        g.shares_memo[t] = !g.rec(g.t.get(t).a).is_error && c_size(g, t) > SHARED_RECORD && lendable(g, t, new seen_types());
+    }
+    return g.shares_memo.get(t, false);
+}
+
+// The C function that compares two of them. Not whether they are one: a record with a NaN
+// in it is not equal to itself.
+fn shared_eq(gen g, int t): string {
+    string name = "ppl_rb_eq_" + g.tid(t);
+    if (g.first(name)) {
+        string c = ct(g, t);
+        int r = g.t.get(t).a;
+        array<string> ps = [];
+        foreach (g.rec(r).fields as i => f) {
+            string fc = g.field_c(r, i);
+            ps.push(eq(g, "a->{fc}", "b->{fc}", f.ty));
+        }
+        g.proto("PPL_UNUSED static bool {name}(const {c} *a, const {c} *b)");
+        g.helper("PPL_UNUSED static bool {name}(const {c} *a, const {c} *b) \{\n    return " + ps.join("\n        && ") + ";\n}\n\n");
+    }
+    return name;
+}
+
+// The C functions for shared records of type `t`, by what they do: `rl` lets go of the one
+// in a field, `rt` gives one more holder, `own` makes that of a field its own to write to,
+// and `set` puts a value into a field.
+fn shared_fn(gen g, int t, string what): string {
+    string id = string(g.tid(t));
+    if (g.first("ppl_rb_{id}")) {
+        string c = ct(g, t);
+        string rt = rt_fn(g, t);
+        string rl = rl_fn(g, t);
+        string keep = rt == "NULL" ? "" : " {rt}(n);";
+        string drop = rl == "NULL" ? "" : " {rl}(r);";
+        g.proto("PPL_UNUSED static inline void ppl_rb_rl_{id}({c} **p)");
+        g.proto("PPL_UNUSED static inline {c} *ppl_rb_rt_{id}({c} *r)");
+        g.proto("PPL_UNUSED static inline {c} *ppl_rb_own_{id}({c} **p)");
+        g.proto("PPL_UNUSED static {c} *ppl_rb_copy_{id}({c} **p)");
+        g.proto("PPL_UNUSED static inline void ppl_rb_set_{id}({c} **p, const {c} *v)");
+        g.helper("PPL_UNUSED static inline void ppl_rb_rl_{id}({c} **p) \{\n    {c} *r = *p;\n    *p = NULL;\n    if (!r || PPL_DEC(PPL_RB(r)->rc) > 0) return;\n   {drop} ppl_free(PPL_RB(r));\n}\n");
+        g.helper("PPL_UNUSED static inline {c} *ppl_rb_rt_{id}({c} *r) \{\n    PPL_INC(PPL_RB(r)->rc);\n    return r;\n}\n");
+        g.helper("PPL_UNUSED static {c} *ppl_rb_copy_{id}({c} **p) \{\n    {c} *r = *p;\n    {c} *n = ppl_rb_new(sizeof *n);\n    if (!r) \{\n        memset(n, 0, sizeof *n);\n    } else \{\n        PPL_PROF_COPY();\n        *n = *r;{keep}\n        ppl_rb_rl_{id}(p);\n    }\n    return *p = n;\n}\n");
+        g.helper("PPL_UNUSED static inline {c} *ppl_rb_own_{id}({c} **p) \{\n    {c} *r = *p;\n    return r && PPL_GET(PPL_RB(r)->rc) == 1 ? r : ppl_rb_copy_{id}(p);\n}\n");
+        g.helper("PPL_UNUSED static inline void ppl_rb_set_{id}({c} **p, const {c} *v) \{\n    {c} *r = *p;\n    if (r && PPL_GET(PPL_RB(r)->rc) == 1) \{\n       {drop} *r = *v;\n        return;\n    }\n    {c} *n = ppl_rb_new(sizeof *n);\n    *n = *v;\n    ppl_rb_rl_{id}(p);\n    *p = n;\n}\n\n");
+    }
+    return "ppl_rb_{what}_{id}";
+}
+
+// The runtime test that an object is a `t`, a class or an interface.
+fn obj_test(gen g, string obj, int t): string {
+    ty x = g.t.get(t);
+    return x.k == types.K_CLASS ? "ppl_isa({obj}, &" + class_desc(g, x.a) + ")" : "ppl_impl({obj}, " + g.iid(x.a) + ")";
+}
+
+// The C type of a pointer to a function with this signature.
+fn fn_ptr_ty(gen g, int ret, array<int> params): string {
+    string rc = ct(g, ret);
+    array<string> ps = ["ppl_obj *"];
+    foreach (params as t) {
+        ps.push(ct(g, t));
+    }
+    return "{rc} (*)(" + ps.join(", ") + ")";
+}
+
+// `recv.method(args)` through the virtual table or an interface table; the
+// first argument is the receiver.
+fn dynamic_call(gen g, int x): string {
+    hx e = g.h(x);
+    // The method holds its receiver and its arguments.
+    array<bool> own = e.xs.map(fn(int y) => true);
+    opnds o = operands_in(g, e.xs, written_order(g, e.xs, e), own);
+    string recv = g.tmp();
+    string self = used(g, o.v.first() ?? "", g.h(e.xs.first() ?? -1).ty);
+    string pre = o.pre + "ppl_obj *{recv} = {self}; ";
+    array<string> v = o.v;
+    discard v[0] = recv;
+    int ret = 0;
+    array<int> params = [];
+    string fnp = "";
+    if (e.k == X_VIRTUAL) {
+        int root = g.cls(e.b).slot_decl.get(e.iv) ?? 0;
+        fnbody f = g.fun(root);
+        foreach (f.params as i => p) {
+            if (i > 0) {
+                params.push(p.ty);
+            }
+        }
+        ret = f.ret;
+        fnp = "({recv})->cls->vt[{e.iv}]";
+    } else {
+        isig m = g.iface_sig(e.b, e.iv);
+        ret = m.ret;
+        params = m.params.map(fn(psig p) => p.ty);
+        fnp = "ppl_ifn({recv}, " + g.iid(e.b) + ", {e.iv})";
+    }
+    string pt = fn_ptr_ty(g, ret, params);
+    string call = "(({pt}){fnp})(" + v.join(", ") + ")";
+    return conv_o(g, with_pre(pre, call), ret, e.ty);
+}
+
+// `o`, an object of type `t` that is about to be used: `--memory=check`
+// looks whether it was freed.
+fn used(gen g, string o, int t): string {
+    if (g.plan.mode != plan.M_CHECK || !managed(g, t)) {
+        return o;
+    }
+    return "ppl_look({o}, " + g.at_line + ")";
+}
+
+// The memory for the object of the `new` expression `x`: a block of its
+// own, or a place in its group (section 12.2).
+fn object_code(gen g, int x, string cc, string desc): string {
+    plan.plan p = g.plan;
+    if (!p.group_of.has(x) || g.in_part) {
+        return "ppl_new(sizeof({cc}), &{desc})";
+    } elseif (p.on_stack.has(x) && p.mode != plan.M_CHECK) {
+        string name = plan.stack_name(g.spot(x));
+        if (!g.scratch_decls.contains("{cc} {name}")) {
+            g.scratch_decls.push("{cc} {name}");
+        }
+        return "{name}p = ppl_group_obj(&{name}, &{desc})";
+    }
+    return "ppl_arena_new(&" + plan.arena_name(p.group_of.get(x, 0)) + ", &{desc})";
+}
+
+// The code that ends group `i` of the plan, and the declarations of what
+// it keeps.
+fn group_end(gen g, int i): string {
+    plan.plan p = g.plan;
+    array<string> names = [];
+    bool arena = false;
+    int line = 0;
+    foreach (p.group_news(i) as x) {
+        hx e = g.h(x);
+        line = line == 0 ? g.line(e.f, e.lo) : line;
+        if (p.on_stack.has(x) && p.mode != plan.M_CHECK) {
+            string name = plan.stack_name(g.spot(x));
+            g.scratch_decls.push("ppl_obj *{name}p = NULL");
+            names.push("&{name}p");
+        } else {
+            arena = true;
+        }
+    }
+    string a = "NULL";
+    if (arena) {
+        string name = plan.arena_name(i);
+        g.scratch_decls.push("ppl_arena {name} = \{0}");
+        a = "&{name}";
+    }
+    string list = names.is_empty() ? "NULL" : "(ppl_obj **const[])\{ " + names.join(", ") + " }";
+    return "ppl_group_end({list}, " + names.length + ", {a}, {line}); ";
+}
+
+// `new C(args)`, the expression `at`: the object, then its constructor.
+fn new_obj(gen g, int at): string {
+    hx e = g.h(at);
+    int c = e.iv;
+    ensure_class(g, c);
+    opnds x = operands_first(g, e.xs, written_order(g, e.xs, e));
+    string o = g.tmp();
+    int f = g.cls(c).ctor;
+    int n = e.xs.length;
+    target tg = call_target(g, f, n + 1);
+    // A constructor that lends `this` does not count the object while it
+    // runs: to let go of it would make a new object a candidate for the
+    // cycle check. Its other lent arguments are then released here.
+    bool lent = tg.lend.first() ?? false;
+    string ctor = lent ? tg.name : g.fn_c_name(f);
+    array<string> args = [lent ? o : rt_val(g, o, g.t.class_ty(c))];
+    string pre = "";
+    string after = "";
+    foreach (x.v as i => a) {
+        int t = g.param(f, i + 1).ty;
+        if (lent && (managed(g, t) || by_ref(g, f, i + 1))) {
+            string v = g.tmp();
+            string vc = ct(g, t);
+            pre += "{vc} {v} = {a}; ";
+            args.push(pass(g, f, i + 1, v, t, true));
+            if (tg.lend.get(i + 1) ?? false) {
+                after += rl_code(g, v, t);
+            }
+        } else {
+            args.push(a);
+        }
+    }
+    string list = args.join(", ");
+    string cc = class_c(g, c);
+    string desc = class_desc(g, c);
+    string made = object_code(g, at, cc, desc);
+    // `--profile`: how often this `new` runs, with the way its objects are freed.
+    string count = "";
+    if (g.profile) {
+        count = "PPL_PROF_NEW(" + c_text(g.cls(c).name) + ", INT64_C(" + g.line(e.f, e.lo) + "), " + g.plan.tiers.get(at, 0) + "); ";
+    }
+    string ready = g.cls(c).is_shared ? "ppl_obj_made({o}); " : "";
+    int ret = g.fun(f).ret;
+    if (ret != types.VOID) {
+        // One that may fail (section 9.6): no object then, and what it has
+        // by then is closed and let go of.
+        string r = g.tmp();
+        string v = g.tmp();
+        string rc = ct(g, ret);
+        string vc = ct(g, e.ty);
+        string own = conv_o(g, o, g.t.class_ty(c), e.ty);
+        string err = conv_o(g, "{r}.u.err", types.ERROR, e.ty);
+        string undo = undo_fn(g, c);
+        return "(\{ {x.pre}{count}ppl_obj *{o} = {made}; {pre}{rc} {r} = {ctor}({list}); {after}{vc} {v}; if (ppl_is_error_tag({r}.tag)) \{ {undo}({o}); {v} = {err}; } else \{ {v} = {own}; } {v}; })";
+    }
+    return "(\{ {x.pre}{count}ppl_obj *{o} = {made}; {pre}{ctor}({list}); {after}{ready}{o}; })";
+}
+
+// A function with the signature `ret (*)(ppl_obj *, params…)` that calls
+// `f` and widens its result to `ret`; `f` itself when no widening is
+// needed.
+fn entry(gen g, int f, int ret, text out): string {
+    fnbody fun = g.fun(f);
+    string fr = ct(g, fun.ret);
+    string fc = ct(g, ret);
+    if ((fr == fc && !g.t.is_union(ret)) || fun.ret == ret) {
+        return "(ppl_fnptr)" + g.fn_c_name(f);
+    }
+    string name = "ppl_th_" + g.fn_number(f) + "_" + g.tid(ret);
+    if (g.first(name)) {
+        array<string> ps = [];
+        array<string> xs = [];
+        foreach (fun.params as j => p) {
+            ps.push(ct(g, p.ty) + " a{j}");
+            xs.push("a{j}");
+        }
+        string call = g.fn_c_name(f) + "(" + xs.join(", ") + ")";
+        string body = "{call};";
+        if (!g.voidish(ret)) {
+            body = "return " + conv_o(g, call, fun.ret, ret) + ";";
+        }
+        out.add("static {fc} {name}(" + ps.join(", ") + ") \{ {body} }\n");
+    }
+    return "(ppl_fnptr){name}";
+}
+
+// Tentative definitions of the class descriptors, so functions can point
+// to them before the tables exist.
+fn class_forward(gen g): string {
+    string s = "";
+    for (int i = 0; i < g.c.classes.length; i++) {
+        s += (g.split ? "extern" : "static") + " const ppl_class " + class_desc(g, i) + ";\n";
+    }
+    return s;
+}
+
+// The static properties of every class: declarations (a) and, when split,
+// definitions (b).
+fn class_statics(gen g): two {
+    string s = "";
+    string d = "";
+    foreach (g.c.classes as ci => c) {
+        foreach (c.statics as i => f) {
+            if (g.voidish(f.ty)) {
+                continue;
+            }
+            string t = ct(g, f.ty);
+            string name = static_c(g, ci, i);
+            if (g.split) {
+                s += "extern {t} {name};\n";
+                d += "{t} {name};\n";
+            } else {
+                s += "static {t} {name};\n";
+            }
+        }
+    }
+    return two(a: s, b: d);
+}
+
+// Thunks, method tables and descriptors, after the prototypes.
+fn class_tables(gen g): string {
+    text thunks = new text();
+    string tables = "";
+    foreach (g.c.classes as ci => c) {
+        array<string> vt = [];
+        foreach (c.vtable as slot => f) {
+            if (f >= 0) {
+                int root = g.fun(c.slot_decl.get(slot) ?? 0).ret;
+                vt.push(entry(g, f, root, thunks));
+            } else {
+                // Only a parent that is closing meets this one.
+                vt.push(c.is_res ? "ppl_no_method" : "NULL");
+            }
+        }
+        if (vt.is_empty()) {
+            vt.push("NULL");
+        }
+        string cn = g.cls_number(ci);
+        tables += "static const ppl_fnptr ppl_vt_{cn}[] = \{ " + vt.join(", ") + " };\n";
+        array<string> its = [];
+        foreach (c.itab_i as n => iface) {
+            array<string> es = [];
+            foreach (c.itab_f.get(n) ?? [] as k => f) {
+                es.push(entry(g, f, g.iface_sig(iface, k).ret, thunks));
+            }
+            if (es.is_empty()) {
+                es.push("NULL");
+            }
+            int id = g.iid(iface);
+            tables += "static const ppl_fnptr ppl_it_{cn}_{id}[] = \{ " + es.join(", ") + " };\n";
+            its.push("\{ {id}, ppl_it_{cn}_{id} }");
+        }
+        int nits = its.length;
+        if (its.is_empty()) {
+            its.push("\{ 0, NULL }");
+        }
+        tables += "static const ppl_itab ppl_its_{cn}[] = \{ " + its.join(", ") + " };\n";
+        string up = c.parent >= 0 ? "&" + class_desc(g, c.parent) : "NULL";
+        ensure_class(g, ci);
+        two fns = class_mem_fns(g, ci);
+        int cyc = g.in_cycle(ci) ? 1 : 0;
+        string link = g.split ? "" : "static ";
+        string desc = class_desc(g, ci);
+        string name = c_text(c.name);
+        string cc = class_c(g, ci);
+        // The lock is in the struct of the first shared class, where every other has it.
+        int first = ci;
+        while (c.is_shared && g.cls(first).parent >= 0) {
+            first = g.cls(first).parent;
+        }
+        string at_lock = c.is_shared ? "offsetof(" + class_c(g, first) + ", lk_)" : "0";
+        string close = c.is_res ? close_fn(g, ci) : "NULL";
+        string inner = c.is_res && !g.b.held_ids.is_empty() ? inner_fn(g, ci) : "NULL";
+        tables += "{link}const ppl_class {desc} = \{ {name}, {up}, ppl_vt_{cn}, ppl_its_{cn}, {nits}, {fns.a}, {fns.b}, {cyc}, sizeof({cc}), {close}, {inner}, {at_lock} };\n";
+    }
+    return thunks.s + tables;
+}

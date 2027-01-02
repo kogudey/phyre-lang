@@ -1,0 +1,918 @@
+// JavaScript output for PPL: turns a checked program into one script that a
+// page can load. The front end is the one of pplc, so both compilers accept
+// the same programs with the same messages; `cgen/` is the C counterpart.
+//
+// How values look in JavaScript (the runtime is lib/js):
+// - every integer type and `duration` is a number while it is within
+//   2^53 - 1 of zero, and a BigInt past that; a value has one form only, so
+//   `===` compares two. Operators test for overflow of the type;
+// - `float` is a number, `float32` one that went through Math.fround;
+// - `string` is a string, always well formed; positions count characters,
+//   which the runtime works out;
+// - `bytes` is a Uint8Array that nothing changes in place;
+// - an enum is its case number;
+// - a record is an object of a class of its own; an error record's class
+//   extends `$Err`, which plain errors are;
+// - arrays and fixed-size arrays are arrays, maps and sets are Map and Set,
+//   or `$KM` and `$KS` when the key is not a plain value;
+// - a union is the value of its member, as it is. Members that look alike in
+//   JavaScript, such as `int|float`, are told apart by a box, `$B`, around
+//   all but the first;
+// - an object is an object of a class of its own, and functions take `this`
+//   as their first parameter.
+//
+// Records and collections are values, and copying one only marks it shared:
+// its `$` is then not 0, and a change made through a place first gives that
+// place a copy of its own. Values of a type that the program never changes
+// in place are not marked at all (`reach.changed`).
+import sema.types;
+import sema.types.{ty};
+import sema.checker.{checker, fld, recinfo, enuminfo, constinfo, clsinfo, cdiag};
+import sema.load.{file};
+import sema.body.{bodyck, cval};
+import sema.hir.{hx, show_int};
+import sema.walk.{param_use};
+import cgen.plan;
+import jsgen.reach.{reach};
+import jsgen.names.{ident, js_str, js_float};
+
+class text {
+    string s = "";
+    construct() {}
+}
+
+// JavaScript for a value; `own` says that nothing else holds the value, as
+// for a call's result, so it can be stored without marking it shared.
+record code {
+    string c;
+    bool own = false;
+}
+
+// Something to do when a block ends or is left early.
+const int CL_LOCAL = 0;
+const int CL_CODE = 1;
+
+record cleanup {
+    int k;
+    int l = -1;
+    string s = "";
+}
+
+class scope {
+    array<cleanup> xs = [];
+    construct() {}
+}
+
+record named {
+    string name;
+    int ty;
+}
+
+// A loop: its number, how many scopes were open before it, whether
+// `continue` leaves a block of its body (`C1`) and not the turn, and which
+// labels were used.
+class loop {
+    bool brk = false;
+    bool cont = false;
+    bool inner = false;
+    construct(public int n, public int scopes) {}
+}
+
+class gen {
+    checker c;
+    types.types t;
+    param_use uses;
+    plan.plan plan;
+    reach r;
+    // Classes and helper functions, and which there are.
+    string helpers = "";
+    set<string> done = set();
+    // The code being written.
+    text out = new text();
+    int indent = 1;
+    int tmp_n = 0;
+    int label = 0;
+    array<string> temps = [];
+    array<named> locals = [];
+    // Locals that only name a value that something else holds.
+    set<int> alias = set();
+    // Locals the function gives another value or changes in place.
+    set<int> written = set();
+    // Whole numbers that stay near zero, such as the index of a `foreach`.
+    set<int> small = set();
+    // Those that go up and down by one (`count.ppl`).
+    set<int> counts = set();
+    array<scope> scopes = [];
+    array<loop> loops = [];
+    // What to do when the statement ends.
+    array<string> after = [];
+    int ret = types.VOID;
+    int now = -1;
+    string fn_name = "";
+    bool is_main = false;
+    // The numbers of the source files in places, in `files`.
+    map<int, int> file_no = [];
+    array<string> files = [];
+    // What the program uses that a browser does not have.
+    array<cdiag> diags = [];
+    set<string> told = set();
+    // The variables that are lent an item of a list or map of resources.
+    set<int> lent = set();
+    // The iterators of `foreach`es that may be resources.
+    set<int> iters = set();
+    map<int, int> record_ty = [];
+    map<int, bool> cow_memo = [];
+
+    // `natives`: the runtime functions there are for std modules, and
+    // `waiting` those of them that wait.
+    construct(public bodyck b, public set<string> natives, set<string> waiting) {
+        this.c = b.c;
+        this.t = b.c.t;
+        foreach (b.c.t.all() as i) {
+            ty x = b.c.t.get(i);
+            if (x.k == types.K_RECORD) {
+                this.record_ty[x.a] = i;
+            }
+        }
+        this.uses = new param_use(b);
+        this.plan = plan.make(b, plan.M_TIERED, this.uses);
+        this.r = new reach(b, waiting);
+    }
+
+    fn h(int x): hx {
+        return this.b.h(x);
+    }
+
+    fn kind(int t): int {
+        return this.t.kind(t);
+    }
+
+    fn local(int l): named {
+        return this.locals.get(l) ?? named(name: "undefined", ty: 0);
+    }
+
+    fn cls(int c): clsinfo {
+        return this.c.cls(c);
+    }
+
+    fn rec(int r): recinfo {
+        return this.c.rec(r);
+    }
+
+    fn rec_ty(int r): int {
+        return this.record_ty.get(r, 0);
+    }
+
+    fn field_ty(int r, int i): int {
+        return (this.rec(r).fields.get(i) ?? fld(name: "", ty: 0)).ty;
+    }
+
+    fn cls_field(int c, int i): fld {
+        return this.cls(c).fields.get(i) ?? fld(name: "", ty: 0);
+    }
+
+    fn cls_static(int c, int i): fld {
+        return this.cls(c).statics.get(i) ?? fld(name: "", ty: 0);
+    }
+
+    // ------------------------------------------------------------- output
+
+    fn emit(string line) {
+        this.out.s += "  ".repeat(this.indent) + line + "\n";
+    }
+
+    // Sends what follows to a text of its own, until `end` gives it.
+    fn begin(): text {
+        text was = this.out;
+        this.out = new text();
+        return was;
+    }
+
+    fn end(text was): string {
+        string s = this.out.s;
+        this.out = was;
+        return s;
+    }
+
+    fn put(string s) {
+        this.out.s += s;
+    }
+
+    fn tmp(): string {
+        this.tmp_n += 1;
+        string n = "t{this.tmp_n}";
+        this.temps.push(n);
+        return n;
+    }
+
+    // `c` in a variable of its own.
+    fn keep(string c): string {
+        string v = this.tmp();
+        this.emit("{v} = {c};");
+        return v;
+    }
+
+    fn first(string name): bool {
+        return this.done.add(name);
+    }
+
+    // The place of byte `lo` of file `f`, for panics and errors.
+    fn line(int f, int lo): string {
+        int n = this.file_no.get(f, -1);
+        if (n < 0) {
+            n = this.files.length;
+            this.file_no[f] = n;
+            ?file at = this.c.files.get(f);
+            this.files.push(at is file ? at.at_run() : "");
+        }
+        return string(n * 1048576 + this.c.line_of(f, lo));
+    }
+
+    fn at(hx e): string {
+        return this.line(e.f, e.lo);
+    }
+
+    // The program uses something a browser cannot do.
+    fn refuse(int f, int lo, int hi, string what) {
+        int file = f;
+        int from = lo;
+        int to = hi;
+        array<string> notes = [];
+        // In a module of std the message is about the place in the program
+        // that leads there.
+        int fun = this.now;
+        int guard = 0;
+        while (this.c.md(file).name.starts_with("std.") && this.r.by.has(fun) && guard < 1000) {
+            guard += 1;
+            hx e = this.r.at.get(fun, hx(k: 0, ty: 0, f: -1));
+            if (e.f >= 0) {
+                if (this.c.md(e.f).name.starts_with("std.") || notes.length < 1) {
+                    notes.push("through `" + this.c.sig(fun).name + "`");
+                }
+                file = e.f;
+                from = e.lo;
+                to = e.hi;
+            }
+            fun = this.r.by.get(fun, -1);
+        }
+        if (this.told.add("{file} {from} {what}")) {
+            this.diags.push(cdiag(file: file, lo: from, hi: to, message: what, notes: notes.slice(0, 3)));
+        }
+    }
+
+    // ------------------------------------------------------------- scopes
+
+    fn open_scope() {
+        this.scopes.push(new scope());
+    }
+
+    fn until_end(cleanup c) {
+        ?scope s = this.scopes.last();
+        if (s is scope) {
+            s.xs.push(c);
+        }
+    }
+}
+
+fn fn_js(gen g, int f): string {
+    return "f{f}_" + ident(g.c.sig(f).name);
+}
+
+fn rec_js(gen g, int r): string {
+    ensure_record(g, r);
+    return "R{r}_" + ident(g.rec(r).name);
+}
+
+fn cls_js(gen g, int c): string {
+    ensure_class(g, c);
+    return "C{c}_" + ident(g.cls(c).name);
+}
+
+fn const_js(gen g, int c): string {
+    return "k{c}_" + ident((g.c.consts.get(c) ?? new constinfo("", -1, -1)).name);
+}
+
+fn static_js(gen g, int c, int i): string {
+    return "s{c}_{i}_" + ident(g.cls_static(c, i).name);
+}
+
+static readonly array<string> err_fields = ["message", "cause", "file", "line", "func"];
+
+fn field_js(gen g, int r, int i): string {
+    if (g.rec(r).is_error && i < 5) {
+        return err_fields.get(i) ?? "";
+    }
+    return "_" + ident((g.rec(r).fields.get(i) ?? fld(name: "", ty: 0)).name);
+}
+
+// A class may have a private field with the name of one of its parent's.
+fn obj_field_js(gen g, int c, int i): string {
+    int depth = 0;
+    int up = g.cls(c).parent;
+    while (up >= 0) {
+        depth += 1;
+        up = g.cls(up).parent;
+    }
+    // A name cannot start with a digit, so no two are the same.
+    return "_" + (depth == 0 ? "" : "{depth}") + ident(g.cls_field(c, i).name);
+}
+
+fn enum_js(gen g, int e): string {
+    string name = "e{e}_values";
+    if (g.first(name)) {
+        enuminfo x = g.c.enums.get(e) ?? new enuminfo("", -1, -1);
+        array<string> vals = [];
+        foreach (g.b.enum_vals.get(e, []) as v) {
+            vals.push(const_text(g, v, x.backing));
+        }
+        g.helpers += "const {name} = [" + vals.join(", ") + "]; // {x.name}\n";
+    }
+    return name;
+}
+
+// The value of a constant expression.
+fn const_text(gen g, int x, int t): string {
+    if (x < 0) {
+        return "0";
+    }
+    cval v = g.b.fold(x);
+    if (v.k == 0) {
+        return g.kind(t) == types.K_FLOAT ? js_float(float(v.iv)) : int_text(v.iv, v.big);
+    } elseif (v.k == 1) {
+        return js_float(v.fv);
+    } elseif (v.k == 2) {
+        return string(v.bv);
+    } elseif (v.k == 3) {
+        return js_str(v.s);
+    }
+    return "0";
+}
+
+const int SAFE = 9007199254740991;
+
+fn int_text(int v, bool big): string {
+    if (!big && v >= -SAFE && v <= SAFE) {
+        return v < 0 ? "({v})" : "{v}";
+    }
+    string s = show_int(v, big) + "n";
+    return s.starts_with("-") ? "({s})" : s;
+}
+
+// ------------------------------------------------------------------ types
+
+// How a value of a type that is not a union looks in JavaScript, by a
+// letter; two members of a union with the same letter need a box.
+fn look(gen g, int t0): string {
+    int t = g.t.based(t0);
+    int k = g.kind(t);
+    if (k == types.K_INT || k == types.K_FLOAT || k == types.K_ENUM || k == types.K_DURATION) {
+        return "N";
+    } elseif (k == types.K_STRING) {
+        return "S";
+    } elseif (k == types.K_BYTES) {
+        return "Y";
+    } elseif (k == types.K_BOOL) {
+        return "B";
+    } elseif (k == types.K_NULL) {
+        return "0";
+    } elseif (k == types.K_UNDEFINED || k == types.K_VOID) {
+        return "U";
+    } elseif (k == types.K_ARRAY || k == types.K_FIXED) {
+        return "A";
+    } elseif (k == types.K_MAP) {
+        return "M";
+    } elseif (k == types.K_SET) {
+        return "Z";
+    } elseif (k == types.K_FUNC) {
+        return "F";
+    } elseif (k == types.K_TYPEOF) {
+        return "T";
+    }
+    // Records, errors, decimals and objects each have a class.
+    return "";
+}
+
+// Whether member `m` of union `u` is in a box: another member that comes
+// first looks the same.
+fn boxed(gen g, int u, int m): bool {
+    string l = look(g, m);
+    if (l == "" || l == "S" || l == "Y" || l == "B" || l == "0" || l == "U") {
+        return false;
+    }
+    foreach (g.t.members(u) as n) {
+        if (n == m) {
+            return false;
+        } elseif (look(g, n) == l) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether a value of type `t` has to be marked when a second place gets it:
+// the program changes values of that type in place.
+fn cow(gen g, int t0): bool {
+    if (g.cow_memo.has(t0)) {
+        return g.cow_memo.get(t0, false);
+    }
+    bool out = false;
+    int t = g.t.based(t0);
+    if (g.t.is_union(t)) {
+        out = g.t.members(t).any(fn(int m) => cow(g, m));
+    } else {
+        int k = g.kind(t);
+        out = (k == types.K_ARRAY || k == types.K_MAP || k == types.K_SET || k == types.K_FIXED || k == types.K_RECORD) && g.r.changed.has(t);
+    }
+    g.cow_memo[t0] = out;
+    return out;
+}
+
+// `c` marked as held by more than one place.
+fn share(gen g, string c, int t): string {
+    if (!cow(g, t)) {
+        return c;
+    }
+    return (g.t.is_union(g.t.based(t)) ? "$su(" : "$s(") + c + ")";
+}
+
+// The function that marks a value of type `t`, for the runtime, or "null".
+fn share_fn(gen g, int t): string {
+    return !cow(g, t) ? "null" : g.t.is_union(g.t.based(t)) ? "$su" : "$s";
+}
+
+// A copy of the array, map, set or record `c` of type `t`; what it holds is
+// then held twice.
+fn copy_of(gen g, string c, int t0): string {
+    int t = g.t.based(t0);
+    ty x = g.t.get(t);
+    if (x.k == types.K_RECORD) {
+        return "{c}.$c()";
+    } elseif (x.k == types.K_MAP) {
+        return key_plain(g, x.a) && !cow(g, x.b) ? "new Map({c})" : "$cpm({c}, " + share_fn(g, x.b) + ")";
+    } elseif (x.k == types.K_SET) {
+        return key_plain(g, x.a) ? "new Set({c})" : "$cps({c})";
+    }
+    return cow(g, x.a) ? "$cpa({c}, " + share_fn(g, x.a) + ")" : "{c}.slice()";
+}
+
+// A default for fields and locals, so that each kind of object always has
+// the same shape.
+fn zero_of(gen g, int t0): string {
+    int t = g.t.based(t0);
+    ty x = g.t.get(t);
+    int k = x.k;
+    if (k == types.K_INT || k == types.K_FLOAT || k == types.K_ENUM || k == types.K_DURATION) {
+        return "0";
+    } elseif (k == types.K_BOOL) {
+        return "false";
+    } elseif (k == types.K_STRING) {
+        return "\"\"";
+    } elseif (k == types.K_ARRAY) {
+        return "[]";
+    } elseif (k == types.K_BYTES) {
+        return "$nob";
+    } elseif (k == types.K_MAP || k == types.K_SET) {
+        return empty_map(g, t);
+    } elseif (k == types.K_FIXED) {
+        string z = zero_of(g, x.a);
+        int ek = g.kind(g.t.based(x.a));
+        bool plain = ek != types.K_ARRAY && ek != types.K_MAP && ek != types.K_SET && ek != types.K_FIXED && ek != types.K_RECORD;
+        return plain ? "new Array({x.n}).fill({z})" : "Array.from(\{ length: {x.n} }, () => {z})";
+    } elseif (k == types.K_RECORD) {
+        array<string> zs = [];
+        foreach (g.rec(x.a).fields as f) {
+            zs.push(zero_of(g, f.ty));
+        }
+        return "new " + rec_js(g, x.a) + "(" + zs.join(", ") + ")";
+    } elseif (k == types.K_DECIMAL) {
+        return "$d0";
+    } elseif (k == types.K_COMPLEX) {
+        return "$z0";
+    }
+    return "null";
+}
+
+// ------------------------------------------------------- keys of maps
+
+// Whether JavaScript's own Map tells keys of type `t` apart as PPL does.
+fn key_plain(gen g, int t0): bool {
+    int t = g.t.based(t0);
+    if (g.t.is_union(t)) {
+        return g.t.members(t).all(fn(int m) => key_plain(g, m) && !boxed(g, t, m));
+    }
+    int k = g.kind(t);
+    return k == types.K_INT || k == types.K_FLOAT || k == types.K_ENUM || k == types.K_DURATION || k == types.K_STRING || k == types.K_BOOL || k == types.K_NULL || k == types.K_UNDEFINED;
+}
+
+fn empty_map(gen g, int t0): string {
+    ty x = g.t.get(g.t.based(t0));
+    string js = x.k == types.K_MAP ? "Map" : "Set";
+    if (key_plain(g, x.a)) {
+        return "new {js}()";
+    }
+    return "new " + (x.k == types.K_MAP ? "$KM(" : "$KS(") + key_fn(g, x.a) + ")";
+}
+
+// A function that gives a text or a number for a value of type `t`, the
+// same for two values exactly when they are equal.
+fn key_fn(gen g, int t0): string {
+    int t = g.t.based(t0);
+    ty x = g.t.get(t);
+    int k = x.k;
+    if (key_plain(g, t)) {
+        return "$kp";
+    } elseif (k == types.K_BYTES) {
+        return "$kb";
+    } elseif (k == types.K_DECIMAL) {
+        return "$kd";
+    }
+    string name = "$k{t}";
+    if (!g.first(name)) {
+        return name;
+    }
+    string body = "";
+    if (k == types.K_RECORD) {
+        array<string> ps = [];
+        foreach (g.rec(x.a).fields as i => f) {
+            ps.push("$kt(" + key_fn(g, f.ty) + "(x." + field_js(g, x.a, i) + "))");
+        }
+        body = ps.is_empty() ? "return \"\";" : "return " + ps.join(" + ") + ";";
+    } elseif (k == types.K_ARRAY || k == types.K_FIXED) {
+        body = "return $kl(x, " + key_fn(g, x.a) + ");";
+    } elseif (k == types.K_SET || k == types.K_MAP) {
+        body = "return $ku(x, " + key_fn(g, x.a) + ", " + (k == types.K_MAP ? key_fn(g, x.b) : "null") + ");";
+    } elseif (k == types.K_UNION) {
+        foreach (x.list as m) {
+            string v = boxed(g, t, m) ? "x.v" : "x";
+            body += "if (" + is_member(g, "x", t, m) + ") return \"{m}:\" + $kt(" + key_fn(g, m) + "({v})); ";
+        }
+    } else {
+        body = "return $ident(x);";
+    }
+    g.helpers += "function {name}(x) \{ {body} }\n";
+    return name;
+}
+
+// ------------------------------------------------------------ records
+
+fn ensure_record(gen g, int r) {
+    if (!g.first("R{r}")) {
+        return;
+    }
+    recinfo rec = g.rec(r);
+    string name = "R{r}_" + ident(rec.name);
+    array<string> ps = [];
+    array<string> sets = [];
+    array<string> copies = [];
+    foreach (rec.fields as i => f) {
+        string n = field_js(g, r, i);
+        string p = n == "func" || n == "file" || n == "line" || n == "message" || n == "cause" ? n : "a{i}";
+        ps.push(p);
+        if (!(rec.is_error && i < 5)) {
+            sets.push("this.{n} = {p};");
+        }
+        copies.push(share(g, "this.{n}", f.ty));
+    }
+    bool err = rec.is_error;
+    string s = "class {name}" + (err ? " extends $Err" : "") + " \{\n  constructor(" + ps.join(", ") + ") \{ " + (err ? "super(message, cause, file, line, func);" : "this.$ = 0;") + (sets.is_empty() ? "" : " " + sets.join(" ")) + " }\n";
+    if (cow(g, g.rec_ty(r)) || err) {
+        s += "  $c() \{ return new {name}(" + copies.join(", ") + "); }\n";
+    }
+    g.helpers += s + "}\n";
+}
+
+// ------------------------------------------------------------ classes
+
+fn ensure_class(gen g, int c) {
+    if (!g.first("C{c}")) {
+        return;
+    }
+    clsinfo k = g.cls(c);
+    string up = k.parent >= 0 ? cls_js(g, k.parent) : "$Obj";
+    string name = "C{c}_" + ident(k.name);
+    array<string> sets = [];
+    foreach (k.fields as i => f) {
+        sets.push("this." + obj_field_js(g, c, i) + " = " + zero_of(g, f.ty) + ";");
+    }
+    g.helpers += "class {name} extends {up} \{\n" + (sets.is_empty() ? "" : "  constructor() \{ super(); " + sets.join(" ") + " }\n") + "}\n{name}.prototype.$name = " + js_str(k.name) + ";\n";
+}
+
+// --------------------------------------------------------- conversions
+
+// The member of `to` that a `from` goes into, or -1.
+fn member_for(gen g, int from, array<int> ms): int {
+    if (ms.contains(from)) {
+        return from;
+    }
+    foreach (ms as n) {
+        if (g.t.member_fits(from, n)) {
+            return n;
+        }
+    }
+    return -1;
+}
+
+// Whether a value of type `from`, no union, is the same in JavaScript as a
+// `to`.
+fn same_look(gen g, int from, int to): bool {
+    ty a = g.t.get(g.t.based(from));
+    ty b = g.t.get(g.t.based(to));
+    if (b.k == types.K_FLOAT && a.k == types.K_INT) {
+        return false;
+    }
+    if (b.k == types.K_COMPLEX) {
+        return false;
+    }
+    return !(b.k == types.K_FLOAT && b.a == types.F32 && a.k == types.K_FLOAT && a.a == types.F64) && !(b.k == types.K_DECIMAL && a.k != types.K_DECIMAL);
+}
+
+// Between two types that are not unions.
+fn conv_single(gen g, string c, int from, int to): string {
+    if (same_look(g, from, to)) {
+        return c;
+    }
+    ty a = g.t.get(g.t.based(from));
+    ty b = g.t.get(g.t.based(to));
+    if (b.k == types.K_FLOAT) {
+        string v = a.k == types.K_INT ? "$i2f({c})" : c;
+        return b.a == types.F32 ? "Math.fround({v})" : v;
+    }
+    if (b.k == types.K_COMPLEX) {
+        // From a number, or from a narrower one, which is the same.
+        return a.k == types.K_COMPLEX ? (b.a < a.a ? "$z32({c})" : c) : "new $C({c}, 0)";
+    }
+    return "$i2d({c})";
+}
+
+// `c` of type `from` as a value of type `to`: a widening, entering a union,
+// or narrowing a union to what the checker proved it holds.
+fn conv(gen g, string c, int from0, int to0): string {
+    int from = g.t.based(from0);
+    int to = g.t.based(to0);
+    types.types t = g.t;
+    if (from == to || to == types.UNKNOWN || from == types.UNKNOWN || from == types.NEVER || to == types.VOID) {
+        return c;
+    }
+    bool tu = t.is_union(to);
+    if (!t.is_union(from)) {
+        if (!tu) {
+            return conv_single(g, c, from, to);
+        }
+        int n = member_for(g, from, t.members(to));
+        if (n < 0) {
+            return c;
+        }
+        string v = conv_single(g, c, from, n);
+        return boxed(g, to, n) ? "new $B({n}, {v})" : v;
+    }
+    // From a union: nothing to do when each member stays as it is.
+    array<int> ms = t.members(from);
+    bool same = true;
+    foreach (ms as m) {
+        int n = target(g, m, to);
+        if (n < 0) {
+            continue;
+        }
+        bool bf = boxed(g, from, m);
+        bool bt = tu && boxed(g, to, n);
+        if (bf != bt || bf && m != n || !same_look(g, m, n)) {
+            same = false;
+        }
+    }
+    if (same) {
+        return c;
+    }
+    if (!tu && ms.contains(to) && boxed(g, from, to)) {
+        return "{c}.v";
+    }
+    string name = "$v{from}_{to}";
+    if (g.first(name)) {
+        string body = "";
+        foreach (ms as m) {
+            int n = target(g, m, to);
+            if (n < 0) {
+                continue;
+            }
+            string v = conv_single(g, boxed(g, from, m) ? "x.v" : "x", m, n);
+            if (tu && boxed(g, to, n)) {
+                v = "new $B({n}, {v})";
+            }
+            body += "if (" + is_member(g, "x", from, m) + ") return {v}; ";
+        }
+        g.helpers += "function {name}(x) \{ {body}return x; }\n";
+    }
+    return "{name}({c})";
+}
+
+fn target(gen g, int m, int to): int {
+    if (g.t.is_union(to)) {
+        return member_for(g, m, g.t.members(to));
+    }
+    return g.t.member_fits(m, to) ? to : -1;
+}
+
+// Whether the value `c` of union `u` holds member `m`; read more than once.
+fn is_member(gen g, string c, int u, int m0): string {
+    int m = g.t.based(m0);
+    if (boxed(g, u, m0)) {
+        return "({c} instanceof $B && {c}.t === {m0})";
+    }
+    ty x = g.t.get(m);
+    int k = x.k;
+    if (k == types.K_ERROR) {
+        return "{c} instanceof $Err";
+    } elseif (k == types.K_RECORD) {
+        return "{c} instanceof " + rec_js(g, x.a);
+    } elseif (k == types.K_CLASS || k == types.K_IFACE) {
+        // The only object in the union, or one of several.
+        array<int> objs = g.t.members(u).filter(fn(int o) => g.t.is_object(o));
+        return objs.length < 2 ? "{c} instanceof $Obj" : obj_test(g, c, m);
+    } elseif (k == types.K_DECIMAL) {
+        return "{c} instanceof $D";
+    } elseif (k == types.K_COMPLEX) {
+        return "{c} instanceof $C";
+    }
+    string l = look(g, m);
+    if (l == "N") {
+        // Only integers may be a BigInt.
+        bool small = k != types.K_DURATION && !(k == types.K_INT && types.int_bits(x.a) >= 64);
+        return small ? "typeof {c} === \"number\"" : "(typeof {c} === \"number\" || typeof {c} === \"bigint\")";
+    } elseif (l == "S") {
+        return "typeof {c} === \"string\"";
+    } elseif (l == "B") {
+        return "typeof {c} === \"boolean\"";
+    } elseif (l == "Y") {
+        return "{c} instanceof Uint8Array";
+    } elseif (l == "0") {
+        return "{c} === null";
+    } elseif (l == "U") {
+        return "{c} === undefined";
+    } elseif (l == "A") {
+        return "Array.isArray({c})";
+    } elseif (l == "M") {
+        return "{c} instanceof Map";
+    } elseif (l == "Z") {
+        return "{c} instanceof Set";
+    } elseif (l == "F") {
+        return "typeof {c} === \"function\"";
+    }
+    return "{c} instanceof $T";
+}
+
+// The test that a value, of any type, is an object of `t`.
+fn obj_test(gen g, string c, int t): string {
+    ty x = g.t.get(t);
+    if (x.k == types.K_CLASS) {
+        return "{c} instanceof " + cls_js(g, x.a);
+    }
+    return "$is({c}, \"$i{x.a}\")";
+}
+
+// `x is tst` for a value that can be read more than once.
+fn is_cond(gen g, string c, int from0, int tst): string {
+    types.types t = g.t;
+    int from = t.based(from0);
+    array<int> tests = t.members(tst);
+    array<string> conds = [];
+    if (!t.is_union(from)) {
+        if (from == types.ERROR) {
+            if (tests.contains(types.ERROR)) {
+                return "true";
+            }
+            foreach (tests as n) {
+                if (t.is_error_record(n)) {
+                    conds.push("{c} instanceof " + rec_js(g, t.get(n).a));
+                }
+            }
+            return conds.is_empty() ? "false" : "(" + conds.join(" || ") + ")";
+        }
+        bool yes = tests.any(fn(int n) => t.based(n) == from) || (t.is_error_record(from) && tests.contains(types.ERROR));
+        if (!yes && t.is_object(from)) {
+            if (tests.any(fn(int n) => t.object_fits(from, n))) {
+                return "true";
+            }
+            foreach (tests as n) {
+                if (t.is_object(n)) {
+                    conds.push(obj_test(g, c, n));
+                }
+            }
+            return conds.is_empty() ? "false" : "(" + conds.join(" || ") + ")";
+        }
+        return string(yes);
+    }
+    array<int> ms = t.members(from);
+    if (ms.length == 2 && tests.length == 1 && ms.contains(types.NULL) && (tests.first() ?? 0) != types.NULL) {
+        int n = tests.first() ?? 0;
+        int other = (ms.get(0) ?? 0) == types.NULL ? (ms.get(1) ?? 0) : (ms.get(0) ?? 0);
+        if (n == other || t.is_object(n) && t.object_fits(other, n)) {
+            return "({c} !== null)";
+        }
+    }
+    foreach (tests as n) {
+        if (n == types.ERROR) {
+            conds.push("{c} instanceof $Err");
+        } elseif (t.is_error_record(n)) {
+            conds.push("{c} instanceof " + rec_js(g, t.get(n).a));
+        } elseif (t.is_object(n)) {
+            conds.push(ms.contains(n) ? is_member(g, c, from, n) : obj_test(g, c, n));
+        } elseif (ms.contains(n)) {
+            conds.push(is_member(g, c, from, n));
+        }
+    }
+    if (conds.is_empty()) {
+        return "false";
+    }
+    return "(" + conds.join(" || ") + ")";
+}
+
+// ------------------------------------------------------------ equality
+
+fn eq(gen g, string a, string b, int t0): string {
+    int t = g.t.based(t0);
+    ty x = g.t.get(t);
+    int k = x.k;
+    if (k == types.K_BYTES) {
+        return "$beq({a}, {b})";
+    } elseif (k == types.K_DECIMAL) {
+        return "$deq({a}, {b})";
+    } elseif (k == types.K_COMPLEX) {
+        return "$ceq({a}, {b})";
+    } elseif (k == types.K_UNION && !plain_union(g, t) || k == types.K_RECORD || k == types.K_ARRAY || k == types.K_FIXED || k == types.K_MAP || k == types.K_SET) {
+        return eq_fn(g, t) + "({a}, {b})";
+    }
+    return "({a} === {b})";
+}
+
+// A union whose members `===` compares as PPL does.
+fn plain_union(gen g, int t): bool {
+    return g.t.members(t).all(fn(int m) => !boxed(g, t, m) && (g.t.is_error_member(m) || g.t.is_object(m) || key_plain(g, m)));
+}
+
+// A function that compares two values of type `t`.
+fn eq_fn(gen g, int t0): string {
+    int t = g.t.based(t0);
+    ty x = g.t.get(t);
+    int k = x.k;
+    if (k == types.K_BYTES) {
+        return "$beq";
+    } elseif (k == types.K_DECIMAL) {
+        return "$deq";
+    } elseif (k == types.K_COMPLEX) {
+        return "$ceq";
+    } elseif (!(k == types.K_UNION && !plain_union(g, t) || k == types.K_RECORD || k == types.K_ARRAY || k == types.K_FIXED || k == types.K_MAP || k == types.K_SET)) {
+        return "$same";
+    }
+    string name = "$q{t}";
+    if (!g.first(name)) {
+        return name;
+    }
+    string body = "";
+    if (k == types.K_RECORD) {
+        array<string> ps = [];
+        foreach (g.rec(x.a).fields as i => f) {
+            string fc = field_js(g, x.a, i);
+            ps.push(eq(g, "a.{fc}", "b.{fc}", f.ty));
+        }
+        body = "return " + (ps.is_empty() ? "true" : ps.join(" && ")) + ";";
+    } elseif (k == types.K_ARRAY || k == types.K_FIXED) {
+        body = "return $aeq(a, b, " + eq_fn(g, x.a) + ");";
+    } elseif (k == types.K_MAP) {
+        body = "return $meq(a, b, " + eq_fn(g, x.b) + ");";
+    } elseif (k == types.K_SET) {
+        body = "return $zeq(a, b);";
+    } else {
+        foreach (x.list as m) {
+            if (g.t.is_error_member(m)) {
+                continue;
+            }
+            bool bx = boxed(g, t, m);
+            string e = eq(g, bx ? "a.v" : "a", bx ? "b.v" : "b", m);
+            if (bx || !e.contains("===")) {
+                body += "if (" + is_member(g, "a", t, m) + ") return " + is_member(g, "b", t, m) + " && {e}; ";
+            }
+        }
+        body += "return a === b;";
+    }
+    g.helpers += "function {name}(a, b) \{ {body} }\n";
+    return name;
+}
+
+// -------------------------------------------------------------- text
+
+// The text of a printable value.
+fn text_code(gen g, string c, int t0): string {
+    int t = g.t.based(t0);
+    ty x = g.t.get(t);
+    if (x.k == types.K_INT || x.k == types.K_BOOL) {
+        return "String({c})";
+    } elseif (x.k == types.K_FLOAT) {
+        return x.a == types.F64 ? "$ft({c})" : "$ft32({c})";
+    } elseif (x.k == types.K_DURATION) {
+        return "$dt({c})";
+    } elseif (x.k == types.K_DECIMAL) {
+        return "$dect({c})";
+    } elseif (x.k == types.K_COMPLEX) {
+        return x.a == types.F64 ? "$ct({c})" : "$ct32({c})";
+    }
+    return c;
+}

@@ -1,0 +1,109 @@
+// std.net.ssh against the sshd that tests/net.rs starts: SSH_DIR has its
+// keys, and an echo server at `echo.sock`; ECHO_PORT is that of another.
+import std.env;
+import std.fs;
+import std.net;
+import std.net.ssh;
+import std.path;
+import std.process;
+
+string dir = try env.require("SSH_DIR");
+string port = try env.require("ECHO_PORT");
+ssh.server to = ssh.server(host: "there", config: path.join(dir, "config"));
+
+fn log_in(string what, ssh.server to, ssh.password|ssh.key|null login, string trust = "", duration timeout = 15s): string {
+    echo what, ": ";
+    if (s = ssh.connect(to, login, trust: trust, timeout: timeout) is) {
+        ssh.unknown_host: {
+            echo "not known, ", s.fingerprint.starts_with("SHA256:"), "\n";
+            return s.fingerprint;
+        }
+        ssh.changed_host: echo "changed\n";
+        ssh.denied: echo "denied\n";
+        net.refused: echo "refused\n";
+        net.timed_out: echo "timed out\n";
+        error: echo s.message.replace(env.get("SSH_DIR") ?? "", "…"), "\n";
+        default: echo "in, ", s.is_open(), "\n";
+    }
+    return "";
+}
+
+ssh.key id = ssh.key(file: path.join(dir, "id"));
+string print = log_in("a new server", to, id);
+discard log_in("another fingerprint", to, id, trust: "SHA256:AAAA");
+discard log_in("its fingerprint", to, id, trust: print);
+discard log_in("known now", to, id);
+discard log_in("a locked key", to, ssh.key(file: path.join(dir, "locked"), passphrase: "it's a phrase"));
+discard log_in("a wrong passphrase", to, ssh.key(file: path.join(dir, "locked"), passphrase: "x"));
+discard log_in("another key", to, ssh.key(file: path.join(dir, "other")));
+discard log_in("no such key", to, ssh.key(file: path.join(dir, "none")));
+discard log_in("a wrong password", to, ssh.password(text: "it's not this"));
+discard log_in("nobody there", ssh.server(host: "127.0.0.1", port: 1, config: to.config), id);
+discard log_in("no answer", ssh.server(host: "127.0.0.1", port: try net.port.checked(try int.parse(port)), config: to.config), id, timeout: 1s);
+discard log_in("an option", ssh.server(host: "-oProxyCommand=false"), id);
+
+ssh.session s = try ssh.connect(to, id);
+
+// Commands: words stay words, and the exit code and both outputs come back.
+process.result r = try s.run(["printf", "%s|", "a b", "it's", "$HOME", "ü;x"]);
+echo r.exit_code, " ", try r.out_text(), "\n";
+r = try s.shell("cat; echo err >&2; exit 7", input: b"hello");
+echo r.exit_code, " ", try r.out_text(), " ", try r.err_text();
+r = try s.run(["sh", "-c", "exit 255"]);
+echo r.exit_code, "\n";
+!process.result late = s.run(["sleep", "9"], timeout: 200ms);
+echo late is process.timed_out, "\n";
+
+// Tunnels to a port and to a socket file.
+{
+    ssh.tunnel t = try s.tunnel(ssh.tcp(port: try net.port.checked(try int.parse(port))));
+    net.connection a = try t.connect();
+    net.connection b = try t.connect();
+    try a.write("one\n");
+    try b.write("two\n");
+    echo try b.read_line() ?? "", " ", try a.read_line() ?? "", "\n";
+    ssh.tunnel u = try s.tunnel(ssh.unix(path: path.join(dir, "echo.sock")), local_port: 0);
+    net.port local = u.port;
+    net.connection c = try net.connect_tcp("127.0.0.1", local);
+    try c.write("three\n");
+    echo try c.read_line() ?? "", "\n";
+    close u;
+    // What is open stays, and nothing new comes.
+    !net.connection gone = net.connect_tcp("127.0.0.1", local);
+    echo gone is net.refused, "\n";
+    try c.write("four\n");
+    echo try c.read_line() ?? "", "\n";
+    ssh.tunnel none = try s.tunnel(ssh.tcp(port: 1));
+    net.connection d = try none.connect();
+    echo "nothing there: ", (try d.read(10)).length, "\n";
+}
+!ssh.tunnel bad = s.tunnel(ssh.unix(path: "/a:b"));
+echo bad is ssh.failed, "\n";
+
+// A file, whose name is no trouble for the shell there.
+string from = path.join(dir, "from");
+string into = path.join(dir, "it's $here [*] \"\\ü");
+bytes data = "0123456789abcde\n".repeat(200000).bytes();
+try fs.write_bytes(from, data);
+try s.upload(from, into);
+echo (try fs.read_bytes(into)) == data, " ", fs.exists(into + ".part"), "\n";
+try s.upload(from, into, mode: 0o640);
+echo (try process.output(["stat", "-c", "%a", into])).trim(), " ", (try s.list(dir)).contains("it's $here [*] \"\\ü"), "\n";
+string back = path.join(dir, "back");
+try s.download(into, back);
+echo (try fs.read_bytes(back)) == data, " ", (try s.list(dir)).contains("back"), "\n";
+try s.remove(into);
+echo fs.exists(into), " ", s.remove(into) is ssh.failed, "\n";
+foreach ([s.upload(from, "/no/such/folder/x"), s.upload("/no/such/file", into), s.download("/no/such/file", back + "2"), s.upload(from, "a\nb")] as x) {
+    echo x is error ? x.message.replace(dir, "…") : "done", "\n";
+}
+!array<string> none = s.list("/no/such/folder");
+echo none is ssh.failed, "\n";
+
+// The connection ends from the other side.
+discard s.shell("kill -9 $PPID");
+echo s.is_open(), "\n";
+!process.result after = s.run(["true"]);
+echo after is net.closed, "\n";
+!ssh.tunnel no = s.tunnel(ssh.tcp(port: 1));
+echo no is net.closed, "\n";

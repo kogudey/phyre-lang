@@ -1,0 +1,118 @@
+// `@holds` (section 9.6): reads each function's annotations, as the Rust
+// checker's `holds.rs`. The ownership pass then checks every use of what a
+// value holds.
+import sema.types;
+import sema.types.{ty};
+import sema.checker;
+import sema.checker.{checker, fnsig, psig, minfo};
+import syntax.ast.{node};
+import sema.body.{bodyck, hold};
+
+// Reads the holds of each function, and the class of each instance method.
+fn resolve_holds(bodyck b) {
+    checker c = b.c;
+    b.holds = [];
+    b.methods_of = [];
+    for (int i = 0; i < c.sigs.length; i++) {
+        fnsig s = c.sig(i);
+        // A use of a generic one, or of an extension's, has the annotations of
+        // the declaration.
+        bool own = s.src == checker.S_PLAIN || s.src == checker.S_METHOD || s.src == checker.S_EXT || s.src == checker.S_DONE;
+        if (!own || s.decl < 0 || s.file < 0 || c.generic_method.has(i)) {
+            continue;
+        }
+        array<int> anns = c.holds_ann.get((s.file << 32) | s.decl, []);
+        int cls = -1;
+        if (s.src == checker.S_METHOD || s.inst_method) {
+            if (s.owner_k == 0 && !s.is_static) {
+                cls = s.owner;
+                b.methods_of[i] = cls;
+            } else {
+                if (!anns.is_empty()) {
+                    c.error_at(s.file, anns.first() ?? 0, "`@holds` on a static method or a record's method names a parameter; only functions and the methods of classes and resources take it (section 9.6)");
+                }
+                continue;
+            }
+        }
+        foreach (anns as a) {
+            ?hold h = hold_decl(b, a, s, cls);
+            if (h is hold) {
+                array<hold> hs = b.holds.get(i, []);
+                hs.push(h);
+                b.holds[i] = hs;
+            }
+        }
+    }
+}
+
+fn hold_decl(bodyck b, int a, fnsig s, int cls): ?hold {
+    checker c = b.c;
+    int f = s.file;
+    node an = c.nd(f, a);
+    if (c.count(f, an.c) == 0) {
+        c.error_at(f, a, "`@holds` names what the result holds: `@holds(this)`, `@holds(this, exec)` or `@holds(conn)` (section 9.6)");
+        return null;
+    }
+    int tn = c.item(f, an.c, 0);
+    string target = c.text(f, tn);
+    int skip = cls >= 0 || s.ext_this >= 0 ? 1 : 0;
+    array<psig> params = s.params;
+    int param = -1;
+    int pty = 0;
+    bool moved = false;
+    if (target == "this") {
+        if (cls < 0 && s.ext_this < 0) {
+            c.error_at(f, tn, "`this` exists only in a method; name the parameter the result holds (section 9.6)");
+            return null;
+        }
+        param = 0;
+        pty = cls >= 0 ? c.t.class_ty(cls) : s.ext_this;
+    } else {
+        // A method's parameter 0 is `this`, which its signature leaves
+        // out; a plain function has none.
+        foreach (params as j => p) {
+            if (p.name == target) {
+                param = j + skip;
+                pty = p.ty;
+                moved = p.moved;
+                break;
+            }
+        }
+        if (param < 0) {
+            c.error_at(f, tn, "`" + s.name + "` has no parameter `" + target + "` (section 9.6)");
+            return null;
+        }
+    }
+    ty x = c.t.get(pty);
+    if (!c.t.is_resource(pty)) {
+        c.error_at(f, tn, "`@holds` works on resources, which have one owner, so every use can be followed; `" + target + "` is `" + c.t.show(pty) + "` (section 9.6)");
+        return null;
+    }
+    if (moved) {
+        c.error_at(f, tn, "`" + target + "` is a `move` parameter, so the function owns it and nothing is left to hold (section 9.6)");
+        return null;
+    }
+    if (!c.t.holds_resource(s.ret)) {
+        c.error_at(f, a, "the result of `@holds` must be a resource, so it can be closed to end the hold; `" + s.name + "` returns `" + c.t.show(s.ret) + "` (section 9.6)");
+        return null;
+    }
+    array<int> names = [];
+    if (x.k != types.K_CLASS && c.count(f, an.c) > 1) {
+        c.error_at(f, tn, "`@holds` can name methods only of a resource, and `" + c.t.show(pty) + "` is an interface; hold all of it with `@holds({target})` (section 9.6)");
+        return null;
+    }
+    for (int j = 1; j < c.count(f, an.c); j++) {
+        int n = c.item(f, an.c, j);
+        string name = c.text(f, n);
+        minfo m = c.cls(x.a).methods.get(name, minfo(fid: -1, owner_k: 0, owner: 0));
+        if (m.fid >= 0 && !m.is_static) {
+            if (!names.contains(m.fid)) {
+                names.push(m.fid);
+            }
+        } else {
+            c.error_at(f, n, "resource `" + c.cls(x.a).name + "` has no method `" + name + "` to hold (section 9.6)");
+            return null;
+        }
+    }
+    return hold(param: param, names: names, f: f, lo: an.lo, hi: an.hi);
+}

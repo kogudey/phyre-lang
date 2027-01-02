@@ -1,0 +1,967 @@
+// std.sql.schema (section 19.23): the tables that `.sql` files define, as
+// `std.sql.ddl` describes them. The sql plugin and tools read them.
+@hosting_safe;
+
+import std.data;
+import std.sql.ddl.{column, directive, key, key_kind, label_of, reference, table, value_kind};
+import std.sql.parser;
+import std.sql.tokens.{dialect, token_kind, tokenizer};
+import std.sql.tokens;
+import std.sql.tree;
+
+// --------------------------------------------------------- .sql files
+
+// A file with definitions of tables.
+public record sql_file {
+    string name;
+    string text;
+}
+
+// Something wrong in a file, from the byte `lo` to `hi`.
+public record problem {
+    string file;
+    int lo;
+    int hi;
+    string message;
+}
+
+record timed {
+    sql_file file;
+    string time;
+    bool always;
+}
+
+// Reads the files of a project in their order.
+public fn read(array<sql_file> files, dialect of): schema {
+    schema s = new schema(of);
+    foreach (s.sorted(files) as f) {
+        s.read(f);
+    }
+    s.check();
+    return s;
+}
+
+// The files of a project in the order in which they run: that of their
+// `-- timestamp:`, then of their names. Those without a time come first, and
+// those that run each time last.
+public fn in_order(array<sql_file> files, dialect of): array<sql_file> {
+    return (new schema(of)).sorted(files);
+}
+
+// Whether a file says `-- always run` before its first statement.
+public fn runs_always(sql_file f, dialect of): bool {
+    return remarks(f, of).any(fn(remark r) => r.text.lower() == "always run");
+}
+
+// A line comment before the first statement of a file, without the `--`.
+record remark {
+    string text;
+    int lo;
+    int hi;
+}
+
+fn remarks(sql_file f, dialect of): array<remark> {
+    tokenizer t = new tokenizer(f.text, of);
+    int end = t.tokens.get(0) is tokens.token ? (t.tokens.get(0) ?? NOTHING).lo : 0;
+    bytes b = f.text.bytes();
+    array<remark> out = [];
+    foreach (t.comments as c) {
+        if (c.lo > end) {
+            break;
+        }
+        string s = said(b, c.lo, c.hi).trim_start();
+        if (s.starts_with("--")) {
+            out.push(remark(text: s.slice(2, s.length).trim(), lo: c.lo, hi: c.hi));
+        }
+    }
+    return out;
+}
+
+record link {
+    string file;
+    int lo;
+    int hi;
+    string table;
+    key key;
+}
+
+// The tables of a database, as its statements leave them.
+public class schema {
+    // By name, in the way that the database compares names.
+    private map<string, table> known = [];
+    private(set) array<problem> problems = [];
+    // Names of views; what they give is not known here.
+    private(set) set<string> views = set();
+    private array<link> links = [];
+    // The texts of the types of PostgreSQL that are `as enum`.
+    private map<string, array<string>> enums = [];
+    private string file = "";
+
+    construct(public readonly dialect of) {}
+
+    public fn tables(): array<table> {
+        return this.known.values();
+    }
+
+    public fn table(string name): ?table {
+        string n = name.lower();
+        ?table exact = this.at(this.known.has(name) ? name : n);
+        if (exact is table) {
+            return exact;
+        }
+        return this.known.values().find(fn(table t) => t.__name.lower() == n);
+    }
+
+    fn at(string k): ?table {
+        return this.known.has(k) ? this.known.get(k, new table("")) : null;
+    }
+
+    // In PostgreSQL a name in quotes is taken as it is, and others are in
+    // small letters.
+    fn key_of(tree.named n): string {
+        return this.of == dialect.postgres && n.quoted ? n.name : n.name.lower();
+    }
+
+    fn name_of(tree.named n): string {
+        return this.of == dialect.postgres && !n.quoted ? n.name.lower() : n.name;
+    }
+
+    fn wrong(int lo, int hi, string message) {
+        this.problems.push(problem(file: this.file, lo: lo, hi: hi, message: message));
+    }
+
+    fn sorted(array<sql_file> files): array<sql_file> {
+        array<timed> all = files.map(fn(sql_file f) => timed(file: f, time: this.time_of(f), always: runs_always(f, this.of)));
+        all.sort(fn(timed a, timed b) => a.always != b.always ? (a.always ? 1 : -1) : (a.time == b.time ? a.file.name <=> b.file.name : a.time <=> b.time));
+        return all.map(fn(timed t) => t.file);
+    }
+
+    // What `-- timestamp:` says before the first statement, in a form that
+    // sorts; "" without one.
+    fn time_of(sql_file f): string {
+        foreach (remarks(f, this.of) as c) {
+            string rest = c.text;
+            if (rest.lower().starts_with("timestamp:")) {
+                string time = rest.slice(10, rest.length).trim().replace("T", " ");
+                if (is_time(time)) {
+                    return time.length == 10 ? time + " 00:00:00" : (time.length == 16 ? time + ":00" : time);
+                }
+                this.file = f.name;
+                this.wrong(c.lo, c.hi, "`{time}` is no time; it is written as `2026-10-01 10:00`");
+            }
+        }
+        return "";
+    }
+
+    // Applies the statements of a file: `create`, `alter`, `drop` and
+    // `rename`. Others, such as `insert`, change no table.
+    public fn read(sql_file f) {
+        this.file = f.name;
+        parser.parsed p = parser.parse(f.text, this.of);
+        foreach (p.problems as e) {
+            this.wrong(e.lo, e.hi, e.message);
+        }
+        bytes b = f.text.bytes();
+        foreach (p.statements as s) {
+            this.apply(s, b);
+        }
+    }
+
+    fn apply(tree.statement s, bytes b) {
+        if (s is tree.create_table) {
+            this.create(s, b);
+        } elseif (s is tree.alter_table) {
+            this.alter(s, b);
+        } elseif (s is tree.drop_table) {
+            foreach (s.names as n) {
+                string k = this.key_of(n);
+                if (s.view) {
+                    discard this.views.remove(k);
+                } elseif (this.known.has(k)) {
+                    discard this.known.remove(k);
+                    this.links = this.links.filter(fn(link l) => l.table != k.lower());
+                } elseif (!s.if_exists) {
+                    this.no_table(n);
+                }
+            }
+        } elseif (s is tree.create_index) {
+            string k = this.key_of(s.table);
+            ?table t = this.at(k);
+            if (t is null) {
+                this.no_table(s.table);
+                return;
+            }
+            draft d = new draft(t);
+            ?tree.named n = s.name;
+            this.add_key(d, key(kind: s.unique ? key_kind.unique : key_kind.plain, name: n is tree.named ? this.name_of(n) : "", columns: this.columns_of(d, s.columns)));
+            this.known[k] = d.done();
+        } elseif (s is tree.create_view) {
+            this.views.add(this.key_of(s.name));
+        } elseif (s is tree.other_statement && this.of == dialect.postgres) {
+            this.of_postgres(new tokenizer(said(b, s.lo, s.hi), this.of).tokens);
+        }
+    }
+
+    // What PostgreSQL says of tables in statements of their own: the texts of a type
+    // with `as enum`, and the comment of a table or a column.
+    fn of_postgres(array<tokens.token> all) {
+        array<tokens.token> x = all.filter(fn(tokens.token t) => t.kind != token_kind.end);
+        fn(int): string word = fn(int i) => (x.get(i) ?? NOTHING).low;
+        if ((word(0) == "create" || word(0) == "alter") && word(1) == "type") {
+            string name = this.last_name(x, 2);
+            ?int from = x.map(fn(tokens.token t) => t.low).index_of(word(0) == "create" ? "enum" : "value");
+            if (from is null) {
+                return;
+            }
+            array<string> texts = x.slice(from).filter(fn(tokens.token t) => t.kind == token_kind.text).map(fn(tokens.token t) => t.value);
+            if (word(0) == "create") {
+                this.enums[name] = texts;
+            } elseif (word(from - 1) == "add" && !texts.is_empty()) {
+                // Where it stands among the others is of no use here.
+                array<string> now = this.enums.get(name, []);
+                string new_one = texts.first() ?? "";
+                if (!now.contains(new_one)) {
+                    now.push(new_one);
+                }
+                this.enums[name] = now;
+                foreach (this.known.keys() as k) {
+                    this.known[k] = this.with_values(this.known.get(k, new table("")), name, now);
+                }
+            }
+        } elseif (word(0) == "comment" && word(1) == "on" && (word(2) == "table" || word(2) == "column")) {
+            ?int is_at = x.map(fn(tokens.token t) => t.low).index_of("is");
+            if (is_at is null) {
+                return;
+            }
+            tokens.token said_ = x.get(is_at + 1) ?? NOTHING;
+            string text = said_.kind == token_kind.text ? said_.value : "";
+            bool of_column = word(2) == "column";
+            // `users`, `public.users` and with one more name for a column.
+            string column_name = of_column ? this.name_at(x, is_at - 1) : "";
+            string k = this.name_at(x, is_at - (of_column ? 3 : 1));
+            ?table t = this.at(k);
+            if (t is null) {
+                return;
+            }
+            draft d = new draft(t);
+            if (of_column) {
+                d.columns = d.columns.map(fn(column c) => c.name == column_name ? copy(c, comment: text) : c);
+            } else {
+                d.comment = text;
+                d.label = directive(text, "label");
+            }
+            this.known[k] = d.done();
+        }
+    }
+
+    fn name_at(array<tokens.token> x, int i): string {
+        tokens.token t = x.get(i) ?? NOTHING;
+        return t.kind == token_kind.quoted ? t.value : t.low;
+    }
+
+    // `mood` of `mood` and of `public.mood`, from the place `i` on.
+    fn last_name(array<tokens.token> x, int i): string {
+        return (x.get(i + 1) ?? NOTHING).value == "." ? this.name_at(x, i + 2) : this.name_at(x, i);
+    }
+
+    fn with_values(table t, string type_name, array<string> values): table {
+        if (!t.__columns().any(fn(column c) => c.kind == value_kind.one_of && plain(c.sql_type) == type_name)) {
+            return t;
+        }
+        draft d = new draft(t);
+        d.columns = d.columns.map(fn(column c) => c.kind == value_kind.one_of && plain(c.sql_type) == type_name ? copy(c, facts: type_facts(kind: value_kind.one_of, values: values)) : c);
+        return d.done();
+    }
+
+    // What a type of the database is, which may be one that the files define.
+    fn facts_of(tree.type_name t): type_facts {
+        array<string> texts = this.of == dialect.postgres && !t.list ? this.enums.get(t.name, []) : [];
+        return texts.is_empty() ? type_of(t, this.of) : type_facts(kind: value_kind.one_of, values: texts);
+    }
+
+    fn no_table(tree.named n) {
+        array<string> names = this.known.values().map(fn(table t) => t.__name);
+        this.wrong(n.lo, n.hi, "there is no table `{n.name}`" + close_to(n.name, names));
+    }
+
+    fn no_column(tree.named n, string of, array<string> names) {
+        this.wrong(n.lo, n.hi, "table `{of}` has no column `{n.name}`" + close_to(n.name, names));
+    }
+
+    fn create(tree.create_table s, bytes b) {
+        string k = this.key_of(s.name);
+        if (this.known.has(k)) {
+            if (!s.if_missing) {
+                this.wrong(s.name.lo, s.name.hi, "there is a table `{s.name.name}` already");
+            }
+            return;
+        }
+        if (s.temporary) {
+            return;
+        }
+        ?tree.named like = s.like;
+        if (like is tree.named) {
+            ?table t = this.at(this.key_of(like));
+            if (t is null) {
+                this.no_table(like);
+                return;
+            }
+            // Foreign keys are not copied.
+            this.known[k] = new table(this.name_of(s.name), t.__label == label_of(t.__name) ? label_of(this.name_of(s.name)) : t.__label, t.__columns().map(fn(column c) => bare(c)), t.__keys.filter(fn(key x) => x.kind != key_kind.foreign), t.__comment);
+            return;
+        }
+        if (s.columns.is_empty()) {
+            this.wrong(s.name.lo, s.name.hi, "the columns of `{s.name.name}` must be written here; those of a `select` are not known yet");
+            return;
+        }
+        draft d = new draft(new table(this.name_of(s.name), "", [], [], s.comment));
+        d.label = directive(s.comment, "label");
+        foreach (s.columns as c) {
+            this.add_column(d, c, b, d.columns.length);
+        }
+        foreach (s.keys as x) {
+            this.add_key_def(d, x);
+        }
+        this.known[k] = d.done();
+    }
+
+    // Puts a column at the place `at`, with the keys that it brings.
+    fn add_column(draft d, tree.column_def c, bytes b, int at) {
+        string name = this.name_of(c.name);
+        if (d.index_of(name) >= 0) {
+            this.wrong(c.name.lo, c.name.hi, "table `{d.name}` has a column `{c.name.name}` already");
+            return;
+        }
+        column made = this.column_from(c, b);
+        d.columns.insert(at, made);
+        if (c.primary && !d.primary().is_empty()) {
+            this.wrong(c.lo, c.hi, "table `{d.name}` has a primary key already");
+        } elseif (c.primary) {
+            this.add_key(d, key(kind: key_kind.primary, columns: [name]));
+        }
+        if (c.unique) {
+            this.add_key(d, key(kind: key_kind.unique, columns: [name]));
+        }
+        ?tree.references r = c.target;
+        if (r is tree.references) {
+            this.add_foreign(d, "", [name], r);
+        }
+    }
+
+    fn column_from(tree.column_def c, bytes b): column {
+        type_facts f = this.facts_of(c.of);
+        ?tree.expr given = c.fallback;
+        ?string default_sql = given is tree.expr ? said(b, given.lo, given.hi) : null;
+        data.value value = given is tree.expr ? value_of(given, f.kind) : null;
+        // `default null` is no default at all.
+        if (given is tree.expr && given.kind == tree.expr_kind.word && given.text == "null") {
+            default_sql = null;
+        }
+        bool rowid = this.of == dialect.sqlite && c.primary && c.of.name == "integer";
+        string label = directive(c.comment, "label");
+        return new column(
+            name: this.name_of(c.name),
+            sql_type: said(b, c.of.lo, c.of.hi),
+            kind: f.kind,
+            nullable: c.nullable ?? true,
+            automatic: c.automatic || rowid,
+            generated: c.generated is tree.expr,
+            max_length: f.length,
+            scale: f.scale,
+            values: f.values,
+            default_sql: default_sql,
+            default_value: value,
+            label: label == "" ? label_of(c.name.name) : label,
+            comment: c.comment,
+        );
+    }
+
+    // The names of columns that a key names; those that are not there are
+    // told.
+    fn columns_of(draft d, array<tree.named> names): array<string> {
+        array<string> out = [];
+        foreach (names as n) {
+            int i = d.index_of(this.name_of(n));
+            ?column c = d.columns.get(i);
+            if (i >= 0 && c is column) {
+                out.push(c.name);
+            } else {
+                this.no_column(n, d.name, d.columns.map(fn(column x) => x.name));
+            }
+        }
+        return out;
+    }
+
+    fn add_key_def(draft d, tree.key_def x) {
+        if (x.kind == tree.key_kind.check) {
+            return;
+        }
+        array<string> columns = this.columns_of(d, x.columns);
+        ?tree.named n = x.name;
+        string name = n is tree.named ? this.name_of(n) : "";
+        ?tree.references r = x.target;
+        if (r is tree.references) {
+            this.add_foreign(d, name, columns, r);
+        } else {
+            if (x.kind == tree.key_kind.primary && !d.primary().is_empty()) {
+                this.wrong(x.lo, x.hi, "table `{d.name}` has a primary key already");
+                return;
+            }
+            key_kind kind = if (x.kind ==) {
+                tree.key_kind.primary: key_kind.primary;
+                tree.key_kind.unique: key_kind.unique;
+                default: key_kind.plain;
+            }
+            this.add_key(d, key(kind: kind, name: name, columns: columns));
+        }
+    }
+
+    fn add_key(draft d, key k) {
+        if (!k.columns.is_empty()) {
+            d.keys.push(k);
+        }
+    }
+
+    fn add_foreign(draft d, string name, array<string> columns, tree.references r) {
+        if (columns.is_empty()) {
+            return;
+        }
+        key k = key(kind: key_kind.foreign, name: name, columns: columns, target: this.name_of(r.table), target_columns: r.columns.map(fn(tree.named n) => this.name_of(n)));
+        d.keys.push(k);
+        // Looked at when all files are read, because the other table may
+        // come later.
+        this.links.push(link(file: this.file, lo: r.table.lo, hi: r.table.hi, table: d.name.lower(), key: k));
+    }
+
+    fn alter(tree.alter_table s, bytes b) {
+        string k = this.key_of(s.name);
+        ?table t = this.at(k);
+        if (t is null) {
+            this.no_table(s.name);
+            return;
+        }
+        draft d = new draft(t);
+        string now = k;
+        array<tree.table_change> changes = s.changes;
+        if (this.of == dialect.mysql) {
+            // What MySQL drops is what the table had before the statement.
+            fn(tree.table_change): bool drops = fn(tree.table_change c) => c.kind == tree.change_kind.drop_column || c.kind == tree.change_kind.drop_key;
+            changes = changes.filter(drops);
+            foreach (s.changes as c) {
+                if (!drops(c)) {
+                    changes.push(c);
+                }
+            }
+        }
+        foreach (changes as c) {
+            if (c.kind == tree.change_kind.rename_table) {
+                ?tree.named to = c.new_name;
+                if (to is tree.named) {
+                    string next = this.key_of(to);
+                    if (next != now && this.known.has(next)) {
+                        this.wrong(to.lo, to.hi, "there is a table `{to.name}` already");
+                        continue;
+                    }
+                    this.table_renamed(d, this.name_of(to));
+                    d.name = this.name_of(to);
+                    now = next;
+                }
+            } else {
+                this.change(d, c, b);
+            }
+        }
+        if (now == k) {
+            this.known[k] = d.done();
+            return;
+        }
+        // In the place where it was.
+        map<string, table> all = [];
+        foreach (this.known as name => x) {
+            all[name == k ? now : name] = name == k ? d.done() : x;
+        }
+        this.known = all;
+    }
+
+    // Tables that refer to one with a new name go on doing so.
+    fn table_renamed(draft d, string to) {
+        string was = d.name.lower();
+        d.keys = d.keys.map(fn(key x) => x.target.lower() == was ? x with { target: to } : x);
+        foreach (this.known as name => t) {
+            if (t.__keys.any(fn(key x) => x.target.lower() == was)) {
+                draft o = new draft(t);
+                o.keys = o.keys.map(fn(key x) => x.target.lower() == was ? x with { target: to } : x);
+                this.known[name] = o.done();
+            }
+        }
+        this.links = this.links.map(fn(link l) => l with { table: l.table == was ? to.lower() : l.table, key: l.key.target.lower() == was ? l.key with { target: to } : l.key });
+    }
+
+    fn change(draft d, tree.table_change c, bytes b) {
+        ?tree.column_def def = c.column;
+        ?tree.named n = c.name;
+        if (c.kind == tree.change_kind.add_column && def is tree.column_def) {
+            this.add_column(d, def, b, this.place_of(d, c, d.columns.length));
+            return;
+        }
+        if (c.kind == tree.change_kind.add_key) {
+            ?tree.key_def x = c.key;
+            if (x is tree.key_def) {
+                this.add_key_def(d, x);
+            }
+            return;
+        }
+        if (c.kind == tree.change_kind.drop_key) {
+            if (n is null) {
+                d.keys = d.keys.filter(fn(key x) => x.kind != key_kind.primary);
+            } else {
+                string name = this.name_of(n).lower();
+                d.keys = d.keys.filter(fn(key x) => x.name.lower() != name);
+            }
+            return;
+        }
+        if (n is null) {
+            return;
+        }
+        int i = d.index_of(this.name_of(n));
+        ?column old = d.columns.get(i);
+        if (i < 0 || old is null) {
+            this.no_column(n, d.name, d.columns.map(fn(column x) => x.name));
+            return;
+        }
+        if (c.kind ==) {
+            tree.change_kind.drop_column: {
+                d.columns = d.columns.filter(fn(column x) => x.name != old.name);
+                d.keys = d.keys.map(fn(key x) => x with { columns: x.columns.filter(fn(string y) => y != old.name) }).filter(fn(key x) => !x.columns.is_empty() && !(x.kind == key_kind.foreign && x.columns.length != x.target_columns.length && !x.target_columns.is_empty()));
+            }
+            tree.change_kind.rename_column: {
+                ?tree.named to = c.new_name;
+                if (to is tree.named) {
+                    if (d.index_of(this.name_of(to)) >= 0 && d.index_of(this.name_of(to)) != i) {
+                        this.wrong(to.lo, to.hi, "table `{d.name}` has a column `{to.name}` already");
+                        return;
+                    }
+                    discard d.columns[i] = copy(old, name: this.name_of(to));
+                    this.column_renamed(d, old.name, this.name_of(to));
+                }
+            }
+            tree.change_kind.replace_column: {
+                if (def is tree.column_def) {
+                    array<column> rest = d.columns.filter(fn(column x) => x.name != old.name);
+                    column made = this.column_from(def, b);
+                    if (made.name.lower() != old.name.lower() && d.index_of(made.name) >= 0) {
+                        this.wrong(def.name.lo, def.name.hi, "table `{d.name}` has a column `{made.name}` already");
+                        return;
+                    }
+                    d.columns = rest;
+                    int at = this.place_of(d, c, i);
+                    d.columns.insert(at, made);
+                    if (made.name != old.name) {
+                        this.column_renamed(d, old.name, made.name);
+                    }
+                    if (def.primary && d.primary().is_empty()) {
+                        this.add_key(d, key(kind: key_kind.primary, columns: [made.name]));
+                    }
+                    if (def.unique) {
+                        this.add_key(d, key(kind: key_kind.unique, columns: [made.name]));
+                    }
+                }
+            }
+            tree.change_kind.set_type: {
+                ?tree.type_name t = c.of;
+                if (t is tree.type_name) {
+                    type_facts f = this.facts_of(t);
+                    discard d.columns[i] = copy(old, sql_type: said(b, t.lo, t.hi), facts: f);
+                }
+            }
+            tree.change_kind.set_not_null: discard d.columns[i] = copy(old, nullable: false);
+            tree.change_kind.drop_not_null: discard d.columns[i] = copy(old, nullable: true);
+            tree.change_kind.set_default: {
+                ?tree.expr v = c.value;
+                if (v is tree.expr) {
+                    discard d.columns[i] = copy(old, default_sql: said(b, v.lo, v.hi), default_value: value_of(v, old.kind));
+                }
+            }
+            tree.change_kind.drop_default: discard d.columns[i] = copy(old, default_sql: null, default_value: null);
+            default: {}
+        }
+    }
+
+    fn column_renamed(draft d, string was, string to) {
+        d.keys = d.keys.map(fn(key x) => x with { columns: x.columns.map(fn(string y) => y == was ? to : y) });
+        string here = d.name.lower();
+        fn(key): key follow = fn(key x) => x.target.lower() == here ? x with { target_columns: x.target_columns.map(fn(string y) => y.lower() == was.lower() ? to : y) } : x;
+        d.keys = d.keys.map(follow);
+        foreach (this.known as name => t) {
+            if (t.__name.lower() != here && t.__keys.any(fn(key x) => x.target.lower() == here)) {
+                draft o = new draft(t);
+                o.keys = o.keys.map(follow);
+                this.known[name] = o.done();
+            }
+        }
+        this.links = this.links.map(fn(link l) => l with { key: follow(l.key) });
+    }
+
+    // Where `first` or `after` puts a column.
+    fn place_of(draft d, tree.table_change c, int otherwise): int {
+        if (c.first) {
+            return 0;
+        }
+        ?tree.named after = c.after;
+        if (after is null) {
+            return otherwise;
+        }
+        int i = d.index_of(this.name_of(after));
+        if (i < 0) {
+            this.no_column(after, d.name, d.columns.map(fn(column x) => x.name));
+            return otherwise;
+        }
+        return i + 1;
+    }
+
+    // Looks at every foreign key, and gives its columns what they refer to.
+    // `read` of a project does this after the last file.
+    public fn check() {
+        foreach (this.links as l) {
+            ?table from = this.table(l.table);
+            if (from is null || !from.__keys.any(fn(key x) => x.kind == key_kind.foreign && x.target.lower() == l.key.target.lower())) {
+                continue;
+            }
+            this.file = l.file;
+            ?table t = this.table(l.key.target);
+            if (t is null) {
+                this.no_table(tree.named(name: l.key.target, lo: l.lo, hi: l.hi));
+                continue;
+            }
+            array<string> names = t.__columns().map(fn(column c) => c.name);
+            foreach (l.key.target_columns as c) {
+                if (t.__column(c) is null) {
+                    this.no_column(tree.named(name: c, lo: l.lo, hi: l.hi), t.__name, names);
+                }
+            }
+            int wanted = l.key.target_columns.is_empty() ? t.__primary().length : l.key.target_columns.length;
+            if (wanted != l.key.columns.length) {
+                this.wrong(l.lo, l.hi, "this key has {l.key.columns.length} columns and refers to {wanted} of `{t.__name}`");
+            }
+        }
+        this.links = [];
+        foreach (this.known as name => t) {
+            this.known[name] = this.linked(t);
+        }
+    }
+
+    fn linked(table t): table {
+        array<column> out = [];
+        foreach (t.__columns() as c) {
+            string target = "";
+            string at = "";
+            foreach (t.__keys as k) {
+                int i = k.kind == key_kind.foreign ? k.columns.index_of(c.name) ?? -1 : -1;
+                if (i >= 0 && target == "") {
+                    target = k.target;
+                    at = k.target_columns.get(i) ?? "#{i}";
+                }
+            }
+            out.push(target == "" ? c : copy(c, references: this.target(target, at)));
+        }
+        return new table(t.__name, t.__label, out, t.__keys, t.__comment);
+    }
+
+    // The table and the column as the database has them; "#0" is the first
+    // one of the primary key. Null when there is none.
+    fn target(string name, string column_name): ?reference {
+        ?table t = this.table(name);
+        if (t is null) {
+            return null;
+        }
+        ?column c = column_name.starts_with("#") ? t.__primary().get(number(column_name.slice(1, column_name.length)) ?? 0) : t.__column(column_name);
+        return c is column ? reference(table: t.__name, column: c.name) : null;
+    }
+
+    // The column that a reference means.
+    public fn column_of(reference r): ?column {
+        ?table t = this.table(r.table);
+        return t is null ? null : t.__column(r.column);
+    }
+}
+
+static readonly tokens.token NOTHING = tokens.token(kind: tokens.token_kind.end, lo: 0, hi: 0, value: "");
+
+// A table while it changes.
+class draft {
+    string name;
+    string label;
+    string comment;
+    array<column> columns;
+    array<key> keys;
+
+    construct(table t) {
+        this.name = t.__name;
+        this.label = t.__label == label_of(t.__name) ? "" : t.__label;
+        this.comment = t.__comment;
+        this.columns = t.__columns();
+        this.keys = t.__keys;
+    }
+
+    fn index_of(string name): int {
+        string n = name.lower();
+        foreach (this.columns as i => c) {
+            if (c.name.lower() == n) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    fn primary(): array<string> {
+        foreach (this.keys as k) {
+            if (k.kind == key_kind.primary) {
+                return k.columns;
+            }
+        }
+        return [];
+    }
+
+    fn done(): table {
+        array<string> primary = this.primary();
+        array<string> unique = [];
+        foreach (this.keys as k) {
+            if (k.kind == key_kind.unique && k.columns.length == 1) {
+                unique.push(k.columns.get(0) ?? "");
+            }
+        }
+        array<column> out = [];
+        foreach (this.columns as c) {
+            bool p = primary.contains(c.name);
+            out.push(copy(c, primary: p, unique: unique.contains(c.name) || p && primary.length == 1, nullable: c.nullable && !p));
+        }
+        return new table(this.name, this.label == "" ? label_of(this.name) : this.label, out, this.keys, this.comment);
+    }
+}
+
+// `c` with what is named here instead of its own.
+fn copy(column c, undefined|string name = undefined, undefined|string sql_type = undefined, undefined|bool primary = undefined, undefined|bool unique = undefined, undefined|bool nullable = undefined, ??string default_sql = undefined, undefined|data.value default_value = undefined, undefined|type_facts facts = undefined, ??reference references = undefined, undefined|string comment = undefined): column {
+    type_facts f = facts is type_facts ? facts : type_facts(kind: c.kind, length: c.max_length, scale: c.scale, values: c.values);
+    string n = name is string ? name : c.name;
+    return new column(
+        name: n,
+        sql_type: sql_type is string ? sql_type : c.sql_type,
+        kind: f.kind,
+        primary: primary is bool ? primary : c.primary,
+        nullable: nullable is bool ? nullable : c.nullable,
+        unique: unique is bool ? unique : c.unique,
+        automatic: c.automatic,
+        generated: c.generated,
+        max_length: f.length,
+        scale: f.scale,
+        values: f.values,
+        default_sql: default_sql is undefined ? c.default_sql : default_sql,
+        default_value: default_value is undefined ? c.default_value : default_value,
+        label: comment is string && directive(comment, "label") != "" ? directive(comment, "label") : (c.label == label_of(c.name) || comment is string ? label_of(n) : c.label),
+        comment: comment is string ? comment : c.comment,
+        references: references is undefined ? null : references,
+    );
+}
+
+// The name of a type without its schema and quotes.
+fn plain(string sql_type): string {
+    return (sql_type.split(".").last() ?? "").replace("\"", "");
+}
+
+// ---------------------------------------------------------- types
+
+// What a type of a database is.
+public record type_facts {
+    value_kind kind;
+    ?int length = null;
+    ?int scale = null;
+    array<string> values = [];
+}
+
+// What a type of SQL is in PPL.
+public fn type_of(tree.type_name t, dialect of): type_facts {
+    string n = t.name;
+    ?string first = t.args.get(0);
+    ?int size = first is string ? number(first) : null;
+    if (t.list) {
+        return type_facts(kind: value_kind.other);
+    }
+    if (n == "enum" || n == "set") {
+        return type_facts(kind: n == "enum" ? value_kind.one_of : value_kind.some_of, values: t.args);
+    }
+    if (n == "tinyint" && first is string && first == "1" && of != dialect.postgres) {
+        return type_facts(kind: value_kind.truth);
+    }
+    if (n == "timestamp") {
+        // MySQL keeps a moment, in UTC; the others what was written.
+        return type_facts(kind: of == dialect.mysql ? value_kind.instant : value_kind.date_time);
+    }
+    value_kind k = KINDS.get(n, value_kind.other);
+    if (n == "bigint" && t.unsigned) {
+        k = value_kind.big_unsigned;
+    }
+    if (k == value_kind.exact) {
+        ?string second = t.args.get(1);
+        return type_facts(kind: k, length: size, scale: second is string ? number(second) : (size is int || of == dialect.mysql ? 0 : null));
+    }
+    if (k == value_kind.other && of == dialect.sqlite) {
+        // SQLite takes any name and looks at its letters.
+        k = by_letters(n);
+    }
+    return type_facts(kind: k, length: k == value_kind.text || k == value_kind.blob ? size : null);
+}
+
+fn number(string s): ?int {
+    if (i = int.parse(s) is) {
+        int: return i;
+        error: return null;
+    }
+}
+
+fn by_letters(string n): value_kind {
+    if (n.contains("int")) {
+        return value_kind.whole;
+    }
+    if (n.contains("char") || n.contains("clob") || n.contains("text")) {
+        return value_kind.text;
+    }
+    if (n.contains("blob")) {
+        return value_kind.blob;
+    }
+    if (n.contains("real") || n.contains("floa") || n.contains("doub")) {
+        return value_kind.fraction;
+    }
+    return value_kind.other;
+}
+
+static readonly map<string, value_kind> KINDS = kinds();
+
+fn kinds(): map<string, value_kind> {
+    map<string, value_kind> out = [];
+    foreach ("int integer tinyint smallint mediumint bigint int1 int2 int3 int4 int8 middleint year bit serial bigserial smallserial".split(" ") as n) {
+        out[n] = value_kind.whole;
+    }
+    foreach (["float", "double", "real", "double precision", "float4", "float8"] as n) {
+        out[n] = value_kind.fraction;
+    }
+    foreach ("decimal numeric dec fixed".split(" ") as n) {
+        out[n] = value_kind.exact;
+    }
+    foreach (["char", "character", "varchar", "character varying", "varying character", "nchar", "char varying", "nvarchar", "native character", "national varchar", "national char", "national character", "text", "tinytext", "mediumtext", "longtext", "long", "long varchar", "clob", "bpchar", "name", "uuid", "citext"] as n) {
+        out[n] = value_kind.text;
+    }
+    foreach (["blob", "tinyblob", "mediumblob", "longblob", "binary", "varbinary", "bytea", "long varbinary"] as n) {
+        out[n] = value_kind.blob;
+    }
+    out["bool"] = value_kind.truth;
+    out["boolean"] = value_kind.truth;
+    out["date"] = value_kind.date;
+    out["time"] = value_kind.clock;
+    out["datetime"] = value_kind.date_time;
+    out["timestamp with time zone"] = value_kind.instant;
+    out["timestamptz"] = value_kind.instant;
+    out["json"] = value_kind.json;
+    out["jsonb"] = value_kind.json;
+    return out;
+}
+
+// The value of a default, as the column's kind; null when it has to be
+// calculated or does not fit.
+fn value_of(tree.expr e, value_kind k): data.value {
+    string sign = "";
+    tree.expr x = e;
+    if (x.kind == tree.expr_kind.unary && (x.text == "-" || x.text == "+")) {
+        sign = x.text == "-" ? "-" : "";
+        x = x.args.get(0) ?? x;
+    }
+    if (x.kind == tree.expr_kind.cast) {
+        // `'a'::text` of PostgreSQL.
+        x = x.args.get(0) ?? x;
+    }
+    string s = sign + x.text;
+    if (x.kind == tree.expr_kind.word) {
+        return x.text == "true" ? true : (x.text == "false" ? false : null);
+    }
+    if (x.kind != tree.expr_kind.whole && x.kind != tree.expr_kind.fraction && x.kind != tree.expr_kind.text) {
+        return null;
+    }
+    if (k ==) {
+        value_kind.whole, value_kind.big_unsigned: return number(s);
+        value_kind.truth: return s == "0" || s.lower() == "false" || s.lower() == "f" ? false : (s == "1" || s.lower() == "true" || s.lower() == "t" ? true : null);
+        value_kind.exact: {
+            if (d = decimal.parse(s) is) {
+                decimal: return d;
+                error: return null;
+            }
+        }
+        value_kind.fraction: {
+            if (f = float.parse(s) is) {
+                float: return f;
+                error: return null;
+            }
+        }
+        value_kind.text, value_kind.json, value_kind.one_of, value_kind.some_of: return s;
+        default: return null;
+    }
+}
+
+fn bare(column c): column {
+    return copy(c, references: null);
+}
+
+fn said(bytes b, int lo, int hi): string {
+    if (s = string.from_utf8(b.slice(lo, hi)) is) {
+        string: return s;
+        error: return "";
+    }
+}
+
+fn is_time(string s): bool {
+    if (s.length != 10 && s.length != 16 && s.length != 19) {
+        return false;
+    }
+    foreach (s as i => c) {
+        string want = "0000-00-00 00:00:00".slice(i, i + 1);
+        if (want == "0" ? !"0123456789".contains(c) : c != want) {
+            return false;
+        }
+    }
+    int month = number(s.slice(5, 7)) ?? 0;
+    int day = number(s.slice(8, 10)) ?? 0;
+    return month >= 1 && month <= 12 && day >= 1 && day <= 31;
+}
+
+// "; did you mean `user`?" when one of the names is close to `name`.
+public fn close_to(string name, array<string> names): string {
+    string best = "";
+    int least = name.length < 3 ? 1 : (name.length < 4 ? 2 : 3);
+    foreach (names as n) {
+        int d = distance(name.lower(), n.lower());
+        if (d < least) {
+            least = d;
+            best = n;
+        }
+    }
+    return best == "" ? "" : "; did you mean `" + best + "`?";
+}
+
+// How many letters have to change to make `b` of `a`.
+fn distance(string a, string b): int {
+    if ((a.length - b.length).abs() > 2) {
+        return 9;
+    }
+    array<string> x = a.chars();
+    array<string> y = b.chars();
+    array<int> row = [];
+    for (int j = 0; j <= y.length; j++) {
+        row.push(j);
+    }
+    foreach (x as i => c) {
+        array<int> next = [i + 1];
+        foreach (y as j => d) {
+            int cost = (row.get(j) ?? 9) + (c == d ? 0 : 1);
+            next.push(cost.min((row.get(j + 1) ?? 9) + 1).min((next.get(j) ?? 9) + 1));
+        }
+        row = next;
+    }
+    return row.last() ?? 9;
+}

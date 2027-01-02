@@ -1,0 +1,556 @@
+// The project of pide in a page, which has no files of its own: it comes from
+// a tar, is a folder in memory while it is open, and goes back into a tar. The
+// browser keeps a copy of it, with the texts that are not saved yet, so a tab
+// that closes takes nothing with it.
+import std.fs;
+import std.fs.memory;
+import std.json;
+import std.ui;
+import std.ui.dom.{element};
+import std.ui.task.{task};
+import std.ui.widget.{dialog, label, menu, menu_item, menubar, radio};
+import build;
+import new_page.{KINDS, project_kind};
+import parts.{exists, file_name, file_page, folder_of};
+import tar;
+import tar.{entry};
+import window.{pide_window};
+
+// Where pide's own files are, beside the project.
+const string OWN = "/.pide";
+const string STATE = OWN + "/project.json";
+const string DRAFTS = OWN + "/drafts.json";
+// What came in the tar and is no file or folder, such as links.
+const string OTHERS = OWN + "/others.tar";
+
+// How long after a change of a text its draft is kept.
+const duration SETTLE = 400ms;
+
+record state {
+    // "" before there was any, and when the user closed it.
+    string folder = "";
+    bool closed = false;
+    // Whether all of the tar is in one folder, with the name of the project.
+    bool inside = true;
+    // Whether there are changes that no tar has.
+    bool changed = false;
+}
+
+// The texts of tabs that are not saved, by the paths of their files.
+record drafts {
+    map<string, string> texts = [];
+}
+
+@embed("hello.txt")
+const string FIRST;
+// Folders at the root that are no projects: std.fs.memory and the programs of
+// the page have them.
+const array<string> TAKEN = ["ppl", "run", "tmp"];
+
+// What the window __("New project") holds: the kinds of pide but the web site, and
+// a name.
+class first_page extends element {
+    array<radio> choices = [];
+
+    use <:ui
+        div kinds [ class: "kinds" ]
+        row [ class: "line" label [ text: "Name:" ] input name [ class: "wide" ] ]
+    :>;
+
+    construct() {
+        parent.construct("div");
+        this.add_class("settings");
+        this.add_class("new-project");
+        foreach (all_kinds() as i => k) {
+            radio r = new radio(k.title, "kind", i == 0);
+            label about = new label(k.about);
+            about.add_class("state");
+            this.choices.push(r);
+            this.kinds.append(r);
+            this.kinds.append(about);
+        }
+    }
+
+    fn kind(): project_kind {
+        int at = this.choices.map(fn(radio r) => r.checked).index_of(true) ?? 0;
+        return all_kinds().get(at) ?? project_kind(name: "console", title: "", about: "", first: "main.ppl");
+    }
+
+    // What cannot be so, or "".
+    fn mistake(): string {
+        string name = this.name.value.trim();
+        if (name == "") {
+            return __("The project needs a name.");
+        }
+        if (!build.is_project_name(name)) {
+            return __("A name has letters, digits, spaces, `_`, `-` and `.`, without `.` at its start or `.ppl` at its end.");
+        }
+        return TAKEN.contains(name) ? __("`{name}` is taken; the project needs another name.") : "";
+    }
+}
+
+fn all_kinds(): array<project_kind> {
+    return KINDS.filter(fn(project_kind k) => k.name != "web").map(fn(project_kind k): project_kind {
+        project_kind own = k;
+        if (k.name == "console") {
+            own.about = __("Prints text, which shows under Output.");
+        }
+        return own;
+    });
+}
+
+class desk {
+    ui.app app;
+    ui.window window;
+    pide_window screen;
+    state now = state();
+    // The number of `memory.version` when the state was looked at last.
+    int seen = 0;
+    string trouble = "";
+    ?ui.timer later = null;
+    // Makes a new project, and what it says.
+    task maker;
+    string said = "";
+
+    construct(ui.app app, ui.window window, pide_window screen) {
+        this.maker = new task(app);
+        this.app = app;
+        this.window = window;
+        this.screen = screen;
+        screen.text_call = fn(file_page p) => this.keep_drafts_soon();
+        this.set_menus();
+    }
+
+    // Opens what was open the last time, or else a small first project.
+    fn begin() {
+        if (text = fs.read_text(STATE) is) {
+            error: {}
+            string: {
+                if (s = json.decode(text, state) is) {
+                    error: {}
+                    default: this.now = s;
+                }
+            }
+        }
+        if (this.now.closed) {
+            this.keep_state();
+        } elseif (this.now.folder == "" || !exists(this.now.folder)) {
+            this.now = state(folder: "/hello");
+            discard fs.make_dir("/hello");
+            discard fs.write_text("/hello/project.ini", "[project]\nname = hello\nstart = main.ppl\nlanguage = 2027\n");
+            discard fs.write_text("/hello/main.ppl", FIRST);
+            this.show_project();
+            discard this.screen.open_file("/hello/main.ppl");
+        } else {
+            this.show_project();
+        }
+        this.show_drafts();
+        discard this.app.every(500ms, fn() => this.look());
+    }
+
+    fn show_project() {
+        this.screen.open_folder(this.now.folder);
+        this.seen = memory.version(this.now.folder);
+        this.keep_state();
+    }
+
+    fn name(): string {
+        return file_name(this.now.folder);
+    }
+
+    fn keep_state() {
+        if (s = json.encode(this.now) is) {
+            error: {}
+            string: {
+                discard fs.make_dir(OWN);
+                discard fs.write_text(STATE, s);
+            }
+        }
+        this.window.set_title(this.now.closed ? "pide" : (this.now.changed ? "● " : "") + this.name() + " - pide");
+    }
+
+    // Sees that something in the project changed, whatever it was.
+    fn look() {
+        int v = this.now.closed ? this.seen : memory.version(this.now.folder);
+        if (v != this.seen) {
+            this.seen = v;
+            if (!this.now.changed) {
+                this.now.changed = true;
+                this.keep_state();
+            }
+        }
+        string wrong = memory.trouble();
+        if (wrong != "" && wrong != this.trouble) {
+            this.window.alert(__("The browser kept no copy"), __("The last changes are only in this tab: {wrong}. Save the tar before you close the page."));
+        }
+        this.trouble = wrong;
+    }
+
+    // ---- texts that are not saved ----
+
+    fn keep_drafts_soon() {
+        this.later?.stop();
+        this.later = this.app.after(SETTLE, fn() => this.keep_drafts());
+    }
+
+    fn keep_drafts() {
+        drafts all = drafts();
+        foreach (this.screen.pages() as p) {
+            if (p.modified()) {
+                all.texts[p.path] = p.value();
+            }
+        }
+        if (s = json.encode(all) is) {
+            error: {}
+            string: discard fs.write_text(DRAFTS, s);
+        }
+    }
+
+    // The tabs with changes come back with them; Undo has what was saved.
+    fn show_drafts() {
+        map<string, string> all = [];
+        if (text = fs.read_text(DRAFTS) is) {
+            error: return;
+            string: {
+                if (d = json.decode(text, drafts) is) {
+                    error: return;
+                    default: all = d.texts;
+                }
+            }
+        }
+        foreach (all as path => content) {
+            file_page|null p = this.screen.pages().find(fn(file_page x) => x.path == path);
+            if (p is null && exists(path)) {
+                p = this.screen.load_page(path);
+            }
+            if (p is file_page) {
+                p.put_text(content);
+                this.screen.docs().set_changed(p, p.modified());
+            }
+        }
+    }
+
+    // ---- tars ----
+
+    // Calls `then` when what is open may go: there is one project at a time.
+    // `what` is what the user wants to do.
+    fn leave(string what, fn(): void then) {
+        this.screen.leaving(fn() {
+            if (!this.now.changed) {
+                then();
+                return;
+            }
+            this.window.confirm(what, this.unsaved_text(), __("Close anyway"), fn(bool yes) {
+                if (yes) {
+                    then();
+                }
+            } using (then));
+        } using (what, then));
+    }
+
+    fn unsaved_text(): string {
+        string name = this.name();
+        return __("`{name}` has changes that you did not save as a tar. They go when it closes.");
+    }
+
+    fn ask_open() {
+        this.leave(__("Open another project"), fn() => this.pick());
+    }
+
+    // A page has the project only while it is open, so it is gone then.
+    fn ask_close() {
+        this.leave(__("Close folder"), fn() {
+            string name = this.name();
+            this.drop_old();
+            this.now = state(closed: true);
+            this.keep_state();
+            this.screen.say(__("Closed {name}"));
+        });
+    }
+
+    fn pick() {
+        this.window.open_file(fn(array<string> paths) {
+            foreach (paths as p) {
+                this.open_tar(p);
+            }
+        }, [ui.file_filter(name: __("Projects"), pattern: "tar;gz;tgz")]);
+    }
+
+    fn open_tar(string path) {
+        !bytes data = fs.read_bytes(path);
+        // The browser has given it, and holds it for as long as it is there.
+        discard fs.remove(path);
+        if (data is error) {
+            this.window.alert(__("Open tar"), data.message);
+            return;
+        }
+        if (all = tar.read(data) is) {
+            error: this.window.alert(__("Open tar"), file_name(path) + ": " + all.message + ".");
+            default: this.take(file_name(path), all);
+        }
+    }
+
+    // Puts what a tar holds in the place of the project.
+    fn take(string file, array<entry> all) {
+        array<entry> good = [];
+        int left_out = 0;
+        foreach (all as e) {
+            entry x = e;
+            array<string> parts = e.name.split("/").filter(fn(string s) => s != "" && s != ".");
+            if (parts.contains("..") || e.name.contains("\0")) {
+                left_out++;
+                continue;
+            }
+            x.name = parts.join("/");
+            if (x.name != "") {
+                good.push(x);
+            }
+        }
+        if (good.is_empty()) {
+            this.window.alert(__("Open tar"), __("{file} has no files."));
+            return;
+        }
+        string top = good.first()?.name.split("/").first() ?? "";
+        bool inside = good.all(fn(entry e) => e.name == top && e.is_dir || e.name.starts_with(top + "/"));
+        string name = inside ? top : name_of(file);
+        if (name == "" || name.starts_with(".") || TAKEN.contains(name)) {
+            // A folder with a dot is pide's own, or hidden in the tree.
+            inside = false;
+            name = "project";
+        }
+        this.drop_old();
+        string folder = "/" + name;
+        string base = inside ? "" : folder.slice(1) + "/";
+        array<entry> others = [];
+        string wrong = "";
+        discard fs.make_dir(folder);
+        foreach (good as e) {
+            string path = "/" + base + e.name;
+            if (!e.raw.is_empty()) {
+                others.push(e);
+                continue;
+            }
+            discard fs.make_dir(e.is_dir ? path : folder_of(path));
+            if (!e.is_dir) {
+                if (w = memory.put(path, e.data, e.mode, e.modified * 1000000000) is) {
+                    error: wrong = w.message;
+                    default: {}
+                }
+            }
+        }
+        discard fs.write_bytes(OTHERS, tar.write(others));
+        this.now = state(folder: folder, inside: inside);
+        this.show_project();
+        this.screen.say(left_out == 0 ? __("Opened {file}") : __("Opened {file}. {left_out} file was left out, whose path leads out of the folder", "Opened {file}. {left_out} files were left out, whose paths lead out of the folder", left_out));
+        if (wrong != "") {
+            this.window.alert(__("Open tar"), wrong);
+        }
+    }
+
+    // Takes the project away for another one.
+    fn drop_old() {
+        if (this.now.closed) {
+            return;
+        }
+        this.screen.close_folder(forget: true);
+        discard fs.remove_all(this.now.folder);
+        discard fs.remove(DRAFTS);
+        discard fs.remove(OTHERS);
+    }
+
+    // ---- a new project ----
+
+    fn ask_new() {
+        first_page page = new first_page();
+        dialog d = new dialog(__("New project"));
+        d.add_class("prefs");
+        d.body.append(page);
+        label wrong = new label("");
+        wrong.add_class("wrong");
+        d.body.append(wrong);
+        d.add_button(__("Cancel"), fn() {});
+        d.add_button(__("Create"), fn() {
+            wrong.text = page.mistake();
+            if (wrong.text == "") {
+                d.close();
+                string name = page.name.value.trim();
+                project_kind kind = page.kind();
+                this.leave(__("Open another project"), fn() {
+                    this.make(name, kind);
+                } using (name, kind));
+            }
+        } using (d, page, wrong), is_default: true, closes: false);
+        this.window.open_dialog(d);
+        page.name.focus();
+    }
+
+    // The compiler makes the files, as `pplc new` does.
+    fn make(string name, project_kind kind) {
+        this.drop_old();
+        this.said = "";
+        string folder = "/" + name;
+        this.maker.on_output(fn(string s) {
+            this.said += s;
+        });
+        this.maker.on_end(fn(int code) {
+            discard fs.make_dir(folder);
+            this.now = state(folder: folder, changed: true);
+            this.show_project();
+            if (code != 0) {
+                this.window.alert(__("New project"), this.said);
+                return;
+            }
+            discard this.screen.open_file(folder + "/" + kind.first);
+            this.screen.say(__("Made the project {name}"));
+        } using (folder, name, kind));
+        if (e = this.maker.start(["pplc", "new", kind.name, folder]) is) {
+            error: this.window.alert(__("New project"), e.message);
+            default: {}
+        }
+    }
+
+    // Saves all files, and gives the project as a tar.
+    fn save_tar() {
+        if (!this.screen.save_changed()) {
+            return;
+        }
+        this.keep_drafts();
+        string folder = this.now.folder;
+        array<entry> all = in_folder(folder, this.now.inside ? this.name() : "");
+        set<string> there = set();
+        foreach (all as e) {
+            there.add(e.name);
+        }
+        if (b = fs.read_bytes(OTHERS) is) {
+            error: {}
+            bytes: {
+                if (others = tar.read(b) is) {
+                    error: {}
+                    default: all.push(...others.filter(fn(entry e) => !there.has(e.name)));
+                }
+            }
+        }
+        bytes data = tar.write(all);
+        string file = this.name() + ".tar";
+        this.window.save_file(fn(array<string> paths) {
+            foreach (paths as p) {
+                if (e = fs.write_bytes(p, data) is) {
+                    error: this.window.alert(__("Save tar"), e.message);
+                    default: {
+                        this.now.changed = false;
+                        this.seen = memory.version(folder);
+                        this.keep_state();
+                        this.screen.say(__("Saved {file}"));
+                    }
+                }
+            }
+        } using (data, folder, file), start: file);
+    }
+
+    // Saves the shown file, in the browser.
+    fn save_shown() {
+        this.screen.save_shown();
+        this.keep_drafts();
+    }
+
+    // ---- the menus ----
+
+    // Those of pide without what a page cannot do. A key that the browser has
+    // for itself, as Ctrl+N, is not named.
+    fn set_menus() {
+        pide_window s = this.screen;
+        menubar all = new menubar();
+        menu file = all.add(__("File"));
+        file.add(__("New project…"), fn() => this.ask_new());
+        menu_item new_file = s.bar.file.new_file;
+        new_file.shortcut = "";
+        file.put(new_file);
+        file.put(s.bar.file.new_folder);
+        file.add_separator();
+        file.add(__("Open tar…"), fn() => this.ask_open(), "Ctrl+O");
+        menu_item save_tar = file.add(__("Save tar"), fn() => this.save_tar(), "Ctrl+Shift+S");
+        menu_item close_it = s.bar.file.close_it;
+        close_it.call = fn() => this.ask_close();
+        file.put(close_it);
+        file.on_open = fn() {
+            s.before_file();
+            save_tar.disabled = this.now.closed;
+        } using (s, save_tar);
+        file.add_separator();
+        menu_item save = s.bar.file.save;
+        save.call = fn() => this.save_shown();
+        file.put(save);
+        menu_item close = s.bar.file.close;
+        close.shortcut = "";
+        file.put(close);
+        file.add_separator();
+        file.add(__("Settings…"), fn() => s.show_settings(), "Ctrl+,");
+        all.put(s.bar.edit);
+        all.put(s.bar.search);
+        menu making = all.add(__("Build"));
+        making.disabled = s.making.disabled;
+        s.making = making;
+        making.on_open = fn() => s.before_build();
+        making.put(s.bar.building.make);
+        making.put(s.bar.building.run);
+        making.put(s.bar.building.stop);
+        making.add_separator();
+        making.add(__("Next problem"), fn() => s.next_problem(), "F8");
+        making.add_separator();
+        making.add(__("Project…"), fn() => s.show_own_project());
+        menu view = all.add(__("View"));
+        view.on_open = fn() => s.before_view();
+        view.put(s.bar.view.files_shown);
+        view.put(s.bar.view.names_shown);
+        view.put(s.bar.view.panel_shown);
+        view.put(s.bar.view.side_shown);
+        this.window.menu_bar = all;
+    }
+}
+
+// What is in a folder, each folder before what it holds.
+fn in_folder(string folder, string name): array<entry> {
+    array<entry> all = [];
+    if (i = fs.info(folder) is) {
+        error: return all;
+        default: {
+            if (name != "") {
+                all.push(entry(name: name, is_dir: true, mode: i.mode, modified: i.modified / 1000000000));
+            }
+        }
+    }
+    array<string> names = [];
+    if (l = fs.list(folder) is) {
+        error: return all;
+        default: names = l;
+    }
+    names.sort();
+    foreach (names as n) {
+        string path = folder + "/" + n;
+        string called = name == "" ? n : name + "/" + n;
+        if (i = fs.info(path) is) {
+            error: continue;
+            default: {
+                if (i.is_dir) {
+                    all.push(...in_folder(path, called));
+                    continue;
+                }
+                if (data = fs.read_bytes(path) is) {
+                    error: {}
+                    bytes: all.push(entry(name: called, data: data, mode: i.mode, modified: i.modified / 1000000000));
+                }
+            }
+        }
+    }
+    return all;
+}
+
+// The name of a tar without its ending.
+fn name_of(string file): string {
+    foreach ([".tar.gz", ".tgz", ".tar"] as end) {
+        if (file.lower().ends_with(end)) {
+            return file.slice(0, file.length - end.length);
+        }
+    }
+    return file;
+}

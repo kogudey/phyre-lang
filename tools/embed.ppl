@@ -1,0 +1,283 @@
+// Writes selfhost/embed.ppl: the C runtime and the standard library as
+// PPL source, so the compiler written in PPL holds them, as the one in
+// Rust does. That one keeps its own in `crates/`, which no longer change.
+// Run this from the repository's folder after changing a file in
+// lib/runtime, lib/std or templates:
+//
+//   pplc run tools/embed.ppl
+//
+// With `--check` it writes nothing and exits with 1 when the file is not
+// up to date; the test `selfhost` runs it that way. `--empty FILE` writes the same functions
+// without the texts to another file, for the C of the first build (tools/snapshot.sh), whose
+// compiler reads `lib/` from the disk.
+import std.encoding;
+import std.fs;
+import std.hash;
+import std.process;
+
+static readonly bool EMPTY = process.args().contains("--empty");
+static readonly string OUT = EMPTY ? process.args().last() ?? "" : "selfhost/embed.ppl";
+const string RUNTIME = "lib/runtime/";
+const string STD = "lib/std/";
+const string TEMPLATES = "templates/";
+const string DOC = "lib/doc/";
+
+fn quoted(string s): string {
+    return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\{", "\\\{").replace("\t", "\\t").replace("\r", "\\r") + "\"";
+}
+
+// A function that gives the text of the file at `path`: one string
+// constant. An array of the file's lines, joined when the program runs, was
+// one C statement for each line, and GCC and Clang needed many minutes for
+// functions of 20,000 of them.
+fn text_fn(string name, string path): !string {
+    string text = EMPTY ? "" : try fs.read_text(path);
+    return "fn {name}(): string \{\n    return " + quoted(text).replace("\n", "\\n") + ";\n}\n";
+}
+
+// The standard library modules, such as "sql.sqlite", in order.
+fn modules(string dir, string prefix): !array<string> {
+    array<string> out = [];
+    array<string> names = try fs.list(dir);
+    names.sort();
+    foreach (names as n) {
+        if (n.ends_with(".ppl")) {
+            out.push(prefix + n.slice(0, n.length - 4));
+        } elseif ((try fs.info(dir + n)).is_dir) {
+            foreach (try modules(dir + n + "/", prefix + n + ".") as m) {
+                out.push(m);
+            }
+        }
+    }
+    return out;
+}
+
+// The number of this build, eight digits: from the text of the library and
+// of the plugins in `plugins/`, so a plugin from before a change to either
+// shows (section 14.4).
+fn build_id(string library): !string {
+    array<string> all = [library];
+    array<string> names = try fs.list("plugins");
+    names.sort();
+    foreach (names as n) {
+        if (n.ends_with(".ppl")) {
+            all.push(try fs.read_text("plugins/" + n));
+        }
+    }
+    return encoding.hex(hash.sha256(all.join("\n").bytes())).slice(0, 8);
+}
+
+// What the public declarations of the library are called and where they are, for messages
+// about unknown names: lines as `fn read_text std.fs`, `type label std.ui.widget`. Tables of
+// data and the parts for one system are left out.
+fn public_names(array<string> modules): !string {
+    map<string, array<string>> all = [];
+    array<string> inner = (try fs.read_text(DOC + "inner.txt")).split("\n");
+    foreach (modules as m) {
+        if (inner.contains("std." + m) || m.ends_with("_windows") || m.ends_with("tables") || m.ends_with(".table") || m.ends_with("_table")) {
+            continue;
+        }
+        bool in_c = false;
+        foreach ((try fs.read_text(STD + m.replace(".", "/") + ".ppl")).split("\n") as line) {
+            array<string> words = line.trim().split(" ").filter(fn(string w) => !["public", "abstract", "final", "unsafe", "noresource"].contains(w));
+            bool open = line.starts_with("public ");
+            if (line.starts_with("public extern c")) {
+                in_c = true;
+                continue;
+            }
+            in_c = in_c && !line.starts_with("}");
+            if (!open && !(in_c && line.starts_with("    fn "))) {
+                continue;
+            }
+            string kind = words.first() ?? "";
+            int at = kind == "error" || kind == "attribute" ? 2 : 1;
+            bool called = kind == "fn";
+            if (!called && !["class", "record", "error", "interface", "enum", "resource", "type"].contains(kind)) {
+                continue;
+            }
+            string rest = words.get(at) ?? "";
+            string name = "";
+            foreach (rest.chars() as c) {
+                if (!(c >= "a" && c <= "z" || c >= "A" && c <= "Z" || c >= "0" && c <= "9" || c == "_")) {
+                    break;
+                }
+                name += c;
+            }
+            // Nobody who forgot a function `load` means that of std.ui.css; its types are asked for.
+            if (name != "" && !(called && m.starts_with("ui."))) {
+                string key = (called ? "fn " : "type ") + name;
+                array<string> had = all.get(key, []);
+                if (!had.contains("std." + m)) {
+                    had.push("std." + m);
+                }
+                all[key] = had;
+            }
+        }
+    }
+    array<string> out = [];
+    foreach (all.keys().sorted() as k) {
+        out.push(k + " " + all.get(k, []).join(" "));
+    }
+    return out.join("\n");
+}
+
+fn make(): !string {
+    array<string> out = ["// Written by tools/embed.ppl. Do not edit: run it again after changing", "// the C runtime or the standard library.\n"];
+    // The parts of the runtime, joined as the Rust compiler joins them.
+    out.push("// The C runtime that starts every program.");
+    out.push("fn runtime(): string \{\n    return rt_main() + rt_case() + rt_alpha() + \"\\n\" + rt_sigma() + rt_site() + rt_std();\n}\n");
+    out.push(try text_fn("rt_main", RUNTIME + "ppl_rt.c"));
+    out.push(try text_fn("rt_case", RUNTIME + "ppl_case.h"));
+    out.push(try text_fn("rt_alpha", RUNTIME + "ppl_alpha.h"));
+    out.push(try text_fn("rt_sigma", RUNTIME + "ppl_sigma.h"));
+    out.push(try text_fn("rt_site", RUNTIME + "ppl_site.h"));
+    out.push(try text_fn("rt_std", RUNTIME + "ppl_std.c"));
+    out.push("// What programs for Windows have beside it, by the names of the files.");
+    out.push("fn windows(): map<string, string> \{\n    return [\"ppl_win.h\" => rt_win_h(), \"ppl_win.c\" => rt_win(), \"ppl_zones.c\" => rt_zones(), \"ppl_win_net.h\" => rt_net_h(), \"ppl_win_net.c\" => rt_net()];\n}\n");
+    out.push(try text_fn("rt_win_h", RUNTIME + "ppl_win.h"));
+    out.push(try text_fn("rt_win", RUNTIME + "ppl_win.c"));
+    out.push(try text_fn("rt_zones", RUNTIME + "ppl_zones.c"));
+    out.push(try text_fn("rt_net_h", RUNTIME + "ppl_win_net.h"));
+    out.push(try text_fn("rt_net", RUNTIME + "ppl_win_net.c"));
+    array<string> names = try modules(STD, "");
+    out.push("// The source of a standard library module written in PPL, such as");
+    out.push("// `std.fs`; nothing for any other name.");
+    out.push("fn std_source(string module): ?string \{");
+    foreach (names as m) {
+        string f = m.replace(".", "_");
+        out.push("    if (module == \"std.{m}\") \{\n        return std_{f}();\n    }");
+    }
+    out.push("    return null;\n}\n");
+    // The C files of std modules that carry their own (section 15.6), such
+    // as std.ui's: by folder of lib/std, each with its name and text.
+    map<string, array<string>> c_files = try c_sources(STD, "");
+    out.push("// The C files and headers in a folder of the standard library, such as");
+    out.push("// `ui` for lib/std/ui, by name; nothing for any other folder.");
+    out.push("fn std_c_files(string folder): map<string, string> \{");
+    foreach (c_files as folder => files) {
+        array<string> entries = files.map(fn(string n) => quoted(n) + " => " + c_fn_name(folder, n) + "()");
+        out.push("    if (folder == " + quoted(folder) + ") \{\n        return [" + entries.join(", ") + "];\n    }");
+    }
+    out.push("    return [];\n}\n");
+    foreach (c_files as folder => files) {
+        foreach (files as n) {
+            out.push(try text_fn(c_fn_name(folder, n), STD + folder + "/" + n));
+        }
+    }
+    foreach (names as i => m) {
+        string t = try text_fn("std_" + m.replace(".", "_"), STD + m.replace(".", "/") + ".ppl");
+        out.push(i == names.length - 1 ? t.trim_end() + "\n" : t);
+    }
+    // The translations of its own texts (section 19.26).
+    array<string> po_entries = [];
+    array<string> languages = (try fs.list(STD + "po")).filter(fn(string n) => n.ends_with(".po"));
+    languages.sort();
+    foreach (languages as n) {
+        string language = n.slice(0, n.length - 3);
+        po_entries.push(quoted(language) + " => std_po_{language}()");
+        out.push("\n" + (try text_fn("std_po_{language}", STD + "po/" + n)).trim_end() + "\n");
+    }
+    out.push("// The .po files of the standard library's texts, by language.");
+    out.push("fn std_po(): map<string, string> \{\n    return [" + po_entries.join(", ") + "];\n}\n");
+    string library = out.join("\n");
+    // For `pplc doc` and for messages. No plugin depends on it either.
+    out.push("\n// The modules of the library, without `std.` before them.");
+    out.push("fn std_modules(): array<string> \{\n    return " + quoted(names.join(" ")) + ".split(\" \");\n}\n");
+    out.push("// What the public functions and types of the library are called, and where each is.");
+    out.push("fn std_names(): string \{\n    return " + quoted(EMPTY ? "" : try public_names(names)).replace("\n", "\\n") + ";\n}\n");
+    out.push("// What the types of the language can do, and what things are called elsewhere.");
+    out.push(try text_fn("doc_builtin", DOC + "builtin.ppl"));
+    out.push(try text_fn("doc_names", DOC + "names.txt"));
+    out.push(try text_fn("doc_inner", DOC + "inner.txt"));
+    // What `pplc new` writes. It is not in the number of the build: no
+    // plugin depends on it.
+    array<string> kinds = try fs.list(TEMPLATES);
+    kinds.sort();
+    out.push("\n// The files of a new project of a kind, by their paths, with `__name__`");
+    out.push("// and `__edition__` to fill in; nothing for any other kind.");
+    out.push("fn template(string kind): map<string, string> \{");
+    array<string> texts = [];
+    foreach (kinds as kind) {
+        array<string> entries = [];
+        foreach (try files_in(TEMPLATES + kind + "/", "") as i => path) {
+            string name = "template_{kind}_{i}";
+            entries.push(quoted(path) + " => {name}()");
+            texts.push(try text_fn(name, TEMPLATES + kind + "/" + path));
+        }
+        out.push("    if (kind == " + quoted(kind) + ") \{\n        return [" + entries.join(", ") + "];\n    }");
+    }
+    out.push("    return [];\n}\n");
+    out.push(...texts);
+    out.push((out.pop() ?? "").trim_end() + "\n");
+    string id = "// The number of this build (tools/embed.ppl).\nconst string BUILD = \"" + (EMPTY ? "snapshot" : try build_id(library)) + "\";\n";
+    discard out.insert(1, id);
+    return out.join("\n");
+}
+
+// The files in a folder and in those in it, in order.
+fn files_in(string dir, string prefix): !array<string> {
+    array<string> out = [];
+    array<string> names = try fs.list(dir);
+    names.sort();
+    foreach (names as n) {
+        if ((try fs.info(dir + n)).is_dir) {
+            out.push(...try files_in(dir + n + "/", prefix + n + "/"));
+        } else {
+            out.push(prefix + n);
+        }
+    }
+    return out;
+}
+
+fn c_fn_name(string folder, string name): string {
+    return "std_c_" + folder.replace("/", "_") + "_" + name.replace(".", "_").replace("-", "_");
+}
+
+// The `.c` and `.h` files in `dir` and its subfolders, by folder, sorted.
+fn c_sources(string dir, string prefix): !map<string, array<string>> {
+    map<string, array<string>> out = [];
+    array<string> names = try fs.list(dir);
+    names.sort();
+    array<string> here = [];
+    foreach (names as n) {
+        if ((try fs.info(dir + n)).is_dir) {
+            foreach (try c_sources(dir + n + "/", prefix == "" ? n : prefix + "/" + n) as f => files) {
+                out[f] = files;
+            }
+        } elseif (n.ends_with(".c") || n.ends_with(".h")) {
+            here.push(n);
+        }
+    }
+    if (!here.is_empty()) {
+        out[prefix] = here;
+    }
+    return out;
+}
+
+string was = "";
+if (old = fs.read_text(OUT) is) {
+    string: was = old;
+    default: was = "";
+}
+if (text = make() is) {
+    error: {
+        echo "embed: ", text.message, "\n";
+        process.exit(1);
+    }
+    string: {
+        if (text == was) {
+            echo OUT, " is up to date\n";
+        } elseif (process.args().contains("--check")) {
+            echo OUT, " is not up to date: run `pplc run tools/embed.ppl`\n";
+            process.exit(1);
+        } else {
+            if (e = fs.write_text(OUT, text) is) {
+                error: {
+                    echo "embed: ", e.message, "\n";
+                    process.exit(1);
+                }
+                default: echo "wrote ", OUT, "\n";
+            }
+        }
+    }
+}

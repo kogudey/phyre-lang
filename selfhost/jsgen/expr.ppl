@@ -1,0 +1,1140 @@
+// Expressions.
+//
+// An expression becomes one JavaScript expression, and what has to run
+// before it, such as the test of a `try`, statements that `emit` writes
+// first. When an operand needs statements, the operands before it are kept
+// in variables, so that all still run from left to right.
+import sema.types;
+import sema.types.{ty};
+import sema.checker.{fld};
+import sema.body.{by_ref, hold};
+import sema.hir.{hx, fnbody, fparam, X_INT, X_FLOAT, X_BOOL, X_STR, X_BYTES, X_DUR, X_NULL, X_UNDEF, X_INTERP, X_LOCAL, X_CONST, X_ENUMCASE, X_UNARY, X_BINARY, X_CONCAT, X_IS, X_TERNARY, X_COALESCE, X_FIELD, X_CALL, X_BUILTIN, X_RECORD, X_WITH, X_TRY, X_MOVE, X_MATCH, X_CHECK, X_COERCE, X_ARRAY, X_MAP, X_SET, X_INDEX, X_COLL, X_COLLMUT, X_INCDEC, X_ZERO, X_NARROW, X_TYPEVAL, X_OBJFIELD, X_STATIC, X_NEW, X_VIRTUAL, X_IFACECALL, X_CLOSURE, X_FNREF, X_CALLVALUE, X_FILL, X_PLACEADDR, X_SPAWN, X_WAIT, X_DEREF, X_LOCKTRY, X_SYNC};
+import sema.walk.{parts};
+import jsgen.gen;
+import jsgen.gen.{gen, code, text, conv, share, cow, is_cond, text_code, int_text, fn_js, rec_js, cls_js, const_js, static_js, field_js, obj_field_js, enum_js, zero_of, SAFE};
+import jsgen.names.{js_str, js_float};
+import jsgen.stmt.{locked, match_code, check_code, exit_code};
+import jsgen.matrix;
+import jsgen.place.{inc_dec, writes};
+import jsgen.coll.{array_lit, map_lit, index_read, coll, coll_mut, vec_map, vec_reduce};
+import jsgen.prim.{prim, convert, parse_code, binop, rule_check, rule_checked, rule_kept, enum_from, test_check};
+
+fn literal_kind(int k): bool {
+    return k == X_INT || k == X_FLOAT || k == X_BOOL || k == X_STR || k == X_DUR || k == X_NULL || k == X_UNDEF || k == X_ENUMCASE || k == X_CONST || k == X_FNREF;
+}
+
+// 0, 1, 2 …
+fn in_order(int n): array<int> {
+    array<int> out = [];
+    for (int i = 0; i < n; i++) {
+        out.push(i);
+    }
+    return out;
+}
+
+// The order to run a call's arguments or a record's fields in: as written,
+// then the defaults, which come from elsewhere in the file.
+fn written_order(gen g, array<int> args, hx call): array<int> {
+    array<int> order = in_order(args.length);
+    array<int> keys = [];
+    bool sorted = true;
+    foreach (args as i => a) {
+        hx x = g.h(a);
+        bool written = x.lo >= call.lo && x.hi <= call.hi;
+        int key = written ? x.lo : x.lo + (1 << 40);
+        sorted = sorted && (i == 0 || (keys.last() ?? 0) <= key);
+        keys.push(key);
+    }
+    if (!sorted) {
+        order.sort(fn(int a, int b) => (keys.get(a) ?? 0) <=> (keys.get(b) ?? 0));
+    }
+    return order;
+}
+
+fn core_at(gen g, int x): int {
+    int at = x;
+    hx e = g.h(at);
+    while (e.k == X_COERCE || e.k == X_NARROW) {
+        at = e.a;
+        e = g.h(at);
+    }
+    return at;
+}
+
+fn core(gen g, int x): hx {
+    return g.h(core_at(g, x));
+}
+
+// Whether running `x` changes nothing, runs no code of the program and
+// cannot wait.
+fn quiet(gen g, int x): bool {
+    if (x < 0) {
+        return true;
+    }
+    hx e = g.h(x);
+    int k = e.k;
+    if (literal_kind(k) || k == X_LOCAL || k == X_BYTES || k == X_ZERO || k == X_DEREF || k == X_STATIC) {
+        return true;
+    } elseif (k == X_CALL || k == X_NEW || k == X_VIRTUAL || k == X_IFACECALL || k == X_CALLVALUE || k == X_COLLMUT || k == X_INCDEC || k == X_MATCH || k == X_CHECK || k == X_TRY || k == X_MOVE || k == X_LOCKTRY || k == X_SYNC || k == X_SPAWN || k == X_WAIT || k == X_PLACEADDR || k == X_WITH || k == X_CLOSURE) {
+        return false;
+    } elseif (k == X_COLL && e.xs.any(fn(int y) => g.kind(g.h(y).ty) == types.K_FUNC)) {
+        return false;
+    } elseif (k == X_BUILTIN && (e.s == "panic" || e.s == "assert" || e.s.starts_with("test_") || e.s.starts_with("c_") || e.s.starts_with("rule_"))) {
+        return false;
+    }
+    return parts(e).all(fn(int y) => quiet(g, y));
+}
+
+// The resource `c` that an object or a closure refers to: it must not be
+// closed before the statement ends.
+fn used_ref(gen g, int x, string c, string name): code {
+    string v = g.keep("$use({c}, " + js_str(name) + ", " + g.at(g.h(x)) + ")");
+    g.after.push("$let({v}); {v} = null;");
+    return code(c: hold_test(g, x, v));
+}
+
+// The use `x` of a resource through an object or a closure, with its code
+// `c`: a panic while something holds it (section 9.2).
+fn hold_test(gen g, int x, string c): string {
+    if (!g.b.held_uses.has(x)) {
+        return c;
+    }
+    by_ref u = g.b.held_uses.get(x, by_ref(name: "", fine: [], inside: false));
+    string fine = u.fine.map(fn(int id) => string(g.b.held_ids.index_of(id) ?? -1)).join(", ");
+    return "$hold_test({c}, " + g.at(g.h(x)) + ", " + js_str(u.name) + ", [{fine}], {u.inside})";
+}
+
+// The call `e` of function `f`, with its code `c`: when its result holds an
+// argument that objects or closures may refer to, that is noted until the
+// result closes.
+fn holding(gen g, hx e, int f, string c): string {
+    if (g.b.held_ids.is_empty() || !g.b.holds.has(f)) {
+        return c;
+    }
+    string r = "";
+    foreach (g.b.holds.get(f, []) as i => d) {
+        int id = g.b.held_ids.index_of((f << 8) | i) ?? -1;
+        if (id >= 0) {
+            r = r == "" ? g.keep(c) : r;
+            string what = expr(g, e.xs.get(d.param) ?? -1);
+            g.emit("$hold_add({r}, {what}, {id}, " + js_str(g.c.sig(f).name) + ", " + g.at(e) + ");");
+        }
+    }
+    return r == "" ? c : r;
+}
+
+// Whether running `x` may change a value of type `t` in place that lies in an
+// object, or let something else of the program run.
+fn may_change(gen g, int x, int t): bool {
+    if (quiet(g, x)) {
+        return false;
+    }
+    hx e = g.h(x);
+    int n = -1;
+    if (e.k == X_CALL) {
+        n = e.iv;
+    } elseif (e.k == X_NEW) {
+        n = g.cls(e.iv).ctor;
+    } elseif (e.k == X_VIRTUAL) {
+        n = g.r.slot_node(g.r.root_of(e.b, e.iv));
+    } elseif (e.k == X_IFACECALL) {
+        n = g.r.iface_node(e.b, e.iv);
+    } elseif (e.k != X_BINARY && e.k != X_UNARY && e.k != X_COERCE && e.k != X_NARROW && e.k != X_CONCAT && e.k != X_INTERP && e.k != X_FIELD && e.k != X_OBJFIELD && e.k != X_RECORD && e.k != X_INDEX && e.k != X_IS) {
+        return true;
+    }
+    if (n >= 0 && (g.r.waits.has(n) || g.r.may_change(n, t))) {
+        return true;
+    }
+    return parts(e).any(fn(int y) => may_change(g, y, t));
+}
+
+// Whether what `x` gives stays as it is while the program runs other
+// functions: a literal, or something read from a variable of this function.
+fn stable(gen g, int x): bool {
+    hx e = g.h(x);
+    int k = e.k;
+    if (k == X_LOCAL) {
+        return true;
+    } elseif (k == X_COERCE || k == X_NARROW || k == X_FIELD) {
+        return stable(g, e.a);
+    } elseif (k == X_INDEX) {
+        return stable(g, e.a);
+    } elseif (k == X_COLL && (e.s == "get" || e.s == "first" || e.s == "last")) {
+        return stable(g, e.xs.first() ?? -1);
+    }
+    return literal_kind(k);
+}
+
+// The variable of this function that `x` reads from, -1 when it is an
+// object's field or a static property, and -2 for anything else.
+fn root_of(gen g, int x): int {
+    hx e = g.h(x);
+    int k = e.k;
+    if (k == X_LOCAL) {
+        return e.iv;
+    } elseif (k == X_COERCE || k == X_NARROW || k == X_FIELD || k == X_INDEX) {
+        return root_of(g, e.a);
+    } elseif (k == X_COLL && (e.s == "get" || e.s == "first" || e.s == "last")) {
+        return root_of(g, e.xs.first() ?? -1);
+    } elseif (k == X_OBJFIELD || k == X_STATIC || k == X_DEREF || k == X_CONST) {
+        return -1;
+    }
+    return -2;
+}
+
+// The operands, run in the given order; `own[i]` says whether operand `i`
+// is wanted as a value that can be stored.
+fn operands_in(gen g, array<int> es, array<int> order, array<bool> own): array<string> {
+    array<string> out = [];
+    array<string> pres = [];
+    foreach (es as e) {
+        out.push("");
+    }
+    // Each operand's statements in a text of their own.
+    int last = -1;
+    foreach (order as n => i) {
+        int x = es.get(i) ?? -1;
+        text was = g.begin();
+        bool hold = own.get(i) ?? false;
+        if (!hold && cow(g, g.h(x).ty) && !literal_kind(g.h(x).k)) {
+            // Marked when a later operand may change it in place.
+            for (int m = n + 1; m < order.length; m++) {
+                int y = es.get(order.get(m) ?? -1) ?? -1;
+                int root = root_of(g, x);
+                hold = hold || root >= 0 && writes(g, y, root) || root < 0 && may_change(g, y, g.h(x).ty);
+            }
+        }
+        discard out[i] = hold ? owned(g, x) : expr(g, x);
+        string pre = g.end(was);
+        pres.push(pre);
+        if (pre != "") {
+            last = n;
+        }
+    }
+    if (last < 0) {
+        // The order JavaScript runs them in is the order they are in.
+        bool moved = false;
+        foreach (order as n => i) {
+            moved = moved || n != i;
+        }
+        if (!moved) {
+            return out;
+        }
+        last = order.length - 1;
+    }
+    foreach (order as n => i) {
+        if (n > last) {
+            break;
+        }
+        g.put(pres.get(n) ?? "");
+        int x = es.get(i) ?? -1;
+        hx e = g.h(x);
+        if (n == last && (pres.get(n) ?? "") != "" || literal_kind(e.k) || is_name(out.get(i) ?? "")) {
+            continue;
+        }
+        if (e.k == X_LOCAL) {
+            bool changed = false;
+            for (int m = n + 1; m <= last; m++) {
+                changed = changed || writes(g, es.get(order.get(m) ?? -1) ?? -1, e.iv);
+            }
+            if (!changed) {
+                continue;
+            }
+        }
+        discard out[i] = g.keep(out.get(i) ?? "");
+    }
+    return out;
+}
+
+// A temporary variable, which is given a value once in a statement.
+fn is_name(string c): bool {
+    return c.starts_with("t") && int.parse(c.slice(1)) is int;
+}
+
+fn operands(gen g, array<int> es): array<string> {
+    return operands_in(g, es, in_order(es.length), []);
+}
+
+// A value the code only looks at.
+fn expr(gen g, int x): string {
+    return val(g, x).c;
+}
+
+// A value that can be stored.
+fn owned(gen g, int x): string {
+    code c = val(g, x, true);
+    return c.own ? c.c : share(g, c.c, g.h(x).ty);
+}
+
+fn owned_to(gen g, int x, int to): string {
+    return conv(g, owned(g, x), g.h(x).ty, to);
+}
+
+fn expr_to(gen g, int x, int to): string {
+    return conv(g, expr(g, x), g.h(x).ty, to);
+}
+
+// The code of `x` when it needs no statements, and else in a variable.
+fn once(gen g, int x): string {
+    string c = expr(g, x);
+    return simple(c) ? c : g.keep(c);
+}
+
+// A name or a number, which costs nothing to write twice.
+fn simple(string c): bool {
+    bytes b = c.bytes();
+    for (int i = 0; i < b.length; i++) {
+        int ch = int(b[i]);
+        if (!((ch >= 97 && ch <= 122) || (ch >= 65 && ch <= 90) || (ch >= 48 && ch <= 57) || ch == 95 || ch == 36)) {
+            return false;
+        }
+    }
+    return b.length > 0;
+}
+
+// The value whose text an expression is: `x` for `string(x)` when x is a
+// number, a bool or a duration, else the expression itself.
+fn text_of(gen g, int x): int {
+    hx e = g.h(x);
+    if (e.k == X_BUILTIN && e.s == "convert" && e.ty == types.STRING) {
+        int a = e.xs.first() ?? -1;
+        int k = g.kind(g.t.based(g.h(a).ty));
+        if (k == types.K_INT || k == types.K_FLOAT || k == types.K_BOOL || k == types.K_DURATION || k == types.K_DECIMAL || k == types.K_COMPLEX) {
+            return a;
+        }
+    }
+    return x;
+}
+
+// The operands of a chain of `+` that joins strings, left to right.
+fn concat_parts(gen g, int x, array<int> before): array<int> {
+    hx e = g.h(x);
+    if (e.k == X_CONCAT) {
+        return concat_parts(g, e.b, concat_parts(g, e.a, before));
+    }
+    array<int> out = before;
+    out.push(x);
+    return out;
+}
+
+// The text of each part, for `+` after a string: a whole number and a bool
+// are written there as they are.
+fn text_parts(gen g, array<int> ps): array<string> {
+    array<int> xs = ps.map(fn(int x) => text_of(g, x));
+    array<string> out = [];
+    foreach (operands(g, xs) as i => c) {
+        int t = g.h(xs.get(i) ?? -1).ty;
+        int k = g.kind(g.t.based(t));
+        out.push(k == types.K_INT || k == types.K_BOOL ? c : text_code(g, c, t));
+    }
+    return out;
+}
+
+// The parts of a text joined into one string.
+fn joined(gen g, array<int> ps): string {
+    if (ps.is_empty()) {
+        return "\"\"";
+    }
+    array<string> cs = text_parts(g, ps);
+    bool str = ps.length > 0 && is_text(g, ps.get(0) ?? -1) || ps.length > 1 && is_text(g, ps.get(1) ?? -1);
+    if (ps.length == 1) {
+        return str ? cs.first() ?? "" : "String(" + (cs.first() ?? "") + ")";
+    }
+    return "(" + (str ? "" : "\"\" + ") + cs.join(" + ") + ")";
+}
+
+fn is_text(gen g, int p): bool {
+    int k = g.kind(g.t.based(g.h(text_of(g, p)).ty));
+    return k != types.K_INT && k != types.K_BOOL;
+}
+
+// `take`: the value is wanted as one that can be stored, so the last read
+// of a variable may take it out of it.
+fn val(gen g, int x, bool take = false): code {
+    hx e = g.h(x);
+    int k = e.k;
+    if (k == X_LOCAL) {
+        ?fparam p = g.b.fun(g.now).params.filter(fn(fparam q) => q.refers && q.local == e.iv).first();
+        if (p is fparam) {
+            // A closure refers to the resource it captured (section 10.4).
+            return used_ref(g, x, g.local(e.iv).name, p.name);
+        }
+        bool own = take && !g.alias.has(e.iv) && g.plan.moves.has(x);
+        return code(c: g.local(e.iv).name, own: own);
+    } elseif (k == X_INT) {
+        return code(c: g.kind(g.t.based(e.ty)) == types.K_FLOAT ? js_float(float(e.iv)) : int_text(e.iv, e.c == 1), own: true);
+    } elseif (k == X_STR) {
+        return code(c: js_str(e.s), own: true);
+    } elseif (k == X_COERCE || k == X_NARROW) {
+        code c = val(g, e.a, take);
+        string v = conv(g, c.c, g.h(e.a).ty, e.ty);
+        return code(c: v, own: c.own);
+    } elseif (k == X_CALL) {
+        return code(c: holding(g, e, e.iv, call(g, x)), own: true);
+    } elseif (k == X_FIELD) {
+        string c = expr(g, e.a);
+        ty ot = g.t.get(g.t.based(g.h(e.a).ty));
+        if (ot.k == types.K_RECORD) {
+            return code(c: "{c}." + field_js(g, ot.a, e.iv));
+        }
+        return code(c: "{c}." + (gen.err_fields.get(e.iv) ?? ""));
+    } elseif (k == X_OBJFIELD) {
+        string c = expr(g, e.a) + "." + obj_field_js(g, e.b, e.iv);
+        fld f = g.cls_field(e.b, e.iv);
+        if (f.lent) {
+            return used_ref(g, x, c, f.name);
+        }
+        return code(c: hold_test(g, x, c));
+    } elseif (k == X_FLOAT) {
+        return code(c: g.t.get(g.t.based(e.ty)).a == types.F32 && g.kind(g.t.based(e.ty)) == types.K_FLOAT ? "Math.fround(" + js_float(e.fv) + ")" : js_float(e.fv), own: true);
+    } elseif (k == X_BOOL) {
+        return code(c: e.iv != 0 ? "true" : "false", own: true);
+    } elseif (k == X_BYTES) {
+        return code(c: bytes_const(g, g.b.bytes_of(e)), own: true);
+    } elseif (k == X_DUR) {
+        return code(c: int_text(e.iv, false), own: true);
+    } elseif (k == X_NULL) {
+        return code(c: "null", own: true);
+    } elseif (k == X_UNDEF) {
+        return code(c: "undefined", own: true);
+    } elseif (k == X_INTERP) {
+        return code(c: joined(g, e.xs), own: true);
+    } elseif (k == X_CONST) {
+        return code(c: const_js(g, e.iv));
+    } elseif (k == X_ENUMCASE) {
+        return code(c: "{e.b}", own: true);
+    } elseif (k == X_UNARY) {
+        return code(c: unary(g, e), own: true);
+    } elseif (k == X_INCDEC) {
+        return code(c: inc_dec(g, e, true), own: true);
+    } elseif (k == X_BINARY) {
+        return code(c: binary(g, x), own: true);
+    } elseif (k == X_CONCAT) {
+        return code(c: joined(g, concat_parts(g, x, [])), own: true);
+    } elseif (k == X_IS) {
+        string c = once(g, e.a);
+        return code(c: is_cond(g, c, g.h(e.a).ty, e.iv), own: true);
+    } elseif (k == X_TERNARY) {
+        return ternary(g, e);
+    } elseif (k == X_COALESCE) {
+        return coalesce(g, e);
+    } elseif (k == X_BUILTIN) {
+        return builtin(g, x);
+    } elseif (k == X_RECORD) {
+        array<string> v = operands_in(g, e.xs, written_order(g, e.xs, e), e.xs.map(fn(int y) => true));
+        return code(c: "new " + rec_js(g, e.iv) + "(" + v.join(", ") + ")", own: true);
+    } elseif (k == X_WITH) {
+        return code(c: with_code(g, e), own: true);
+    } elseif (k == X_TRY) {
+        return try_code(g, e, take);
+    } elseif (k == X_MOVE) {
+        return move_code(g, e.a);
+    } elseif (k == X_MATCH || k == X_CHECK) {
+        if (g.t.kind(e.ty) == types.K_VOID || g.t.kind(e.ty) == types.K_NEVER) {
+            if (k == X_MATCH) {
+                match_code(g, e, "", 0);
+            } else {
+                check_code(g, e, "", 0);
+            }
+            return code(c: "undefined", own: true);
+        }
+        string r = g.tmp();
+        if (k == X_MATCH) {
+            match_code(g, e, r, e.ty);
+        } else {
+            check_code(g, e, r, e.ty);
+        }
+        return code(c: r, own: true);
+    } elseif (k == X_ARRAY) {
+        return code(c: array_lit(g, e), own: true);
+    } elseif (k == X_MAP || k == X_SET) {
+        return code(c: map_lit(g, e), own: true);
+    } elseif (k == X_INDEX) {
+        return index_read(g, e);
+    } elseif (k == X_COLL) {
+        return coll(g, x);
+    } elseif (k == X_COLLMUT) {
+        return code(c: coll_mut(g, e), own: true);
+    } elseif (k == X_ZERO) {
+        return code(c: zero_of(g, e.ty), own: true);
+    } elseif (k == X_FILL) {
+        ty t = g.t.get(g.t.based(e.ty));
+        string v = owned_to(g, e.a, t.a);
+        // One value in every place, so it is held more than once.
+        return code(c: "new Array({t.n}).fill(" + (t.n > 1 ? share(g, v, t.a) : v) + ")", own: true);
+    } elseif (k == X_STATIC) {
+        return code(c: static_js(g, e.b, e.iv));
+    } elseif (k == X_NEW) {
+        return code(c: new_obj(g, x), own: true);
+    } elseif (k == X_VIRTUAL || k == X_IFACECALL) {
+        return code(c: holding(g, e, k == X_VIRTUAL ? g.cls(e.b).slot_decl.get(e.iv) ?? -1 : -1, dynamic_call(g, x)), own: true);
+    } elseif (k == X_FNREF) {
+        return code(c: fn_ref(g, e), own: true);
+    } elseif (k == X_CLOSURE) {
+        return code(c: closure(g, e), own: true);
+    } elseif (k == X_CALLVALUE) {
+        return code(c: call_value(g, e), own: true);
+    } elseif (k == X_TYPEVAL) {
+        return code(c: "$tv", own: true);
+    } elseif (k == X_DEREF) {
+        return code(c: g.local(e.iv).name + ".v");
+    } elseif (k == X_LOCKTRY) {
+        // Only the program itself can hold the lock, so one that is taken
+        // never gets free while it waits.
+        if (e.a >= 0) {
+            discard g.keep(expr(g, e.a));
+        }
+        string held = g.tmp();
+        g.emit("{held} = $trylock([" + e.xs.map(fn(int l) => g.local(l).name).join(", ") + "]);");
+        g.emit("if ({held}) \{");
+        locked(g, e.b, held);
+        g.emit("}");
+        return code(c: "({held} ? 0 : " + (e.a >= 0 ? "2" : "1") + ")", own: true);
+    } elseif (k == X_SYNC) {
+        return code(c: sync(g, e), own: true);
+    } elseif (k == X_SPAWN || k == X_WAIT) {
+        g.refuse(e.f, e.lo, e.hi, "`spawn` and `wait` need threads, which a program in a browser does not have");
+        return code(c: "undefined", own: true);
+    } elseif (k == X_PLACEADDR) {
+        g.refuse(e.f, e.lo, e.hi, "C memory cannot be reached from a browser");
+        return code(c: "undefined", own: true);
+    }
+    panic("no JavaScript for expression kind {k}");
+}
+
+// Bytes written in the program, made once.
+fn bytes_const(gen g, bytes b): string {
+    if (b.length == 0) {
+        return "$nob";
+    }
+    int h = 7;
+    for (int i = 0; i < b.length; i++) {
+        h = (h * 1000003 + int(b[i])) % 1073741789;
+    }
+    string name = "y{h}_{b.length}";
+    if (g.first(name)) {
+        g.helpers += "const {name} = $b64(\"" + base64(b) + "\");\n";
+    }
+    return name;
+}
+
+const string B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn base64(bytes b): string {
+    array<string> letters = B64.chars();
+    string out = "";
+    int i = 0;
+    while (i < b.length) {
+        int n = b.length - i;
+        int v = int(b.get(i) ?? 0) * 65536 + int(b.get(i + 1) ?? 0) * 256 + int(b.get(i + 2) ?? 0);
+        out += letters.get(v / 262144) ?? "";
+        out += letters.get(v / 4096 % 64) ?? "";
+        out += n > 1 ? letters.get(v / 64 % 64) ?? "" : "=";
+        out += n > 2 ? letters.get(v % 64) ?? "" : "=";
+        i += 3;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------- calls
+
+// Whether function `f` only reads its parameter `j`; then the caller's value
+// needs no mark.
+fn only_reads(gen g, int f, int j): bool {
+    fnbody fun = g.b.fun(f);
+    if (g.c.extern_c.has(f) || fun.no_body) {
+        return true;
+    }
+    fparam p = fun.params.get(j) ?? fparam(name: "", ty: 0, local: -1);
+    return !g.uses.writes_local(f, p.local);
+}
+
+// The same for every function that a call through a table or a function
+// value can run: node `n` of the graph of calls.
+fn node_reads(gen g, int n, int j): bool {
+    foreach (g.r.called.get(n, set()) as f) {
+        int skip = g.uses.captures.get(f, 0);
+        if (!only_reads(g, f, skip + j)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Arguments for a call of node `n`: `reads[i]` when it only reads argument
+// `i`. One that lies in an object, which the call may change in place, is
+// held until the call ends; `held` gets the code that lets go.
+class held {
+    array<string> xs = [];
+    construct() {}
+}
+
+fn arguments(gen g, array<int> es, array<int> order, array<bool> reads, int n, held pins): array<string> {
+    array<string> v = operands_in(g, es, order, reads.map(fn(bool r) => !r));
+    array<bool> hold = [];
+    foreach (es as i => x) {
+        int t = g.h(x).ty;
+        hold.push((reads.get(i) ?? false) && cow(g, t) && root_of(g, x) == -1 && g.r.may_change(n, t));
+    }
+    if (hold.contains(true)) {
+        // All of them run first, in their order.
+        foreach (order as i) {
+            string c = v.get(i) ?? "";
+            if (!simple(c) && !literal_kind(g.h(es.get(i) ?? -1).k)) {
+                discard v[i] = g.keep(c);
+            }
+        }
+        foreach (hold as i => h) {
+            if (h) {
+                string c = v.get(i) ?? "";
+                g.emit("$pin({c});");
+                pins.xs.push("$unpin({c});");
+            }
+        }
+    }
+    return v;
+}
+
+// The call `c` of node `n`, which may wait, and then what it held.
+fn finish(gen g, string c0, int n, held pins): string {
+    string c = g.r.waits.has(n) ? "(yield* {c0})" : c0;
+    if (pins.xs.is_empty()) {
+        return c;
+    }
+    string r = g.keep(c);
+    foreach (pins.xs as p) {
+        g.emit(p);
+    }
+    return r;
+}
+
+fn call(gen g, int x): string {
+    hx e = g.h(x);
+    int f = e.iv;
+    string name = g.c.extern_c.get(f, "");
+    if (name != "") {
+        if (!g.natives.has(name)) {
+            g.refuse(e.f, e.lo, e.hi, "`" + g.c.sig(f).name + "` is not there in a browser");
+        }
+    } elseif (g.c.c_imports.has(f)) {
+        g.refuse(e.f, e.lo, e.hi, "`" + g.c.sig(f).name + "` is a function of a C library, which a browser cannot call");
+    } else {
+        name = fn_js(g, f);
+    }
+    array<bool> reads = [];
+    for (int j = 0; j < e.xs.length; j++) {
+        reads.push(only_reads(g, f, j));
+    }
+    held pins = new held();
+    array<string> v = arguments(g, e.xs, written_order(g, e.xs, e), reads, f, pins);
+    return finish(g, "{name}(" + v.join(", ") + ")", f, pins);
+}
+
+fn new_obj(gen g, int x): string {
+    hx e = g.h(x);
+    int f = g.cls(e.iv).ctor;
+    array<bool> reads = [];
+    for (int j = 0; j < e.xs.length; j++) {
+        reads.push(only_reads(g, f, j + 1));
+    }
+    held pins = new held();
+    array<string> v = arguments(g, e.xs, written_order(g, e.xs, e), reads, f, pins);
+    string o = g.tmp();
+    array<string> args = [o];
+    foreach (v as a) {
+        args.push(a);
+    }
+    string made = "{o} = new " + cls_js(g, e.iv) + "()";
+    if (g.b.fun(f).ret != types.VOID) {
+        // One that may fail (section 9.6).
+        g.emit("{made};");
+        string r = g.keep(finish(g, fn_js(g, f) + "(" + args.join(", ") + ")", f, pins));
+        g.emit("if ({r} instanceof $Err) \{ {o}.$undo{e.iv}(); {o}.$gone = true; {o} = {r}; }");
+        return o;
+    }
+    if (pins.xs.is_empty()) {
+        return "({made}, " + finish(g, fn_js(g, f) + "(" + args.join(", ") + ")", f, pins) + ", {o})";
+    }
+    g.emit("{made};");
+    discard finish(g, fn_js(g, f) + "(" + args.join(", ") + ")", f, pins);
+    return o;
+}
+
+// `recv.method(args)` through the table of a class or an interface.
+fn dynamic_call(gen g, int x): string {
+    hx e = g.h(x);
+    int n = 0;
+    string name = "";
+    int ret = e.ty;
+    if (e.k == X_VIRTUAL) {
+        int root = g.r.root_of(e.b, e.iv);
+        n = g.r.slot_node(root);
+        name = "v{root}";
+        ret = g.b.fun(root).ret;
+    } else {
+        n = g.r.iface_node(e.b, e.iv);
+        name = "i{e.b}_{e.iv}";
+        ret = iface_ret(g, e.b, e.iv);
+    }
+    array<bool> reads = [];
+    for (int j = 0; j < e.xs.length; j++) {
+        reads.push(node_reads(g, n, j));
+    }
+    held pins = new held();
+    array<string> v = arguments(g, e.xs, written_order(g, e.xs, e), reads, n, pins);
+    string recv = v.first() ?? "";
+    if (!simple(recv)) {
+        string t = g.tmp();
+        discard v[0] = t;
+        recv = "({t} = {recv})";
+    }
+    string c = finish(g, "{recv}.{name}(" + v.join(", ") + ")", n, pins);
+    return conv(g, c, ret, e.ty);
+}
+
+fn iface_ret(gen g, int i, int k): int {
+    if (x = g.c.ifaces.get(i) is) {
+        null: return 0;
+        default: {
+            if (s = x.sigs.get(k) is) {
+                null: return 0;
+                default: return s.ret;
+            }
+        }
+    }
+}
+
+// A named function as a value.
+fn fn_ref(gen g, hx e): string {
+    int f = e.iv;
+    string name = g.c.extern_c.get(f, "");
+    if (name == "") {
+        name = fn_js(g, f);
+    } elseif (!g.natives.has(name)) {
+        g.refuse(e.f, e.lo, e.hi, "`" + g.c.sig(f).name + "` is not there in a browser");
+    }
+    if (!g.r.waits.has(g.r.fn_node(e.ty)) || g.r.waits.has(f)) {
+        return name;
+    }
+    // Other functions of the type may wait, so its calls are `yield*`.
+    string w = "$w{f}";
+    if (g.first(w)) {
+        g.helpers += "function* {w}(...a) \{ return {name}(...a); }\n";
+    }
+    return w;
+}
+
+// A closure: a function that has the values it captured, which are the
+// first parameters of the function that the checker made of it.
+fn closure(gen g, hx e): string {
+    int f = e.iv;
+    bool star = g.r.waits.has(g.r.fn_node(e.ty));
+    if (e.xs.is_empty() && star == g.r.waits.has(f)) {
+        return fn_js(g, f);
+    }
+    string name = "$c{f}";
+    if (g.first(name)) {
+        array<string> caps = [];
+        array<string> args = [];
+        foreach (e.xs as i => c) {
+            caps.push("c{i}");
+            args.push(only_reads(g, f, i) ? "c{i}" : share(g, "c{i}", g.h(c).ty));
+        }
+        array<string> ps = [];
+        foreach (g.t.get(e.ty).list as i => p) {
+            ps.push("a{i}");
+            args.push("a{i}");
+        }
+        string call = fn_js(g, f) + "(" + args.join(", ") + ")";
+        string list = ps.join(", ");
+        if (star) {
+            g.helpers += "const {name} = (" + caps.join(", ") + ") => function*({list}) \{ return " + (g.r.waits.has(f) ? "yield* " : "") + "{call}; };\n";
+        } else {
+            g.helpers += "const {name} = (" + caps.join(", ") + ") => ({list}) => {call};\n";
+        }
+    }
+    array<string> v = operands_in(g, e.xs, in_order(e.xs.length), e.xs.map(fn(int y) => true));
+    return "{name}(" + v.join(", ") + ")";
+}
+
+fn call_value(gen g, hx e): string {
+    int n = g.r.fn_node(g.h(e.a).ty);
+    array<int> all = [e.a];
+    array<bool> reads = [true];
+    foreach (e.xs as j => x) {
+        all.push(x);
+        reads.push(node_reads(g, n, j));
+    }
+    held pins = new held();
+    array<string> v = arguments(g, all, in_order(all.length), reads, n, pins);
+    string f = v.first() ?? "";
+    // A function in a field is not a method of the object.
+    if (!simple(f)) {
+        f = "(0, {f})";
+    }
+    return finish(g, f + "(" + v.slice(1).join(", ") + ")", n, pins);
+}
+
+// ------------------------------------------------------------- choices
+
+// `x` in a text of its own: its statements, and its value.
+record apart {
+    string pre;
+    code v;
+}
+
+fn aside(gen g, int x, bool take): apart {
+    text was = g.begin();
+    g.indent += 1;
+    code v = val(g, x, take);
+    g.indent -= 1;
+    string pre = g.end(was);
+    return apart(pre: pre, v: v);
+}
+
+fn ternary(gen g, hx e): code {
+    string c = expr(g, e.a);
+    apart a = aside(g, e.b, false);
+    apart b = aside(g, e.c, false);
+    int at = g.h(e.b).ty;
+    int bt = g.h(e.c).ty;
+    bool own = a.v.own || b.v.own;
+    string ac = own && !a.v.own ? share(g, a.v.c, at) : a.v.c;
+    string bc = own && !b.v.own ? share(g, b.v.c, bt) : b.v.c;
+    ac = conv(g, ac, at, e.ty);
+    bc = conv(g, bc, bt, e.ty);
+    if (a.pre == "" && b.pre == "") {
+        return code(c: "({c} ? {ac} : {bc})", own: own);
+    }
+    string r = g.tmp();
+    g.emit("if ({c}) \{");
+    g.put(a.pre);
+    g.emit("  {r} = {ac};");
+    g.emit("} else \{");
+    g.put(b.pre);
+    g.emit("  {r} = {bc};");
+    g.emit("}");
+    return code(c: r, own: own);
+}
+
+fn coalesce(gen g, hx e): code {
+    int at = g.h(e.a).ty;
+    code a = val(g, e.a);
+    apart b = aside(g, e.b, false);
+    bool own = a.own || b.v.own;
+    string bc = own && !b.v.own ? share(g, b.v.c, g.h(e.b).ty) : b.v.c;
+    bc = conv(g, bc, g.h(e.b).ty, e.ty);
+    string ac = own && !a.own ? share(g, a.c, at) : a.c;
+    int rest = g.t.minus(at, types.NULL);
+    if (b.pre == "" && conv(g, "x", rest, e.ty) == "x" && !g.t.contains(at, types.UNDEFINED) && conv(g, "x", at, rest) == "x") {
+        return code(c: "({ac} ?? {bc})", own: own);
+    }
+    string v = simple(ac) ? ac : g.keep(ac);
+    string got = conv(g, conv(g, v, at, rest), rest, e.ty);
+    if (b.pre == "") {
+        return code(c: "({v} !== null ? {got} : {bc})", own: own);
+    }
+    string r = g.tmp();
+    g.emit("if ({v} !== null) \{");
+    g.emit("  {r} = {got};");
+    g.emit("} else \{");
+    g.put(b.pre);
+    g.emit("  {r} = {bc};");
+    g.emit("}");
+    return code(c: r, own: own);
+}
+
+fn try_code(gen g, hx e, bool take): code {
+    int inner = g.h(e.a).ty;
+    code c = val(g, e.a, take);
+    if (!g.t.has_error(inner)) {
+        return c;
+    }
+    string v = simple(c.c) ? c.c : g.keep(c.c);
+    string leave = exit_code(g);
+    string back = g.is_main ? "$top_error({v});" : "return " + conv(g, v, types.ERROR, g.ret) + ";";
+    if (e.iv > 0) {
+        // The constructor of a parent: what it has by then closes here.
+        string o = expr(g, g.h(e.a).xs.first() ?? -1);
+        back = "\{ {o}.$undo" + (e.iv - 1) + "(); {o}.$gone = true; {back} }";
+    }
+    if (!g.t.is_union(inner)) {
+        g.emit("{leave}{back}");
+        return code(c: "undefined", own: true);
+    }
+    g.emit("if ({v} instanceof $Err) " + (leave == "" ? back : "\{ {leave}{back} }"));
+    if (g.t.kind(e.ty) == types.K_VOID) {
+        return code(c: "undefined", own: true);
+    }
+    return code(c: conv(g, v, inner, e.ty), own: c.own);
+}
+
+fn move_code(gen g, int x): code {
+    // The value; the variable it came from no longer has the resource.
+    string c = expr(g, x);
+    hx inner = core(g, x);
+    if (inner.k != X_LOCAL || !g.t.holds_resource(g.local(inner.iv).ty)) {
+        return code(c: c);
+    }
+    string l = g.local(inner.iv).name;
+    string t = g.tmp();
+    return code(c: "({t} = {c}, {l} = null, {t})", own: true);
+}
+
+fn with_code(gen g, hx e): string {
+    int r = g.t.get(g.t.based(g.h(e.a).ty)).a;
+    array<int> all = [e.a];
+    array<bool> own = [false];
+    map<int, int> at = [];
+    for (int i = 0; i + 1 < e.xs.length; i += 2) {
+        at[e.xs.get(i) ?? 0] = all.length;
+        all.push(e.xs.get(i + 1) ?? -1);
+        own.push(true);
+    }
+    array<string> v = operands_in(g, all, in_order(all.length), own);
+    // The base is read field by field.
+    string base = v.first() ?? "";
+    array<string> made = [];
+    if (!simple(base)) {
+        string t = g.keep(base);
+        base = t;
+    }
+    foreach (g.rec(r).fields as i => f) {
+        int n = at.get(i, -1);
+        if (n < 0) {
+            made.push(share(g, "{base}." + field_js(g, r, i), f.ty));
+        } else {
+            made.push(conv(g, v.get(n) ?? "", g.h(all.get(n) ?? -1).ty, f.ty));
+        }
+    }
+    return "new " + rec_js(g, r) + "(" + made.join(", ") + ")";
+}
+
+// ----------------------------------------------------------- operators
+
+fn unary(gen g, hx e): string {
+    string c = expr(g, e.a);
+    ty u = g.t.get(g.t.based(g.h(e.a).ty));
+    if (e.s == "wneg") {
+        return "$wrapi({u.a}, \"-\", 0, {c}, " + g.at(e) + ")";
+    } elseif (e.s == "neg") {
+        if (u.k == types.K_INT && u.a != types.I64) {
+            return "$negk({u.a}, {c}, " + g.at(e) + ")";
+        } elseif (u.k == types.K_INT || u.k == types.K_DURATION) {
+            return "$neg({c}, " + g.at(e) + ")";
+        } elseif (u.k == types.K_DECIMAL) {
+            return "$dneg({c})";
+        } elseif (u.k == types.K_COMPLEX) {
+            return "$cneg({c})";
+        }
+        return "(-{c})";
+    } elseif (e.s == "bitnot") {
+        return "$notk({u.a}, {c})";
+    } elseif (e.s == "not") {
+        return "(!{c})";
+    }
+    return c;
+}
+
+fn binary(gen g, int x): string {
+    hx e = g.h(x);
+    if (e.s == "&&" || e.s == "||") {
+        string a = expr(g, e.a);
+        apart b = aside(g, e.b, false);
+        if (b.pre == "") {
+            return "({a} {e.s} {b.v.c})";
+        }
+        string r = g.keep(a);
+        g.emit((e.s == "&&" ? "if ({r}) \{" : "if (!{r}) \{"));
+        g.put(b.pre);
+        g.emit("  {r} = {b.v.c};");
+        g.emit("}");
+        return r;
+    }
+    // `n * 5s` is kept as `5s * n`, so the right operand may be the one
+    // written first.
+    array<int> order = g.h(e.b).lo < g.h(e.a).lo ? [1, 0] : [0, 1];
+    array<string> v = operands_in(g, [e.a, e.b], order, []);
+    string a = v.get(0) ?? "";
+    string b = v.get(1) ?? "";
+    if ((e.s == "+" || e.s == "-" || e.s == "*") && bound(g, x) <= SAFE && bound(g, e.a) <= SAFE && bound(g, e.b) <= SAFE) {
+        return "({a} {e.s} {b})";
+    }
+    return binop(g, e.s, e.c, a, b, g.at(e));
+}
+
+const int FAR = 9223372036854775807;
+const int LONGEST = 4294967296;
+// What a variable that goes up and down by one stays below.
+const int COUNTER = 1125899906842624;
+
+// The furthest from zero that a whole number of type `int` can be, as far
+// as is easily seen: sizes of collections and what is worked out from them.
+fn bound(gen g, int x): int {
+    hx e = g.h(x);
+    int k = e.k;
+    ty t = g.t.get(g.t.based(e.ty));
+    if (t.k != types.K_INT || t.a != types.I64) {
+        return k == X_INT && e.c != 1 && t.k == types.K_INT || t.k == types.K_INT && types.int_bits(t.a) <= 32 && k != X_BINARY ? LONGEST : FAR;
+    }
+    if (k == X_INT) {
+        return e.c == 1 || e.iv < -SAFE ? FAR : e.iv.abs();
+    } elseif (k == X_COLL && e.s == "len" || k == X_BUILTIN && (e.s == "str_len" || e.s == "byte_len")) {
+        return LONGEST;
+    } elseif (k == X_COERCE || k == X_NARROW) {
+        return bound(g, e.a);
+    } elseif (k == X_LOCAL) {
+        return g.small.has(e.iv) ? LONGEST : g.counts.has(e.iv) ? COUNTER : FAR;
+    } elseif (k == X_BUILTIN && e.s == "convert") {
+        ty f = g.t.get(g.t.based(g.h(e.xs.first() ?? -1).ty));
+        return f.k == types.K_INT && types.int_bits(f.a) <= 32 ? LONGEST : FAR;
+    } elseif (k == X_BINARY && e.c == e.ty) {
+        int a = bound(g, e.a);
+        int b = bound(g, e.b);
+        if (e.s == "%" && b <= SAFE) {
+            return b;
+        } elseif (a > SAFE || b > SAFE) {
+            return FAR;
+        } elseif (e.s == "+" || e.s == "-") {
+            return a + b;
+        } elseif (e.s == "*" && (a == 0 || b <= SAFE / a.max(1))) {
+            return a * b;
+        } elseif (e.s == "/") {
+            return a;
+        }
+    }
+    return FAR;
+}
+
+// ------------------------------------------------------------- builtins
+
+static readonly array<string> prim_builtins = ["byte_at", "byte_len", "bytes_of", "from_utf8", "from_code_point"];
+
+fn builtin(gen g, int x): code {
+    hx e = g.h(x);
+    string b = e.s;
+    string at = g.at(e);
+    if (b.starts_with("prim.")) {
+        return code(c: prim(g, b.slice(5), e, at), own: true);
+    } elseif (prim_builtins.contains(b)) {
+        return code(c: prim(g, b, e, at), own: true);
+    }
+    int a0 = e.xs.first() ?? -1;
+    int t0 = a0 < 0 ? types.UNKNOWN : g.h(a0).ty;
+    string func = js_str(g.fn_name);
+    string c = "";
+    bool own = true;
+    if (b == "convert") {
+        c = convert(g, expr(g, a0), t0, e.ty, at);
+    } elseif (b == "str_len") {
+        c = "$len(" + expr(g, a0) + ")";
+    } elseif (b == "str_index") {
+        c = "$sidx(" + operands(g, e.xs).join(", ") + ", {at})";
+    } elseif (b == "enum_value") {
+        c = enum_js(g, g.t.get(g.t.based(t0)).a) + "[" + expr(g, a0) + "]";
+    } elseif (b == "enum_from") {
+        c = enum_from(g, e, a0);
+    } elseif (b == "wide_lit") {
+        c = "(" + (e.c == 1 ? "-" : "") + g.h(a0).s + "n)";
+    } elseif (b == "complex_new") {
+        array<string> v = operands(g, e.xs);
+        return code(c: "new $C(" + v.join(", ") + ")");
+    } elseif (b == "dec_lit") {
+        c = "$dl(\"" + (e.c == 1 ? "-" : "") + g.h(a0).s + "\", {e.iv})";
+    } elseif (b == "parse") {
+        c = parse_code(g, expr(g, a0), e.ty, at);
+    } elseif (b == "caller_place") {
+        c = "new " + rec_js(g, g.t.get(e.ty).a) + "($file({at}), $lineno({at}), {func})";
+    } elseif (b == "plain_error") {
+        c = "$error(" + expr(g, a0) + ", {at}, {func})";
+    } elseif (b == "wrap") {
+        c = "$wrap(" + operands(g, e.xs).join(", ") + ")";
+    } elseif (b == "cause_text") {
+        c = "$cause(" + expr(g, a0) + ")";
+    } elseif (b == "concat") {
+        int et = g.t.get(g.t.based(e.ty)).a;
+        c = "[].concat(" + operands(g, e.xs).join(", ") + ")";
+        if (cow(g, et)) {
+            c = "$mark({c}, " + gen.share_fn(g, et) + ")";
+        }
+    } elseif (b == "vec_widen") {
+        int from = g.t.get(g.t.based(t0)).a;
+        int et = g.t.get(g.t.based(e.ty)).a;
+        c = expr(g, a0) + ".map((x) => " + conv(g, share(g, "x", from), from, et) + ")";
+    } elseif (b == "vec_map") {
+        c = vec_map(g, e, at);
+    } elseif (b.starts_with("mat_")) {
+        c = matrix.builtin(g, e, at);
+    } elseif (b == "vec_reduce") {
+        c = vec_reduce(g, e, at);
+    } elseif (b == "from_end") {
+        c = expr(g, a0);
+    } elseif (b == "assert") {
+        string v = expr(g, a0);
+        if (e.xs.length > 1) {
+            apart m = aside(g, e.xs.get(1) ?? -1, false);
+            g.emit("if (!{v}) \{");
+            g.put(m.pre);
+            g.emit("  $assert_fail({at}, {m.v.c});");
+            g.emit("}");
+        } else {
+            g.emit("if (!{v}) $assert_fail({at}, \"\");");
+        }
+        c = "undefined";
+    } elseif (b == "panic") {
+        c = "$panic(" + expr(g, a0) + ", {at})";
+    } elseif (b == "identity") {
+        c = "$id(" + expr(g, a0) + ")";
+    } elseif (b == "res_keep" || b == "res_give" || b == "res_item" && g.h(a0).k == X_LOCAL) {
+        // An item is kept as itself.
+        c = expr(g, a0);
+    } elseif (b == "res_busy") {
+        c = "(" + expr(g, a0) + ".$used > 0)";
+    } elseif (b == "res_item") {
+        // Lent until the statement ends: closing it before that is a panic.
+        c = g.keep(expr(g, a0));
+        g.emit("if ({c} instanceof $Obj) {c}.$used = ({c}.$used | 0) + 1;");
+        g.after.push("if ({c} instanceof $Obj) $let({c}); {c} = null;");
+    } elseif (b == "is_class") {
+        c = "(" + expr(g, a0) + " === {e.iv})";
+    } elseif (b == "rule_check") {
+        c = rule_check(g, e, a0, at);
+        own = false;
+    } elseif (b == "rule_kept") {
+        c = rule_kept(g, e, a0, at);
+    } elseif (b == "rule_checked") {
+        c = rule_checked(g, e, a0, at);
+        own = false;
+    } elseif (b.starts_with("test_")) {
+        c = test_check(g, e, at);
+    } elseif (b.starts_with("c_")) {
+        g.refuse(e.f, e.lo, e.hi, "C memory cannot be reached from a browser");
+        c = "undefined";
+    } else {
+        panic("no JavaScript for `{b}`");
+    }
+    return code(c: c, own: own);
+}
+
+// A method of an atomic, or a channel, which a browser does not have.
+fn sync(gen g, hx e): string {
+    int x0 = e.xs.first() ?? -1;
+    string op = e.s;
+    bool atomic = op == "load" || op == "store" || op == "compare_exchange" || g.t.handle_kind(g.h(x0).ty) == types.H_ATOMIC;
+    if (!atomic) {
+        g.refuse(e.f, e.lo, e.hi, "a program in a browser has no channels");
+        return "undefined";
+    }
+    array<string> v = operands(g, e.xs);
+    string a = v.get(0) ?? "";
+    string b = v.get(1) ?? "";
+    if (op == "load") {
+        return "{a}.v";
+    } elseif (op == "store") {
+        return "({a}.v = {b})";
+    } elseif (op == "compare_exchange") {
+        return "$cas({a}, {b}, " + (v.get(2) ?? "") + ")";
+    }
+    int k = g.t.get(g.t.based(g.t.handle_inner(g.h(x0).ty))).a;
+    return "$aadd({k}, {a}, {b}, " + g.at(e) + ")";
+}

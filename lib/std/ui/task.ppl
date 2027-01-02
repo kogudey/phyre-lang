@@ -1,0 +1,176 @@
+// std.ui.task: runs a program beside the window, which stays alive.
+//
+//   task t = new task(app);
+//   t.on_output(fn(string text) { log.write(text); } using (log));
+//   t.on_end(fn(int code) { … });
+//   try t.start(["pplc", "-c", "."], dir: "shop");
+//
+// The handlers run on the app's thread, between events. `std.process` runs
+// programs where nothing has to go on meanwhile.
+import std.env.{os, os_kind};
+import std.ui;
+import std.ui.platform;
+import std.ui.platform.{peer};
+
+// A program that runs beside the windows, and what it prints.
+public class task implements ui.peer_user {
+    ui.app owner;
+    ?peer other = null;
+    // The start of a character whose other bytes did not come yet.
+    bytes part = b"";
+    private(set) int exit_code = 0;
+    ?fn(string): void output_call = null;
+    ?fn(bytes): void data_call = null;
+    ?fn(int): void end_call = null;
+
+    construct(ui.app owner) {
+        this.owner = owner;
+    }
+
+    // Starts a program in the folder `dir`, by default that of this one.
+    // With `errors` what it writes to standard error is output too; without,
+    // it goes where that of this program goes. One that runs already is
+    // stopped. With `apart` it has no terminal, also when this program was
+    // started from one, so it cannot ask there for a password; and `stop` ends
+    // the programs that it started too. `env` is added to the environment that
+    // this program started with.
+    fn start(array<string> command, string dir = "", bool errors = true, bool apart = false, map<string, string> env = []): !void {
+        this.stop();
+        array<string> all = command;
+        // A page starts its programs in a folder by itself, as Windows does.
+        bool windows = os() == os_kind.windows || platform.in_page();
+        if (dir != "" && !windows) {
+            all = ["sh", "-c", "cd \"$0\" && exec \"$@\"", dir];
+            all.push(...command);
+            platform.note_c(command.first() ?? "");
+        }
+        this.part = b"";
+        this.exit_code = 0;
+        this.other = try peer.start(all, "", errors, windows ? dir : "", apart, env);
+        if (!this.owner.peer_users.contains(this)) {
+            this.owner.peer_users.push(this);
+        }
+    }
+
+    fn is_running(): bool {
+        return this.other is peer;
+    }
+
+    // Writes to its standard input; false when it is gone or does not read.
+    fn send(string text): bool {
+        return this.send_bytes(text.bytes());
+    }
+
+    fn send_bytes(bytes data): bool {
+        ?peer p = this.other;
+        return p is peer && p.send_bytes(data);
+    }
+
+    // Ends it at once; `on_end` does not run for that.
+    fn stop() {
+        ?peer p = this.other;
+        if (p is peer) {
+            this.other = null;
+            p.stop();
+        }
+        this.owner.peer_users = this.owner.peer_users.filter(fn(ui.peer_user u) => u != this);
+    }
+
+    // What it writes, as text, as it comes: not by lines. What is no UTF-8
+    // shows as `?`.
+    fn on_output(fn(string): void call) {
+        this.output_call = call;
+    }
+
+    // The same as the bytes that came.
+    fn on_data(fn(bytes): void call) {
+        this.data_call = call;
+    }
+
+    // When it ended by itself, with its exit code, after all its output.
+    fn on_end(fn(int): void call) {
+        this.end_call = call;
+    }
+
+    fn peer_ready(int id): bool {
+        ?peer p = this.other;
+        if (p is null || p.id != id) {
+            return false;
+        }
+        bytes data = p.take_bytes();
+        if (!data.is_empty()) {
+            ?fn(bytes): void raw = this.data_call;
+            if (raw is fn(bytes): void) {
+                raw(data);
+            }
+            ?fn(string): void call = this.output_call;
+            if (call is fn(string): void) {
+                call(this.text_of(data));
+            }
+        }
+        // A handler may have stopped it, or started another.
+        ?peer still = this.other;
+        ?int code = still is peer && still.id == id ? still.ended() : null;
+        if (code is int) {
+            this.stop();
+            this.exit_code = code;
+            // A character that was never finished.
+            ?fn(string): void rest = this.output_call;
+            if (!this.part.is_empty() && rest is fn(string): void) {
+                this.part = b"";
+                rest("?");
+            }
+            ?fn(int): void end = this.end_call;
+            if (end is fn(int): void) {
+                end(code);
+            }
+        }
+        return true;
+    }
+
+    fn text_of(bytes data): string {
+        bytes all = this.part + data;
+        this.part = b"";
+        // The last character may not be whole yet.
+        int n = all.length;
+        for (int back = 1; back <= 3 && back <= n; back++) {
+            int c = all[n - back];
+            if (c >= 0xC2 && c < 0xF5) {
+                int size = c >= 0xF0 ? 4 : (c >= 0xE0 ? 3 : 2);
+                if (size > back) {
+                    this.part = all.slice(n - back);
+                    all = all.slice(0, n - back);
+                }
+                break;
+            }
+            if (c < 0x80) {
+                break;
+            }
+        }
+        if (s = string.from_utf8(all) is) {
+            string: return s;
+            error: return mended(all);
+        }
+    }
+}
+
+// The text of bytes that are not all UTF-8, with `?` for each wrong one.
+fn mended(bytes all): string {
+    array<string> out = [];
+    int i = 0;
+    while (i < all.length) {
+        int c = all[i];
+        int size = c < 0x80 ? 1 : (c >= 0xF0 ? 4 : (c >= 0xE0 ? 3 : 2));
+        if (s = string.from_utf8(all.slice(i, i + size > all.length ? all.length : i + size)) is) {
+            string: {
+                out.push(s);
+                i += size;
+            }
+            error: {
+                out.push("?");
+                i++;
+            }
+        }
+    }
+    return out.join("");
+}

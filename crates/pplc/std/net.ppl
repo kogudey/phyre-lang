@@ -1,0 +1,294 @@
+// std.net (section 19.11): Unix and TCP sockets.
+//
+// A `listener` waits for connections on a Unix socket file or a TCP port;
+// `connect_unix` and `connect_tcp` open a `connection` to one. A
+// connection is an `io.reader` and an `io.writer`, so code that takes any
+// stream takes a socket too. Every wait can have a time limit. C only.
+
+import std.io;
+
+// Nothing listens there: no socket file at the path, or the port refused.
+public error record refused {
+    string address;
+}
+
+// The address is taken, by another listener or by a file in the way.
+public error record address_in_use {
+    string address;
+}
+
+// The host name could not be looked up.
+public error record unknown_host {
+    string address;
+}
+
+// A wait ran past its time limit.
+public error record timed_out {
+    string address;
+}
+
+// The other side closed the connection before what was asked for came,
+// or while this side was still writing, or the connection broke off.
+public error record closed {
+    string address;
+}
+
+// Waits for connections. Closing a Unix listener removes its socket file,
+// unless another file has taken its place.
+public resource listener {
+    int handle;
+    string where;
+
+    construct(int handle, string where) {
+        this.handle = handle;
+        this.where = where;
+    }
+
+    // Waits for the next connection; `net.timed_out` after `timeout`.
+    public fn accept(?duration timeout = null): !connection {
+        int h = accept_c(this.handle, nanos(timeout));
+        if (h == 0) {
+            return failure(this.where);
+        }
+        return new connection(h);
+    }
+
+    // The TCP port it listens on, which is the one the system picked when
+    // `listen_tcp` was given 0. 0 for a Unix socket.
+    public fn port(): int {
+        return listener_port_c(this.handle);
+    }
+
+    // The socket's number, for C code. The listener still owns it.
+    public fn fd(): int {
+        return listener_fd_c(this.handle);
+    }
+
+    destruct {
+        listener_free_c(this.handle);
+    }
+}
+
+// An open socket to another program. `read` gives what has come so far,
+// up to `max`, and waits only when nothing has; writes go out at once.
+public resource connection implements io.reader, io.writer {
+    int handle;
+
+    construct(int handle) {
+        this.handle = handle;
+    }
+
+    // What has come, up to `max` bytes; empty bytes once the other side
+    // has closed and everything was read.
+    // A connection that broke off gives `net.closed`, here and in the other
+    // reads, since some of the data may be missing.
+    public fn read(int max): !bytes {
+        bytes got = read_c(this.handle, max);
+        try done(this.handle);
+        return got;
+    }
+
+    // Exactly `count` bytes; `net.closed` if the connection ends first.
+    public fn read_exactly(int count): !bytes {
+        if (count < 0) {
+            return error("cannot read a negative number of bytes");
+        }
+        bytes got = read_exactly_c(this.handle, count);
+        try done(this.handle);
+        return got;
+    }
+
+    // A line without its `\n` or `\r\n`, as UTF-8 text; `null` at the end.
+    // A line longer than `limit` bytes is an error, so a peer cannot fill
+    // memory with one endless line.
+    public fn read_line(int limit = 1048576): !?string {
+        bytes line = read_line_c(this.handle, limit);
+        try done(this.handle);
+        if (at_end()) {
+            return null;
+        }
+        return string.from_utf8(line);
+    }
+
+    // Like `read_line`, without the UTF-8 check.
+    public fn read_line_bytes(int limit = 1048576): !?bytes {
+        bytes line = read_line_c(this.handle, limit);
+        try done(this.handle);
+        if (at_end()) {
+            return null;
+        }
+        return line;
+    }
+
+    public fn write(string text): !void {
+        write_c(this.handle, text.bytes());
+        try done(this.handle);
+    }
+
+    public fn write_bytes(bytes data): !void {
+        write_c(this.handle, data);
+        try done(this.handle);
+    }
+
+    // Writes are not buffered, so there is nothing to flush.
+    public fn flush(): !void {
+    }
+
+    // From now on a read or write that waits longer than `limit` gives
+    // `net.timed_out`; `null` waits as long as it takes.
+    public fn set_timeout(?duration limit) {
+        set_timeout_c(this.handle, nanos(limit));
+    }
+
+    // Tells the other side nothing more will be written, so its reads end,
+    // while this side can still read.
+    public fn close_write(): !void {
+        close_write_c(this.handle);
+        try done(this.handle);
+    }
+
+    // Who is on the other side: "host:port" for TCP, or the path this side
+    // connected to for a Unix socket.
+    public fn peer(): string {
+        return peer_c(this.handle);
+    }
+
+    // The socket's number, for C code. The connection still owns it.
+    public fn fd(): int {
+        return conn_fd_c(this.handle);
+    }
+
+    destruct {
+        conn_free_c(this.handle);
+    }
+}
+
+// Listens on a Unix socket file at `path`. With `replace`, an old socket
+// file there, left by a program that stopped, is removed first; a file
+// that is not a socket is never removed.
+public fn listen_unix(string path, bool replace = false, int backlog = 128): !listener {
+    int h = listen_unix_c(path, replace, backlog);
+    if (h == 0) {
+        return failure(path);
+    }
+    return new listener(h, path);
+}
+
+// Listens on a TCP `port` of `host`: an address such as "127.0.0.1" or
+// "::1", a name, or "" for every address. Port 0 lets the system pick one.
+public fn listen_tcp(string host, int port, int backlog = 128): !listener {
+    string where = host + ":" + port;
+    int h = listen_tcp_c(host, port, backlog);
+    if (h == 0) {
+        return failure(where);
+    }
+    return new listener(h, where);
+}
+
+public fn connect_unix(string path, ?duration timeout = null): !connection {
+    int h = connect_unix_c(path, nanos(timeout));
+    if (h == 0) {
+        return failure(path);
+    }
+    return new connection(h);
+}
+
+// Connects to `port` on `host`, trying each address the name has.
+public fn connect_tcp(string host, int port, ?duration timeout = null): !connection {
+    int h = connect_tcp_c(host, port, nanos(timeout));
+    if (h == 0) {
+        return failure(host + ":" + port);
+    }
+    return new connection(h);
+}
+
+fn nanos(?duration limit): int {
+    if (limit is duration) {
+        if (limit < 0s) {
+            return 0;
+        }
+        return limit.to_nanos();
+    }
+    return -1;
+}
+
+fn failure(string address): error {
+    int kind = last_kind();
+    string message = last_message();
+    if (kind == 1) {
+        return refused(address: address, message: message);
+    }
+    if (kind == 3) {
+        return address_in_use(address: address, message: message);
+    }
+    if (kind == 5) {
+        return timed_out(address: address, message: message);
+    }
+    if (kind == 6) {
+        return closed(address: address, message: message);
+    }
+    if (kind == 7) {
+        return unknown_host(address: address, message: message);
+    }
+    return error(message);
+}
+
+fn done(int handle): !void {
+    if (last_kind() != 0) {
+        return failure(peer_c(handle));
+    }
+}
+
+// For std.shm, which hands connections and listeners to other processes.
+fn buffered(connection c): int {
+    return buffered_c(c.handle);
+}
+
+fn take_buffer(connection c): bytes {
+    return take_buffer_c(c.handle);
+}
+
+fn connection_fd(connection c): int {
+    return conn_fd_c(c.handle);
+}
+
+fn detach(connection c): int {
+    return detach_c(c.handle);
+}
+
+fn adopt(int fd, bytes buffered): connection {
+    return new connection(adopt_c(fd, buffered));
+}
+
+fn adopt_listener(int fd): listener {
+    int h = adopt_listener_c(fd);
+    return new listener(h, "a listener handed over");
+}
+
+extern c {
+    fn last_kind(): int;
+    fn last_message(): string;
+    fn at_end(): bool;
+    fn listen_unix_c(string path, bool replace, int backlog): int;
+    fn listen_tcp_c(string host, int port, int backlog): int;
+    fn listener_port_c(int handle): int;
+    fn listener_fd_c(int handle): int;
+    fn listener_free_c(int handle);
+    fn accept_c(int handle, int timeout_ns): int;
+    fn connect_unix_c(string path, int timeout_ns): int;
+    fn connect_tcp_c(string host, int port, int timeout_ns): int;
+    fn read_c(int handle, int max): bytes;
+    fn read_exactly_c(int handle, int count): bytes;
+    fn read_line_c(int handle, int limit): bytes;
+    fn write_c(int handle, bytes data);
+    fn set_timeout_c(int handle, int ns);
+    fn close_write_c(int handle);
+    fn peer_c(int handle): string;
+    fn conn_fd_c(int handle): int;
+    fn buffered_c(int handle): int;
+    fn take_buffer_c(int handle): bytes;
+    fn detach_c(int handle): int;
+    fn adopt_c(int fd, bytes buffered): int;
+    fn adopt_listener_c(int fd): int;
+    fn conn_free_c(int handle);
+}

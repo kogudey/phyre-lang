@@ -1,0 +1,283 @@
+// Classes, types and methods as values: `new cls(…)` through a `type<T>`
+// (section 9.4), `array<user>` where a value stands (section 3.9), and
+// `u.describe` or `numbers.times` as function values (section 10.5).
+import sema.types;
+import sema.types.{ty};
+import sema.checker;
+import sema.checker.{checker, clsinfo, fnsig, glob, ifaceinfo, minfo, psig};
+import sema.body.{bodyck, bcx};
+import sema.made.{make, maker, place};
+import sema.hir.{hx, sx, fnbody, fparam, lcl, S_EXPR, S_RETURN, X_CALL, X_CLOSURE, X_IFACECALL, X_INT, X_LOCAL};
+import sema.threads;
+import sema.trust;
+import syntax.ast.{node};
+
+// ------------------------------------------------------------ types
+
+// The type `t` as a value: the number of its class is what tells one class
+// from another while the program runs.
+fn type_value(bodyck b, int t, int f, int lo, int hi): int {
+    ty x = b.c.t.get(t);
+    return b.put(hx(k: X_INT, ty: b.c.t.type_of(t), f: f, lo: lo, hi: hi, iv: x.k == types.K_CLASS ? x.a : 0));
+}
+
+// The type that the name `name` stands for where it is no variable: a
+// built-in type, or a type parameter; or -1.
+fn named(bodyck b, string name): int {
+    checker c = b.c;
+    if (c.type_scope.has(name)) {
+        return c.type_scope.get(name, types.UNKNOWN);
+    }
+    return b.prim_ty(name);
+}
+
+// `array<user>`, `map<string, int>`, `set<int>` or a generic class or
+// record with its arguments, `args` of node `n`; -1 when `name` is none of these.
+fn written(bodyck b, bcx cx, string name, int args, int n): int {
+    checker c = b.c;
+    node e = b.nd(cx, n);
+    int count = b.count(cx, args);
+    glob g = c.global(name);
+    if (g.k == checker.G_GCLASS) {
+        int cls = c.generic_class_use(g.i, cx.f, args, e.lo, e.hi);
+        return cls < 0 ? types.UNKNOWN : c.t.class_ty(cls);
+    }
+    if (g.k == checker.G_GRECORD) {
+        int r = c.generic_record_use(g.i, cx.f, args, e.lo, e.hi);
+        return r < 0 ? types.UNKNOWN : c.t.record_ty(r);
+    }
+    if (g.k != checker.G_NONE || !(name == "array" || name == "set" || name == "map")) {
+        return -1;
+    }
+    int want = name == "map" ? 2 : 1;
+    if (count != want) {
+        b.err(cx, n, "`{name}` takes {want} type argument" + (want == 1 ? "" : "s") + ", found {count}");
+        return types.UNKNOWN;
+    }
+    array<int> ts = [];
+    for (int i = 0; i < count; i++) {
+        int t = c.resolve_name(cx.f, b.item(cx, args, i));
+        c.cur_mod = cx.f;
+        if (t == types.UNKNOWN) {
+            return t;
+        }
+        ts.push(t);
+    }
+    int first = ts.get(0) ?? types.UNKNOWN;
+    if (name == "array") {
+        return c.t.array_t(first);
+    }
+    if (!c.key_ty_ok(first)) {
+        b.err(cx, n, "`" + c.t.show(first) + "` cannot be " + (name == "map" ? "a key of a map" : "an element of a set") + " (section 3.7)");
+        return types.UNKNOWN;
+    }
+    return name == "set" ? c.t.set_t(first) : c.t.map_t(first, ts.get(1) ?? types.UNKNOWN);
+}
+
+// ------------------------------------------------------------ new cls(…)
+
+// `new v(args)`, where `v` is a checked value of type `type<T>`.
+fn create(bodyck b, bcx cx, int v, int args, int n): int {
+    checker c = b.c;
+    types.types t = c.t;
+    node e = b.nd(cx, n);
+    ty x = t.get(b.ty_of(v));
+    ty k = t.get(x.k == types.K_TYPEOF ? x.a : types.UNKNOWN);
+    if (x.k != types.K_TYPEOF || k.k != types.K_CLASS || c.cls(k.a).is_res) {
+        if (b.ty_of(v) != types.UNKNOWN) {
+            b.err(cx, e.a, "`new` needs a class, or a value of a type such as `type<user>` whose type is a class; this is `" + t.show(b.ty_of(v)) + "` (section 9.4)");
+        }
+        b.eval_args(cx, args);
+        return b.unknown(cx.f, e.lo, e.hi);
+    }
+    if (cx.in_const) {
+        b.err(cx, n, "`new` cannot be used in a constant expression");
+    }
+    clsinfo ci = c.cls(k.a);
+    int fid = maker_of(b, k.a, cx.f, n);
+    array<int> xs = b.bind_sig(cx, ci.ctor, "the constructor of `" + ci.name + "`", args, cx.f, e.lo, e.hi);
+    if (fid < 0 || xs.length == 1 && (xs.get(0) ?? 0) == -1) {
+        return b.unknown(cx.f, e.lo, e.hi);
+    }
+    array<int> all = [v];
+    foreach (xs as y) {
+        all.push(y);
+    }
+    return b.put(hx(k: X_CALL, ty: t.class_ty(k.a), f: cx.f, lo: e.lo, hi: e.hi, iv: fid, xs: all));
+}
+
+// The function that makes an object of the class it is given, one that is
+// class `cls` or extends it; -1 after an error.
+fn maker_of(bodyck b, int cls, int f, int n): int {
+    checker c = b.c;
+    string id = "new {cls}";
+    int have = c.made.get(id, -1);
+    if (have != -1) {
+        return have;
+    }
+    clsinfo ci = c.cls(cls);
+    node e = c.nd(f, n);
+    fnsig s = c.sig(ci.ctor);
+    maker g = new maker(f, id, "new " + ci.name, "class", ci.name);
+    g.at = e;
+    int of = c.t.type_of(c.t.class_ty(cls));
+    string src = "fn __new_fn(" + g.ty(of) + " cls";
+    g.param("cls", of);
+    array<string> pass = [];
+    foreach (s.params as i => p) {
+        if (p.moved) {
+            c.error(f, e.lo, e.hi, "the constructor of `{ci.name}` takes `{p.name}` with `move`, so an object of it cannot be made through a class value");
+            c.made[id] = -2;
+            return -2;
+        }
+        src += ", " + g.ty(p.ty) + " a{i}";
+        g.param("a{i}", p.ty);
+        pass.push("a{i}");
+    }
+    g.ret = c.t.class_ty(cls);
+    src += "): " + g.ty(g.ret) + " \{\n";
+    for (int i = 0; i < c.classes.length; i++) {
+        clsinfo k = c.cls(i);
+        if (k.is_res || k.is_abstract || !c.t.is_subclass(i, cls)) {
+            continue;
+        }
+        string why = unlike(b, s, i);
+        if (why != "") {
+            c.error(f, e.lo, e.hi, "`new` through a `type<{ci.name}>` may make a `{k.name}`, " + why + "; every class that extends `{ci.name}` must take the arguments of its constructor (section 9.4)");
+            c.made[id] = -2;
+            return -2;
+        }
+        src += "    if (__is_class_{i}(cls)) \{ return new " + g.ty(c.t.class_ty(i)) + "(" + pass.join(", ") + "); }\n";
+    }
+    g.src = src + "    panic('there is no such class to create');\n}\n";
+    return make(b, g, place(f: f, lo: e.lo, hi: e.hi));
+}
+
+// What of the constructor of class `cls` does not take the arguments of `s`.
+fn unlike(bodyck b, fnsig s, int cls): string {
+    checker c = b.c;
+    if (b.ctor_vis(cls) != checker.VIS_PUBLIC) {
+        return "whose constructor is not public";
+    }
+    fnsig own = c.sig(c.cls(cls).ctor);
+    array<int> defs = b.defaults_of(c.cls(cls).ctor);
+    foreach (own.params as i => p) {
+        ?psig q = s.params.get(i);
+        if (q is null) {
+            if ((defs.get(i) ?? -1) < 0 && !c.t.contains(p.ty, types.UNDEFINED)) {
+                return "whose constructor needs `{p.name}`, too";
+            }
+        } elseif (p.moved || !c.t.assignable(q.ty, p.ty)) {
+            return "whose constructor takes `" + c.t.show(p.ty) + " {p.name}` and not `" + c.t.show(q.ty) + "`";
+        }
+    }
+    return own.params.length < s.params.length ? "whose constructor takes fewer arguments" : "";
+}
+
+// ------------------------------------------------------------ methods
+
+// `o.name` where `name` is a method of the object, record or interface
+// value `o`: a function that calls it on `o`. -1 when there is no such
+// method.
+fn bound(bodyck b, bcx cx, int o, int idn, int f, int lo, int hi): int {
+    checker c = b.c;
+    types.types t = c.t;
+    int ot = b.ty_of(o);
+    ty x = t.get(ot);
+    string name = b.nd(cx, idn).text;
+    array<psig> params = [];
+    int ret = types.VOID;
+    bool spread = false;
+    minfo m = b.no_m();
+    int at = -1;
+    if (x.k == types.K_IFACE) {
+        ifaceinfo ii = c.ifc(x.a);
+        foreach (ii.sigs as i => s) {
+            if (s.name == name) {
+                at = i;
+                params = s.params;
+                ret = s.ret;
+            }
+        }
+        if (at < 0) {
+            return -1;
+        }
+    } else {
+        m = x.k == types.K_CLASS ? c.cls(x.a).methods.get(name, m) : c.rec(x.a).methods.get(name, m);
+        if (m.fid < 0 || m.is_static) {
+            return -1;
+        }
+        if (x.k == types.K_CLASS) {
+            b.check_visible(cx, m.owner, m.vis, "method `" + name + "`", idn);
+        }
+        if (c.generic_method.has(m.fid)) {
+            b.err(cx, idn, "`" + name + "` is a generic method, so it cannot be used as a value; write a closure that calls it (section 10.5)");
+            return b.unknown(f, lo, hi);
+        }
+        params = c.sig(m.fid).params;
+        ret = c.sig(m.fid).ret;
+        spread = c.variadic.has(m.fid);
+    }
+    if (cx.in_const) {
+        b.err(cx, idn, "a method cannot be used in a constant expression");
+        return b.unknown(f, lo, hi);
+    }
+    if (t.holds_resource(ot)) {
+        b.err(cx, idn, "`" + name + "` of a resource cannot be used as a value yet; pass the resource as an argument (section 9.6)");
+        return b.unknown(f, lo, hi);
+    }
+    if (params.any(fn(psig p) => p.moved)) {
+        b.err(cx, idn, "`" + name + "` takes an argument with `move`, so it can only be called by name, not used as a value (section 9.6)");
+        return b.unknown(f, lo, hi);
+    }
+    // A closure with the object as its capture, as `fn(…) => o.name(…)`.
+    bcx outer = b.on;
+    bcx nb = new bcx(f, ret, "closure");
+    b.on = nb;
+    array<fparam> own = [];
+    fnsig s = new fnsig("closure@" + string(c.line_of(f, lo)));
+    s.src = checker.S_DONE;
+    s.file = f;
+    int self = local(nb, "object", ot, f, lo, hi);
+    discard nb.captured.add(self);
+    own.push(fparam(name: "object", ty: ot, local: self));
+    s.params.push(psig(name: "object", ty: ot));
+    array<int> all = [b.put(hx(k: X_LOCAL, ty: ot, f: f, lo: lo, hi: hi, iv: self))];
+    array<int> tys = [];
+    foreach (params as i => p) {
+        int l = local(nb, "a{i}", p.ty, f, lo, hi);
+        own.push(fparam(name: "a{i}", ty: p.ty, local: l));
+        s.params.push(psig(name: "a{i}", ty: p.ty));
+        all.push(b.put(hx(k: X_LOCAL, ty: p.ty, f: f, lo: lo, hi: hi, iv: l)));
+        tys.push(p.ty);
+    }
+    int made = -1;
+    if (at >= 0) {
+        made = b.put(hx(k: X_IFACECALL, ty: ret, f: f, lo: lo, hi: hi, b: x.a, iv: at, xs: all));
+    } else {
+        made = b.method_result(m.fid, x.k == types.K_CLASS ? m.slot : -1, x.k == types.K_CLASS ? x.a : -1, all.get(0) ?? -1, all.slice(1), ret, f, lo, hi);
+    }
+    if (ret == types.VOID) {
+        b.emit(nb, sx(k: S_EXPR, f: f, lo: lo, hi: hi, a: made));
+        b.emit(nb, sx(k: S_RETURN, f: f, lo: lo, hi: hi));
+    } else {
+        b.emit(nb, sx(k: S_RETURN, f: f, lo: lo, hi: hi, a: made));
+    }
+    s.ret = ret;
+    int id = c.add_fn(s);
+    c.needed(id * 2);
+    fnbody body = b.keep_fn(id, nb, own, f, lo, hi);
+    trust.settle(b, nb, body);
+    b.on = outer;
+    threads.captures_ok(b, [o]);
+    return b.put(hx(k: X_CLOSURE, ty: t.vfunc(tys, ret, spread), f: f, lo: lo, hi: hi, iv: id, xs: [o]));
+}
+
+fn local(bcx cx, string name, int t, int f, int lo, int hi): int {
+    int l = cx.locals.length;
+    cx.locals.push(lcl(name: name, ty: t, f: f, lo: lo, hi: hi));
+    discard cx.params.add(l);
+    discard cx.ro_locals.add(l);
+    discard cx.flow.assigned.add(l);
+    return l;
+}

@@ -1,0 +1,1015 @@
+// The text of an `sql` block (section 14.16 of the specification): SQL with
+// `:name`, `...:name` and the directives. What it is made of, the texts
+// that its conditions can give, and the code that builds one while the
+// program runs.
+import protocol;
+import protocol.{position};
+import std.sql.tokens.{dialect};
+
+public enum part_kind {
+    // SQL as it is written.
+    text;
+    // `:name`.
+    parameter;
+    // `...:name`.
+    spread;
+    // `%if` with its `%elseif` and `%else`.
+    choice;
+    // `%foreach`, whose body is in its only branch.
+    loop;
+}
+
+public class part {
+    string name = "";
+    // Of a loop: what it goes through, and the names for the key and the
+    // value of a turn.
+    string over = "";
+    string key = "";
+    string value = "";
+    array<branch> branches = [];
+
+    construct(public readonly part_kind kind, public readonly int lo, public readonly int hi) {}
+}
+
+public class branch {
+    array<part> body = [];
+    // Nothing for an `%else`.
+    ?logic says = null;
+
+    // The condition from byte `lo` to `hi`; an `%else` has none.
+    construct(public readonly string condition, public readonly int lo, public readonly int hi) {
+        if (condition != "") {
+            this.says = new logic(condition);
+        }
+    }
+
+    // Whether the body is taken when `truth` says which tests are true.
+    fn taken(around a): bool {
+        ?logic l = this.says;
+        return !(l is logic) || l.value(a);
+    }
+}
+
+// A condition as `||`, `&&` and `!` make it of tests, so that `a || b` is
+// true on every path where `a` is.
+class logic {
+    // "or", "and", "not", or "" for a test, which is in `test_`.
+    string how = "";
+    string test_ = "";
+    array<logic> parts = [];
+
+    construct(string text) {
+        string s = text.trim();
+        while (s.starts_with("(") && closes(s.chars(), 0) == s.length - 1) {
+            s = s.slice(1, s.length - 1).trim();
+        }
+        foreach (["||" => "or", "&&" => "and"] as sign => name) {
+            array<string> all = split_at(s, sign);
+            if (all.length > 1) {
+                this.how = name;
+                this.parts = all.map(fn(string p) => new logic(p));
+                return;
+            }
+        }
+        // `!` belongs to what follows it, up to a comparison.
+        array<string> unequal = split_at(s, "!=");
+        if (s.starts_with("!") && !s.starts_with("!=") && (closes(s.chars(), 1) == s.length - 1 || s.slice(1, s.length).trim().chars().all(fn(string c) => is_name(c)))) {
+            this.how = "not";
+            this.parts = [new logic(s.slice(1, s.length))];
+        } elseif (unequal.length == 2) {
+            this.how = "not";
+            this.parts = [new logic((unequal.get(0) ?? "").trim() + " == " + (unequal.get(1) ?? "").trim())];
+        } else {
+            this.test_ = one_space(s);
+        }
+    }
+
+    fn value(around a): bool {
+        return if (this.how ==) {
+            "or": this.parts.any(fn(logic p) => p.value(a));
+            "and": this.parts.all(fn(logic p) => p.value(a));
+            "not": !this.parts.any(fn(logic p) => p.value(a));
+            default: this.known(a) ?? a.truth.get(this.name_in(a), false);
+        }
+    }
+
+    // The test's name in `truth`: with the turns of the loops that it looks
+    // at.
+    fn name_in(around a): string {
+        string out = this.test_;
+        array<string> words = words_of(this.test_);
+        foreach (a.keys as k => turn) {
+            out += words.contains(k) ? "@" + (turn + 1) : "";
+        }
+        foreach (a.values as v => turn) {
+            out += words.contains(v) ? "@" + (turn + 1) : "";
+        }
+        return out;
+    }
+
+    // Of a test that the turns of the loops decide, as `i == 0` and
+    // `tags.length > 0`.
+    fn known(around a): ?bool {
+        foreach (a.keys as k => turn) {
+            if (this.test_.starts_with(k)) {
+                ?bool b = compared(this.test_.slice(k.length, this.test_.length).trim(), turn);
+                if (b is bool) {
+                    return b;
+                }
+            }
+        }
+        foreach (a.turns as over => n) {
+            string size = over + ".length";
+            if (this.test_.starts_with(size)) {
+                ?bool b = compared(this.test_.slice(size.length, this.test_.length).trim(), n);
+                if (b is bool) {
+                    return b;
+                }
+            }
+        }
+        return null;
+    }
+
+    // The tests that are not known in `a`.
+    fn tests(around a): array<string> {
+        if (this.how == "") {
+            return this.known(a) is null ? [this.name_in(a)] : [];
+        }
+        array<string> out = [];
+        foreach (this.parts as p) {
+            foreach (p.tests(a) as t) {
+                out.push(t);
+            }
+        }
+        return out;
+    }
+}
+
+fn words_of(string test_): array<string> {
+    array<string> out = [];
+    string now = "";
+    foreach ((test_ + " ").chars() as c) {
+        if (is_name(c)) {
+            now += c;
+        } else {
+            if (now != "") {
+                out.push(now);
+            }
+            now = "";
+        }
+    }
+    return out;
+}
+
+// What `n <sign> <number>` says, as `== 0` for an `i` that is known; null
+// when the test is another one.
+fn compared(string rest, int n): ?bool {
+    foreach (["==", "!=", ">=", "<=", ">", "<"] as sign) {
+        if (!rest.starts_with(sign)) {
+            continue;
+        }
+        if (m = int.parse(rest.slice(sign.length, rest.length).trim()) is) {
+            error: return null;
+            int: return if (sign ==) {
+                "==": n == m;
+                "!=": n != m;
+                ">=": n >= m;
+                "<=": n <= m;
+                ">": n > m;
+                default: n < m;
+            }
+        }
+    }
+    return null;
+}
+
+// Where the text in quotes that begins at `i` ends; `i` when none does.
+fn after_quotes(array<string> c, int i): int {
+    string q = c.get(i) ?? "";
+    if (q != "'" && q != "\"") {
+        return i;
+    }
+    int e = i + 1;
+    while (e < c.length && (c.get(e) ?? "") != q) {
+        e += (c.get(e) ?? "") == "\\" ? 2 : 1;
+    }
+    return e + 1;
+}
+
+// Where the `)` of the `(` at `i` stands; -1 when no `(` is there.
+fn closes(array<string> c, int i): int {
+    if ((c.get(i) ?? "") != "(") {
+        return -1;
+    }
+    int deep = 0;
+    while (i < c.length) {
+        int e = after_quotes(c, i);
+        if (e > i) {
+            i = e;
+            continue;
+        }
+        string x = c.get(i) ?? "";
+        deep += x == "(" ? 1 : (x == ")" ? -1 : 0);
+        if (deep == 0) {
+            return i;
+        }
+        i++;
+    }
+    return -1;
+}
+
+// The parts of a condition between the signs `sign` outside of parentheses
+// and texts.
+fn split_at(string s, string sign): array<string> {
+    array<string> c = s.chars();
+    array<string> out = [];
+    int deep = 0;
+    int from = 0;
+    int i = 0;
+    while (i < c.length) {
+        int e = after_quotes(c, i);
+        if (e > i) {
+            i = e;
+            continue;
+        }
+        string x = c.get(i) ?? "";
+        deep += x == "(" || x == "[" ? 1 : (x == ")" || x == "]" ? -1 : 0);
+        if (deep == 0 && x + (c.get(i + 1) ?? "") == sign) {
+            out.push(c.slice(from, i).join(""));
+            i += 2;
+            from = i;
+            continue;
+        }
+        i++;
+    }
+    out.push(c.slice(from.min(c.length), c.length).join(""));
+    return out;
+}
+
+// The same test written with other spaces is the same test.
+fn one_space(string s): string {
+    if (s.contains("'") || s.contains("\"")) {
+        return s;
+    }
+    return s.replace("\n", " ").replace("\t", " ").split(" ").filter(fn(string w) => w != "").join(" ");
+}
+
+// Whether two tests cannot both be true, as `x is int` and `x is null`, or
+// `x == 1` and `x == 2`.
+fn exclude(string a, string b): bool {
+    foreach ([" is ", " == "] as sign) {
+        array<string> x = a.split(sign);
+        array<string> y = b.split(sign);
+        if (x.length != 2 || y.length != 2 || (x.get(0) ?? "").trim() != (y.get(0) ?? "").trim()) {
+            continue;
+        }
+        string p = (x.get(1) ?? "").trim();
+        string q = (y.get(1) ?? "").trim();
+        if (p == q) {
+            continue;
+        }
+        if (sign == " is " ? p == "null" || q == "null" : literal_(p) && literal_(q)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn literal_(string s): bool {
+    string c = s.slice(0, 1);
+    return c == "'" || c == "\"" || c >= "0" && c <= "9";
+}
+
+public record mistake {
+    int lo;
+    int hi;
+    string message;
+    bool warning = false;
+}
+
+// One way that the conditions can come out, and the text it gives.
+public record path {
+    // Which tests are true; one that looks at what a loop gives has the
+    // number of the turn after a `@`.
+    map<string, bool> truth;
+    // How often each loop goes, by what it goes through.
+    map<string, int> turns;
+    string text;
+    // Where each byte of the text stands in the block.
+    array<int> at;
+}
+
+// What is known while a path is made.
+record around {
+    map<string, bool> truth;
+    map<string, int> turns;
+    // The turn that each key of a loop is in, and the names that a loop
+    // gives a value.
+    map<string, int> keys = [];
+    map<string, int> values = [];
+}
+
+public fn is_name(string c): bool {
+    return c >= "a" && c <= "z" || c >= "A" && c <= "Z" || c == "_" || c >= "0" && c <= "9";
+}
+
+fn begins(int c): bool {
+    return c >= 97 && c <= 122 || c >= 65 && c <= 90 || c == 95 || c >= 128;
+}
+
+fn goes_on(int c): bool {
+    return begins(c) || c >= 48 && c <= 57;
+}
+
+public class block_text {
+    array<part> parts = [];
+    array<mistake> mistakes = [];
+    bool unchecked = false;
+    // Every test of the conditions, in order, once, and what the loops go
+    // through.
+    array<string> atoms = [];
+    array<string> loops = [];
+    readonly bytes b;
+    private int at = 0;
+
+    construct(string text, readonly dialect of) {
+        this.b = text.bytes();
+        this.parts = this.read(false);
+        while (this.at < this.b.length) {
+            this.wrong(this.at, this.at + 1, "this `}` closes nothing");
+            this.at++;
+            foreach (this.read(false) as p) {
+                this.parts.push(p);
+            }
+        }
+        this.find_loops(this.parts);
+        map<string, int> most = [];
+        foreach (this.loops as l) {
+            most[l] = 2;
+        }
+        this.find_tests(this.parts, around(truth: [], turns: most));
+        // `tags.length > 0` is a test of its own where no loop decides it.
+    }
+
+    fn find_loops(array<part> parts) {
+        foreach (parts as p) {
+            if (p.kind == part_kind.loop && !this.loops.contains(p.over)) {
+                this.loops.push(p.over);
+            }
+            foreach (p.branches as x) {
+                this.find_loops(x.body);
+            }
+        }
+    }
+
+    fn find_tests(array<part> parts, around a) {
+        foreach (parts as p) {
+            for (int turn = 0; turn < (p.kind == part_kind.loop ? 2 : 1); turn++) {
+                around b = p.kind == part_kind.loop ? in_turn(a, p, turn) : a;
+                foreach (p.branches as x) {
+                    ?logic says = x.says;
+                    if (says is logic) {
+                        foreach (says.tests(b) as t) {
+                            if (!this.atoms.contains(t)) {
+                                this.atoms.push(t);
+                            }
+                        }
+                    }
+                    this.find_tests(x.body, b);
+                }
+            }
+        }
+    }
+
+    fn wrong(int lo, int hi, string message) {
+        this.mistakes.push(mistake(lo: lo, hi: hi, message: message));
+    }
+
+    fn byte(int i): int {
+        return int(this.b.get(i) ?? 0);
+    }
+
+    public fn piece(int lo, int hi): string {
+        if (s = string.from_utf8(this.b.slice(lo, hi)) is) {
+            string: return s;
+            error: return "";
+        }
+    }
+
+    // Where the text, the name in quotes or the comment that begins at `i`
+    // ends; `i` when none does.
+    fn over(int i): int {
+        int c = this.byte(i);
+        int d = this.byte(i + 1);
+        bool my = this.of == dialect.mysql;
+        if (c == 45 && d == 45 && (!my || this.byte(i + 2) <= 32) || c == 35 && my) {
+            int e = i;
+            while (e < this.b.length && this.byte(e) != 10) {
+                e++;
+            }
+            return e;
+        }
+        if (c == 47 && d == 42) {
+            int e = i + 2;
+            while (e < this.b.length && !(this.byte(e) == 42 && this.byte(e + 1) == 47)) {
+                e++;
+            }
+            return (e + 2).min(this.b.length);
+        }
+        if (c == 39 || c == 34 || c == 96 && this.of != dialect.postgres) {
+            int e = i + 1;
+            while (e < this.b.length) {
+                if (this.byte(e) == 92 && my && c != 96) {
+                    e += 2;
+                    continue;
+                }
+                if (this.byte(e) == c) {
+                    if (this.byte(e + 1) != c) {
+                        return e + 1;
+                    }
+                    e++;
+                }
+                e++;
+            }
+            return this.b.length;
+        }
+        if (c == 91 && this.of == dialect.sqlite) {
+            int e = i;
+            while (e < this.b.length && this.byte(e) != 93) {
+                e++;
+            }
+            return (e + 1).min(this.b.length);
+        }
+        return i;
+    }
+
+    // The end of the name that begins at `i`; `i` when none does.
+    fn name_end(int i): int {
+        if (!begins(this.byte(i))) {
+            return i;
+        }
+        int e = i;
+        while (goes_on(this.byte(e))) {
+            e++;
+        }
+        return e;
+    }
+
+    fn spaces() {
+        while (this.at < this.b.length && this.byte(this.at) <= 32) {
+            this.at++;
+        }
+    }
+
+    // Reads up to the end or, `inside` a body or not, to a `}`.
+    fn read(bool inside): array<part> {
+        array<part> out = [];
+        int from = this.at;
+        while (this.at < this.b.length) {
+            int i = this.at;
+            int c = this.byte(i);
+            if (c == 125) {
+                break;
+            }
+            int e = this.over(i);
+            if (e > i) {
+                this.at = e;
+                continue;
+            }
+            ?part found = null;
+            if (c == 123) {
+                this.wrong(i, i + 1, "a `\{` stands only after a directive, as in `%if (x) \{ … }`");
+                this.at++;
+                continue;
+            }
+            int before = i > 0 ? this.byte(i - 1) : 32;
+            bool joins = goes_on(before) || before == c;
+            if (c == 63 && this.of != dialect.postgres || c == 36 && !joins && goes_on(this.byte(i + 1)) || c == 64 && !joins && this.of == dialect.sqlite) {
+                int stop = i + 1;
+                while (goes_on(this.byte(stop))) {
+                    stop++;
+                }
+                this.wrong(i, stop, "a value goes into a block by the name of its variable, as `:id`");
+                this.at = stop;
+                continue;
+            }
+            if (c == 58 && this.byte(i + 1) == 58) {
+                this.at += 2;
+                continue;
+            }
+            bool spread = c == 46 && this.byte(i + 1) == 46 && this.byte(i + 2) == 46 && this.byte(i + 3) == 58;
+            if (spread || c == 58) {
+                int start = spread ? i + 4 : i + 1;
+                int stop = this.name_end(start);
+                if (stop > start) {
+                    part p = new part(spread ? part_kind.spread : part_kind.parameter, i, stop);
+                    p.name = this.piece(start, stop);
+                    if (this.byte(stop) == 46 && begins(this.byte(stop + 1))) {
+                        this.wrong(i, this.name_end(stop + 1), "only a plain variable goes after `:`; put the value into one first");
+                    }
+                    found = p;
+                    this.at = stop;
+                }
+            }
+            if (c == 37) {
+                int stop = this.name_end(i + 1);
+                string word = this.piece(i + 1, stop);
+                if (word == "if" || word == "elseif" || word == "else" || word == "nocheck" || word == "foreach") {
+                    if (i > from) {
+                        out.push(new part(part_kind.text, from, i));
+                    }
+                    this.at = stop;
+                    ?part made = this.directive(word, i);
+                    if (made is part) {
+                        out.push(made);
+                    }
+                    from = this.at;
+                    continue;
+                }
+            }
+            if (found is part) {
+                if (i > from) {
+                    out.push(new part(part_kind.text, from, i));
+                }
+                out.push(found);
+                from = this.at;
+                continue;
+            }
+            this.at++;
+        }
+        if (this.at > from) {
+            out.push(new part(part_kind.text, from, this.at));
+        }
+        return out;
+    }
+
+    fn directive(string word, int i): ?part {
+        if (word == "nocheck") {
+            this.unchecked = true;
+            return null;
+        }
+        if (word == "foreach") {
+            return this.loop_of(i);
+        }
+        if (word != "if") {
+            this.wrong(i, this.at, "`%{word}` follows the `}` of an `%if` or an `%elseif`");
+            this.skip_body();
+            return null;
+        }
+        array<branch> all = [];
+        int start = i;
+        while (true) {
+            ?branch one = this.branch_of(word, i);
+            if (one is null) {
+                return null;
+            }
+            all.push(one);
+            if (word == "else") {
+                break;
+            }
+            int back = this.at;
+            this.spaces();
+            int next = this.name_end(this.at + 1);
+            string after = this.byte(this.at) == 37 ? this.piece(this.at + 1, next) : "";
+            if (after != "elseif" && after != "else") {
+                this.at = back;
+                break;
+            }
+            i = this.at;
+            this.at = next;
+            word = after;
+        }
+        part p = new part(part_kind.choice, start, this.at);
+        p.branches = all;
+        return p;
+    }
+
+    // `(items as v) { body }` or `(items as k => v) { body }`.
+    fn loop_of(int i): ?part {
+        int head = this.at;
+        this.spaces();
+        if (this.byte(this.at) != 40) {
+            this.wrong(i, head, "`(items as item)` goes after `%foreach`");
+            return null;
+        }
+        int lo = this.at + 1;
+        int hi = this.condition_end(lo);
+        if (hi < 0) {
+            this.wrong(lo - 1, lo, "this `(` has no `)`");
+            this.at = this.b.length;
+            return null;
+        }
+        this.at = hi + 1;
+        this.look(lo, hi);
+        array<string> sides = one_space(this.piece(lo, hi)).trim().split(" as ");
+        array<string> names = (sides.get(1) ?? "").split("=>").map(fn(string n) => n.trim());
+        if (sides.length != 2 || names.length > 2 || (sides.get(0) ?? "").trim() == "" || !names.all(fn(string n) => n != "" && n.chars().all(fn(string c) => is_name(c)))) {
+            this.wrong(lo, hi, "a `%foreach` is written `(items as item)` or `(items as i => item)`");
+            this.skip_body();
+            return null;
+        }
+        this.spaces();
+        if (this.byte(this.at) != 123) {
+            this.wrong(i, head, "a body in `\{ }` goes after `%foreach (…)`");
+            return null;
+        }
+        int open = this.at;
+        this.at++;
+        branch body = new branch("", lo, hi);
+        body.body = this.read(true);
+        if (this.byte(this.at) != 125) {
+            this.wrong(open, open + 1, "this `\{` has no `}`");
+            return null;
+        }
+        this.at++;
+        part p = new part(part_kind.loop, i, this.at);
+        p.branches = [body];
+        p.over = (sides.get(0) ?? "").trim();
+        p.value = names.last() ?? "";
+        p.key = names.length == 2 ? names.first() ?? "" : "";
+        return p;
+    }
+
+    fn skip_body() {
+        int back = this.at;
+        while (this.at < this.b.length && this.byte(this.at) != 123 && this.byte(this.at) != 125) {
+            this.at++;
+        }
+        if (this.byte(this.at) != 123) {
+            this.at = back;
+            return;
+        }
+        this.at++;
+        discard this.read(true);
+        this.at++;
+    }
+
+    // `(condition) { body }`, or only the body for `else`.
+    fn branch_of(string word, int i): ?branch {
+        int head = this.at;
+        this.spaces();
+        int lo = this.at;
+        int hi = this.at;
+        if (word != "else") {
+            if (this.byte(this.at) != 40) {
+                this.wrong(i, head, "a condition in parentheses goes after `%{word}`");
+                return null;
+            }
+            lo = this.at + 1;
+            hi = this.condition_end(lo);
+            if (hi < 0) {
+                this.wrong(lo - 1, lo, "this `(` has no `)`");
+                this.at = this.b.length;
+                return null;
+            }
+            this.at = hi + 1;
+            this.look(lo, hi);
+        }
+        this.spaces();
+        if (this.byte(this.at) != 123) {
+            this.wrong(i, head, "a body in `\{ }` goes after `%{word}" + (word == "else" ? "`" : " (…)`"));
+            return null;
+        }
+        int open = this.at;
+        this.at++;
+        branch out = new branch(word == "else" ? "" : this.piece(lo, hi), lo, hi);
+        out.body = this.read(true);
+        if (this.byte(this.at) != 125) {
+            this.wrong(open, open + 1, "this `\{` has no `}`");
+            return null;
+        }
+        this.at++;
+        return out;
+    }
+
+    // Where the `)` stands that ends a condition of PPL; -1 without one.
+    fn condition_end(int from): int {
+        int deep = 0;
+        int i = from;
+        while (i < this.b.length) {
+            int c = this.byte(i);
+            if (c == 39 || c == 34) {
+                i++;
+                while (i < this.b.length && this.byte(i) != c) {
+                    i += this.byte(i) == 92 ? 2 : 1;
+                }
+            } elseif (c == 40) {
+                deep++;
+            } elseif (c == 41) {
+                if (deep == 0) {
+                    return i;
+                }
+                deep--;
+            }
+            i++;
+        }
+        return -1;
+    }
+
+    // A condition changes nothing and calls nothing.
+    fn look(int lo, int hi) {
+        if (this.piece(lo, hi).trim() == "") {
+            this.wrong(lo - 1, hi + 1, "there is no condition here");
+            return;
+        }
+        int i = lo;
+        int last = 32;
+        while (i < hi) {
+            int c = this.byte(i);
+            int d = this.byte(i + 1);
+            if (c == 39 || c == 34) {
+                i++;
+                while (i < hi && this.byte(i) != c) {
+                    i += this.byte(i) == 92 ? 2 : 1;
+                }
+                i++;
+                last = c;
+                continue;
+            }
+            int e = this.name_end(i);
+            if (e > i) {
+                string word = this.piece(i, e);
+                if (["new", "echo", "move", "discard", "try", "wait", "spawn", "fn"].contains(word)) {
+                    this.wrong(i, e, "`{word}` cannot be used in a condition of a block; put the value into a variable first");
+                    return;
+                }
+                if (this.byte(e) == 40) {
+                    this.wrong(i, e, "a condition of a block calls nothing; put the value into a variable first");
+                    return;
+                }
+                i = e;
+                last = 97;
+                continue;
+            }
+            bool sign = c == 61 && d != 61 && d != 62 && last != 61 && last != 33 && last != 60 && last != 62;
+            if (sign || c == 43 && d == 43 || c == 45 && d == 45) {
+                this.wrong(i, i + 1, "a condition of a block changes nothing" + (sign ? "; `==` compares" : ""));
+                return;
+            }
+            last = c;
+            i++;
+        }
+    }
+
+    // ---- the texts it can give ----
+
+    // The paths to check: all of them when there are at most `most`. Else
+    // the one with every condition false, the one with every condition true,
+    // and for each condition the one where it alone is true. A loop goes
+    // not at all, once or twice.
+    public fn paths(int most): array<path> {
+        int all = 1;
+        foreach (this.atoms as a) {
+            all = (all * 2).min(1 << 40);
+        }
+        foreach (this.loops as l) {
+            all = (all * 3).min(1 << 40);
+        }
+        int n = this.atoms.length + this.loops.length;
+        array<path> out = [];
+        set<string> seen = set();
+        for (int i = 0; i < (all <= most ? all : n + 2); i++) {
+            around a = around(truth: [], turns: []);
+            // The first condition changes last, and true comes first.
+            int left = i;
+            for (int k = n - 1; k >= 0; k--) {
+                bool loop = k >= this.atoms.length;
+                int ways = loop ? 3 : 2;
+                int way = all <= most ? ways - 1 - left % ways : (i == 0 ? 0 : (i == 1 ? ways - 1 : (k == i - 2 ? 1 : 0)));
+                left = left / ways;
+                if (loop) {
+                    a.turns[this.loops.get(k - this.atoms.length) ?? ""] = way;
+                } else {
+                    a.truth[this.atoms.get(k) ?? ""] = way == 1;
+                }
+            }
+            if (this.impossible(a.truth)) {
+                if (i != 1 || all <= most) {
+                    continue;
+                }
+                // As many as can be true together.
+                map<string, bool> m = [];
+                foreach (this.atoms as t) {
+                    m[t] = true;
+                    m[t] = !this.impossible(m);
+                }
+                a.truth = m;
+            }
+            written w = new written();
+            this.write(this.parts, a, w);
+            string text = "";
+            if (t = string.from_utf8(bytes.of(w.out)) is) {
+                string: text = t;
+                error: {}
+            }
+            if (!seen.has(text)) {
+                seen.add(text);
+                w.at.push(this.b.length);
+                out.push(path(truth: a.truth, turns: a.turns, text: text, at: w.at));
+            }
+        }
+        return out;
+    }
+
+    // The paths that a program can take: an `insert` whose rows a loop writes
+    // has none when there is nothing to go through, which the program looks
+    // at before.
+    public fn ways(int most): array<path> {
+        array<path> every = this.paths(most);
+        array<path> out = every.filter(fn(path p) => !p.text.trim_end().lower().ends_with("values"));
+        return out.is_empty() ? every : out;
+    }
+
+    // "; when `id is int` is false (2 of 4 ways)" for a mistake that only
+    // some ways have: the conditions that are the same in all of those.
+    public fn when(array<int> have, array<path> ways): string {
+        if (have.length == ways.length) {
+            return "";
+        }
+        array<string> out = [];
+        foreach (this.atoms as a) {
+            array<bool> values = have.map(fn(int i) => (ways.get(i) ?? path(truth: [], turns: [], text: "", at: [])).truth.get(a, false));
+            bool first = values.first() ?? false;
+            if (values.all(fn(bool v) => v == first)) {
+                array<string> of = a.split("@");
+                string turn = of.length > 1 ? " in the " + ((of.get(1) ?? "") == "1" ? "first" : "second") + " turn" : "";
+                out.push("`" + (of.get(0) ?? a) + "` is " + (first ? "true" : "false") + turn);
+            }
+        }
+        foreach (this.loops as l) {
+            array<int> values = have.map(fn(int i) => (ways.get(i) ?? path(truth: [], turns: [], text: "", at: [])).turns.get(l, 0));
+            int first = values.first() ?? 0;
+            if (values.all(fn(int v) => v == first)) {
+                out.push("`" + l + "` has " + (["no element", "one element", "two elements"].get(first) ?? ""));
+            } elseif (values.all(fn(int v) => v > 0)) {
+                out.push("`" + l + "` has elements");
+            }
+        }
+        return (out.is_empty() ? "" : "; when " + out.join(" and ")) + " (" + have.length + " of " + ways.length + " ways)";
+    }
+
+    fn impossible(map<string, bool> m): bool {
+        array<string> yes = m.keys().filter(fn(string k) => m.get(k, false));
+        foreach (yes as i => a) {
+            foreach (yes.slice(i + 1) as b) {
+                if (exclude(a, b)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // The text of the parts that `a` takes, with room around each value.
+    fn write(array<part> parts, around a, written w) {
+        foreach (parts as p) {
+            if (p.kind == part_kind.choice) {
+                foreach (p.branches as x) {
+                    if (x.taken(a)) {
+                        this.write(x.body, a, w);
+                        break;
+                    }
+                }
+            } elseif (p.kind == part_kind.loop) {
+                for (int turn = 0; turn < a.turns.get(p.over, 0); turn++) {
+                    foreach (p.branches as x) {
+                        this.write(x.body, in_turn(a, p, turn), w);
+                    }
+                }
+            } else {
+                bool value = p.kind != part_kind.text;
+                int from = p.kind == part_kind.spread ? p.lo + 3 : p.lo;
+                if (value) {
+                    w.add(32, from);
+                }
+                for (int i = from; i < p.hi; i++) {
+                    w.add(this.byte(i), i);
+                }
+                if (value) {
+                    w.add(32, p.hi);
+                }
+            }
+        }
+    }
+}
+
+// The bytes of a text that is being made, and where each comes from.
+class written {
+    array<byte> out = [];
+    array<int> at = [];
+
+    fn add(int b, int from) {
+        this.out.push(byte(b));
+        this.at.push(from);
+    }
+}
+
+// `a` inside of turn `turn`, from 0, of the loop `p`.
+fn in_turn(around a, part p, int turn): around {
+    around b = a;
+    b.values[p.value] = turn;
+    if (p.key != "") {
+        b.keys[p.key] = turn;
+    }
+    return b;
+}
+
+// How the values of the block are bound, by the byte where the `:` of each
+// stands: the code before and after the name.
+public class binder {
+    map<int, string> before = [];
+    map<int, string> after = [];
+    // Where the test of each `...:name` begins, and whether an empty list
+    // makes it true.
+    map<int, int> heads = [];
+    map<int, bool> none = [];
+}
+
+// The code of the parts; every name of the block stands on a line of its
+// own, so that the compiler knows its place.
+public class block_code {
+    array<string> lines = [];
+    private int loops = 0;
+
+    construct(private block_text t, private binder how, private array<string> chars) {}
+
+    fn mark(int at, bool copy) {
+        position p = protocol.place(this.chars, this.t.piece(0, at).chars().length);
+        this.lines.push(copy ? "#line {p.line} {p.column}" : "#line {p.line}");
+    }
+
+    // A part of the block's text that is PPL, line by line.
+    fn copy(int lo, int hi) {
+        int at = lo;
+        foreach (this.t.piece(lo, hi).split("\n") as l) {
+            this.mark(at, true);
+            this.lines.push(l);
+            at += l.bytes().length + 1;
+        }
+    }
+
+    public fn write(array<part> parts) {
+        this.lines.push("std.sql.pieces([");
+        foreach (parts as i => p) {
+            if (p.kind == part_kind.text) {
+                string s = this.t.piece(p.lo, p.hi);
+                ?part next = parts.get(i + 1);
+                if (next is part && next.kind == part_kind.spread) {
+                    // The whole test goes with an empty list.
+                    int cut = p.hi - this.head_of(p, next).bytes().length;
+                    s = this.t.piece(p.lo, cut);
+                }
+                ?part last = i > 0 ? parts.get(i - 1) : null;
+                if (last is part && last.kind == part_kind.spread) {
+                    // Without the `)` of the list.
+                    s = s.slice((s.find(")") ?? -1) + 1, s.length);
+                }
+                this.lines.push("std.sql.words(" + protocol.literal(s) + "),");
+            } elseif (p.kind == part_kind.parameter) {
+                this.mark(p.lo, false);
+                this.lines.push(this.how.before.get(p.lo, "std.sql.bind("));
+                this.copy(p.lo + 1, p.hi);
+                this.lines.push(this.how.after.get(p.lo, ")") + ",");
+            } elseif (p.kind == part_kind.spread) {
+                ?part before = i > 0 ? parts.get(i - 1) : null;
+                string head = before is part ? this.head_of(before, p) : "";
+                this.mark(p.lo, false);
+                this.lines.push("std.sql.among(" + protocol.literal(head) + ", " + this.how.before.get(p.lo + 3, "std.sql.list("));
+                this.copy(p.lo + 4, p.hi);
+                this.lines.push(this.how.after.get(p.lo + 3, ")") + ", " + (this.how.none.get(p.lo + 3, false) ? "true" : "false") + "),");
+            } elseif (p.kind == part_kind.loop) {
+                // A function that is called at once, because a loop is no
+                // value.
+                this.loops++;
+                string all = "all_{this.loops}_";
+                this.lines.push("std.sql.built(fn(): array<std.sql.piece> \{ array<std.sql.piece> " + all + " = []; foreach (");
+                foreach (p.branches as x) {
+                    this.copy(x.lo, x.hi);
+                    this.lines.push(") \{ foreach (");
+                    this.write(x.body);
+                    this.lines.push(" as piece_) \{ " + all + ".push(piece_); } } return " + all + "; }),");
+                }
+            } else {
+                foreach (p.branches as x) {
+                    if (x.condition != "") {
+                        this.lines.push("(");
+                        this.copy(x.lo, x.hi);
+                        this.lines.push(") ?");
+                    }
+                    this.write(x.body);
+                    this.lines.push(x.condition == "" ? "" : ":");
+                }
+                ?branch end = p.branches.last();
+                this.lines.push(end is branch && end.condition != "" ? "std.sql.words(\"\")," : ",");
+            }
+        }
+        this.lines.push("])");
+    }
+
+    // The end of the text before a list that belongs to its test, as
+    // `u.id not in (`; `how` has where it begins.
+    fn head_of(part before, part list): string {
+        int from = this.how.heads.get(list.lo + 3, before.hi).max(before.lo);
+        return this.t.piece(from, before.hi);
+    }
+}

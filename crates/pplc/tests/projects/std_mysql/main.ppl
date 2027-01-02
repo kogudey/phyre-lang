@@ -1,0 +1,380 @@
+import answers;
+import std.condition.{condition, condition_operator};
+import std.env;
+import std.net;
+import std.sql;
+import std.sql.mysql;
+import std.time;
+
+// std.sql.mysql against a server: `PPL_TEST_MYSQL` holds where it is, as
+// `user:password@host:port/database` or `user:password@/path/of/socket/database`.
+// The test makes and drops its own tables (`ppl_t_…`) in that database.
+// `PPL_TEST_MYSQL_CA` may name the authority of the server's certificate.
+// What it prints is the same for MySQL 8 and MariaDB.
+
+record p {
+    int id;
+    string name;
+    ?decimal price;
+}
+
+record product {
+    int id;
+    string name;
+    float price;
+    ?string note;
+    bool active;
+    int stock = 7;
+}
+
+fn where_to(): mysql.options {
+    string all = env.get("PPL_TEST_MYSQL") ?? "";
+    int at = all.find("@") ?? 0;
+    array<string> who = all.slice(0, at).split(":");
+    string rest = all.slice(at + 1);
+    int slash = rest.bytes().length;
+    foreach (rest.chars() as i => ch) {
+        if (ch == "/") {
+            slash = i;
+        }
+    }
+    string place = rest.slice(0, slash);
+    mysql.options o = mysql.options(user: who.get(0) ?? "", password: who.slice(1).join(":"), database: rest.slice(slash + 1));
+    if (place.starts_with("/")) {
+        return o with { socket: place };
+    }
+    array<string> parts = place.split(":");
+    net.port port = 3306;
+    if (n = int.parse(parts.get(1) ?? "3306") is) {
+        int: {
+            auto said = net.port.checked(n);
+            if (said is net.port) {
+                port = said;
+            }
+        }
+        default: {}
+    }
+    return o with { host: parts.get(0) ?? "127.0.0.1", port: port };
+}
+
+fn show(sql.value v): string {
+    if (v is string) {
+        return "'" + v + "'";
+    }
+    if (v is bytes) {
+        return "x" + sql.hex(v);
+    }
+    if (v is float) {
+        return string(v) + "f";
+    }
+    // The kind of a value that is no number or text, before it.
+    if (v is decimal) {
+        return "decimal " + string(v);
+    }
+    if (v is time.date) {
+        return "date " + v.to_string();
+    }
+    if (v is time.clock_time) {
+        return "clock " + v.to_string();
+    }
+    if (v is time.datetime) {
+        return "datetime " + v.to_string();
+    }
+    if (v is time.instant) {
+        return "instant " + v.to_string();
+    }
+    return sql.text(v);
+}
+
+fn rows(sql.connection db, string q, array<sql.value> p): !string {
+    answers.answer<sql.any_row> r = try answers.ask(db, q, p);
+    array<string> out = [];
+    foreach (r.all() as x) {
+        array<string> cells = [];
+        foreach (r.columns() as i => n) {
+            cells.push(n + "=" + show(x.at(i)));
+        }
+        out.push(cells.join(" "));
+    }
+    return out.join(" | ");
+}
+
+fn code(error e): string {
+    return e is sql.sql_error ? "error {e.code}" : "another error: " + e.message;
+}
+
+fn products(mysql.database db): !void {
+    echo db.dialect(), " ", db.server_version().length > 0, "\n";
+    try db.exec("drop table if exists ppl_t_products; create table ppl_t_products (id int primary key auto_increment, name varchar(100), price double, note text, active tinyint(1))");
+    array<array<sql.value>> items = [["Pen", 2, null, true], ["Ink", 4.5, "blue", false], ["Pad", 3.25, "a5", true]];
+    foreach (items as p) {
+        answers.answer<sql.any_row> r = try answers.ask(db, "insert into ppl_t_products (name, price, note, active) values (?, ?, ?, ?)", p);
+        echo "id ", r.last_id() ?? -1, ", changed ", r.affected(), "\n";
+    }
+    answers.answer<product> found = try answers.ask_as(db, product, "select * from ppl_t_products where price > ? order by price", [2.5]);
+    echo found.columns().join(","), "\n";
+    foreach (found.all() as p) {
+        echo p.id, " ", p.name, " ", p.price, " ", p.note ?? "-", " ", p.active, " ", p.stock, "\n";
+    }
+    ?product none = try db.fetch_one(sql.raw(product, "select * from ppl_t_products where id = ?", [99]));
+    echo "missing: ", none is null, "\n";
+    // The rows a statement matched count, also when their values stay.
+    answers.answer<sql.any_row> same = try answers.ask(db, "update ppl_t_products set active = 1 where name = ?", ["Pen"]);
+    echo "update to the same value: changed ", same.affected(), ", id ", same.last_id() ?? -1, "\n";
+    // A transaction that is given up.
+    try db.exec("start transaction");
+    discard try db.run(sql.raw(sql.any_row, "delete from ppl_t_products where id > ?", [0]));
+    try db.exec("rollback");
+    echo "after rollback: ", try rows(db, "select count(*) as n from ppl_t_products", []), "\n";
+    sql.clause w = try sql.where(db, new condition(condition_operator.ends_with, "name", "d"));
+    echo w.text, ": ", try rows(db, "select name from ppl_t_products where " + w.text, w.params), "\n";
+}
+
+fn kinds(mysql.database db): !void {
+    try db.exec("drop table if exists ppl_t_kinds; create table ppl_t_kinds (a tinyint, e bigint, ua tinyint unsigned, ue bigint unsigned, f float, g double, h decimal(20,6), y year, bt bit(10), d date, t time(3), dt datetime(6), j json, tx text, bl blob, bn binary(3))");
+    try db.exec("insert into ppl_t_kinds values (-128, -9223372036854775808, 255, 18446744073709551615, 1.5, -2.25e-300, 123456789012.345678, 2026, b'1000000001', '2026-12-24', '-838:59:58.250', '2026-12-24 10:15:00.123456', '[1, 2]', 'ğüş €𝄞', x'00ff10', x'61'), (127, 9223372036854775807, 0, 9223372036854775807, 3.14159, 5e-324, -0.000001, 1901, b'1', '1000-01-01', '00:00:00', '1000-01-01 00:00:00', null, '', '', ''), (null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null)");
+    string binary = try rows(db, "select * from ppl_t_kinds", []);
+    echo binary.replace(" | ", "\n"), "\n";
+    // The server prepares neither of these, so the rows come as text.
+    discard try db.run(sql.raw(sql.any_row, "prepare ppl_s from 'select * from ppl_t_kinds'"));
+    echo "the same as text: ", (try rows(db, "execute ppl_s", [])) == binary, "\n";
+    echo try rows(db, "select ? as i, ? as n, ? as f, ? as s, ? as b, ? as t, ? as e, ? as inf", [-5, null, 0.1, "ğ'\"\\", b"\x00\xff", true, "", 1.0 / 0.0]), "\n";
+    foreach ([0.0, 0.1, -2.5, 1e300, 5e-324, 2.2250738585072014e-308, 1.7976931348623157e308] as f) {
+        answers.answer<sql.any_row> r = try answers.ask(db, "select ? as f", [f]);
+        ?sql.any_row x = r.fetch();
+        sql.value back = x is sql.any_row ? x.at(0) : null;
+        echo f, back is float && back == f ? " comes back the same" : " comes back as another number", "\n";
+    }
+}
+
+record invoice {
+    int id;
+    decimal total;
+    ?decimal discount;
+    time.date issued;
+    ?time.clock_time at;
+    time.datetime booked;
+    time.instant made;
+    decimal count;
+}
+
+// Decimals, dates and times: read from prepared and plain statements,
+// sent as values, and read into the fields of a record.
+fn dates_and_decimals(mysql.database db): !void {
+    try db.exec("drop table if exists ppl_t_invoices");
+    try db.exec("create table ppl_t_invoices (id int primary key, total decimal(20,4) not null, discount decimal(5,2), issued date not null, at time(3), booked datetime(6) not null, made timestamp(6) not null default '2001-02-03 04:05:06', count bigint unsigned not null, wide decimal(65,10), d0 date)");
+    time.date day = try time.make_date(2026, 12, 24);
+    time.clock_time noon = try time.parse_clock("12:30:15.250");
+    time.datetime booked = try time.parse_datetime("2026-12-24T23:59:59.123456");
+    time.instant made = try time.parse_instant("2026-12-24T10:00:00.5+03:00");
+    array<sql.value> first = [1, 1234567890123456.7891d, 12.50d, day, noon, booked, made, 18446744073709551615d];
+    discard try db.run(sql.raw(sql.any_row, "insert into ppl_t_invoices (id, total, discount, issued, at, booked, made, count) values (?, ?, ?, ?, ?, ?, ?, ?)", first));
+    try db.exec("set sql_mode = ''");
+    try db.exec("insert into ppl_t_invoices (id, total, issued, at, booked, count, wide, d0) values (2, -0.0001, '0001-01-01', '-12:00:00', '9999-12-31 23:59:59.999999', 7, 12345678901234567890123456789012345678901234567890.1234567890, '0000-00-00')");
+    string q = "select id, total, discount, issued, at, booked, made, count, wide, d0 from ppl_t_invoices order by id";
+    echo "prepared: ", try rows(db, q, []), "\n";
+    sql.raw_rows plain = try db.read(sql.command(sql: q, as_text: true));
+    array<string> cells = [];
+    foreach (plain.values as v) {
+        cells.push(show(v));
+    }
+    echo "as text: ", cells.join(" "), "\n";
+    echo "found: ", try rows(db, "select id from ppl_t_invoices where total = ? and discount = ? and issued = ? and at = ? and booked = ? and made = ? and count = ?", first.slice(1)), "\n";
+    echo "sum: ", try rows(db, "select sum(total) as s, max(issued) as d, count(*) as n, cast(? as decimal(10,3)) + 1 as p from ppl_t_invoices", [0.125d]), "\n";
+    echo "quoted: ", [db.quote(12.50d), db.quote(day), db.quote(noon), db.quote(booked), db.quote(made)].join(" "), "\n";
+    if (bad = answers.ask_as(db, invoice, "select * from ppl_t_invoices order by id", []) is) {
+        error: echo "not a time of day: ", bad.message, "\n";
+        default: echo "a length of time was read as a time of day\n";
+    }
+    try db.exec("update ppl_t_invoices set at = null, total = 0.0002 where id = 2");
+    answers.answer<invoice> r = try answers.ask_as(db, invoice, "select * from ppl_t_invoices order by id", []);
+    array<invoice> invoices = r.all();
+    foreach (invoices as i) {
+        ?decimal off = i.discount;
+        ?time.clock_time at = i.at;
+        echo "invoice {i.id}: ", i.total, " ", off is decimal ? string(off) : "none", " ", i.issued.to_string(), " ", at is time.clock_time ? at.to_string() : "none", " ", i.booked.to_string(), " ", i.made.to_string(), " ", i.count, "\n";
+    }
+    echo "total: ", invoices.map(fn(invoice i) => i.total).sum(), "\n";
+    try db.exec("drop table ppl_t_invoices");
+}
+
+fn quoting(mysql.database db): !void {
+    array<sql.value> odd = ["it's", "back\\slash", "nul\u{0}in", "line\nfeed\r\u{1a}", "ğ€𝄞", b"\x00'\\", 1.25, -7, true];
+    foreach (["", "set sql_mode = concat(@@sql_mode, ',NO_BACKSLASH_ESCAPES')"] as mode) {
+        try db.exec(mode == "" ? "do 1" : mode);
+        array<string> said = [];
+        foreach (odd as v) {
+            said.push(try rows(db, "select " + db.quote(v) + " = ? as same", [v]));
+        }
+        echo mode == "" ? "quoted" : "quoted without backslashes", ": ", said.join(" "), "\n";
+    }
+    echo db.quote(null), " ", db.quote(1.0 / 0.0), " ", db.quote("a'b"), "\n";
+}
+
+fn errors(mysql.database db): !void {
+    foreach (["select * from ppl_t_nothing", "selec 1", "insert into ppl_t_products (name) values (?)", "select 1; select 2"] as q) {
+        if (r = answers.ask(db, q, []) is) {
+            error: echo q, ": ", code(r), "\n";
+            default: echo q, ": no error\n";
+        }
+    }
+    if (e = db.exec("insert into ppl_t_products (name) values ('x'); insert into ppl_t_nothing values (1); insert into ppl_t_products (name) values ('y')") is) {
+        error: echo "exec with a bad statement: ", code(e), "\n";
+        default: echo "exec: no error\n";
+    }
+    echo "the connection goes on: ", try rows(db, "select group_concat(name order by id) as names from ppl_t_products", []), "\n";
+    mysql.options o = where_to();
+    if (other = mysql.connect(o with { password: o.password + "-wrong" }) is) {
+        error: echo "wrong password: refused\n";
+        default: echo "wrong password: let in\n";
+    }
+    if (other = mysql.connect(o with { host: "127.0.0.1", port: 1, socket: "", timeout: 2s }) is) {
+        error: echo "nobody listens: ", code(other), "\n";
+        default: echo "nobody listens: connected\n";
+    }
+}
+
+fn cache_and_sizes(mysql.database db): !void {
+    // More texts than the cache keeps, then the first ones again.
+    int sum = 0;
+    for (int round = 0; round < 2; round++) {
+        for (int i = 0; i < 80; i++) {
+            answers.answer<sql.any_row> r = try answers.ask(db, "select ? + {i} as n", [round]);
+            ?sql.any_row x = r.fetch();
+            sql.value n = x is sql.any_row ? x.at(0) : null;
+            sum += n is int ? n : 0;
+        }
+    }
+    echo "80 texts twice: ", sum, "\n";
+    try db.exec("drop table if exists ppl_t_big; create table ppl_t_big (id int primary key, t longtext, b longblob)");
+    string text = "0123456789".repeat(120000);
+    discard try db.run(sql.raw(sql.any_row, "insert into ppl_t_big values (1, ?, ?)", [text, text.bytes()]));
+    answers.answer<sql.any_row> r = try answers.ask(db, "select t, b from ppl_t_big", []);
+    ?sql.any_row x = r.fetch();
+    if (x is sql.any_row) {
+        sql.value t = x.at(0);
+        sql.value b = x.at(1);
+        echo "1.2 MB: ", t is string && t == text, " ", b is bytes && b == text.bytes(), "\n";
+    }
+}
+
+fn slow(): !int {
+    mysql.database db = try mysql.connect(where_to());
+    discard try db.run(sql.raw(sql.any_row, "select sleep(20) as s"));
+    return 1;
+}
+
+fn deadlines(): !void {
+    if (r = time.within(500ms, slow) is) {
+        time.cancelled: echo "at the deadline: cancelled\n";
+        error: echo "at the deadline: ", r.message, "\n";
+        default: echo "at the deadline: finished\n";
+    }
+    mysql.database db = try mysql.connect(where_to() with { timeout: 500ms });
+    if (r = answers.ask(db, "select sleep(20) as s", []) is) {
+        error: echo "slower than the connection waits: ", code(r), "\n";
+        default: echo "slower than the connection waits: finished\n";
+    }
+    if (r = answers.ask(db, "select 1", []) is) {
+        error: echo "and after that: ", code(r), "\n";
+        default: echo "and after that: answered\n";
+    }
+}
+
+// With `PPL_TEST_MYSQL_CA`, the file of the authority of the server's
+// certificate, the same through TLS; `host` must be a name or an address
+// that the certificate is for.
+fn encrypted(): !void {
+    string ca = env.get("PPL_TEST_MYSQL_CA") ?? "";
+    mysql.options o = where_to();
+    if (ca == "" || o.socket != "") {
+        echo "tls: fine\n";
+        return;
+    }
+    mysql.database db = try mysql.connect(o with { tls: true, tls_ca: ca });
+    answers.answer<sql.any_row> r = try answers.ask(db, "show session status like 'Ssl_version'", []);
+    ?sql.any_row x = r.fetch();
+    sql.value version = x is sql.any_row ? x.at(1) : null;
+    echo "tls: ", version is string && version.starts_with("TLS") ? "fine" : "not spoken", "\n";
+    if (plain = mysql.connect(o with { tls: true }) is) {
+        error: {}
+        default: echo "tls: a certificate of an unknown authority was taken\n";
+    }
+}
+
+// `sql.raw`, a cursor, transactions and a procedure with several results.
+fn new_calls(mysql.database db): !void {
+    try db.exec("drop table if exists ppl_t_new; create table ppl_t_new (id int primary key auto_increment, name varchar(50), price decimal(8,2)) engine=innodb");
+    sql.done d = try db.run(sql.raw(int, "insert into ppl_t_new (name, price) values (?, ?), ('?', 1.5) -- ?", ["it's \\ \n", 2.25d]));
+    echo d.affected, d.last_id ?? 0, " ";
+    foreach (range(1, 10) as i) { discard try db.run(sql.raw(int, "insert into ppl_t_new (name) select concat(name, {i}) from ppl_t_new limit 30")); }
+    echo try db.get(sql.raw(int, "select count(*) from ppl_t_new")), "\n";
+    foreach (try db.fetch_all(sql.raw(p, "select * from ppl_t_new where id < ?", [3])) as x) { echo x.id, x.name.contains("\n"), x.price ?? 0d, " "; }
+    int n = 0;
+    foreach (try db.stream(sql.raw(p, "select * from ppl_t_new")) as r) { p x = try r; n += 1; if (n == 150) { break; } }
+    echo n, " ";
+    foreach (try db.stream(sql.raw(int, "select id from ppl_t_new where id < 5")) as r) { echo try r; }
+    foreach (try db.stream(sql.raw(int, "select id from ppl_t_new where id < 0")) as r) { echo "never"; }
+    foreach (try db.stream(sql.raw(string, "select id from ppl_t_new")) as r) { if (r is error) { echo " ", r.message; } else { echo "?"; } }
+    echo "\n";
+    { sql.transaction t = try db.begin(); echo t.depth(); discard try t.run(sql.raw(int, "delete from ppl_t_new")); echo try t.get(sql.raw(int, "select count(*) from ppl_t_new")); }
+    echo " ", try db.get(sql.raw(int, "select count(*) from ppl_t_new")), db.depth(), "\n";
+    {
+        sql.transaction t = try db.begin();
+        discard try t.run(sql.raw(int, "delete from ppl_t_new where id > 10"));
+        { sql.transaction u = try t.begin(); discard try u.run(sql.raw(int, "delete from ppl_t_new")); }
+        { sql.transaction u = try t.begin(); discard try u.run(sql.raw(int, "delete from ppl_t_new where id = 1")); try u.commit(); }
+        try t.commit();
+        if (e = t.exec("select 1") is) { error: { echo e.message; } default: {} }
+    }
+    echo " ", try db.get(sql.raw(int, "select count(*) from ppl_t_new")), "\n";
+    {
+        sql.transaction t = try db.begin();
+        try t.exec("create table if not exists ppl_t_other (id int)");
+        if (e = t.exec("select 1") is) { error: { echo e.message, "\n"; } default: { echo "?"; } }
+    }
+    try db.exec("drop procedure if exists ppl_t_two");
+    try db.exec("create procedure ppl_t_two(n int) begin select id from ppl_t_new limit 2; select id from ppl_t_new where id = n; end");
+    foreach (try db.fetch_multi(sql.raw(int, "call ppl_t_two(?)", [3])) as one) { echo "[", one.map(fn(int x) => string(x)).join(","), "]"; }
+    echo (try db.fetch_all(sql.raw(int, "call ppl_t_two(3)"))).length, "\n";
+    if (e = db.run(sql.raw(int, "select ? + ?", [1])) is) { error: { echo e.message, "\n"; } default: {} }
+    try db.exec("drop procedure ppl_t_two; drop table ppl_t_new; drop table if exists ppl_t_other");
+}
+
+// A connection that was given back is as it was at first.
+fn reused(): !void {
+    mysql.options o = where_to();
+    int first = 0;
+    {
+        mysql.database a = try mysql.reuse(o);
+        first = try a.get(sql.raw(int, "select connection_id()"));
+        try a.exec("set @x = 5; use information_schema; begin");
+    }
+    {
+        mysql.database a = try mysql.reuse(o);
+        mysql.database b = try mysql.reuse(o);
+        echo "reused: ", first == try a.get(sql.raw(int, "select connection_id()")), " ", first == try b.get(sql.raw(int, "select connection_id()")), "\n";
+        echo try a.get(sql.raw(string, "select concat(database() = ?, coalesce(@x, ' none '), @@time_zone)", [o.database])), " ", a.depth(), "\n";
+    }
+}
+
+fn all(): !void {
+    mysql.database db = try mysql.connect(where_to());
+    try products(db);
+    try kinds(db);
+    try dates_and_decimals(db);
+    try quoting(db);
+    try errors(db);
+    try cache_and_sizes(db);
+    try new_calls(db);
+    try reused();
+    try deadlines();
+    try encrypted();
+    try db.exec("drop table ppl_t_products; drop table ppl_t_kinds; drop table ppl_t_big");
+    echo "done\n";
+}
+
+if (e = all() is) {
+    error: echo "failed: ", e.message, "\n";
+    default: {}
+}

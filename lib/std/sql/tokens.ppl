@@ -1,0 +1,407 @@
+// std.sql.tokens (section 19.22): the words and signs of SQL, by the rules
+// of a database. The parser reads them, and so does what only has to find
+// a `?` or color a text.
+@hosting_safe;
+
+public enum dialect: string {
+    sqlite = "sqlite";
+    mysql = "mysql";
+    postgres = "postgres";
+}
+
+public enum token_kind {
+    // A name or a keyword, not in quotes.
+    word;
+    // A name in quotes: `a`, "a" or [a], by the dialect.
+    quoted;
+    text;
+    number;
+    // X'00FF', and b'01' of MySQL.
+    blob;
+    // `:name`, and `?` or `$1`, whose name is what follows the sign.
+    parameter;
+    // `@name` and `@@name` of MySQL.
+    variable;
+    sign;
+    // Quotes or a comment that do not end; `value` says which.
+    bad;
+    end;
+}
+
+public record token {
+    token_kind kind;
+    // Where it stands, in bytes from the start of the text.
+    int lo;
+    int hi;
+    // What it says: a name or a text without its quotes, a sign or a word as
+    // it is written.
+    string value;
+    // A word in small letters, for comparing; "" for the others.
+    string low = "";
+}
+
+public record comment {
+    int lo;
+    int hi;
+}
+
+// Reads a text. `comments` has what was left out.
+public class tokenizer {
+    private(set) array<token> tokens = [];
+    private(set) array<comment> comments = [];
+    readonly bytes b;
+    int at = 0;
+
+    // `ansi_quotes`: "a" is a name also in MySQL. `backslashes`: `\` in a
+    // text of MySQL means something, as it does without the mode
+    // NO_BACKSLASH_ESCAPES.
+    construct(string text, public readonly dialect of, readonly bool ansi_quotes = false, readonly bool backslashes = true) {
+        this.b = text.bytes();
+        while (this.next()) {}
+        this.add(token_kind.end, this.b.length, "");
+    }
+
+    fn byte(int i): int {
+        return int(this.b.get(i) ?? 0);
+    }
+
+    fn part(int lo, int hi): string {
+        if (s = string.from_utf8(this.b.slice(lo, hi)) is) {
+            string: return s;
+            error: return "";
+        }
+    }
+
+    // A token from `lo` to where the reading is now.
+    fn add(token_kind k, int lo, string value) {
+        this.tokens.push(token(kind: k, lo: lo, hi: this.at.max(lo), value: value, low: k == token_kind.word ? value.lower() : ""));
+    }
+
+    fn next(): bool {
+        int c = this.byte(this.at);
+        while (c == 32 || c >= 9 && c <= 13) {
+            this.at++;
+            c = this.byte(this.at);
+        }
+        int lo = this.at;
+        if (lo >= this.b.length) {
+            return false;
+        }
+        int d = this.byte(lo + 1);
+        bool my = this.of == dialect.mysql;
+        if (c == 45 && d == 45 && (!my || this.byte(lo + 2) <= 32) || c == 35 && my) {
+            this.skip_line(lo);
+            return true;
+        }
+        if (c == 47 && d == 42) {
+            this.skip_comment(lo);
+            return true;
+        }
+        if (c == 39) {
+            this.quoted(lo, lo, 39, token_kind.text, my && this.backslashes);
+            return true;
+        }
+        if (c == 34) {
+            bool is_text = my && !this.ansi_quotes;
+            this.quoted(lo, lo, 34, is_text ? token_kind.text : token_kind.quoted, is_text && this.backslashes);
+            return true;
+        }
+        if (c == 96 && this.of != dialect.postgres) {
+            this.quoted(lo, lo, 96, token_kind.quoted, false);
+            return true;
+        }
+        if (c == 91 && this.of == dialect.sqlite) {
+            this.bracketed(lo);
+            return true;
+        }
+        if (is_digit(c) || c == 46 && is_digit(d)) {
+            this.number(lo);
+            return true;
+        }
+        if (is_name_start(c)) {
+            this.word(lo);
+            return true;
+        }
+        if (c == 58 && is_name_start(d) || c == 63 || c == 36 && (is_digit(d) || this.of == dialect.sqlite && is_name_start(d))) {
+            this.at = lo + 1;
+            this.skip_name();
+            this.add(token_kind.parameter, lo, this.part(lo + 1, this.at));
+            return true;
+        }
+        if (c == 36 && this.of == dialect.postgres && this.dollar_text(lo)) {
+            return true;
+        }
+        if (c == 64 && (my || is_name_start(d) && this.of == dialect.sqlite)) {
+            this.variable(lo);
+            return true;
+        }
+        this.sign(lo);
+        return true;
+    }
+
+    fn skip_line(int lo) {
+        while (this.at < this.b.length && this.byte(this.at) != 10) {
+            this.at++;
+        }
+        this.comments.push(comment(lo: lo, hi: this.at));
+    }
+
+    fn skip_comment(int lo) {
+        int deep = 0;
+        while (this.at < this.b.length) {
+            int c = this.byte(this.at);
+            int d = this.byte(this.at + 1);
+            if (c == 42 && d == 47) {
+                this.at += 2;
+                deep--;
+                if (deep == 0) {
+                    this.comments.push(comment(lo: lo, hi: this.at));
+                    return;
+                }
+            } elseif (c == 47 && d == 42 && (deep == 0 || this.of == dialect.postgres)) {
+                this.at += 2;
+                deep++;
+            } else {
+                this.at++;
+            }
+        }
+        if (this.of == dialect.sqlite) {
+            // SQLite takes the end of the text as the end of the comment.
+            this.comments.push(comment(lo: lo, hi: this.at));
+            return;
+        }
+        this.add(token_kind.bad, lo, "this comment does not end");
+    }
+
+    // A text or a name from the quote at `open` on; the token starts at `lo`.
+    fn quoted(int lo, int open, int quote, token_kind k, bool escapes) {
+        array<string> parts = [];
+        int from = open + 1;
+        this.at = from;
+        while (this.at < this.b.length) {
+            int c = this.byte(this.at);
+            if (c == quote) {
+                parts.push(this.part(from, this.at));
+                this.at++;
+                if (this.byte(this.at) != quote || this.at >= this.b.length) {
+                    this.add(k, lo, parts.join(""));
+                    return;
+                }
+                // Two of them are one.
+                from = this.at;
+                this.at++;
+            } elseif (c == 92 && escapes) {
+                parts.push(this.part(from, this.at));
+                parts.push(escaped(this.byte(this.at + 1)));
+                this.at += 2;
+                from = this.at;
+                if (escaped(this.byte(this.at - 1)) == "") {
+                    from--;
+                }
+            } else {
+                this.at++;
+            }
+        }
+        this.at = this.b.length;
+        this.add(token_kind.bad, lo, k == token_kind.text ? "this text does not end" : "this name does not end");
+    }
+
+    fn bracketed(int lo) {
+        while (this.at < this.b.length && this.byte(this.at) != 93) {
+            this.at++;
+        }
+        if (this.at >= this.b.length) {
+            this.add(token_kind.bad, lo, "this name does not end");
+            return;
+        }
+        this.at++;
+        this.add(token_kind.quoted, lo, this.part(lo + 1, this.at - 1));
+    }
+
+    fn number(int lo) {
+        int c = this.byte(lo);
+        int d = this.byte(lo + 1);
+        if (c == 48 && (d == 120 || d == 88 && this.of != dialect.mysql) && is_hex(this.byte(lo + 2))) {
+            this.at = lo + 2;
+            while (is_hex(this.byte(this.at))) {
+                this.at++;
+            }
+            if (!is_name_part(this.byte(this.at))) {
+                this.add(this.of == dialect.mysql ? token_kind.blob : token_kind.number, lo, this.part(lo, this.at));
+                return;
+            }
+            this.at = lo;
+        }
+        this.digits();
+        bool whole = true;
+        if (this.byte(this.at) == 46) {
+            whole = false;
+            this.at++;
+            this.digits();
+        }
+        int e = this.byte(this.at);
+        if (e == 101 || e == 69) {
+            int sign = this.byte(this.at + 1);
+            int first = this.at + (sign == 43 || sign == 45 ? 2 : 1);
+            if (is_digit(this.byte(first))) {
+                this.at = first;
+                this.digits();
+                whole = false;
+            }
+        }
+        if (is_name_part(this.byte(this.at)) && whole && this.of == dialect.mysql) {
+            // MySQL has names that start with digits, as `1st`.
+            this.skip_name();
+            this.add(token_kind.word, lo, this.part(lo, this.at));
+            return;
+        }
+        this.add(token_kind.number, lo, this.part(lo, this.at));
+        if (is_name_part(this.byte(this.at)) && this.of == dialect.sqlite) {
+            int from = this.at;
+            this.skip_name();
+            this.add(token_kind.bad, from, "a name cannot start here, right after a number");
+        }
+    }
+
+    fn digits() {
+        while (is_digit(this.byte(this.at)) || this.byte(this.at) == 95 && is_digit(this.byte(this.at + 1)) && this.of != dialect.mysql) {
+            this.at++;
+        }
+    }
+
+    fn skip_name() {
+        while (is_name_part(this.byte(this.at)) && this.at < this.b.length) {
+            this.at++;
+        }
+    }
+
+    fn word(int lo) {
+        this.skip_name();
+        string s = this.part(lo, this.at);
+        if (this.byte(this.at) == 39 && s.length == 1) {
+            string p = s.lower();
+            if (p == "x" || p == "b" && this.of != dialect.sqlite) {
+                this.quoted(lo, this.at, 39, token_kind.blob, false);
+                return;
+            }
+            if (p == "n" && this.of != dialect.sqlite) {
+                this.quoted(lo, this.at, 39, token_kind.text, this.of == dialect.mysql && this.backslashes);
+                return;
+            }
+            if (p == "e" && this.of == dialect.postgres) {
+                this.quoted(lo, this.at, 39, token_kind.text, true);
+                return;
+            }
+        }
+        this.add(token_kind.word, lo, s);
+    }
+
+    // `$$a text$$` and `$tag$a text$tag$` of PostgreSQL.
+    fn dollar_text(int lo): bool {
+        int i = lo + 1;
+        while (is_name_part(this.byte(i)) && this.byte(i) != 36) {
+            i++;
+        }
+        if (this.byte(i) != 36) {
+            return false;
+        }
+        bytes tag = this.b.slice(lo, i + 1);
+        ?int end = this.b.find(tag, i + 1);
+        if (end is null) {
+            this.at = this.b.length;
+            this.add(token_kind.bad, lo, "this text does not end");
+            return true;
+        }
+        this.at = end + tag.length;
+        this.add(token_kind.text, lo, this.part(i + 1, end));
+        return true;
+    }
+
+    fn variable(int lo) {
+        this.at = lo + 1;
+        if (this.byte(this.at) == 64) {
+            this.at++;
+        }
+        int c = this.byte(this.at);
+        if (c == 39 || c == 34 || c == 96) {
+            this.quoted(lo, this.at, c, token_kind.variable, false);
+            return;
+        }
+        while (is_name_part(this.byte(this.at)) || this.byte(this.at) == 46) {
+            this.at++;
+        }
+        this.add(token_kind.variable, lo, this.part(lo, this.at));
+    }
+
+    fn sign(int lo) {
+        foreach (SIGNS as s) {
+            if (this.b.slice(lo, lo + s.length) == s.bytes() && (this.of == dialect.postgres || !"@#~".contains(s.slice(0, 1)))) {
+                this.at = lo + s.length;
+                this.add(token_kind.sign, lo, s);
+                return;
+            }
+        }
+        // One character, also one that is no sign of SQL.
+        this.at = lo + 1;
+        while (this.at < this.b.length && (this.byte(this.at) & 192) == 128) {
+            this.at++;
+        }
+        this.add(token_kind.sign, lo, this.part(lo, this.at));
+    }
+}
+
+// The longer ones first.
+const array<string> SIGNS = ["<=>", "->>", "#>>", "!~*", "->", "#>", "<=", ">=", "<>", "!=", "==", "||", "&&", "<<", ">>", "::", ":=", "@>", "<@", "@@", "~*", "!~"];
+
+fn is_digit(int c): bool {
+    return c >= 48 && c <= 57;
+}
+
+fn is_hex(int c): bool {
+    return is_digit(c) || c >= 65 && c <= 70 || c >= 97 && c <= 102;
+}
+
+fn is_name_start(int c): bool {
+    return c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 || c >= 128;
+}
+
+fn is_name_part(int c): bool {
+    return is_name_start(c) || is_digit(c) || c == 36;
+}
+
+// What `\` and a letter are in a text of MySQL; "" for the letter itself.
+fn escaped(int c): string {
+    return if (c ==) {
+        48: "\u{0}";
+        110: "\n";
+        114: "\r";
+        116: "\t";
+        98: "\u{8}";
+        90: "\u{1a}";
+        default: "";
+    }
+}
+
+// Where a place in a text is, for people: both count from 1, and the
+// column in characters.
+public record position {
+    int line;
+    int column;
+}
+
+public fn position_of(string text, int at): position {
+    bytes b = text.bytes();
+    int line = 1;
+    int start = 0;
+    for (int i = 0; i < at && i < b.length; i++) {
+        if (b[i] == 10) {
+            line++;
+            start = i + 1;
+        }
+    }
+    int column = 1;
+    for (int i = start; i < at && i < b.length; i++) {
+        column += (int(b[i]) & 192) == 128 ? 0 : 1;
+    }
+    return position(line: line, column: column);
+}

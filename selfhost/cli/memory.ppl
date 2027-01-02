@@ -1,0 +1,185 @@
+// `--memory-report` (section 15.5): how the memory manager `tiered` frees
+// the object of each `new`, and what makes it count one.
+import sema.checker.{checker};
+import sema.body.{bodyck};
+import sema.hir.{hx};
+import sema.load.{file};
+import sema.owned.{site, reason};
+import sema.walk.{param_use};
+import cgen.plan;
+import cli.messages.{line_col, line_of, column_of};
+import lsp.json;
+import lsp.json.{jv};
+
+fn place(checker c, int f, int lo): string {
+    ?file x = c.files.get(f);
+    return x is file ? x.shown + ":" + line_col(x, lo) : "?";
+}
+
+// The bigger size first, then the earlier place.
+fn by_size(int n, int m, int x, int y): int {
+    return n != m ? m <=> n : x <=> y;
+}
+
+// Objects that are counted because of one line.
+class cause {
+    array<site> news = [];
+    bool cycles = false;
+    construct(public reason why) {}
+
+    // Whether the line is known.
+    fn has_place(): bool {
+        return this.why.lo > 0 || this.why.f > 0;
+    }
+}
+
+// What there is to report.
+class findings {
+    checker c;
+    plan.plan p;
+    // How many `new`s each tier has.
+    map<int, int> n = [];
+    // The lines that make the compiler count objects: those with objects that
+    // also need the cycle check first, then those with more objects.
+    array<cause> causes = [];
+
+    construct(public bodyck b) {
+        this.c = b.c;
+        this.p = plan.make(b, plan.M_TIERED, new param_use(b));
+        array<cause> all = [];
+        map<string, int> at_of = [];
+        foreach (this.p.sites as s) {
+            int tier = this.tier(s);
+            this.n[tier] = this.n.get(tier, 0) + 1;
+            if (tier < plan.T_COUNTED) {
+                continue;
+            }
+            string key = string(s.why.f) + ":" + s.why.lo + ":" + s.why.what;
+            int at = at_of.get(key, all.length);
+            if (at == all.length) {
+                at_of[key] = at;
+                all.push(new cause(s.why));
+            }
+            ?cause w = all.get(at);
+            if (w is cause) {
+                w.news.push(s);
+                w.cycles = w.cycles || tier == plan.T_CYCLE;
+            }
+        }
+        array<int> order = [];
+        for (int i = 0; i < all.length; i++) {
+            order.push(i);
+        }
+        array<int> sizes = all.map(fn(cause x) => x.news.length + (x.cycles ? 1 << 40 : 0));
+        order.sort(fn(int x, int y) => by_size(sizes.get(x) ?? 0, sizes.get(y) ?? 0, x, y));
+        foreach (order as i) {
+            ?cause x = all.get(i);
+            if (x is cause) {
+                this.causes.push(x);
+            }
+        }
+    }
+
+    fn tier(site s): int {
+        return this.p.tiers.get(s.x, plan.T_COUNTED);
+    }
+
+    fn count(int tier): int {
+        return this.n.get(tier, 0);
+    }
+
+    // The `new`s that no line makes the compiler count.
+    fn others(): array<site> {
+        return this.p.sites.filter(fn(site s) => this.tier(s) < plan.T_COUNTED);
+    }
+
+    // The other `new`s of the arena of `s`.
+    fn arena_of(site s): array<hx> {
+        array<hx> out = [];
+        foreach (this.p.group_news(this.p.group_of.get(s.x, -1)) as z) {
+            if (z != s.x && this.p.tiers.get(z, 0) == plan.T_ARENA) {
+                out.push(this.b.h(z));
+            }
+        }
+        return out;
+    }
+}
+
+// The report as text; with `all`, also every other `new`.
+fn as_text(findings x, bool all): string {
+    checker c = x.c;
+    array<string> out = [];
+    fn(site): string head = fn(site s): string => place(c, s.f, s.lo) + ": `new " + c.cls(s.cls).name + "`";
+    array<site> others = all ? x.others() : [];
+    foreach (others as s) {
+        int tier = x.tier(s);
+        string how = tier == plan.T_STACK ? "on the stack" : tier == plan.T_POINT ? "freed at a known point" : "in an arena";
+        array<string> beside = x.arena_of(s).map(fn(hx e) => place(c, e.f, e.lo));
+        out.push(head(s) + ": {how}" + (tier != plan.T_ARENA || beside.is_empty() ? "" : ", together with " + beside.join(", ")));
+    }
+    foreach (x.causes as y) {
+        reason w = y.why;
+        out.push(y.has_place() ? place(c, w.f, w.lo) + ": " + w.what : w.what);
+        if (w.hint != "") {
+            out.push("    to avoid it: " + w.hint);
+        }
+        out.push("    because of this:");
+        foreach (y.news as s) {
+            out.push("        " + head(s) + (x.tier(s) == plan.T_CYCLE ? ": counted, and checked for cycles" : ": counted"));
+        }
+    }
+    int all_news = x.p.sites.length;
+    out.push("memory: {all_news} places with `new`: " + x.count(plan.T_STACK) + " on the stack, " + x.count(plan.T_ARENA) + " in an arena, " + x.count(plan.T_POINT) + " freed at a known point, " + x.count(plan.T_COUNTED) + " counted, " + x.count(plan.T_CYCLE) + " counted and checked for cycles");
+    if (!x.causes.is_empty()) {
+        out.push("only the first reason found is shown for each object; another may show once it is gone");
+    }
+    out.push("this is what `--memory=tiered` does; it is advice only, and does not say how often a line runs");
+    return out.join("\n") + "\n";
+}
+
+// The names of the tiers in the JSON form, by their numbers.
+const array<string> TIERS = ["", "stack", "arena", "point", "counted", "cycles"];
+
+// Adds a place to an object: its file, line and column, and whether it is in
+// the standard library.
+fn with_place(checker c, jv to, int f, int lo): jv {
+    ?file x = c.files.get(f);
+    if (x is null) {
+        return to;
+    }
+    return to.set("file", json.text(x.shown)).set("line", json.num(line_of(x, lo))).set("column", json.num(column_of(x, lo))).set("std", json.flag(x.module.starts_with("std.")));
+}
+
+// The report as JSON, on one line; with `all`, also every other `new`.
+fn as_json(findings x, bool all): string {
+    checker c = x.c;
+    fn(site): jv one = fn(site s): jv => with_place(c, json.obj().set("class", json.text(c.cls(s.cls).name)).set("tier", json.text(TIERS.get(x.tier(s)) ?? "")), s.f, s.lo);
+    jv out = json.obj().set("reasons", json.list(x.causes.map(fn(cause y): jv {
+        jv r = json.obj().set("reason", json.text(y.why.what)).set("avoid", json.text(y.why.hint)).set("cycles", json.flag(y.cycles)).set("objects", json.list(y.news.map(one)));
+        return y.has_place() ? with_place(c, r, y.why.f, y.why.lo) : r;
+    } using (c, one))));
+    jv totals = json.obj().set("all", json.num(x.p.sites.length));
+    foreach (TIERS as tier => name) {
+        if (name != "") {
+            totals = totals.set(name, json.num(x.count(tier)));
+        }
+    }
+    out = out.set("totals", totals);
+    if (all) {
+        out = out.set("others", json.list(x.others().map(fn(site s): jv {
+            jv o = one(s);
+            if (x.tier(s) == plan.T_ARENA) {
+                o = o.set("together", json.list(x.arena_of(s).map(fn(hx e) => with_place(c, json.obj(), e.f, e.lo))));
+            }
+            return o;
+        } using (c, x, one))));
+    }
+    return out.write() + "\n";
+}
+
+// The report: each line that makes the compiler count objects, with the
+// `new`s that make them; with `all`, also every other `new`.
+fn report(bodyck b, bool all, bool as_data): string {
+    findings x = new findings(b);
+    return as_data ? as_json(x, all) : as_text(x, all);
+}

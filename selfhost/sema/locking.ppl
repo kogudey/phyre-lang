@@ -1,0 +1,211 @@
+// Shared classes (section 11.11): what may be done with their objects, once
+// every body is checked. A method of one holds its object's lock while it runs,
+// which `cgen.objects` writes, so here is only what a lock cannot make right:
+// a field that is reached from outside, a constructor that gives out an object
+// that is not whole, and a lock inside a lock where the source shows it.
+import sema.body.{bodyck};
+import sema.checker.{checker, clsinfo};
+import sema.hir.{hx, sx, plc, fnbody, X_LOCAL, X_OBJFIELD, X_CALL, X_VIRTUAL, X_CLOSURE, X_COLL, X_COLLMUT, X_LOCKTRY, P_LOCAL, P_OBJFIELD, S_LOCK};
+import sema.setup.{strip};
+import sema.types;
+import sema.walk.{visitor};
+
+// Whether function `fid` has a `this` that is an object of a shared class, and is
+// the class's own: a method, a constructor, or a closure in one.
+fn of_shared(bodyck b, int fid): bool {
+    fnbody f = b.fun(fid);
+    return b.c.sig(fid).ext < 0 && (f.params.first()?.name ?? "") == "this" && b.c.locks_itself(f.params.first()?.ty ?? types.UNKNOWN);
+}
+
+class looker extends visitor {
+    checker c;
+    // The variable that is `this`, or -1.
+    int self = -1;
+    // Whether the function holds the lock of `self` while it runs.
+    bool holds = false;
+    bool makes = false;
+    // The variables whose objects a `lock` around holds, and whether there is one.
+    array<int> held = [];
+    bool locked = false;
+    // The uses of `this` that only reach a member.
+    set<int> fine = set();
+    // Whether a field of `this` is used.
+    bool touches = false;
+
+    fnbody body;
+
+    construct(bodyck b, int fid) {
+        parent.construct(b);
+        this.body = fid >= 0 ? b.fun(fid) : b.main;
+        this.c = b.c;
+        if (fid >= 0 && this.c.sig(fid).ext < 0) {
+            foreach (b.fun(fid).params as p) {
+                if (p.name == "this" && this.c.locks_itself(p.ty)) {
+                    this.self = p.local;
+                }
+            }
+        }
+    }
+
+    fn is_self(int x): bool {
+        hx e = strip(this.b, x);
+        return this.self >= 0 && e.k == X_LOCAL && e.iv == this.self;
+    }
+
+    // A field of the object `o`, used at `f`, `lo`, `hi`.
+    fn field(int o, int cls, int index, int f, int lo, int hi) {
+        if (!this.c.cls(cls).is_shared) {
+            return;
+        }
+        if (this.is_self(o)) {
+            this.allow(o);
+            this.touches = true;
+            return;
+        }
+        string name = this.c.cls(cls).fields.get(index)?.name ?? "";
+        string cname = this.c.cls(cls).name;
+        this.b.err_span(f, lo, hi, "`{name}` of the `shared class` `{cname}` is reached through its methods only, which hold the lock (section 11.11)");
+    }
+
+    fn allow(int x) {
+        discard this.fine.add(x);
+        hx e = this.b.h(x);
+        if (e.k != X_LOCAL && e.a >= 0) {
+            this.allow(e.a);
+        }
+    }
+
+    fn on_place(int p, bool whole) {
+        plc x = this.b.pl(p);
+        if (whole && x.k == P_LOCAL && this.held.contains(x.a)) {
+            string name = (this.body.locals.get(x.a)?.name ?? "it");
+            this.b.err_span(this.at_f, this.at_lo, this.at_hi, "`{name}` cannot get another object inside the `lock` that holds its lock (section 11.11)");
+        }
+    }
+
+    int at_f = 0;
+    int at_lo = 0;
+    int at_hi = 0;
+
+    fn stmt(int i) {
+        sx s = this.b.st(i);
+        this.at_f = s.f;
+        this.at_lo = s.lo;
+        this.at_hi = s.hi;
+        if (s.k == S_LOCK) {
+            array<int> before = this.held;
+            bool was = this.locked;
+            this.nested(s.f, s.lo, s.hi);
+            foreach (s.xs as l) {
+                this.held.push(l);
+            }
+            this.locked = true;
+            parent.stmt(i);
+            this.held = before;
+            this.locked = was;
+            return;
+        }
+        parent.stmt(i);
+    }
+
+    fn nested(int f, int lo, int hi) {
+        if (this.holds) {
+            this.b.err_span(f, lo, hi, "a method of a `shared class` holds the lock of its object, and a `lock` inside another could deadlock (section 11.11)");
+        }
+    }
+
+    fn place(int i) {
+        plc p = this.b.pl(i);
+        if (p.k == P_OBJFIELD) {
+            hx o = this.b.h(p.a);
+            this.field(p.a, p.cls, p.b, o.f, o.lo, o.hi);
+        }
+        parent.place(i);
+    }
+
+    fn inside(int x) {
+        hx e = this.b.h(x);
+        if (e.k == X_LOCKTRY) {
+            array<int> before = this.held;
+            bool was = this.locked;
+            this.nested(e.f, e.lo, e.hi);
+            foreach (e.xs as l) {
+                this.held.push(l);
+            }
+            this.locked = true;
+            parent.inside(x);
+            this.held = before;
+            this.locked = was;
+            return;
+        }
+        parent.inside(x);
+    }
+
+    fn on_expr(int x) {
+        hx e = this.b.h(x);
+        if (e.k == X_OBJFIELD) {
+            this.field(e.a, e.b, e.iv, e.f, e.lo, e.hi);
+        } elseif (e.k == X_CALL || e.k == X_VIRTUAL) {
+            int f = e.k == X_VIRTUAL ? this.c.cls(e.b).slot_decl.get(e.iv) ?? -1 : e.iv;
+            int o = e.xs.first() ?? -1;
+            if (f >= 0 && o >= 0 && of_shared(this.b, f)) {
+                this.call(o, e);
+            }
+        } elseif (e.k == X_COLL || e.k == X_COLLMUT) {
+            // What these are given runs at once.
+            foreach (e.xs as y) {
+                hx z = strip(this.b, y);
+                if (z.k == X_CLOSURE) {
+                    foreach (z.xs as cap) {
+                        this.allow(cap);
+                    }
+                }
+            }
+        } elseif (e.k == X_LOCAL && e.iv == this.self && this.makes && !this.fine.has(x)) {
+            this.b.err_span(e.f, e.lo, e.hi, "the constructor of a `shared class` cannot give out `this`: another thread could use the object before it is whole (section 11.11)");
+        }
+    }
+
+    // A method of a shared class is called on `o`.
+    fn call(int o, hx e) {
+        if (this.is_self(o)) {
+            this.allow(o);
+            return;
+        }
+        hx y = strip(this.b, o);
+        if (y.k == X_LOCAL && this.held.contains(y.iv)) {
+            return;
+        }
+        if (this.holds || this.locked) {
+            string cname = this.b.c.t.show(this.b.ty_of(o));
+            this.b.err_span(e.f, e.lo, e.hi, (this.holds ? "a method of a `shared class` holds the lock of its object, so it" : "this is inside a `lock`, so it") + " cannot call one of another `{cname}`, which takes a lock as well: a lock inside a lock could deadlock (section 11.11)");
+        }
+    }
+}
+
+// Looks at every function, and notes in `b.locking` those that hold the lock.
+fn check(bodyck b) {
+    checker c = b.c;
+    if (!c.classes.any(fn(clsinfo x) => x.is_shared)) {
+        return;
+    }
+    set<int> ctors = set();
+    foreach (c.classes as i => x) {
+        discard ctors.add(x.ctor);
+        c.check_shared_fields(i);
+    }
+    foreach (range(0, c.sigs.length) as i) {
+        bool main = i == c.sigs.length;
+        fnbody f = main ? b.main : b.fun(i);
+        if (f.block < 0) {
+            continue;
+        }
+        looker l = new looker(b, main ? -1 : i);
+        l.makes = ctors.has(i);
+        l.holds = !main && !l.makes && of_shared(b, i) && !f.name.starts_with("closure@") && !f.name.starts_with("spawn@");
+        l.block(f.block);
+        if (l.holds || !l.makes && l.touches) {
+            discard b.locking.add(i);
+        }
+    }
+}

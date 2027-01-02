@@ -1,0 +1,952 @@
+// std.ui.platform for a program in a page, in place of lib/std/ui's: ppljs
+// takes this one (`ppljs` in spec/ppljs-compiler.md). It has the same names,
+// so the rest of std.ui does not know which one it has, but for `in_page`.
+//
+// A window is a part of the page. Each element of std.ui becomes an element
+// of the page (`enter` and `leave`), at the place that the layout gave it.
+// A text field, a checkbox or a dropdown has the browser's own control in it
+// (`field`), and what widgets paint is made of elements too. lib/js/page.js
+// has the other side.
+
+import std.encoding;
+import std.env;
+import std.time;
+
+extern c {
+    fn page_ready(): bool;
+    fn page_apart(): bool;
+    fn page_docked(): int;
+    fn page_give_clipboard(string text);
+    fn page_open(string title, int width, int height, bool resizable): int;
+    fn page_close(int id);
+    fn page_title(int id, string title);
+    fn page_width(int id): int;
+    fn page_height(int id): int;
+    fn page_resize(int id, int width, int height);
+    fn page_show(int id);
+    fn page_begin(int id, int background);
+    fn page_end();
+    fn page_enter(int number, float x, float y, float w, float h, string about);
+    fn page_leave();
+    fn page_field(float x, float y, float w, float h, int font, float size, int color, string about);
+    fn page_clip(float x, float y, float w, float h);
+    fn page_unclip();
+    fn page_next_in(float x, float y, float w, float h);
+    fn page_shape(string how, float alpha);
+    fn page_begin_group(string how);
+    fn page_end_group();
+    fn page_letters(int font, float size, float x, float baseline, string text, string how, float alpha);
+    fn page_picture_in(bytes data, int width, int height, float x, float y, float w, float h, float alpha, bool nearest);
+    fn page_box(float x, float y, float w, float h, array<float> radius, array<float> border, array<int> colors, int top, int bottom, float alpha);
+    fn page_shadow(int color, float x, float y, float blur, float spread);
+    fn page_line(float x1, float y1, float x2, float y2, float width, int color);
+    fn page_text(int font, float size, float x, float baseline, string text, int color);
+    fn page_picture(bytes data, int width, int height, int x, int y, float alpha);
+    fn page_cursor(string name);
+    fn page_cursor_picture(bytes data, int x, int y, string word);
+    fn page_used_c();
+    fn page_next(int timeout_ms): bool;
+    fn page_number(int i): float;
+    fn page_word(int i): string;
+    fn page_wake();
+    fn page_ticks(): int;
+    fn page_id(): int;
+    fn page_open_url(string url): bool;
+    fn page_metric(int font, float size, int which): float;
+    fn page_font_with(int font, string features): int;
+    fn page_ink_below(int font, float size, string text): float;
+    fn page_ink_gaps(int font, float size, string text, float from, float to): string;
+    fn page_text_width(int font, float size, string text): float;
+    fn page_text_hit(int font, float size, string text, float x): int;
+    fn page_clipboard(): string;
+    fn page_set_clipboard(string text);
+    fn page_icon(bytes data);
+    fn page_picture_size(bytes data): array<int>;
+    fn page_start(array<string> command, string dir, bool errors, array<string> more): int;
+    fn page_start_error(): string;
+    fn page_send(int id, bytes data): bool;
+    fn page_take(int id): bytes;
+    fn page_ended(int id): int;
+    fn page_stop(int id);
+    fn page_file_dialog(int window, int mode, int code, string filters, string start, bool many);
+}
+
+// For std.ui.task, which starts no program here.
+fn note_c(string program) {}
+
+// How one box is painted: see lib/std/ui/platform.ppl.
+public record box_paint {
+    float64 x;
+    float64 y;
+    float64 w;
+    float64 h;
+    float64[4] radius;
+    float64[4] border;
+    uint32[4] border_color;
+    uint32 top;
+    uint32 bottom;
+    uint32 shadow_color;
+    float64 shadow_x;
+    float64 shadow_y;
+    float64 shadow_blur;
+    float64 shadow_spread;
+    float64 alpha;
+}
+
+public enum event_kind {
+    none;
+    quit;
+    close;
+    resize;
+    expose;
+    mouse_move;
+    mouse_down;
+    mouse_up;
+    wheel;
+    key_down;
+    key_up;
+    text;
+    focus_in;
+    focus_out;
+    mouse_leave;
+    wake;
+    dialog;
+    ready;
+    message;
+    // Something that the browser did with an element: `code` is its number,
+    // `key` says what, and `text` has the value.
+    page;
+}
+
+public const int SHIFT = 1;
+public const int CTRL = 2;
+public const int ALT = 4;
+public const int META = 8;
+
+public record input {
+    event_kind kind;
+    int window = 0;
+    int button = 0;
+    int mods = 0;
+    int clicks = 0;
+    bool repeat = false;
+    float x = 0.0;
+    float y = 0.0;
+    float dx = 0.0;
+    float dy = 0.0;
+    int width = 0;
+    int height = 0;
+    string key = "";
+    string text = "";
+    int code = 0;
+}
+
+public error record failed {}
+
+public const float CELL_W = 8.0;
+public const float CELL_H = 16.0;
+
+public fn in_cells(): bool {
+    return false;
+}
+
+// A program that a page docks is in a worker, where there are no elements: it
+// paints everything itself, as in a window of a system.
+public fn in_page(): bool {
+    return !page_apart();
+}
+
+public fn screens(): array<string> {
+    return ["desktop"];
+}
+
+public fn start_terminal(): !term_end {
+    return failed(message: "a page has no terminal");
+}
+
+public record metrics {
+    float ascent;
+    float descent;
+    float gap;
+}
+
+public fn start(): !?dock_end {
+    string asked = env.get("PPL_UI_DOCK") ?? "";
+    if (asked != "" && page_apart()) {
+        return new dock_end(new peer(page_docked()), asked);
+    }
+    if (!page_ready()) {
+        return failed(message: "cannot open windows: this program does not run in a page");
+    }
+    return null;
+}
+
+public fn stop(?dock_end end = null, ?term_end term = null) {}
+
+const array<event_kind> KINDS = [
+    event_kind.none,
+    event_kind.quit,
+    event_kind.close,
+    event_kind.resize,
+    event_kind.expose,
+    event_kind.mouse_move,
+    event_kind.mouse_down,
+    event_kind.mouse_up,
+    event_kind.wheel,
+    event_kind.key_down,
+    event_kind.key_up,
+    event_kind.text,
+    event_kind.focus_in,
+    event_kind.focus_out,
+    event_kind.mouse_leave,
+    event_kind.wake,
+    event_kind.dialog,
+    event_kind.ready,
+    event_kind.message,
+    event_kind.page,
+];
+
+// The next event, see lib/std/ui/platform.ppl. The browser runs the program
+// again from here when there is one.
+public fn next(int timeout_ms, ?dock_end end = null, ?term_end term = null): ?input {
+    if (end is dock_end && !end.waiting.is_empty()) {
+        return end.next_input();
+    }
+    if (!page_next(timeout_ms)) {
+        return null;
+    }
+    if (end is dock_end && int(page_number(0)) == 17 && int(page_number(10)) == end.wire.id) {
+        // The page that shows this program said something.
+        end.read();
+        return end.waiting.is_empty() ? null : end.next_input();
+    }
+    return input(
+        kind: KINDS.get(int(page_number(0))) ?? event_kind.none,
+        window: int(page_number(1)),
+        button: int(page_number(2)),
+        mods: int(page_number(3)),
+        clicks: int(page_number(4)),
+        repeat: page_number(5) != 0.0,
+        x: page_number(6),
+        y: page_number(7),
+        dx: page_number(8),
+        dy: page_number(9),
+        code: int(page_number(10)),
+        key: page_word(0),
+        text: page_word(1),
+    );
+}
+
+public fn wake() {
+    page_wake();
+}
+
+public fn watch_start(int fd): int {
+    return 0;
+}
+
+public fn watch_folder(string dir): int {
+    return 0;
+}
+
+public fn watch_again(int watch) {}
+
+public fn watch_stop(int watch) {}
+
+public fn open_url(string url): bool {
+    return page_open_url(url);
+}
+
+public fn ticks(): int {
+    return page_ticks();
+}
+
+public fn new_id(): int {
+    return page_id();
+}
+
+// The program used the event that it handles now, so the browser does not do
+// what it does with such a key.
+public fn page_used() {
+    page_used_c();
+}
+
+public class window {
+    private(set) ?dock_end dock = null;
+    private(set) ?term_end term = null;
+    private(set) bool closed = false;
+    private int number;
+
+    construct(int number, ?dock_end end = null) {
+        this.number = number;
+        this.dock = end;
+    }
+
+    // The first window has all of the page, or of the element with the
+    // attribute `data-ppl`; the others show over it. A docked program has one,
+    // which the page paints.
+    public static fn open(string title, int width, int height, bool resizable = true, ?dock_end end = null, ?term_end term = null): !window {
+        if (end is dock_end) {
+            if (end.opened) {
+                return failed(message: "a docked program has one window");
+            }
+            end.opened = true;
+            end.wire.send(["title", title]);
+            return new window(1, end);
+        }
+        return new window(page_open(title, width, height, resizable));
+    }
+
+    public static fn canvas(int width, int height, float scale): ?window {
+        return null;
+    }
+
+    fn take_pixels(): pixels {
+        return pixels(width: 0, height: 0, data: b"");
+    }
+
+    fn canvas_part(int x, int y, int width, int height): pixels {
+        return this.take_pixels();
+    }
+
+    fn is_canvas(): bool {
+        return false;
+    }
+
+    fn canvas_size(): array<int> {
+        return [0, 0];
+    }
+
+    fn is_native(): bool {
+        return !this.closed && this.dock is null;
+    }
+
+    fn id(): int {
+        return this.closed ? -1 : this.number;
+    }
+
+    fn set_title(string title) {
+        ?dock_end end = this.dock;
+        if (end is dock_end) {
+            end.wire.send(["title", title]);
+            return;
+        }
+        page_title(this.number, title);
+    }
+
+    // The browser has the window: it is as large as its tab.
+    fn is_maximized(): bool {
+        return false;
+    }
+
+    // The browser itself lets a tab that nobody sees wait longer.
+    fn is_unseen(): bool {
+        return false;
+    }
+
+    fn maximize() {}
+
+    fn room(): array<int> {
+        return [];
+    }
+
+    fn width(): int {
+        ?dock_end end = this.dock;
+        if (end is dock_end) {
+            return end.width;
+        }
+        return page_width(this.number);
+    }
+
+    fn height(): int {
+        ?dock_end end = this.dock;
+        if (end is dock_end) {
+            return end.height;
+        }
+        return page_height(this.number);
+    }
+
+    fn resize(int width, int height) {
+        if (this.is_native()) {
+            page_resize(this.number, width, height);
+        }
+    }
+
+    fn set_min_size(int width, int height) {}
+
+    fn scale(): float {
+        ?dock_end end = this.dock;
+        if (end is dock_end) {
+            return end.scale;
+        }
+        return 1.0;
+    }
+
+    fn set_smoothing(int how) {}
+
+    fn show() {
+        if (this.is_native()) {
+            page_show(this.number);
+        }
+    }
+
+    fn close() {
+        if (!this.closed) {
+            if (this.dock is null) {
+                page_close(this.number);
+            }
+            this.closed = true;
+        }
+    }
+
+    // ---- a frame ----
+
+    fn begin(uint32 background, float x = 0.0, float y = 0.0, float width = -1.0, float height = -1.0): bool {
+        page_begin(this.number, int(background));
+        return true;
+    }
+
+    fn shift(float x, float y, float width, float height, float dx, float dy): bool {
+        return false;
+    }
+
+    fn end() {
+        page_end();
+    }
+
+    // What comes until `leave` is in an element of the page: `about` has its
+    // tag and then a line `name=value` for each attribute.
+    fn enter(int number, float x, float y, float w, float h, string about) {
+        page_enter(number, x, y, w, h, about);
+    }
+
+    fn leave() {
+        page_leave();
+    }
+
+    // The browser's own control in the element: its kind, then its attributes.
+    fn field(float x, float y, float w, float h, int font, float size, int color, string about) {
+        page_field(x, y, w, h, font, size, color, about);
+    }
+
+    fn clip(float x, float y, float width, float height) {
+        page_clip(x, y, width, height);
+    }
+
+    fn unclip() {
+        page_unclip();
+    }
+
+    fn box(box_paint b) {
+        if (b.shadow_color != uint32(0)) {
+            page_shadow(int(b.shadow_color), b.shadow_x, b.shadow_y, b.shadow_blur, b.shadow_spread);
+        }
+        page_box(b.x, b.y, b.w, b.h, [b.radius[0], b.radius[1], b.radius[2], b.radius[3]], [b.border[0], b.border[1], b.border[2], b.border[3]], [int(b.border_color[0]), int(b.border_color[1]), int(b.border_color[2]), int(b.border_color[3])], int(b.top), int(b.bottom), b.alpha);
+    }
+
+    fn line(float x1, float y1, float x2, float y2, float width, uint32 color) {
+        page_line(x1, y1, x2, y2, width, int(color));
+    }
+
+    fn text(int font, float size, float x, float baseline, string text, uint32 color) {
+        page_text(font, size, x, baseline, text, int(color));
+    }
+
+    fn picture(pixels px, int x, int y, float alpha) {
+        page_picture(px.data, px.width, px.height, x, y, alpha);
+    }
+
+    // Where the shape or the group that comes next paints.
+    fn next_in(float x, float y, float w, float h) {
+        page_next_in(x, y, w, h);
+    }
+
+    // What `how` describes, see lib/std/ui/ui_shapes.h.
+    fn shape(string how, float alpha) {
+        page_shape(how, alpha);
+    }
+
+    fn begin_group(string how) {
+        page_begin_group(how);
+    }
+
+    fn keep_group(string how, int key): bool {
+        page_begin_group(how);
+        return false;
+    }
+
+    fn end_group() {
+        page_end_group();
+    }
+
+    fn letters(int font, float size, float x, float baseline, string text, string how, float alpha) {
+        page_letters(font, size, x, baseline, text, how, alpha);
+    }
+
+    fn picture_in(pixels px, float x, float y, float width, float height, float alpha, bool nearest) {
+        page_picture_in(px.data, px.width, px.height, x, y, width, height, alpha, nearest);
+    }
+
+    fn zoom(): float {
+        return this.scale();
+    }
+
+    fn set_icon(array<pixels> sizes): bool {
+        ?pixels first = this.is_native() ? sizes.first() : null;
+        if (first is pixels) {
+            page_icon(first.data);
+        }
+        return first is pixels;
+    }
+
+    fn file_dialog(int mode, int code, string filters, string start, bool many) {
+        ?dock_end end = this.dock;
+        if (end is dock_end) {
+            end.wire.send(["dialog", string(mode), string(code), filters, start, many ? "1" : "0"]);
+            return;
+        }
+        page_file_dialog(this.number, mode, code, filters, start, many);
+    }
+
+    fn save_bmp(string path): bool {
+        return false;
+    }
+}
+
+// A picture. Its `data` is the file as it came, which the browser reads.
+public record pixels {
+    int width;
+    int height;
+    bytes data;
+}
+
+public fn decode(bytes file): !array<pixels> {
+    array<int> size = page_picture_size(file);
+    if (size.length != 2) {
+        return failed(message: "it is not a PNG, JPEG, GIF, WebP or ICO file");
+    }
+    return [pixels(width: size.get(0) ?? 0, height: size.get(1) ?? 0, data: file)];
+}
+
+public fn picture_held(bytes file): int {
+    return 1;
+}
+
+public fn turned(pixels from, int held): pixels {
+    return from;
+}
+
+public fn scaled(pixels from, int width, int height): pixels {
+    return pixels(width: width, height: height, data: from.data);
+}
+
+public fn set_app_id(string id) {}
+
+public fn program_dir(): string {
+    return "/";
+}
+
+public const int REGULAR = 0;
+public const int BOLD = 1;
+public const int MONO = 2;
+
+public fn load_font(string path): ?int {
+    return null;
+}
+
+public fn name_font(string key, int font): bool {
+    return false;
+}
+
+public fn named_font(string key): ?int {
+    return null;
+}
+
+// A face with some features of its font on or off: "tnum 1 liga 0 ".
+public fn font_with(int font, string features): int {
+    return page_font_with(font, features);
+}
+
+public fn font_names(string start): array<string> {
+    return [];
+}
+
+public fn forget_fonts(string start) {}
+
+public fn font_made(string kind, int font, string how): int {
+    return kind == "with" ? page_font_with(font, how) : font;
+}
+
+public fn font_axes(int font): string {
+    return "";
+}
+
+public fn font_vary(int font, string where): int {
+    return font;
+}
+
+public fn font_measured(int font, string how): int {
+    return font;
+}
+
+// The same face for some characters only. The browser has its own fonts, which
+// have all it can show.
+public fn font_ranged(int font, string ranges): int {
+    return font;
+}
+
+public fn font_chain(int font, array<int> then): int {
+    return font;
+}
+
+public fn last_font(int font) {}
+
+public fn font_covers(int font, int letter): bool {
+    return true;
+}
+
+// Not known of the fonts of the browser.
+public fn font_has(int font, string feature): bool {
+    return false;
+}
+
+public record font_about {
+    string family;
+    int weight;
+    bool mono;
+}
+
+public fn about_font(string path): ?font_about {
+    return null;
+}
+
+public fn font_metrics(int font, float size): metrics {
+    return metrics(ascent: page_metric(font, size, 0), descent: page_metric(font, size, 1), gap: 0.0);
+}
+
+public enum font_part: int {
+    x_height = 0;
+    cap_height = 1;
+    underline = 2;
+    underline_width = 3;
+    strike = 4;
+    strike_width = 5;
+    // How heavy the font says that it is, 0 when it does not.
+    weight = 6;
+}
+
+public fn font_length(int font, float size, font_part part): float {
+    return page_metric(font, size, 2 + part.value);
+}
+
+public fn ink_below(int font, float size, string text): float {
+    return page_ink_below(font, size, text);
+}
+
+// Where the ink of a text crosses the space between two heights: from and to,
+// for each part of it.
+public fn ink_gaps(int font, float size, string text, float from, float to): array<float> {
+    array<float> out = [];
+    foreach (page_ink_gaps(font, size, text, from, to).split(" ") as s) {
+        if (n = float.parse(s) is) {
+            float: out.push(n);
+            default: {}
+        }
+    }
+    return out;
+}
+
+public fn set_text_scale(float scale) {}
+
+public fn text_width(int font, float size, string text): float {
+    return page_text_width(font, size, text);
+}
+
+public fn text_prefix(int font, float size, string text, int chars): float {
+    return chars <= 0 ? 0.0 : page_text_width(font, size, text.slice(0, chars));
+}
+
+public fn text_hit(int font, float size, string text, float x): int {
+    return page_text_hit(font, size, text, x);
+}
+
+public fn clipboard(): string {
+    return page_clipboard();
+}
+
+public fn set_clipboard(string text) {
+    page_set_clipboard(text);
+    if (page_apart()) {
+        discard new peer(0).send(["copy", text]);
+    }
+}
+
+public enum cursor: int {
+    arrow = 0;
+    text = 1;
+    pointer = 2;
+    not_allowed = 3;
+    wait = 4;
+    move = 5;
+    ew_resize = 6;
+    ns_resize = 7;
+    crosshair = 8;
+    progress = 9;
+    nwse_resize = 10;
+    nesw_resize = 11;
+}
+
+const array<string> CURSORS = ["default", "text", "pointer", "not-allowed", "wait", "move", "ew-resize", "ns-resize", "crosshair", "progress", "nwse-resize", "nesw-resize"];
+
+public fn set_cursor(cursor c, ?dock_end end = null) {
+    if (end is dock_end) {
+        if (end.cursor != c.value) {
+            end.cursor = c.value;
+            end.wire.send(["cursor", string(c.value)]);
+        }
+        return;
+    }
+    page_cursor(CURSORS.get(c.value) ?? "default");
+}
+
+public fn hide_cursor() {
+    page_cursor("none");
+}
+
+public fn set_cursor_picture(pixels p, int id, int x, int y, string word) {
+    page_cursor_picture(p.data, x, y, word);
+}
+
+public fn set_cursor_word(string word): bool {
+    page_cursor(word);
+    return true;
+}
+
+// ---- what a page does not have ----
+//
+// A terminal. The classes are there for the types only: nothing makes an object
+// of them.
+
+// Another program of the page, in a worker or a tab of its own.
+public class peer {
+    // What was read of the next line.
+    bytes rest = b"";
+
+    construct(public readonly int id) {}
+
+    // Starts a program that ppljs put into the page (`--program`), or a script
+    // among the files of std.fs.memory. The arguments are those of
+    // lib/std/ui/platform.ppl.
+    public static fn start(array<string> command, string size, bool errors = false, string dir = "", bool apart = false, map<string, string> added = []): !peer {
+        array<string> more = size == "" ? [] : ["PPL_UI_DOCK=" + size];
+        foreach (added as name => value) {
+            more.push(name + "=" + value);
+        }
+        int id = page_start(command, dir, errors, more);
+        if (id == 0) {
+            return failed(message: page_start_error());
+        }
+        return new peer(id);
+    }
+
+    fn send(array<string> fields): bool {
+        return page_send(this.id, line_of(fields));
+    }
+
+    fn send_bytes(bytes b): bool {
+        return page_send(this.id, b);
+    }
+
+    fn take_bytes(): bytes {
+        return page_take(this.id);
+    }
+
+    // The lines that came since the last time.
+    fn lines(): array<array<string>> {
+        bytes all = this.rest + this.take_bytes();
+        array<array<string>> out = [];
+        int from = 0;
+        for (int i = 0; i < all.length; i++) {
+            if (all[i] == 10) {
+                if (s = string.from_utf8(all.slice(from, i)) is) {
+                    string: out.push(s.split("\t").map(fn(string f) => plain(f)));
+                    error: {}
+                }
+                from = i + 1;
+            }
+        }
+        this.rest = all.slice(from);
+        return out;
+    }
+
+    fn ended(): ?int {
+        int code = page_ended(this.id);
+        return code < 0 ? null : code;
+    }
+
+    fn stop() {
+        page_stop(this.id);
+    }
+}
+
+fn line_of(array<string> fields): bytes {
+    return (fields.map(fn(string f) => escaped(f)).join("\t") + "\n").bytes();
+}
+
+fn escaped(string s): string {
+    if (!s.contains("\\") && !s.contains("\n") && !s.contains("\t") && !s.contains("\r")) {
+        return s;
+    }
+    return s.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t").replace("\r", "\\r");
+}
+
+fn plain(string s): string {
+    if (!s.contains("\\")) {
+        return s;
+    }
+    array<string> parts = s.split("\\\\");
+    return parts.map(fn(string p) => p.replace("\\n", "\n").replace("\\t", "\t").replace("\\r", "\r")).join("\\");
+}
+
+fn whole(?string s): int {
+    if (n = int.parse(s ?? "") is) {
+        int: return n;
+        error: return 0;
+    }
+}
+
+fn real(?string s): float {
+    if (x = float.parse(s ?? "") is) {
+        float: return x;
+        error: return 0.0;
+    }
+}
+
+// The end of a docked program, as in lib/std/ui/platform.ppl.
+public class dock_end {
+    public int width = 0;
+    public int height = 0;
+    public float scale = 1.0;
+    // The window of the other side, from the corner of this one's place: x,
+    // y, width and height; empty until it says so.
+    public array<float> room = [];
+    public int cursor = 0;
+    public bool opened = false;
+    public array<input> waiting = [];
+    // The pictures that the other side has.
+    public set<int> pictures = set();
+
+    construct(public readonly peer wire, string size) {
+        this.set_size(size.split(" "));
+    }
+
+    fn set_size(array<string> at) {
+        this.width = whole(at.get(0));
+        this.height = whole(at.get(1));
+        float s = real(at.get(2));
+        this.scale = s > 0.0 ? s : 1.0;
+    }
+
+    // The next event. Of moves of the mouse that wait one after the other
+    // only the last counts.
+    fn next_input(): ?input {
+        while (this.waiting.length > 1 && (this.waiting.get(0)?.kind ?? event_kind.none) == event_kind.mouse_move && (this.waiting.get(1)?.kind ?? event_kind.none) == event_kind.mouse_move) {
+            discard this.waiting.remove(0);
+        }
+        return this.waiting.is_empty() ? null : this.waiting.remove(0);
+    }
+
+    // Turns what came into events.
+    fn read() {
+        foreach (this.wire.lines() as l) {
+            this.take(l);
+        }
+        if (this.wire.ended() is int) {
+            // The program that shows this one is gone.
+            this.waiting.push(input(kind: event_kind.quit));
+        }
+    }
+
+    fn take(array<string> l) {
+        string word = l.get(0) ?? "";
+        if (word == "size") {
+            this.set_size(l.slice(1));
+            this.waiting.push(input(kind: event_kind.resize, width: this.width, height: this.height));
+        } elseif (word == "room") {
+            this.room = l.slice(1, 5).map(fn(string s) => real(s));
+            this.waiting.push(input(kind: event_kind.expose));
+        } elseif (word == "mouse") {
+            input e = input(
+                kind: named(l.get(1) ?? ""),
+                x: real(l.get(2)),
+                y: real(l.get(3)),
+                button: whole(l.get(4)),
+                mods: whole(l.get(5)),
+                dx: real(l.get(6)),
+                dy: real(l.get(7)),
+                clicks: 1,
+            );
+            ?input last = this.waiting.last();
+            if (last is input && last.kind == event_kind.mouse_move && e.kind == event_kind.mouse_move) {
+                // Only the last of several moves counts.
+                discard this.waiting.pop();
+            }
+            this.waiting.push(e);
+        } elseif (word == "key") {
+            this.waiting.push(input(kind: named(l.get(1) ?? ""), key: l.get(2) ?? "", mods: whole(l.get(3)), repeat: (l.get(4) ?? "") == "1"));
+        } elseif (word == "text") {
+            this.waiting.push(input(kind: event_kind.text, text: l.get(1) ?? ""));
+        } elseif (word == "focus") {
+            this.waiting.push(input(kind: (l.get(1) ?? "") == "1" ? event_kind.focus_in : event_kind.focus_out));
+        } elseif (word == "close") {
+            this.waiting.push(input(kind: event_kind.close));
+        } elseif (word == "chosen") {
+            this.waiting.push(input(kind: event_kind.dialog, code: whole(l.get(1)), text: l.get(2) ?? ""));
+        } elseif (word == "clipboard") {
+            // What the user pastes with the key that comes next.
+            page_give_clipboard(l.get(1) ?? "");
+        } elseif (word == "message") {
+            this.waiting.push(input(kind: event_kind.message, key: l.get(1) ?? "", text: l.get(2) ?? ""));
+        }
+    }
+}
+
+const map<string, event_kind> NAMES = [
+    "move" => event_kind.mouse_move,
+    "down" => event_kind.mouse_down,
+    "up" => event_kind.mouse_up,
+    "wheel" => event_kind.wheel,
+    "leave" => event_kind.mouse_leave,
+    "press" => event_kind.key_down,
+    "release" => event_kind.key_up,
+];
+
+fn named(string name): event_kind {
+    return NAMES.get(name, event_kind.none);
+}
+
+// A picture for the other side, as text: the file, which the browser reads there.
+public fn picture_text(pixels p): string {
+    return encoding.base64(p.data);
+}
+
+public fn picture_of(int width, int height, string text): ?pixels {
+    if (b = encoding.from_base64(text) is) {
+        bytes: return width > 0 ? pixels(width: width, height: height, data: b) : null;
+        error: return null;
+    }
+}
+
+public class terminal_owner {
+    fn is_half(): bool {
+        return false;
+    }
+
+    fn run(array<string> command, string dir = ""): !int {
+        return failed(message: "a page has no terminal");
+    }
+}
+
+public class term_end {
+    public readonly terminal_owner owner = new terminal_owner();
+}

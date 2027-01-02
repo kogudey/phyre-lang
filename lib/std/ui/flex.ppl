@@ -1,0 +1,1214 @@
+// std.ui.flex: `display: flex` as CSS has it, with lines that wrap, `order`,
+// baselines and items that go backwards. std.ui.layout has the short way for
+// boxes that use nothing of that.
+//
+// An item has a place along the line (main) and across it (cross), each from
+// where the box starts that way; at the end these become places in the content.
+
+import std.ui.boxes;
+import std.ui.boxes.{facts, facts_of, putting, way};
+import std.ui.css;
+import std.ui.css.{property, size, unit, value};
+import std.ui.css_math;
+import std.ui.dom;
+import std.ui.dom.{css_box, element};
+import std.ui.flow;
+import std.ui.fragments;
+import std.ui.flow.{inset, laid, laid_of, margins, widths};
+import std.ui.tables;
+import std.ui.text;
+
+const float INF = boxes.INF;
+
+class item {
+    public margins m = margins();
+    public inset p = inset();
+    // Its size without the margins: what it starts from, and what it gets.
+    public float base = 0.0;
+    public float lo = 0.0;
+    public float hi = INF;
+    public float main = 0.0;
+    public float cross = 0.0;
+    // The margins before and after it, each way.
+    public float before = 0.0;
+    public float after = 0.0;
+    public float over = 0.0;
+    public float under = 0.0;
+    public float grow = 0.0;
+    public float shrink = 1.0;
+    public bool set = false;
+    public string align = "normal";
+    public bool safe = false;
+    public float at = 0.0;
+    public float down = 0.0;
+    // From its start across to its baseline.
+    public float line = 0.0;
+    public bool gone = false;
+    // `visibility: collapse`: it only keeps its line as high as it was.
+    public bool folded = false;
+    public float strut = 0.0;
+    // How high the captions of a table are: they are not in a height that is given.
+    public float captions = 0.0;
+    // Whether the size that it starts from is given.
+    public bool known = false;
+
+    construct(public readonly element e, public readonly facts f) {}
+
+    fn outer(): float {
+        return this.main + this.before + this.after;
+    }
+
+    fn high(): float {
+        return this.cross + this.over + this.under;
+    }
+
+    fn fixed(float v): float {
+        float out = v > this.hi ? this.hi : v;
+        return out < this.lo ? this.lo : out;
+    }
+}
+
+class line {
+    public array<item> items = [];
+    public float cross = 0.0;
+    public float down = 0.0;
+    // How high it is for what is not seen in it, by `visibility: collapse`.
+    public float strut = 0.0;
+}
+
+// The children of a flex box or a grid that take part, in their order. Text
+// between them is an item of its own. Those out of the flow are in `out`.
+public class parts {
+    public array<element> items = [];
+    public array<element> out = [];
+    // Both together: what comes later is over the others.
+    private array<element> all = [];
+
+    construct(element e, laid x, bool keep) {
+        array<element> kids = flow.kids_of(e);
+        array<element> texts = [];
+        if (kids.is_empty() && e.text != "") {
+            element t = flow.anonymous(e, []);
+            t.text = e.text;
+            this.items.push(t);
+            if (keep) {
+                x.mine().made.push(t);
+            }
+            return;
+        }
+        foreach (kids as k) {
+            if (k.tag == "#text" || k.computed.display == css.display.contents || k.tag == "br" && facts_of(k).web) {
+                texts.push(k);
+                continue;
+            }
+            this.end_text(e, texts, x, keep);
+            texts = [];
+            if (facts_of(k).is_out()) {
+                this.out.push(k);
+            } else {
+                this.items.push(k);
+            }
+            this.all.push(k);
+        }
+        this.end_text(e, texts, x, keep);
+        if (this.items.any(fn(element k) => facts_of(k).order != 0)) {
+            this.items = in_order(this.items);
+            this.all = in_order(this.all);
+        }
+    }
+
+    // What is in the box, in the order that it is drawn.
+    public fn drawn(array<element> had): array<element> {
+        return this.out.is_empty() || had.length != this.all.length ? had : this.all;
+    }
+
+    private fn end_text(element e, array<element> texts, laid x, bool keep) {
+        if (texts.all(fn(element t) => t.tag != "br" && text.is_blank(t.text))) {
+            return;
+        }
+        element t = flow.anonymous(e, texts);
+        this.items.push(t);
+        this.all.push(t);
+        if (keep) {
+            x.mine().made.push(t);
+        }
+    }
+}
+
+// By `order`, which what is out of the flow has not.
+fn in_order(array<element> all): array<element> {
+    array<int> order = all.map(fn(element k) => facts_of(k).is_out() ? 0 : facts_of(k).order);
+    array<int> places = [];
+    foreach (all as i => k) {
+        places.push(i);
+    }
+    places.sort(fn(int a, int b): int {
+        int p = order.get(a) ?? 0;
+        int q = order.get(b) ?? 0;
+        return p == q ? a <=> b : p <=> q;
+    } using (order));
+    array<element> out = [];
+    foreach (places as i) {
+        ?element k = all.get(i);
+        if (k is element) {
+            out.push(k);
+        }
+    }
+    return out;
+}
+
+// Whether the items follow each other along the lines of text.
+fn is_table(facts f): bool {
+    return f.web && f.c.display == css.display.table;
+}
+
+fn is_row(facts f): bool {
+    return f.c.direction == css.direction.row;
+}
+
+public fn wrap_words(facts f): array<string> {
+    ?value v = f.value_of(property.flex_wrap);
+    return v is value ? css.pieces(v).map(fn(value p) => p.word) : [];
+}
+
+fn captions_of(element k, facts f, float of): float {
+    return flow.inset_with(k, f, of).down() - flow.inset_of(f, f.way, of).down();
+}
+
+public fn does_wrap(facts f): bool {
+    array<string> words = wrap_words(f);
+    return !words.is_empty() && !words.contains("nowrap");
+}
+
+fn is_backward(facts f): bool {
+    return f.word_of(property.flex_direction, "").ends_with("-reverse");
+}
+
+public fn widths_in(element e, facts f): widths {
+    parts of = new parts(e, new laid(dom.tree_of(e).no_more), false);
+    widths out = widths();
+    float gap = f.gap(false).px(0.0);
+    bool wraps = does_wrap(f);
+    bool row = is_row(f);
+    if (f.web && wraps && !row) {
+        float high = flow.given(f, f.wide(!f.way.vertical), -1.0, flow.inset_of(f, f.way, 0.0).down());
+        high = high < 0.0 ? flow.given(f, f.most(!f.way.vertical), -1.0, flow.inset_of(f, f.way, 0.0).down()) : high;
+        if (high >= 0.0) {
+            // As wide as the columns are together.
+            high -= flow.inset_of(f, f.way, 0.0).down();
+            out.most = new flexer(e, f, new laid(dom.tree_of(e).no_more), 1.0e6, high, -1.0, -1.0).columns_wide();
+        }
+    }
+    foreach (of.items.filter(fn(element k) => !row || !tables.hides(k)) as i => k) {
+        widths w = f.web && row ? part_of(k, f, laid_of(e).sure_h) : flow.part_widths(k, f.way);
+        if (row) {
+            float between = i > 0 ? gap : 0.0;
+            out.most += w.most + between;
+            if (wraps) {
+                out.least = w.least > out.least ? w.least : out.least;
+            } else {
+                out.least += w.least + between;
+            }
+        } else {
+            out.least = w.least > out.least ? w.least : out.least;
+            out.most = w.most > out.most ? w.most : out.most;
+        }
+    }
+    out.most = f.web && out.most < out.least ? out.least : out.most;
+    return out;
+}
+
+// What an item adds to the width of a row: by its content, but for what it may
+// not grow or shrink from.
+fn part_of(element k, facts f, float sure): widths {
+    way w = f.way;
+    facts kf = facts_of(k);
+    widths out = flow.part_widths(k, w);
+    // One that is as high as the box has its width by `aspect-ratio`.
+    if (kf.ratio > 0.0 && kf.wide(w.vertical).is_auto() && kf.wide(!w.vertical).is_auto()) {
+        string how = kf.align_self().how;
+        how = how == "auto" ? f.align_items().how : how;
+        inset p = flow.inset_of(f, w, 0.0);
+        float high = flow.given(f, f.wide(!w.vertical), -1.0, p.down());
+        high = high < 0.0 ? sure : high;
+        if (high >= 0.0 && (how == "normal" || how == "stretch") && !does_wrap(f)) {
+            margins m = flow.margins_of(kf, w, 0.0);
+            float by = flow.ratio_along(k, kf, w, high - p.down() - m.down());
+            out = widths(least: by + m.along(), most: by + m.along());
+        }
+    }
+    size basis = kf.c.basis;
+    if (basis.is_auto()) {
+        basis = kf.wide(w.vertical);
+    }
+    float around = flow.inset_of(kf, w, 0.0).along();
+    float base = flow.given(kf, basis, -1.0, around);
+    size from = kf.c.basis;
+    if (kf.mixes && base < 0.0) {
+        base = basis.unit == unit.min_content ? flow.widths_of(k).least : flow.widths_of(k).most;
+        base = from.is_auto() && kf.word_of(property.flex_basis, "") != "content" ? kf.mixed_wide(w.vertical, base, -1.0, around) : base;
+    }
+    base = kf.mixes ? kf.mixed(from, base, -1.0, around) : base;
+    float hi = flow.given(kf, kf.most(w.vertical), -1.0, around);
+    float lo = flow.given(kf, kf.least(w.vertical), -1.0, around);
+    bool holds = kf.over_x == "visible" && kf.least(w.vertical).is_auto();
+    float side = flow.margins_of(kf, w, 0.0).along();
+    if (f.web && (kf.c.grow > 0.0 || !kf.c.basis.is_auto()) && kf.wide(w.vertical).is_length() && kf.way.vertical == w.vertical && k.css_box.flows && !flow.is_atom(k)) {
+        // Where it may be another width than its own, what is in it counts too.
+        widths own = flow.widths_of(k);
+        float most = hi >= 0.0 && own.most > hi ? hi : own.most;
+        out.most = most + side > out.most ? most + side : out.most;
+        float least = hi >= 0.0 && own.least > hi ? hi : own.least;
+        out.least = holds && least + side > out.least ? least + side : out.least;
+    }
+    if (f.web && base < 0.0 && kf.c.shrink <= 0.0 && kf.c.grow > 0.0) {
+        base = out.most - side;
+    }
+    base = base >= 0.0 && hi >= 0.0 && base > hi ? hi : base;
+    base = base >= 0.0 && base < lo ? lo : base;
+    if (base >= 0.0) {
+        base += side;
+        if (kf.c.grow <= 0.0) {
+            bool stays = holds && out.least > base && (kf.c.shrink <= 0.0 || !f.web);
+            out.least = f.web && out.least > base && !stays ? base : out.least;
+            out.most = out.most > base && !stays ? base : out.most;
+        }
+        if (kf.c.shrink <= 0.0) {
+            out.least = out.least < base ? base : out.least;
+            out.most = out.most < base ? base : out.most;
+        }
+    }
+    return out;
+}
+
+// Lays out the items; `most` and `least` are the limits of the height when
+// that is not given (`ch` below 0). Returns how high they are.
+public fn lay_flex(element e, facts f, laid x, float cw, float ch, float most, float least): float {
+    return new flexer(e, f, x, cw, ch, most, least).run();
+}
+
+class flexer {
+    readonly bool row;
+    readonly way w;
+    // Whether the items start at the far end, along the line and across it.
+    readonly bool flips;
+    readonly bool turns;
+    readonly bool wraps;
+    readonly bool reverse;
+    readonly bool wrap_back;
+    readonly bool balances;
+    readonly float gap;
+    readonly float gap_down;
+    // The height that parts of a height go by; below 0 when it is not known yet.
+    readonly float ph;
+
+    construct(readonly element e, readonly facts f, readonly laid x, readonly float cw, readonly float ch, readonly float most, readonly float least) {
+        this.row = is_row(f);
+        this.w = f.way;
+        this.reverse = is_backward(f);
+        array<string> wrap = wrap_words(f);
+        this.wraps = does_wrap(f);
+        this.wrap_back = wrap.contains("wrap-reverse");
+        this.balances = wrap.contains("balance");
+        this.flips = this.row ? this.reverse != this.w.backward : this.reverse;
+        this.turns = this.row ? this.wrap_back : this.wrap_back != this.w.backward;
+        this.ph = x.loose && f.web ? -1.0 : ch;
+        this.gap = f.gap(!this.row).px(this.row ? (x.by_content && f.web ? 0.0 : cw) : positive(f.web ? this.ph : ch));
+        this.gap_down = f.gap(this.row).px(this.row ? (ch < 0.0 ? 0.0 : ch) : (x.by_content && f.web ? 0.0 : cw));
+    }
+
+    // Whether it only asks how wide its columns are, for which no width is known.
+    bool asks = false;
+    // Whether what is folded has its struts, and is left out.
+    bool struts = false;
+
+    fn run(): float {
+        parts of = new parts(this.e, this.x, true);
+        array<item> items = of.items.map(fn(element k) => this.item_of(k));
+        return this.arrange(of, items);
+    }
+
+    private fn arrange(parts of, array<item> items): float {
+        array<line> lines = this.lines_of(items);
+        float total = 0.0;
+        foreach (lines as l) {
+            float sum = this.gap * float(l.items.length - 1);
+            foreach (l.items as t) {
+                sum += t.fixed(t.base) + t.before + t.after;
+            }
+            total = sum > total ? sum : total;
+        }
+        // How long the lines are.
+        float room = this.row ? this.cw : this.ch;
+        if (room < 0.0) {
+            room = this.most >= 0.0 && total > this.most ? this.most : total;
+            room = this.least >= 0.0 && room < this.least ? this.least : room;
+        }
+        foreach (lines as l) {
+            this.share(l, room);
+            this.tie(l);
+        }
+        // How wide across, first by the items alone.
+        float across = this.row ? this.ch : this.cw;
+        foreach (lines as l) {
+            float up = 0.0;
+            float down = 0.0;
+            float last_up = 0.0;
+            float last_down = 0.0;
+            bool any = false;
+            foreach (l.items as t) {
+                if (this.row) {
+                    this.set_height(t);
+                    if (this.is_base(t)) {
+                        this.find_line(t);
+                        up = !any || t.over + t.line > up ? t.over + t.line : up;
+                        float d = t.cross - t.line + t.under;
+                        down = !any || d > down ? d : down;
+                        any = true;
+                        l.cross = up + down > l.cross ? up + down : l.cross;
+                    }
+                }
+                float high = t.high();
+                l.cross = high > l.cross ? high : l.cross;
+            }
+        }
+        foreach (lines as l) {
+            l.cross = l.strut > l.cross ? l.strut : l.cross;
+        }
+        ?line only = lines.first();
+        if (!this.wraps && only is line) {
+            if (across >= 0.0) {
+                only.cross = across;
+            } else {
+                only.cross = this.most >= 0.0 && only.cross > this.most ? this.most : only.cross;
+                only.cross = this.least >= 0.0 && only.cross < this.least ? this.least : only.cross;
+            }
+        }
+        float used = this.gap_down * float(lines.length - 1);
+        foreach (lines as l) {
+            used += l.cross;
+        }
+        if (across < 0.0) {
+            across = used;
+            if (this.wraps) {
+                across = this.most >= 0.0 && across > this.most ? this.most : across;
+                across = this.least >= 0.0 && across < this.least ? this.least : across;
+            }
+        }
+        putting stands = this.f.align_content();
+        if (this.wraps && (stands.how == "normal" || stands.how == "stretch") && across > used && lines.length > 0) {
+            float more = (across - used) / float(lines.length);
+            foreach (lines as l) {
+                l.cross += more;
+            }
+            used = across;
+        }
+        if (!this.struts && this.f.web && items.any(fn(item t) => t.folded)) {
+            foreach (lines as l) {
+                foreach (l.items as t) {
+                    t.strut = l.cross;
+                }
+            }
+            this.struts = true;
+            foreach (items.filter(fn(item t) => t.folded) as t) {
+                laid y = laid_of(t.e);
+                discard flow.lay(t.e, this.w, 0.0, 0.0, this.cw, this.ph);
+                y.on_line = false;
+                this.x.inside.push(t.e);
+            }
+            return this.arrange(of, items);
+        }
+        array<float> sp = this.wraps ? spread(stands, lines.length, across - used, this.gap_down, this.wrap_back, this.wrap_back != this.turns) : [0.0, this.gap_down];
+        float at = sp.get(0) ?? 0.0;
+        foreach (lines as l) {
+            l.down = at;
+            at += l.cross + (sp.get(1) ?? 0.0);
+        }
+        foreach (lines as l) {
+            this.put_along(l, room);
+            this.put_across(l);
+        }
+        float high = this.row ? across : room;
+        foreach (lines as l) {
+            foreach (l.items as t) {
+                this.settle(t, room, across);
+            }
+        }
+        ?fragments.paging page = this.x.page;
+        if (page is fragments.paging) {
+            high += this.cut_lines(lines, page);
+        }
+        this.base_of(lines);
+        foreach (of.out as k) {
+            laid y = laid_of(k);
+            y.mine().static_in = this.e;
+            if (!y.more.is_none) {
+                y.more.static_l = 0.0;
+                y.more.static_b = 0.0;
+            }
+            y.mine().static_w = this.cw;
+            y.mine().static_h = high;
+            y.on_line = false;
+            this.x.inside.push(k);
+        }
+        this.x.inside = of.drawn(this.x.inside);
+        return high;
+    }
+
+    // Moves the items down where they stand over the end of a column; returns how
+    // much higher it gets.
+    private fn cut_lines(array<line> all, fragments.paging page): float {
+        float start = this.x.page_at + flow.inset_of(this.f, this.w, this.cw).first;
+        array<fragments.held> held = [];
+        array<fragments.row> rows = [];
+        float more = 0.0;
+        fn(item, int, float): fragments.held hold = fn(item t, int row, float at): fragments.held {
+            fragments.held h = new fragments.held(t.e);
+            laid y = laid_of(t.e);
+            h.of = this.cw;
+            h.ph = this.ch;
+            h.open = t.f.wide(!this.w.vertical).is_auto();
+            h.fills = this.row && this.stretches(t);
+            h.open = h.open && !(h.fills && this.ch >= 0.0 && !this.wraps);
+            h.after = t.m.last;
+            h.from = row;
+            h.to = row + 1;
+            h.down = y.b - at;
+            return h;
+        };
+        if (this.row) {
+            array<line> lines = all.slice(0);
+            if (this.turns) {
+                lines.reverse();
+            }
+            foreach (lines as l) {
+                float at = l.down;
+                ?item first = l.items.first();
+                if (this.turns && first is item) {
+                    at = laid_of(first.e).b + first.cross + first.down - l.down - l.cross;
+                }
+                rows.push(new fragments.row(at, l.cross));
+                foreach (l.items as t) {
+                    held.push(hold(t, rows.length - 1, at));
+                }
+            }
+            return fragments.cut(rows, held, this.w, start, page);
+        }
+        foreach (all as number => l) {
+            array<item> items = l.items.slice(0);
+            if (this.flips) {
+                items.reverse();
+            }
+            foreach (items as t) {
+                laid y = laid_of(t.e);
+                rows.push(new fragments.row(y.b - t.m.first, t.m.first + y.h + t.m.last));
+                held.push(hold(t, rows.length - 1, y.b - t.m.first));
+            }
+            float by = fragments.cut(rows, held, this.w, start, page, number > 0);
+            more = by > more ? by : more;
+            rows.clear();
+            held.clear();
+        }
+        return more;
+    }
+
+    // How wide the columns are together, each as its items ask for.
+    fn columns_wide(): float {
+        parts of = new parts(this.e, this.x, true);
+        this.asks = true;
+        array<line> lines = this.lines_of(of.items.map(fn(element k) => this.item_of(k)));
+        foreach (lines as l) {
+            this.share(l, this.ch);
+            this.tie(l);
+        }
+        float out = this.gap_down * float(lines.length - 1);
+        foreach (lines as l) {
+            float wide = 0.0;
+            foreach (l.items as t) {
+                wide = t.high() > wide ? t.high() : wide;
+            }
+            out += wide;
+        }
+        return out;
+    }
+
+    // An item with the size that it starts from.
+    private fn item_of(element k): item {
+        facts kf = facts_of(k);
+        item t = new item(k, kf);
+        way w = this.w;
+        t.m = flow.margins_of(kf, w, this.cw);
+        t.p = flow.inset_of(kf, w, this.cw);
+        margins m = t.m;
+        t.before = this.row ? (this.flips ? m.to : m.from) : (this.flips ? m.last : m.first);
+        t.after = this.row ? (this.flips ? m.from : m.to) : (this.flips ? m.first : m.last);
+        t.over = this.row ? (this.turns ? m.last : m.first) : (this.turns ? m.to : m.from);
+        t.under = this.row ? (this.turns ? m.first : m.last) : (this.turns ? m.from : m.to);
+        t.folded = tables.hides(k);
+        t.grow = kf.c.grow;
+        t.shrink = kf.c.shrink;
+        putting own = kf.align_self();
+        if (own.how == "auto") {
+            own = this.f.align_items();
+        }
+        t.align = own.how == "normal" ? "stretch" : own.how;
+        t.safe = own.safe;
+        size s = kf.wide(this.row == w.vertical);
+        float of = this.row ? this.cw : this.ph;
+        float around = this.row ? t.p.along() : t.p.down();
+        size basis = kf.basis(this.row == w.vertical);
+        // `content` is told from `auto` by its value.
+        bool content = kf.word_of(property.flex_basis, "") == "content" || kf.c.basis.unit == unit.mixed_content;
+        if (basis.is_auto() && !content) {
+            basis = s;
+        }
+        float base = flow.given(kf, basis, of, around);
+        t.known = base >= 0.0;
+        float width = flow.given(kf, s, of, around);
+        if (!this.row) {
+            t.cross = this.asks ? flow.part_widths(k, w).most - flow.margins_of(kf, w, 0.0).along() : this.width_of(t);
+        }
+        if (base < 0.0 || content) {
+            if (kf.mixes && basis.unit == unit.stretch && of >= 0.0) {
+                base = positive(of - (this.row ? m.along() : m.down()));
+            } elseif (this.row) {
+                if (basis.unit == unit.min_content || basis.unit == unit.max_content || basis.unit == unit.fit_content) {
+                    base = this.by_word(t, basis);
+                } else {
+                    base = this.ratio_base(t, true);
+                    base = base < 0.0 ? this.picture_base(t) : base;
+                    if (base < 0.0) {
+                        base = this.content_main(t, false);
+                    }
+                }
+            } else {
+                base = this.picture_base(t);
+                base = base < 0.0 ? this.ratio_base(t, false) : base;
+                if (base < 0.0) {
+                    base = this.content_main(t, false);
+                }
+            }
+            if (kf.mixes) {
+                bool tall = this.row == w.vertical;
+                base = kf.c.basis.is_auto() && !content ? kf.mixed_wide(tall, base, of, around) : base;
+            }
+        } elseif (this.f.web == false && !this.row && this.ch < 0.0 && width < 0.0) {
+            // In a column as high as its content, an item is at least as
+            // high as its own content, whatever its basis.
+            float own_high = this.content_main(t, false);
+            base = own_high > base ? own_high : base;
+        }
+        base = kf.mixes ? kf.mixed(kf.c.basis, base, of, around) : base;
+        // A table may ask for a width without an end.
+        base = this.row && base >= 1.0e5 && this.f.web ? this.cw : base;
+        t.base = base < around ? around : base;
+        size least = kf.least(this.row == w.vertical);
+        size most = kf.most(this.row == w.vertical);
+        float hi = flow.given(kf, most, of, around);
+        if (hi < 0.0 && this.row && (most.unit == unit.min_content || most.unit == unit.max_content || most.unit == unit.fit_content)) {
+            hi = this.by_word(t, most);
+        } elseif (hi < 0.0 && !this.row && flow.is_word_size(most)) {
+            hi = flow.by_content(k, most, w, this.cw, t.cross);
+        }
+        hi = kf.mixes && flow.is_word_size(most) ? kf.mixed_most(this.row == w.vertical, hi, of, around) : hi;
+        t.hi = hi < 0.0 ? INF : hi;
+        float lo = flow.given(kf, least, of, around);
+        if (lo < 0.0 && this.row && (least.unit == unit.min_content || least.unit == unit.max_content || least.unit == unit.fit_content)) {
+            lo = this.by_word(t, least);
+        } elseif (lo < 0.0 && flow.is_word_size(least) && kf.web && flow.is_atom(k) && kf.ratio > 0.0) {
+            lo = this.ratio_base(t, this.row);
+            lo = lo < 0.0 ? this.least_main(t, width, around) : lo;
+        } elseif (lo < 0.0 && !this.row && flow.is_word_size(least) && !(flow.is_atom(k) && kf.ratio > 0.0)) {
+            lo = flow.by_content(k, least, w, this.cw, t.cross);
+        } elseif (least.is_auto() || lo < 0.0) {
+            lo = this.least_main(t, width, around);
+        } elseif (!kf.web && lo <= around && width < 0.0) {
+            // `min-width: 0` was no limit where std.ui.layout looks.
+            lo = around;
+        }
+        lo = kf.mixes && !least.is_length() ? kf.mixed_least(this.row == w.vertical, lo, of, around) : lo;
+        t.lo = lo < around ? around : lo;
+        if (is_table(kf)) {
+            // Never less than its cells need.
+            float need = this.content_main(t, this.row);
+            if (!this.row && t.known) {
+                t.captions = captions_of(k, kf, this.cw);
+                t.base += t.captions;
+                t.lo += t.captions;
+            }
+            t.lo = t.lo < need ? need : t.lo;
+            t.hi = t.hi < t.lo ? t.lo : t.hi;
+        }
+        return t;
+    }
+
+    // `min-content` and the like as the length of an item of a row.
+    private fn by_word(item t, size s): float {
+        float least = this.content_main(t, true);
+        if (s.unit == unit.min_content) {
+            return least;
+        }
+        float most = this.content_main(t, false);
+        float fits = s.unit == unit.fit_content ? css.fit_most(s, this.cw) : -1.0;
+        if (fits >= 0.0) {
+            // With its margins it is no wider than that.
+            fits = positive(fits - t.m.along());
+            fits += t.f.bordered ? 0.0 : flow.inset_of(t.f, this.w, this.cw).along();
+            float upto = fits > least ? fits : least;
+            return most < upto ? most : upto;
+        }
+        if (s.unit == unit.fit_content && this.f.web) {
+            float room = positive(this.cw - t.m.along());
+            return most < room ? most : (room > least ? room : least);
+        }
+        return most;
+    }
+
+    // `min-width: auto`: no smaller than its content, or than its width.
+    private fn least_main(item t, float width, float around): float {
+        facts kf = t.f;
+        if (kf.over_x != "visible" && kf.over_x != "clip" && kf.web || kf.web && kf.over_y != "visible" && kf.over_y != "clip") {
+            return around;
+        }
+        if (width >= 0.0 && !kf.web) {
+            return around;
+        }
+        if (!kf.web && !this.row) {
+            // A height that is given may get smaller, one by content not.
+            return kf.c.basis.is_auto() ? t.base : around;
+        }
+        if (width >= 0.0 && width <= around) {
+            return around;
+        }
+        float own = this.content_main(t, true);
+        float by = this.ratio_base(t, this.row);
+        if (by >= 0.0 && kf.ratio > 0.0 && by < own && flow.is_atom(t.e)) {
+            own = by;
+        } elseif (kf.web && !this.row && by < 0.0 && width >= 0.0 && kf.own_h > 0.0 && flow.is_atom(t.e)) {
+            own = kf.own_h + around;
+        }
+        if (by >= 0.0 && kf.web && by > own && !flow.is_atom(t.e)) {
+            // What is in it is as long as its other side makes it.
+            own = by;
+        }
+        own = own > t.hi ? t.hi : own;
+        return width >= 0.0 && width < own ? width : own;
+    }
+
+    // How long an item is by what is in it.
+    private fn content_main(item t, bool least): float {
+        element k = t.e;
+        if (this.row) {
+            if (t.f.way.vertical != this.w.vertical && k.css_box.flows) {
+                margins m = flow.margins_of(t.f, this.w, 0.0);
+                widths x = flow.part_widths(k, this.w);
+                return (least ? x.least : x.most) - m.along();
+            }
+            widths x = flow.widths_of(k);
+            return flow.tied(k, t.f, this.w, least ? x.least : x.most, this.ph);
+        }
+        return flow.ask(k, this.w, t.cross, -2.0, this.cw, -1.0);
+    }
+
+    // The own size of a picture that nothing across gives another one, whatever its
+    // limits along the line are.
+    private fn picture_base(item t): float {
+        facts kf = t.f;
+        if (!kf.web || kf.own_w <= 0.0 || kf.own_h <= 0.0 || this.f.web == false) {
+            return -1.0;
+        }
+        bool tall = this.row != this.w.vertical;
+        bool free = kf.wide(tall).is_auto() && kf.most(tall).unit == unit.none && (kf.least(tall).is_auto() || !kf.least(tall).has_percent() && flow.given(kf, kf.least(tall), 0.0, 0.0) <= 0.0);
+        if (!free || t.align == "stretch" && !this.wraps && (!this.row || this.ch >= 0.0)) {
+            return -1.0;
+        }
+        return tall ? kf.own_w + (this.row ? t.p.along() : t.p.down()) : kf.own_h + (this.row ? t.p.along() : t.p.down());
+    }
+
+    // By `aspect-ratio` and the size across; below 0 when there is none.
+    private fn ratio_base(item t, bool along): float {
+        facts kf = t.f;
+        if (kf.ratio <= 0.0) {
+            return -1.0;
+        }
+        if (!along) {
+            return flow.ratio_down(t.e, kf, this.w, t.cross, this.cw);
+        }
+        size s = kf.wide(!this.w.vertical);
+        float h = flow.given(kf, s, this.ph, t.p.down());
+        if (h < 0.0 && t.align == "stretch" && !this.wraps && this.ch >= 0.0 && s.is_auto() && !t.m.auto_first && !t.m.auto_last) {
+            h = this.ch - t.m.down();
+        }
+        h = h < 0.0 ? h : flow.limited(t.e, kf, h, false, this.w, this.ph, t.p.down(), -1.0);
+        return h < 0.0 ? h : flow.ratio_along(t.e, kf, this.w, h);
+    }
+
+    // The width of an item of a column.
+    private fn width_of(item t): float {
+        facts kf = t.f;
+        float room = this.cw - t.m.along();
+        size s = kf.wide(this.w.vertical);
+        if (!s.is_auto()) {
+            return flow.width_in(t.e, kf, this.w, room, this.cw, this.ph);
+        }
+        float out = room;
+        float h = flow.given(kf, kf.wide(!this.w.vertical), this.ph, t.p.down());
+        float by = h >= 0.0 ? flow.ratio_along(t.e, kf, this.w, h) : -1.0;
+        bool fills = t.align == "stretch" && !t.m.auto_from && !t.m.auto_to;
+        if (by >= 0.0 && !(fills && !this.wraps && kf.web)) {
+            out = by;
+        } elseif (!fills || this.wraps) {
+            out = kf.way.vertical != this.w.vertical && t.e.css_box.flows ? flow.part_widths(t.e, this.w).most - t.m.along() : flow.shrunk(t.e, room);
+        }
+        return flow.limited(t.e, kf, out, true, this.w, this.cw, t.p.along(), room);
+    }
+
+    private fn lines_of(array<item> items): array<line> {
+        if (items.is_empty()) {
+            return [];
+        }
+        float room = this.row ? this.cw : (this.ch >= 0.0 ? this.ch : (this.most >= 0.0 ? this.most : INF));
+        line now = new line();
+        array<line> out = [now];
+        float used = 0.0;
+        foreach (items as t) {
+            if (this.struts && t.folded) {
+                now.strut = t.strut > now.strut ? t.strut : now.strut;
+                continue;
+            }
+            float need = t.fixed(t.base) + t.before + t.after;
+            need = this.balances ? positive(need) : need;
+            if (this.wraps && !now.items.is_empty() && used + this.gap + need > room + 0.01) {
+                now = new line();
+                out.push(now);
+                used = 0.0;
+            }
+            used += need + (now.items.is_empty() ? 0.0 : this.gap);
+            now.items.push(t);
+        }
+        return this.balances && out.length > 1 && room < INF ? this.balanced(out, room) : out;
+    }
+
+    // As many lines, with their ends as even as they can be: the sum of the squares
+    // of the room that is left on them is the least. The first ones have more.
+    private fn balanced(array<line> had, float room): array<line> {
+        array<item> all = [];
+        foreach (had as l) {
+            all.push(...l.items);
+        }
+        int n = all.length;
+        array<float> sums = [0.0];
+        foreach (all as t) {
+            sums.push((sums.last() ?? 0.0) + positive(t.fixed(t.base) + t.before + t.after));
+        }
+        // How good the items from each one on can be put on so many lines, and how
+        // many of them the first line has then.
+        array<float> best = [];
+        for (int i = 0; i <= n; i++) {
+            best.push(i == n ? 0.0 : INF * INF);
+        }
+        array<array<int>> takes = [];
+        foreach (had as l) {
+            array<float> now = [];
+            array<int> count = [];
+            for (int i = 0; i <= n; i++) {
+                float least = INF * INF;
+                int many = 0;
+                for (int k = i + 1; k <= n; k++) {
+                    float free = room - ((sums.get(k) ?? 0.0) - (sums.get(i) ?? 0.0) + this.gap * float(k - i - 1));
+                    if (free < -0.01 && k > i + 1) {
+                        break;
+                    }
+                    float cost = (free < 0.0 ? 0.0 : free * free) + (best.get(k) ?? INF * INF);
+                    if (cost <= least + 0.01) {
+                        least = cost;
+                        many = k - i;
+                    }
+                }
+                now.push(least);
+                count.push(many);
+            }
+            best = now;
+            takes.push(count);
+        }
+        array<line> out = [];
+        int at = 0;
+        for (int k = had.length - 1; k >= 0; k--) {
+            int many = (takes.get(k) ?? []).get(at) ?? 0;
+            line l = new line();
+            l.items = all.slice(at, at + many);
+            at += many;
+            out.push(l);
+        }
+        foreach (had as i => l) {
+            line now = out.get(i) ?? l;
+            now.strut = l.strut;
+        }
+        return at == n ? out : had;
+    }
+
+    // Makes the items of a line as long as the line, by how much each may grow
+    // or shrink.
+    private fn share(line l, float room) {
+        float sum = this.gap * float(l.items.length - 1);
+        float free = room - sum;
+        foreach (l.items as t) {
+            sum += t.fixed(t.base) + t.before + t.after;
+            free -= t.base + t.before + t.after;
+        }
+        bool grows = sum < room;
+        float first = room - sum + 0.0;
+        foreach (l.items as t) {
+            float hypo = t.fixed(t.base);
+            t.main = hypo;
+            t.set = (grows ? t.grow : t.shrink) <= 0.0 || (grows ? t.base > hypo : t.base < hypo);
+            if (t.set) {
+                free += t.base - hypo;
+            }
+        }
+        first = free;
+        for (int round = 0; round <= l.items.length; round++) {
+            float factors = 0.0;
+            float scaled = 0.0;
+            bool any = false;
+            free = room - this.gap * float(l.items.length - 1);
+            foreach (l.items as t) {
+                free -= (t.set ? t.main : t.base) + t.before + t.after;
+                if (!t.set) {
+                    any = true;
+                    factors += grows ? t.grow : t.shrink;
+                    scaled += t.shrink * positive(t.base - (this.row ? t.p.along() : t.p.down()));
+                }
+            }
+            if (!any) {
+                break;
+            }
+            if (factors < 1.0 && this.f.web) {
+                float part = first * factors;
+                free = (part < 0.0 ? -part : part) < (free < 0.0 ? -free : free) ? part : free;
+            }
+            float over = 0.0;
+            foreach (l.items as t) {
+                if (t.set) {
+                    continue;
+                }
+                float v = t.base;
+                if (grows) {
+                    v += factors > 0.0 ? free * t.grow / (factors) : 0.0;
+                } elseif (scaled > 0.0) {
+                    v += free * t.shrink * positive(t.base - (this.row ? t.p.along() : t.p.down())) / scaled;
+                }
+                t.main = t.fixed(v);
+                over += t.main - v;
+            }
+            foreach (l.items as t) {
+                if (t.set) {
+                    continue;
+                }
+                if (over > -0.0001 && over < 0.0001) {
+                    t.set = true;
+                } elseif (over > 0.0) {
+                    t.set = t.main <= t.lo + 0.0001;
+                } else {
+                    t.set = t.main >= t.hi - 0.0001;
+                }
+            }
+        }
+    }
+
+    // The items of a column whose shape is set are as wide as their height makes them.
+    private fn tie(line l) {
+        if (this.row || !this.f.web) {
+            return;
+        }
+        foreach (l.items as t) {
+            facts kf = t.f;
+            if (kf.ratio <= 0.0 || !kf.wide(this.w.vertical).is_auto() || this.stretches(t) && !this.wraps) {
+                continue;
+            }
+            float by = flow.ratio_along(t.e, kf, this.w, t.main);
+            t.cross = by < 0.0 ? t.cross : flow.limited(t.e, kf, by, true, this.w, this.cw, t.p.along(), this.cw - t.m.along());
+        }
+    }
+
+    // How high an item of a row is by itself.
+    private fn set_height(item t) {
+        facts kf = t.f;
+        float h = flow.height_given(t.e, kf, this.w, t.main, this.cw, this.ph);
+        if (h < 0.0 && this.stretches(t) && !this.wraps && this.ch >= 0.0) {
+            h = flow.limited(t.e, kf, this.ch - t.m.down(), false, this.w, this.ph, t.p.down(), t.main);
+        }
+        t.cross = h >= 0.0 ? h : flow.ask(t.e, this.w, t.main, h, this.cw, this.ph);
+        if (is_table(kf) && h >= 0.0 && kf.way.vertical == this.w.vertical && kf.wide(!this.w.vertical).is_length()) {
+            discard flow.lay(t.e, this.w, t.main, h, this.cw, this.ph);
+            t.captions = captions_of(t.e, kf, this.cw);
+            t.cross += t.captions;
+        }
+    }
+
+    private fn stretches(item t): bool {
+        size s = t.f.wide(this.row != this.w.vertical);
+        bool auto_margins = this.row ? t.m.auto_first || t.m.auto_last : t.m.auto_from || t.m.auto_to;
+        return t.align == "stretch" && s.is_auto() && !auto_margins;
+    }
+
+    private fn is_base(item t): bool {
+        if (!this.row) {
+            return this.f.web && !this.w.vertical && t.align.ends_with("baseline") && !t.m.auto_from && !t.m.auto_to;
+        }
+        return t.align.ends_with("baseline") && !t.m.auto_first && !t.m.auto_last;
+    }
+
+    private fn find_line(item t) {
+        if (!this.row) {
+            t.line = this.far_line(t);
+            return;
+        }
+        discard flow.lay(t.e, this.w, t.main, t.cross, this.cw, this.ph);
+        laid y = laid_of(t.e);
+        float b = t.align == "last baseline" ? y.base_last : y.base;
+        b = b < 0.0 ? middle_or(this.e, this.f, t.cross) : b;
+        t.line = this.turns ? t.cross - b : b;
+    }
+
+    // The baseline of an item of a column, across: that of its text where it goes
+    // down, else the left edge.
+    private fn far_line(item t): float {
+        way k = t.f.way;
+        if (this.w.vertical) {
+            return this.turns ? 0.0 : t.cross;
+        }
+        float at = 0.0;
+        if (k.vertical) {
+            discard flow.lay(t.e, this.w, t.cross, t.main, this.cw, this.ph);
+            laid y = laid_of(t.e);
+            float b = t.align == "last baseline" ? y.more.own_base_last : y.more.own_base;
+            at = b < 0.0 ? middle_or(t.e, t.f, t.cross) : b;
+            // It counts from where its lines start.
+            at = k.first == boxes.LEFT ? at : t.cross - at;
+        }
+        return this.turns ? t.cross - at : at;
+    }
+
+    // Where the items of a line start.
+    private fn put_along(line l, float room) {
+        float free = room - this.gap * float(l.items.length - 1);
+        int autos = 0;
+        foreach (l.items as t) {
+            free -= t.outer();
+            autos += this.auto_before(t) ? 1 : 0;
+            autos += this.auto_after(t) ? 1 : 0;
+        }
+        float each = autos > 0 && free > 0.0 ? free / float(autos) : 0.0;
+        putting how = this.f.justify_content();
+        if ((how.how == "left" || how.how == "right") && this.row) {
+            how.how = (how.how == "left") != this.flips ? "flex-start" : "flex-end";
+        } elseif (this.w.vertical && (how.how == "left" || how.how == "right")) {
+            // The items follow each other from one side of the screen to the other.
+            how.how = (how.how == "left") == (this.w.first == boxes.LEFT) ? "start" : "end";
+        } elseif (how.how == "left" || how.how == "right") {
+            how.how = "start";
+        }
+        if (this.f.web && this.row == false && how.how == "start" && this.reverse) {
+            // The top, also when the items start at the bottom.
+            how.how = "start";
+        }
+        array<float> sp = autos > 0 && free > 0.0 ? [0.0, this.gap] : spread(how, l.items.length, free, this.gap, this.reverse, false);
+        float at = sp.get(0) ?? 0.0;
+        foreach (l.items as t) {
+            at += t.before + (this.auto_before(t) ? each : 0.0);
+            t.at = at;
+            at += t.main + t.after + (this.auto_after(t) ? each : 0.0) + (sp.get(1) ?? 0.0);
+        }
+    }
+
+    private fn auto_before(item t): bool {
+        return this.row ? (this.flips ? t.m.auto_to : t.m.auto_from) : (this.flips ? t.m.auto_last : t.m.auto_first);
+    }
+
+    private fn auto_after(item t): bool {
+        return this.row ? (this.flips ? t.m.auto_from : t.m.auto_to) : (this.flips ? t.m.auto_first : t.m.auto_last);
+    }
+
+    private fn put_across(line l) {
+        float up = 0.0;
+        float low = 0.0;
+        foreach (l.items as t) {
+            if (this.is_base(t)) {
+                if (!this.row) {
+                    this.find_line(t);
+                }
+                if (t.align == "last baseline") {
+                    low = t.cross - t.line + t.under > low ? t.cross - t.line + t.under : low;
+                } else {
+                    up = t.over + t.line > up ? t.over + t.line : up;
+                }
+            }
+        }
+        foreach (l.items as t) {
+            if (this.f.web && this.wraps && !this.row && !this.stretches(t) && t.f.wide(this.w.vertical).is_auto() && t.f.ratio <= 0.0 && t.f.way.vertical == this.w.vertical) {
+                // Now it is known how wide the line is.
+                float to = l.cross - t.m.along();
+                t.cross = flow.limited(t.e, t.f, flow.shrunk(t.e, to), true, this.w, this.cw, t.p.along(), to);
+            }
+            if (this.stretches(t)) {
+                float to = l.cross - t.over - t.under;
+                t.cross = this.row ? flow.limited(t.e, t.f, to, false, this.w, this.ph, t.p.down(), t.main) : flow.limited(t.e, t.f, to, true, this.w, this.cw, t.p.along(), to);
+            }
+            if (!this.row && is_table(t.f)) {
+                float need = flow.widths_of(t.e).least;
+                t.cross = t.cross < need ? need : t.cross;
+            }
+            float free = l.cross - t.high();
+            bool auto_over = this.row ? (this.turns ? t.m.auto_last : t.m.auto_first) : (this.turns ? t.m.auto_to : t.m.auto_from);
+            bool auto_under = this.row ? (this.turns ? t.m.auto_first : t.m.auto_last) : (this.turns ? t.m.auto_from : t.m.auto_to);
+            float at = 0.0;
+            if (auto_over || auto_under) {
+                at = free > 0.0 ? (auto_over && auto_under ? free / 2.0 : (auto_over ? free : 0.0)) : 0.0;
+            } elseif (this.is_base(t)) {
+                at = t.align == "last baseline" ? l.cross - low - t.line - t.over : up - t.line - t.over;
+            } else {
+                at = this.across(t, free);
+            }
+            t.down = l.down + t.over + at;
+        }
+    }
+
+    private fn across(item t, float free): float {
+        string how = t.align;
+        if (t.safe && free < 0.0) {
+            how = "start";
+        }
+        if (how == "center" || how == "anchor-center") {
+            return free / 2.0;
+        }
+        if (how == "flex-end") {
+            return free;
+        }
+        // The words of the text go by its way, not by that of the box.
+        bool ends = how == "end" || how == "self-end";
+        if (how == "start" || how == "self-start" || ends) {
+            bool other = this.wrap_back;
+            if (how.starts_with("self-")) {
+                int side = this.row ? this.w.first : this.w.from;
+                other = other != !(t.f.way.first == side || t.f.way.from == side);
+            }
+            return ends != other ? free : 0.0;
+        }
+        return 0.0;
+    }
+
+    // Lays an item out in its size and gives it its place in the content.
+    private fn settle(item t, float room, float across) {
+        element k = t.e;
+        laid y = laid_of(k);
+        float wide = this.row ? t.main : t.cross;
+        float high = this.row ? t.cross : t.main;
+        // A percentage in it is of its height when that is known.
+        bool loose = this.f.web && !this.row && (this.ch < 0.0 || this.x.loose) && !(t.grow <= 0.0 && t.shrink <= 0.0 && t.known) && !(t.f.ratio > 0.0 && t.f.wide(!this.w.vertical).is_auto()) && !(t.known && t.f.c.basis.is_auto() && t.f.word_of(property.flex_basis, "") != "content");
+        if (this.f.web && this.row && t.f.wide(!this.w.vertical).is_auto() && !this.stretches(t) && t.f.ratio <= 0.0) {
+            loose = true;
+        }
+        if (loose != y.loose) {
+            y.loose = loose;
+            flow.forget(y);
+            y.known_pass = flow.this_pass(k);
+        }
+        bool said = t.captions > 0.0 && t.f.wide(!this.w.vertical).is_length();
+        discard flow.lay(k, this.w, wide, said ? high - t.captions : high, this.cw, this.ph);
+        y.on_line = false;
+        float a = this.flips ? room - t.at - t.main : t.at;
+        float c = this.turns ? across - t.down - t.cross : t.down;
+        y.l = this.row ? a : c;
+        y.b = this.row ? c : a;
+        flow.moved(y, t.f, this.w, this.cw, this.ph);
+        flow.reach_with(this.x, y, t.m);
+        this.x.inside.push(k);
+    }
+
+    private fn base_of(array<line> lines) {
+        ?line l = this.wrap_back ? lines.last() : lines.first();
+        if (l is null) {
+            return;
+        }
+        item t = l.items.first() ?? new item(this.e, this.f);
+        if (this.row) {
+            foreach (l.items as o) {
+                if (o.align == "baseline") {
+                    t = o;
+                    break;
+                }
+            }
+        } elseif (this.flips) {
+            t = l.items.last() ?? t;
+        }
+        laid y = laid_of(t.e);
+        this.x.base = y.b + (y.base >= 0.0 ? y.base : middle_or(this.e, this.f, y.h));
+        this.x.base = this.f.cuts_off() ? positive(this.x.base) : this.x.base;
+        ?line z = lines.last();
+        item u = z is line ? z.items.last() ?? t : t;
+        laid v = laid_of(u.e);
+        this.x.base_last = lines.length > 1 || !this.row ? v.b + (v.base_last >= 0.0 ? v.base_last : v.h) : this.x.base;
+    }
+}
+
+// Whether its items go on beside when it is full: it needs no more height than
+// for the highest one.
+public fn wraps_down(facts f): bool {
+    css.display d = f.c.display;
+    return (d == css.display.flex || d == css.display.inline_flex) && !is_row(f) && does_wrap(f);
+}
+
+public fn says_sideways(element e): bool {
+    ?css.passed_style p = e.css_box.passed;
+    return p is css.passed_style && p.is(property.text_orientation, "sideways");
+}
+
+// Where the baseline of something without a text is: at its foot, and in the
+// middle of a line that goes down.
+public fn middle_or(element e, facts f, float high): float {
+    if (f.way.vertical && !f.way.mode.starts_with("sideways")) {
+        // Letters that lie have their feet on the left.
+        return !says_sideways(e) ? high / 2.0 : (f.way.mode == "vertical-lr" ? 0.0 : high);
+    }
+    return high;
+}
+
+fn positive(float v): float {
+    return v < 0.0 ? 0.0 : v;
+}
+
+// The space before the first of `n` things and between two, for `free`
+// pixels. `reversed` says that they start at the end of the text's way.
+public fn spread(putting how, int n, float free, float gap, bool reversed, bool other): array<float> {
+    string w = how.how;
+    if (free <= 0.0) {
+        if (w == "space-between") {
+            w = "flex-start";
+        } elseif (w == "space-around" || w == "space-evenly" || how.safe && free < 0.0) {
+            w = "start";
+        }
+    }
+    if (w == "start" || w == "end") {
+        w = (w == "start") != reversed ? "flex-start" : "flex-end";
+    }
+    if (n < 1) {
+        return [0.0, gap];
+    }
+    if (w == "center") {
+        return [free / 2.0, gap];
+    }
+    if (w == "flex-end" || w == "last baseline") {
+        return [free, gap];
+    }
+    if (w == "space-between" && n > 1) {
+        return [0.0, gap + free / float(n - 1)];
+    }
+    if (w == "space-around") {
+        return [free / float(n) / 2.0, gap + free / float(n)];
+    }
+    if (w == "space-evenly") {
+        return [free / float(n + 1), gap + free / float(n + 1)];
+    }
+    return [0.0, gap];
+}

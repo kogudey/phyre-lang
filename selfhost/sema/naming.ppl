@@ -1,0 +1,161 @@
+// The names that a program declares (section 2.2): one with an upper-case
+// letter is a warning, and two of one scope that differ only in upper-case
+// letters and `_` are an error. Names of `extern c` blocks and those that
+// plugins declare are left out.
+import sema.checker;
+import sema.checker.{checker, cdiag, clsinfo};
+import sema.body.{bodyck, bcx};
+import syntax.ast.{node, nk};
+
+// What is left of a name without upper-case letters and `_`. A `_` at its end
+// stays: `user_` is what one writes on purpose beside `user`.
+fn plain(string name): string {
+    return name.lower().replace("_", "") + (name.ends_with("_") ? "_" : "");
+}
+
+fn has_upper(string name): bool {
+    return name != name.lower();
+}
+
+// The names of one scope, by what is left of them.
+class scope {
+    map<string, string> had = [];
+    construct(private bodyck b, private int f, private string of) {}
+
+    // `constant`: `MAX_USERS` is as good as `max_users` for one, and is a name
+    // of another kind, so both may stand side by side.
+    fn add(int id, bool constant) {
+        checker c = this.b.c;
+        node n = c.nd(this.f, id);
+        if (id < 0 || n.text == "" || this.b.from_plugin(this.f, n.lo)) {
+            return;
+        }
+        bool loud = constant && n.text == n.text.upper();
+        string key = (loud ? "^" : "") + plain(n.text);
+        string other = this.had.get(key, "");
+        if (other != "" && other != n.text) {
+            c.error(this.f, n.lo, n.hi, "`{n.text}` and `{other}` in {this.of} differ only in upper-case letters or `_`, so they are easy to mix up; give one of them another name (section 2.2)");
+        }
+        this.had[key] = n.text;
+        if (has_upper(n.text) && !loud) {
+            c.diags.push(cdiag(file: this.f, lo: n.lo, hi: n.hi, message: "`{n.text}` has an upper-case letter; names are written like `" + snake(n.text) + "` (section 2.2)", warning: true));
+        }
+    }
+
+    // A name of a parent, which has had its own check.
+    fn inherit(string name) {
+        this.had[plain(name)] = name;
+    }
+}
+
+// A variable or parameter that is declared at node `n`: against the others
+// of its block and of the blocks around it.
+fn local(bodyck b, bcx cx, node n, bool constant) {
+    checker c = b.c;
+    if (c.md(cx.f).name.starts_with("std.") || c.md(cx.f).lib != "" || b.from_plugin(cx.f, n.lo)) {
+        return;
+    }
+    string name = n.text;
+    if (has_upper(name) && !(constant && name == name.upper())) {
+        c.diags.push(cdiag(file: cx.f, lo: n.lo, hi: n.hi, message: "`{name}` has an upper-case letter; names are written like `" + snake(name) + "` (section 2.2)", warning: true));
+    }
+    // `TREE` for a constant beside `tree`; a variable has had its warning.
+    bool loud = has_upper(name) && name == name.upper();
+    string key = "";
+    foreach (cx.snames as other) {
+        // Most differ in more than what is left out.
+        if ((other.length - name.length).abs() > 3 || other == name || !(name.contains("_") || other.contains("_") || has_upper(other) || has_upper(name))) {
+            continue;
+        }
+        key = key == "" ? plain(name) : key;
+        if (plain(other) == key && (has_upper(other) && other == other.upper()) == loud) {
+            c.error(cx.f, n.lo, n.hi, "`{name}` and `{other}` differ only in upper-case letters or `_`, so they are easy to mix up; give one of them another name (section 2.2)");
+        }
+    }
+}
+
+// `myCount` as `my_count`.
+fn snake(string name): string {
+    string out = "";
+    string before = "_";
+    foreach (name as c) {
+        if (c != c.lower() && before != "_" && before == before.lower()) {
+            out += "_";
+        }
+        out += c.lower();
+        before = c;
+    }
+    return out;
+}
+
+fn look(bodyck b) {
+    checker c = b.c;
+    for (int f = 0; f < c.files.length; f++) {
+        if (!c.md(f).name.starts_with("std.") && c.md(f).lib == "" && (b.only_file < 0 || b.only_file == f)) {
+            of_file(b, f);
+        }
+    }
+}
+
+fn of_file(bodyck b, int f) {
+    checker c = b.c;
+    node root = c.nd(f, c.tr(f).root);
+    scope top = new scope(b, f, "one file");
+    for (int i = 0; i < c.count(f, root.d); i++) {
+        int di = c.nd(f, c.item(f, root.d, i)).c;
+        node d = c.nd(f, di);
+        if (d.k == nk.fn_decl || d.k == nk.alias || d.k == nk.fninterface) {
+            top.add(d.a, false);
+        } elseif (d.k == nk.const_decl) {
+            top.add(d.b, true);
+        } elseif (d.k == nk.static_item) {
+            node m = c.nd(f, d.a);
+            top.add(c.nd(f, m.c).b, c.has_word(f, m.b, "readonly"));
+        } elseif (d.k == nk.enum_decl) {
+            top.add(d.a, false);
+            scope s = new scope(b, f, "the enum `" + c.text(f, d.a) + "`");
+            for (int j = 0; j < c.count(f, d.c); j++) {
+                s.add(c.nd(f, c.item(f, d.c, j)).a, false);
+            }
+        } elseif (d.k == nk.record_decl || d.k == nk.class_decl || d.k == nk.interface_decl) {
+            top.add(d.a, false);
+            members(b, f, di, d);
+        }
+    }
+}
+
+fn members(bodyck b, int f, int di, node d) {
+    checker c = b.c;
+    scope s = new scope(b, f, "`" + c.text(f, d.a) + "`");
+    int list = d.k == nk.class_decl ? d.e : d.c;
+    foreach (c.classes as k) {
+        if (k.file == f && k.decl == di && k.parent >= 0) {
+            clsinfo up = c.cls(k.parent);
+            foreach (up.fields as x) {
+                s.inherit(x.name);
+            }
+            foreach (up.methods as name => m) {
+                s.inherit(name);
+            }
+            break;
+        }
+    }
+    for (int j = 0; j < c.count(f, list); j++) {
+        node whole = c.nd(f, c.item(f, list, j));
+        node m = c.nd(f, whole.c);
+        if (m.k == nk.fn_decl) {
+            s.add(m.a, false);
+        } elseif (m.k == nk.field) {
+            s.add(m.b, c.has_word(f, whole.b, "static") && c.has_word(f, whole.b, "readonly"));
+        } elseif (m.k == nk.const_decl) {
+            s.add(m.b, true);
+        } elseif (m.k == nk.construct_m) {
+            for (int q = 0; q < c.count(f, m.a); q++) {
+                node p = c.nd(f, c.item(f, m.a, q));
+                if (c.count(f, p.a) > 0) {
+                    s.add(p.c, false);
+                }
+            }
+        }
+    }
+}

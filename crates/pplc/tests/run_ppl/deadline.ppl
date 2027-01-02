@@ -1,0 +1,100 @@
+// The thread's deadline (section 19.5): calls that wait give
+// `time.cancelled` once it has passed, and `time.within` can only make it
+// sooner.
+import std.time;
+import std.net;
+import std.process;
+import std.io;
+import std.sql;
+import std.sql.sqlite;
+
+fn read_quiet(net.port port): !bytes {
+    net.connection c = try net.connect_tcp("127.0.0.1", port);
+    return c.read(10);
+}
+
+// 1 when an inner `within` asked for a later deadline and got it anyway.
+// The deadline is kept on the monotonic clock and shown on the system's,
+// so two readings of the same one may differ by a little.
+fn later_inside(): !int {
+    ?time.instant outer = time.deadline();
+    return time.within(5s, fn(): !int {
+        ?time.instant inner = time.deadline();
+        if (outer is time.instant && inner is time.instant) {
+            return inner.since(outer) > 1ms ? 1 : 0;
+        }
+        return 2;
+    } using (outer));
+}
+
+fn quick(duration limit): bool {
+    return limit < 2s;
+}
+
+echo "no deadline at first: ", time.deadline() is null, "\n";
+net.listener l = try net.listen_tcp("127.0.0.1", 0);
+net.port port = l.port();
+
+duration t0 = time.monotonic();
+bytes|error got = time.within(200ms, fn(): !bytes => read_quiet(port));
+duration took = time.monotonic() - t0;
+echo "a socket read: ", got is time.cancelled, ", ", took >= 190ms && quick(took), "\n";
+if (got is time.cancelled) {
+    echo got.message.ends_with(": the deadline passed"), "\n";
+}
+echo "none after within: ", time.deadline() is null, "\n";
+
+int|error n = time.within(1s, fn(): !int => later_inside());
+if (n is int) {
+    echo "an inner within never extends: ", n == 0, "\n";
+}
+
+t0 = time.monotonic();
+int|error s = time.within(100ms, fn(): !int {
+    time.sleep(5s);
+    return 1;
+});
+echo "sleep ends at the deadline: ", s is int && quick(time.monotonic() - t0), "\n";
+
+t0 = time.monotonic();
+process.result|error r = time.within(150ms, fn(): !process.result => process.run(["sleep", "5"]));
+echo "a program that runs too long: ", r is time.cancelled, ", ", quick(time.monotonic() - t0), "\n";
+
+int|error w = time.within(100ms, fn(): !int {
+    process.child ch = try process.start(["sleep", "5"]);
+    return ch.wait();
+});
+echo "waiting for a program: ", w is time.cancelled, "\n";
+
+int|error pr = time.within(100ms, fn(): !int {
+    process.child ch = try process.start(["sleep", "5"]);
+    bytes b = try ch.stdout.read(10);
+    return b.length;
+});
+echo "reading a pipe: ", pr is time.cancelled, "\n";
+
+int|error pl = time.within(2s, fn(): !int {
+    process.child ch = try process.start(["sh", "-c", "printf 'one\\ntwo'"]);
+    ?string first = try ch.stdout.read_line();
+    bytes rest = try ch.stdout.read_all_bytes();
+    return (first ?? "").length + rest.length;
+});
+echo "a pipe that answers in time: ", pl is int && pl == 6, "\n";
+
+int|error past = time.within(-1s, fn(): !int {
+    bytes b = try read_quiet(port);
+    return b.length;
+} using (port));
+echo "a deadline that has passed already: ", past is time.cancelled, "\n";
+
+t0 = time.monotonic();
+int|error q = time.within(200ms, fn(): !int {
+    sqlite.database db = try sqlite.open(":memory:");
+    try db.exec("create table n (x int)");
+    sql.raw_rows t = try db.read(sql.command(sql: "with recursive c(x) as (select 1 union all select x + 1 from c) select count(*) from c"));
+    return t.changed;
+});
+echo "a query that runs too long: ", q is time.cancelled, ", ", quick(time.monotonic() - t0), "\n";
+sqlite.database db = try sqlite.open(":memory:");
+sql.raw_rows small = try db.read(sql.command(sql: "select 1 + 1"));
+echo "a query without a deadline runs: ", small.changed == 0, "\n";

@@ -1,0 +1,258 @@
+// std.ui.fetch: asks a server while the window goes on.
+//
+//   import std.http.client;
+//   import std.ui.fetch.{fetch};
+//
+//   load.on(ui.event.click, fn(ui.mouse_event e) {
+//       said.text = "Loading…";
+//       fetch(app, "https://example.com/items", fn(!client.reply r) {
+//           if (r is) {
+//               error: said.text = r.message;
+//               default: said.text = "{r.status}";
+//           }
+//       } using (said));
+//   } using (app, said));
+//
+// `client.fetch` of std.http.client waits for the answer, and until it comes a
+// window handles no event. This one returns at once, and runs a function on the
+// app's thread, between events, when the answer is there. It takes the same
+// arguments, and gives the same answer or error.
+//
+// It is a module of its own, and no method of `ui.app`, because it needs
+// OpenSSL (std.tls), which other programs with windows do not link.
+
+import std.http;
+import std.http.client;
+import std.net;
+import std.ui;
+import std.ui.platform;
+
+// How many threads ask at the same time; the other requests wait for one.
+const int THREADS = 6;
+
+// How many are with the threads at the most.
+const int MOST = 256;
+
+// What goes to a thread, and what comes back.
+record question {
+    int number;
+    string url;
+    http.method method;
+    map<string, string> headers;
+    bytes body;
+    ?duration timeout;
+    int max_body;
+}
+
+enum outcome {
+    answer;
+    timed_out;
+    refused;
+    unknown_host;
+    failed;
+}
+
+record came {
+    int number;
+    outcome how;
+    string text = "";
+    string address = "";
+    int status = 0;
+    array<http.field> headers = [];
+    bytes body = b"";
+}
+
+// A request on its way.
+public class request {
+    public readonly string url;
+    hub owner;
+    question asks;
+    ?fn(!client.reply): void done;
+
+    construct(hub owner, question asks, fn(!client.reply): void done) {
+        this.url = asks.url;
+        this.owner = owner;
+        this.asks = asks;
+        this.done = done;
+    }
+
+    // Whether its answer is still to come.
+    fn is_waiting(): bool {
+        return !(this.done is null);
+    }
+
+    // Nobody waits for the answer any more: its function does not run.
+    fn cancel() {
+        if (this.is_waiting()) {
+            this.done = null;
+            this.owner.drop(this.asks.number);
+        }
+    }
+
+    fn give(!client.reply r) {
+        ?fn(!client.reply): void call = this.done;
+        this.done = null;
+        if (call is fn(!client.reply): void) {
+            call(r);
+        }
+    }
+}
+
+// Asks `url` as `client.fetch` does, and runs `done` with the answer, or with
+// the error when none came.
+public fn fetch(ui.app owner, string url, fn(!client.reply): void done, http.method method = http.method.get, map<string, string> headers = [], bytes body = b"", ?duration timeout = null, int max_body = 67108864): request {
+    hub h = hub_of(owner);
+    request r = new request(h, question(number: platform.flag_new(), url: url, method: method, headers: headers, body: body, timeout: timeout, max_body: max_body), done);
+    h.add(r);
+    return r;
+}
+
+fn hub_of(ui.app owner): hub {
+    foreach (owner.besides as b) {
+        if (b is hub) {
+            return b;
+        }
+    }
+    hub h = new hub();
+    owner.besides.push(h);
+    owner.peer_users.push(h);
+    return h;
+}
+
+// The requests of an app.
+class hub implements ui.beside, ui.peer_user {
+    // The number of the event that tells of an answer.
+    int code;
+    // By their numbers, which are those of their flags.
+    map<int, request> all = [];
+    // Those that no thread has yet.
+    array<question> fresh = [];
+
+    construct() {
+        this.code = 1048576 + platform.new_id();
+    }
+
+    fn add(request r) {
+        this.all[r.asks.number] = r;
+        this.fresh.push(r.asks);
+    }
+
+    fn drop(int number) {
+        discard this.all.remove(number);
+        int before = this.fresh.length;
+        this.fresh = this.fresh.filter(fn(question q) => q.number != number);
+        if (this.fresh.length < before) {
+            platform.flag_free(number);
+        } else {
+            // Its thread sees that, and the answer that it sends is nobody's.
+            platform.flag_raise(number);
+        }
+    }
+
+    fn has_work(): bool {
+        return !this.fresh.is_empty();
+    }
+
+    fn peer_ready(int id): bool {
+        return id == this.code;
+    }
+
+    fn deliver(came c) {
+        ?request r = this.all.remove(c.number);
+        platform.flag_free(c.number);
+        if (r is request) {
+            r.give(reply_of(c));
+        }
+    }
+
+    fn attend(fn(bool): bool go_on) {
+        channel<question> questions = channel<question>(capacity: MOST);
+        channel<came> answers = channel<came>(capacity: MOST);
+        array<thread<void>> busy = [];
+        // How many answers are still to come, also of those cancelled.
+        int open = 0;
+        bool more = true;
+        while (more && (open > 0 || this.has_work())) {
+            while (open < MOST && this.has_work()) {
+                question q = this.fresh.remove(0);
+                if (busy.length < THREADS && busy.length <= open) {
+                    busy.push(spawn work(this.code, questions, answers));
+                }
+                questions.send(q);
+                open++;
+            }
+            more = go_on(false);
+            bool some = more;
+            int before = open;
+            while (some) {
+                ?came c = null;
+                select {
+                    ?came got = answers.receive(): c = got;
+                    default: some = false;
+                }
+                if (c is came) {
+                    open--;
+                    this.deliver(c);
+                }
+            }
+            if (open < before) {
+                // What the functions changed.
+                more = go_on(true);
+            }
+        }
+        // The program may end while threads ask.
+        foreach (this.all.keys() as number) {
+            platform.flag_raise(number);
+        }
+        questions.close();
+        wait busy;
+    }
+
+    fn do_now() {
+        array<question> now = this.fresh;
+        this.fresh = [];
+        foreach (now as q) {
+            this.deliver(asked(q, fn(): bool => false));
+        }
+    }
+}
+
+// One thread: asks one question after another.
+fn work(int code, channel<question> questions, channel<came> answers) {
+    while (true) {
+        ?question q = questions.receive();
+        if (q is null) {
+            return;
+        }
+        int number = q.number;
+        fn(): bool unwanted = fn(): bool => platform.flag_is_up(number);
+        answers.send(unwanted() ? came(number: number, how: outcome.failed) : asked(q, unwanted));
+        platform.tell(code);
+    }
+}
+
+fn asked(question q, fn(): bool unwanted): came {
+    if (r = client.ask(q.url, q.method, q.headers, q.body, q.timeout, q.max_body, unwanted) is) {
+        net.timed_out: return came(number: q.number, how: outcome.timed_out, text: r.message, address: r.address);
+        net.refused: return came(number: q.number, how: outcome.refused, text: r.message, address: r.address);
+        net.unknown_host: return came(number: q.number, how: outcome.unknown_host, text: r.message, address: r.address);
+        error: return came(number: q.number, how: outcome.failed, text: r.message);
+        default: return came(number: q.number, how: outcome.answer, text: r.reason, status: r.status, headers: r.headers, body: r.body);
+    }
+}
+
+fn reply_of(came c): !client.reply {
+    if (c.how ==) {
+        outcome.timed_out: return net.timed_out(address: c.address, message: c.text);
+        outcome.refused: return net.refused(address: c.address, message: c.text);
+        outcome.unknown_host: return net.unknown_host(address: c.address, message: c.text);
+        outcome.failed: return error(c.text);
+        outcome.answer: {}
+    }
+    client.reply r = new client.reply();
+    r.status = c.status;
+    r.reason = c.text;
+    r.headers = c.headers;
+    r.body = c.body;
+    return r;
+}

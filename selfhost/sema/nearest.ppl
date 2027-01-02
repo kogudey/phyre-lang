@@ -1,0 +1,209 @@
+// "did you mean …?": the name that is there and closest to one that is not,
+// and the change that puts it right, which an editor offers (section 13).
+import embed;
+import sema.body.{bcx, bodyck};
+import sema.checker;
+import sema.checker.{checker, clsinfo, fld, glob, recinfo};
+import syntax.token.{fixup};
+
+// The closest of `names` to `name`, or "" when none is close: one change
+// of a letter in a short name and two in a longer one. A letter more or
+// less, another letter and two letters that changed places count as one.
+fn best(string name, array<string> names): string {
+    string out = "";
+    int limit = name.length < 3 ? 1 : (name.length < 6 ? 2 : 3);
+    int least = limit;
+    string low = name.lower();
+    foreach (names as n) {
+        if (n == name || n.starts_with("_") && !name.starts_with("_")) {
+            continue;
+        }
+        int d = distance(low, n.lower(), limit);
+        if (d < least || d < limit && d == least && n < out) {
+            least = d;
+            out = n;
+        }
+    }
+    return out;
+}
+
+// How many changes make `b` of `a`; `most` for that many or more.
+fn distance(string a, string b, int most): int {
+    if ((a.length - b.length).abs() >= most) {
+        return most;
+    }
+    array<string> x = a.chars();
+    array<string> y = b.chars();
+    array<int> two = [];
+    array<int> one = [];
+    for (int j = 0; j <= y.length; j++) {
+        one.push(j);
+    }
+    foreach (x as i => c) {
+        array<int> now = [i + 1];
+        foreach (y as j => d) {
+            int cost = (one.get(j) ?? most) + (c == d ? 0 : 1);
+            cost = cost.min((one.get(j + 1) ?? most) + 1).min((now.get(j) ?? most) + 1);
+            if (i > 0 && j > 0 && c == (y.get(j - 1) ?? "") && d == (x.get(i - 1) ?? "")) {
+                cost = cost.min((two.get(j - 1) ?? most) + 1);
+            }
+            now.push(cost);
+        }
+        two = one;
+        one = now;
+    }
+    return (one.last() ?? most).min(most);
+}
+
+// What the library has for a name that is not known here: the end of the message, with the
+// module to import, or "". `kind` is `fn` or `type`; also a module that is not imported, and
+// what another language calls so.
+record home {
+    string says = "";
+    string module = "";
+}
+
+fn home_of(string name, string kind): home {
+    if (name.length < 3) {
+        return home();
+    }
+    foreach (embed.std_modules() as m) {
+        if (kind == "module" && (m.split(".").last() ?? "") == name && !("\n" + embed.doc_inner()).contains("\nstd.{m}\n")) {
+            return home(says: "; it is a module of the library: `import std.{m};`", module: "std." + m);
+        }
+    }
+    string head = "\n" + kind + " " + name + " ";
+    string all = "\n" + embed.std_names() + "\n";
+    ?int at = kind == "module" ? null : all.find(head);
+    if (at is int) {
+        string rest = all.slice(at + head.length, at + head.length + 400);
+        array<string> modules = (rest.split("\n").first() ?? "").split(" ");
+        string first = modules.first() ?? "";
+        if (modules.length == 1) {
+            return home(says: "; `{first}` has one: `import {first}.\{{name}};`", module: first + ".\{" + name + "}");
+        }
+        if (modules.length < 5) {
+            return home(says: "; there is one in " + modules.map(fn(string m) => "`" + m + "`").join(", "));
+        }
+        return home();
+    }
+    string low = "\n" + name.lower() + " ";
+    string others = embed.doc_names();
+    ?int there = kind == "type" ? null : others.find(low);
+    if (there is int) {
+        string line = others.slice(there + low.length, there + low.length + 200).split("\n").first() ?? "";
+        array<string> parts = (line.split(" ").first() ?? "").split(".");
+        string last = parts.pop() ?? "";
+        string module = parts.join(".");
+        if (!module.starts_with("std.")) {
+            return home(says: "; in PPL it is the method `{last}` of `{module}`");
+        }
+        return home(says: "; in PPL it is `" + (parts.last() ?? "") + ".{last}` of `{module}`", module: module);
+    }
+    return home();
+}
+
+// Says `message` about bytes `lo` to `hi`, which are `name`, or end with
+// it, with what the library has of that name, or else which of `names` may be meant.
+fn or_library(checker c, int f, int lo, int hi, string message, string name, string kind, array<string> names) {
+    home h = home_of(name, kind);
+    if (h.says == "") {
+        say(c, f, lo, hi, message, name, names);
+        return;
+    }
+    c.diags.push(checker.cdiag(file: f, lo: lo, hi: hi, message: message + h.says, fixes: h.module == "" ? [] : [fixup(title: "Import `" + h.module + "`", lo: -1, hi: -1, text: h.module)]));
+}
+
+// Says `message` about bytes `lo` to `hi`, which are `name`, or end with
+// it, and which of `names` may be meant.
+fn say(checker c, int f, int lo, int hi, string message, string name, array<string> names) {
+    string b = best(name, names);
+    if (b == "") {
+        c.error(f, lo, hi, message);
+        return;
+    }
+    int from = hi - name.bytes().length;
+    c.diags.push(checker.cdiag(file: f, lo: lo, hi: hi, message: message + "; did you mean `" + b + "`?", fixes: [fixup(title: "Change to `" + b + "`", lo: from.max(lo), hi: hi, text: b, was: name)]));
+}
+
+// That module `target`, which the file calls `called`, has no `name`, or that
+// this is not for other projects (section 15.2).
+fn absent(checker c, int target, string called, string name, string what = ""): string {
+    if (target >= 0 && c.md(target).lib != "" && c.md(target).own.has(name)) {
+        return "`" + name + "` of module `" + called + "` is not `public`, so only the library `" + c.md(target).lib + "` itself can use it (section 15.2)";
+    }
+    return "module `" + called + "` has no{what} `" + name + "`";
+}
+
+fn at(bodyck b, bcx cx, int n, string message, string name, array<string> names) {
+    auto x = b.nd(cx, n);
+    say(b.c, cx.f, x.lo, x.hi, message, name, names);
+}
+
+fn is_type(glob g): bool {
+    return [checker.G_RECORD, checker.G_ENUM, checker.G_ALIAS, checker.G_CLASS, checker.G_IFACE, checker.G_GCLASS, checker.G_GRECORD, checker.G_GIFACE].contains(g.k);
+}
+
+// The names that a file can use without a module before them; `types_only`
+// for a place where a type stands.
+fn known(checker c, bool types_only): array<string> {
+    checker.modscope m = c.md(c.cur_mod);
+    array<string> out = types_only ? ["int", "float", "string", "bool", "bytes", "decimal", "complex", "duration", "array", "map", "set", "void"] : ["true", "false", "null"];
+    foreach ([m.own, m.imported, c.builtins] as all) {
+        foreach (all as n => g) {
+            if (!types_only || is_type(g)) {
+                out.push(n);
+            }
+        }
+    }
+    return out;
+}
+
+// What module `alias` of this file has for others.
+fn in_module(checker c, string alias, bool types_only): array<string> {
+    int to = c.md(c.cur_mod).aliases.get(alias, -1);
+    return to < 0 ? [] : of_module(c, to, types_only);
+}
+
+fn of_module(checker c, int to, bool types_only): array<string> {
+    array<string> out = [];
+    foreach (c.md(to).own as n => g) {
+        if (c.mod_visible(c.cur_mod, to, n) && (!types_only || is_type(g))) {
+            out.push(n);
+        }
+    }
+    return out;
+}
+
+fn names_of(array<fld> all): array<string> {
+    return all.map(fn(fld x) => x.name);
+}
+
+// The fields or the methods of a class and those it extends.
+fn members(checker c, clsinfo ci, bool methods): array<string> {
+    array<string> out = [];
+    clsinfo at = ci;
+    while (true) {
+        if (methods) {
+            foreach (at.methods as n => m) {
+                out.push(n);
+            }
+        } else {
+            foreach (at.fmap as n => x) {
+                out.push(n);
+            }
+        }
+        if (at.parent < 0) {
+            return out;
+        }
+        at = c.cls(at.parent);
+    }
+}
+
+fn methods_of(recinfo r): array<string> {
+    array<string> out = [];
+    foreach (r.methods as n => m) {
+        out.push(n);
+    }
+    return out;
+}

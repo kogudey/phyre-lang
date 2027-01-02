@@ -1,0 +1,385 @@
+// Places that are written: variables, fields, elements and static
+// properties.
+//
+// A record or a collection may be held by several places, and then its `$`
+// is not 0. A write goes from the root of its place inwards, and each value
+// on the way that is shared is first replaced, in its place, by a copy; so
+// the write changes this place alone.
+import sema.types;
+import sema.types.{ty};
+import sema.body.{bodyck};
+import sema.walk.{visitor, root};
+import sema.hir.{hx, plc, sx, X_LOCAL, X_MOVE, P_LOCAL, P_FIELD, OPENED, P_INDEX, P_OBJFIELD, P_STATIC, P_DEREF, M_TRY, M_DISCARD};
+import jsgen.gen;
+import jsgen.gen.{gen, text, conv, copy_of, boxed, static_js, field_js, obj_field_js, text_code};
+import jsgen.matrix;
+import jsgen.names.{js_str};
+import jsgen.expr.{expr, owned_to, once, simple, quiet, concat_parts, text_parts};
+import jsgen.prim.{arith, binop, ruled};
+import jsgen.stmt.{exit_code, close_code};
+
+fn elem_ty(gen g, int t0): int {
+    ty x = g.t.get(g.t.based(t0));
+    return x.k == types.K_MAP ? x.b : x.a;
+}
+
+fn place_ty(gen g, int p): int {
+    plc x = g.b.pl(p);
+    if (x.k == P_LOCAL) {
+        return g.local(x.a).ty;
+    } elseif (x.k == P_FIELD && x.cls == OPENED) {
+        return x.elem;
+    } elseif (x.k == P_FIELD) {
+        return g.field_ty(g.t.get(g.t.based(place_ty(g, x.a))).a, x.b);
+    } elseif (x.k == P_INDEX) {
+        return elem_ty(g, place_ty(g, x.a));
+    } elseif (x.k == P_OBJFIELD) {
+        return g.cls_field(x.cls, x.b).ty;
+    } elseif (x.k == P_DEREF) {
+        return g.t.handle_inner(g.local(x.a).ty);
+    }
+    return g.cls_static(x.a, x.b).ty;
+}
+
+// The objects and indexes of a place, worked out before anything is
+// written, in the order they are written.
+class steps {
+    array<string> temps = [];
+    int pos = 0;
+    construct(public string at, public int skip) {}
+
+    fn next(): string {
+        this.pos += 1;
+        return this.temps.get(this.pos - 1) ?? "";
+    }
+}
+
+fn place_temps(gen g, int p, steps st) {
+    plc x = g.b.pl(p);
+    if (x.k == P_OBJFIELD) {
+        st.temps.push(once(g, x.a));
+    } elseif (x.k == P_FIELD) {
+        place_temps(g, x.a, st);
+    } elseif (x.k == P_INDEX && matrix.is_at(g, x.b)) {
+        place_temps(g, x.a, st);
+        foreach (g.h(x.b).xs as y) {
+            string c = expr(g, y);
+            st.temps.push(simple(c) && !(g.h(y).k == X_LOCAL && g.written.has(g.h(y).iv)) ? c : g.keep(c));
+        }
+    } elseif (x.k == P_INDEX) {
+        place_temps(g, x.a, st);
+        ty bt = g.t.get(g.t.based(place_ty(g, x.a)));
+        string c = bt.k == types.K_MAP ? owned_to(g, x.b, bt.a) : expr(g, x.b);
+        // A variable that the value on the right may change is read now.
+        st.temps.push(simple(c) && g.h(x.b).k != X_LOCAL ? c : simple(c) && !g.written.has(g.h(x.b).iv) ? c : g.keep(c));
+    }
+}
+
+// Where a value is: `c` is code that can be read and assigned, or the
+// variable of a map whose entry `key` it is.
+record spot {
+    string c;
+    string key = "";
+}
+
+fn read(spot s): string {
+    return s.key == "" ? s.c : "{s.c}.get({s.key})";
+}
+
+fn store(spot s, string v): string {
+    return s.key == "" ? "{s.c} = {v};" : "{s.c}.set({s.key}, {v});";
+}
+
+// The place `p`, after what it lies in was made its own.
+fn spot_of(gen g, int p, steps st): spot {
+    plc x = g.b.pl(p);
+    if (x.k == P_LOCAL) {
+        return spot(c: g.local(x.a).name);
+    } elseif (x.k == P_STATIC) {
+        return spot(c: static_js(g, x.a, x.b));
+    } elseif (x.k == P_DEREF) {
+        return spot(c: g.local(x.a).name + ".v");
+    } elseif (x.k == P_OBJFIELD) {
+        return spot(c: st.next() + "." + obj_field_js(g, x.cls, x.b));
+    } elseif (x.k == P_FIELD) {
+        int r = g.t.get(g.t.based(place_ty(g, x.a))).a;
+        return spot(c: own_place(g, x.a, st) + "." + field_js(g, r, x.b));
+    }
+    if (matrix.is_at(g, x.b)) {
+        return spot(c: matrix.spot(g, x, st));
+    }
+    int bt = place_ty(g, x.a);
+    string b = own_place(g, x.a, st);
+    string i = st.next();
+    ty y = g.t.get(g.t.based(bt));
+    if (y.k == types.K_MAP) {
+        if (x.miss == M_TRY || x.miss == M_DISCARD) {
+            g.emit("if (!{b}.has({i})) \{");
+            missed(g, x.miss, key_error(g, i, y.a, st.at), st);
+            g.emit("}");
+        }
+        return spot(c: b, key: i);
+    }
+    if (x.miss == M_TRY || x.miss == M_DISCARD) {
+        g.emit("if (!({i} >= 0 && {i} < {b}.length)) \{");
+        missed(g, x.miss, index_error(g, i, "{b}.length", st.at), st);
+        g.emit("}");
+    }
+    return spot(c: "{b}[{i}]");
+}
+
+fn missed(gen g, int miss, string err, steps st) {
+    if (miss == M_DISCARD) {
+        g.emit("  break S{st.skip};");
+        return;
+    }
+    string leave = exit_code(g);
+    g.emit("  {leave}" + (g.is_main ? "$top_error({err});" : "return {err};"));
+}
+
+// The built-in error records of a missed index (section 7.8).
+fn index_error(gen g, string i, string n, string at): string {
+    return "$index_error(" + gen.rec_js(g, 0) + ", {i}, {n}, {at}, " + js_str(g.fn_name) + ")";
+}
+
+fn key_error(gen g, string key, int t0, string at): string {
+    int t = g.t.based(t0);
+    int k = g.kind(t);
+    string msg = "\"key not found\"";
+    if (k == types.K_STRING) {
+        msg = "\"key \\\"\" + {key} + \"\\\" not found\"";
+    } elseif (g.t.is_printable(t) && k != types.K_BYTES) {
+        msg = "\"key \" + " + text_code(g, key, t) + " + \" not found\"";
+    }
+    return "new " + gen.rec_js(g, 1) + "({msg}, \"\", $file({at}), $lineno({at}), " + js_str(g.fn_name) + ")";
+}
+
+// The same for a collection in a place of a union type: only it is copied. A
+// box is never changed, for others may hold it.
+fn own_member(gen g, plc x, steps st): string {
+    spot s = spot_of(g, x.a, st);
+    int u = g.t.based(place_ty(g, x.a));
+    bool box = boxed(g, u, x.elem);
+    string v = g.keep(read(s) + (box ? ".v" : ""));
+    string copy = copy_of(g, v, x.elem);
+    string whole = box ? "new $B({x.elem}, {v})" : v;
+    g.emit("if ({v}.$) \{ {v} = {copy}; " + store(s, whole) + " }");
+    return v;
+}
+
+// The record or collection at `p`, made its own: a variable or a name that
+// stands for it while the statement runs.
+fn own_place(gen g, int p, steps st): string {
+    plc x = g.b.pl(p);
+    if (x.k == P_FIELD && x.cls == OPENED) {
+        return own_member(g, x, st);
+    }
+    spot s = spot_of(g, p, st);
+    int t = place_ty(g, p);
+    string v = s.c;
+    if (s.key != "" || !simple(v)) {
+        v = g.keep(read(s));
+    }
+    string copy = copy_of(g, v, t);
+    if (s.key != "") {
+        g.emit("if ({v}.$) {s.c}.set({s.key}, {v} = {copy});");
+    } elseif (v == s.c) {
+        g.emit("if ({v}.$) {v} = {copy};");
+    } else {
+        g.emit("if ({v}.$) {s.c} = {v} = {copy};");
+    }
+    return v;
+}
+
+fn has_index(gen g, int p): bool {
+    plc x = g.b.pl(p);
+    return x.k == P_INDEX || x.k == P_OBJFIELD || (x.k == P_FIELD && has_index(g, x.a));
+}
+
+// Whether `discard` skips a write when an index of the place misses.
+fn has_discard(gen g, int p): bool {
+    plc x = g.b.pl(p);
+    if (x.k == P_INDEX) {
+        return x.miss == M_DISCARD || has_discard(g, x.a);
+    }
+    return x.k == P_FIELD && has_discard(g, x.a);
+}
+
+fn begin_steps(gen g, sx s): steps {
+    int skip = 0;
+    if (has_discard(g, s.a)) {
+        g.label += 1;
+        skip = g.label;
+        g.emit("S{skip}: \{");
+        g.indent += 1;
+    }
+    return new steps(g.line(s.f, s.lo), skip);
+}
+
+fn end_steps(gen g, steps st) {
+    if (st.skip > 0) {
+        g.indent -= 1;
+        g.emit("}");
+    }
+}
+
+fn assign(gen g, sx s) {
+    int pt = place_ty(g, s.a);
+    plc p = g.b.pl(s.a);
+    int h = g.t.handle_kind(pt);
+    if (p.k == P_STATIC && g.t.is_handle(pt) && (h == types.H_SHARED || h == types.H_ATOMIC)) {
+        // The box of a `static shared` property, with its first value.
+        string first = owned_to(g, s.b, g.t.handle_inner(pt));
+        g.emit(static_js(g, p.a, p.b) + " = \{ v: {first} };");
+        return;
+    }
+    if (p.k == P_OBJFIELD && g.cls_field(p.cls, p.b).lent) {
+        steps st = begin_steps(g, s);
+        place_temps(g, s.a, st);
+        string v = conv(g, expr(g, s.b), g.h(s.b).ty, pt);
+        g.emit(store(spot_of(g, s.a, st), v));
+        end_steps(g, st);
+        return;
+    }
+    // The indexes run first, then the value; then each index is checked.
+    steps st = begin_steps(g, s);
+    place_temps(g, s.a, st);
+    string v = owned_to(g, s.b, pt);
+    bool closes = g.t.holds_resource(pt);
+    if (closes || has_index(g, s.a) && p.k != P_OBJFIELD && !quiet(g, s.b)) {
+        v = simple(v) ? v : g.keep(v);
+    }
+    spot at = spot_of(g, s.a, st);
+    if (closes) {
+        // The place's old resource closes first (section 9.6).
+        string old = g.keep(read(at));
+        g.emit(close_code(g, old, pt));
+    }
+    g.emit(store(at, v));
+    end_steps(g, st);
+}
+
+// `place op= value` (section 5: operands run left to right): the place's
+// indexes run, its current value is read, then the value runs, and the
+// result is stored.
+fn assign_op(gen g, sx s) {
+    int p = s.a;
+    int t = s.c;
+    int bt = g.t.based(t);
+    int pt = place_ty(g, p);
+    steps st = begin_steps(g, s);
+    place_temps(g, p, st);
+    spot at = spot_of(g, p, st);
+    bool u = g.t.is_union(g.t.based(pt)) && !g.t.is_union(bt);
+    string cur = read(at);
+    if (u) {
+        cur = conv(g, cur, pt, t);
+    }
+    string made = "";
+    if (quiet(g, s.b)) {
+        text was = g.begin();
+        made = op_value(g, s, bt, cur);
+        string pre = g.end(was);
+        g.put(pre);
+    } else {
+        cur = g.keep(cur);
+        made = op_value(g, s, bt, cur);
+        if (has_index(g, p)) {
+            made = g.keep(made);
+            st.pos = 0;
+            at = spot_of(g, p, st);
+        }
+    }
+    if (u) {
+        made = conv(g, made, t, pt);
+    }
+    g.emit(store(at, made));
+    end_steps(g, st);
+}
+
+fn op_value(gen g, sx s, int t, string cur): string {
+    int value = s.b;
+    plc p = g.b.pl(s.a);
+    if (p.k == P_LOCAL && g.counts.has(p.a)) {
+        return "{cur} {s.s} 1";
+    }
+    if (s.s == "+" && t == types.STRING) {
+        array<int> ps = concat_parts(g, value, []);
+        return "{cur} + " + text_parts(g, ps).join(" + ");
+    }
+    string v = expr(g, value);
+    int vt = g.h(value).ty;
+    if (s.s != "<<" && s.s != ">>" && t != types.DURATION) {
+        v = conv(g, v, vt, t);
+    }
+    return binop(g, s.s, t, cur, v, g.line(s.f, s.lo));
+}
+
+// `i++` and the like. `used`: the value of the expression is wanted.
+fn inc_dec(gen g, hx e, bool used): string {
+    int pt = place_ty(g, e.a);
+    string at = g.at(e);
+    steps st = new steps(at, 0);
+    place_temps(g, e.a, st);
+    spot s = spot_of(g, e.a, st);
+    int k = g.t.get(g.t.based(pt)).a;
+    string op = (e.iv == 1 ? "w" : "") + (e.s == "preinc" || e.s == "postinc" ? "+" : "-");
+    bool post = e.s == "postinc" || e.s == "postdec";
+    plc p = g.b.pl(e.a);
+    if (p.k == P_LOCAL && g.counts.has(p.a)) {
+        string c = post || !used ? "{s.c}{op}{op}" : "{op}{op}{s.c}";
+        if (!used) {
+            g.emit("{c};");
+        }
+        return used ? c : "undefined";
+    }
+    if (!used) {
+        g.emit(store(s, ruled(g, pt, arith(g, op, k, read(s), "1", at), at)));
+        return "undefined";
+    }
+    if (post) {
+        string v = g.tmp();
+        string made = ruled(g, pt, arith(g, op, k, v, "1", at), at);
+        if (s.key == "") {
+            return "({v} = {s.c}, {s.c} = {made}, {v})";
+        }
+        return "({v} = " + read(s) + ", {s.c}.set({s.key}, {made}), {v})";
+    }
+    string made = ruled(g, pt, arith(g, op, k, read(s), "1", at), at);
+    if (s.key == "") {
+        return "({s.c} = {made})";
+    }
+    string v = g.tmp();
+    return "({v} = {made}, {s.c}.set({s.key}, {v}), {v})";
+}
+
+// Whether running `x` writes variable `l`.
+class writing extends visitor {
+    bool found = false;
+    construct(bodyck b, public int l) {
+        parent.construct(b);
+    }
+
+    fn on_expr(int x) {
+        hx e = this.b.h(x);
+        if (e.k == X_MOVE && this.b.h(e.a).k == X_LOCAL && this.b.h(e.a).iv == this.l) {
+            this.found = true;
+        }
+    }
+
+    fn on_place(int p, bool whole) {
+        plc r = root(this.b, p);
+        if ((r.k == P_LOCAL || r.k == P_DEREF) && r.a == this.l) {
+            this.found = true;
+        }
+    }
+}
+
+fn writes(gen g, int x, int l): bool {
+    if (!g.written.has(l) || quiet(g, x)) {
+        return false;
+    }
+    writing w = new writing(g.b, l);
+    w.expr(x);
+    return w.found;
+}

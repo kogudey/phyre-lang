@@ -1,0 +1,303 @@
+// The work of the installer, step by step. It writes a line for each step to
+// standard output, which the window shows (main.ppl):
+//
+//   step <text>       what is being done
+//   part <n>          how much of that, in hundredths; -1 for unknown
+//   note <text>       something to know at the end
+//   failed <text>     the end, and why
+//   done              the end
+import payload;
+import std.encoding;
+import std.env;
+import std.fs;
+import std.gzip;
+import std.hash;
+import std.http.client;
+import std.io;
+import std.path;
+import std.process;
+import std.time;
+
+// The C compiler: a release of w64devkit, mingw-w64 with gcc in one folder.
+// Its size and its SHA-256 are written down here, so nothing else is run.
+const string KIT = "https://github.com/skeeto/w64devkit/releases/download/v2.4.0/w64devkit-x64-2.4.0.7z.exe";
+const int KIT_SIZE = 38806674;
+const string KIT_SHA256 = "80678c29a56982d7d3b342f12a0060157df5654c38d82d4adc40704070d6aafb";
+
+// Says that the installer made this folder, so it may remove it.
+const string OURS = ".made-by-ppl-setup";
+
+fn say(string kind, string text = "") {
+    echo kind, text == "" ? "" : " " + text.replace("\n", " "), "\n";
+    discard io.stdout.flush();
+}
+
+public fn version(): string {
+    return payload.VERSION;
+}
+
+// The folder that is offered: for this user alone, so no administrator is
+// needed.
+public fn usual_folder(): string {
+    string local = env.get("LOCALAPPDATA") ?? "";
+    return path.normalize((local == "" ? env.home_dir() : local) + "/Programs/PPL");
+}
+
+// As Windows writes it.
+public fn shown(string p): string {
+    return p.replace("/", "\\");
+}
+
+// A mingw-w64 that is there already: in the folder, or on the PATH. A `gcc`
+// may also be Cygwin's or make programs of 32 bits, so it is asked.
+public fn compiler_at(string dir): string {
+    string own = path.join(dir, "mingw64/bin/gcc.exe");
+    if (fs.exists(own)) {
+        return own;
+    }
+    foreach ((env.get("PATH") ?? "").split(";") as d) {
+        string at = d == "" ? "" : path.join(d, "gcc.exe");
+        if (at == "" || !fs.exists(at)) {
+            continue;
+        }
+        if (made = process.output([at, "-dumpmachine"]) is) {
+            string: {
+                if (made.contains("x86_64") && made.contains("mingw32")) {
+                    return path.normalize(at);
+                }
+            }
+            error: {}
+        }
+    }
+    return "";
+}
+
+public fn install(string dir, bool on_path): int {
+    if (e = install_all(dir, on_path) is) {
+        error: {
+            say("failed", e.message);
+            return 1;
+        }
+        default: {
+            say("done");
+            return 0;
+        }
+    }
+}
+
+fn make_dirs(string dir): !void {
+    if (!fs.exists(dir)) {
+        try make_dirs(path.dir_name(dir));
+        try fs.make_dir(dir);
+    }
+}
+
+// Under another name first, and then in the place of what is there, also
+// when that runs.
+fn put(string to, bytes data): !void {
+    try make_dirs(path.dir_name(to));
+    try fs.write_bytes(to + ".new", data);
+    try fs.rename(to + ".new", to);
+}
+
+fn install_all(string dir, bool on_path): !void {
+    say("step", "Copying PPL");
+    array<payload.piece> all = payload.pieces();
+    foreach (all as i => p) {
+        try put(path.join(dir, p.path), try gzip.unpack(p.data));
+        say("part", string((i + 1) * 100 / all.length));
+    }
+    string found = compiler_at(dir);
+    if (found == "") {
+        try get_compiler(dir);
+    } else {
+        say("note", "The C compiler is " + shown(found));
+    }
+    say("step", "Telling Windows");
+    say("part", "-1");
+    if (on_path && !tell_path(dir, true)) {
+        say("note", "The PATH could not be changed; add " + shown(path.join(dir, "bin")) + " to it yourself");
+    }
+    if (!tell_menu(dir, true)) {
+        say("note", "PPL is not in the Start menu; pide is " + shown(path.join(dir, "bin/pide.exe")));
+    }
+    string own = path.join(dir, "uninstall.exe");
+    if (b = fs.read_bytes(process.args().first() ?? "") is) {
+        bytes: {
+            if (put(own, b) is error || !tell_programs(dir, own)) {
+                say("note", "PPL is not in the list of installed apps; to remove it, start uninstall.exe in its folder");
+            }
+        }
+        error: {}
+    }
+    say("step", "Trying it out");
+    try try_out(dir);
+}
+
+fn get_compiler(string dir): !void {
+    string file = path.join(fs.temp_dir(), "ppl-setup-" + process.id() + ".7z.exe");
+    !void done = get_compiler_as(dir, file);
+    discard fs.remove(file);
+    return done;
+}
+
+fn get_compiler_as(string dir, string file): !void {
+    say("step", "Downloading the C compiler (mingw-w64, " + (KIT_SIZE + 500000) / 1000000 + " MB)");
+    try download(file);
+    say("step", "Checking the download");
+    say("part", "-1");
+    bytes data = try fs.read_bytes(file);
+    if (data.length != KIT_SIZE || encoding.hex(hash.sha256(data)) != KIT_SHA256) {
+        return error("the download of the C compiler is not what it should be; try again later");
+    }
+    say("step", "Unpacking the C compiler, which takes a few minutes");
+    string to = path.join(dir, "unpacked");
+    discard fs.remove_all(to);
+    try make_dirs(to);
+    process.child c = try process.start([file, "-y", "-o" + shown(to)]);
+    int code = try c.wait();
+    if (code != 0 || !fs.exists(path.join(to, "w64devkit/bin/gcc.exe"))) {
+        discard fs.remove_all(to);
+        return error("the C compiler could not be unpacked (exit code {code})");
+    }
+    string home = path.join(dir, "mingw64");
+    discard fs.remove_all(home);
+    try fs.rename(path.join(to, "w64devkit"), home);
+    try fs.write_text(path.join(home, OURS), "");
+    discard fs.remove_all(to);
+}
+
+fn curl(string file, atomic<int> over) {
+    discard process.run(["curl.exe", "--silent", "--show-error", "--location", "--fail", "--retry", "3", "--connect-timeout", "30", "--output", shown(file), KIT]);
+    over.store(1);
+}
+
+fn size_of(string file): int {
+    if (i = fs.info(file) is) {
+        error: return 0;
+        default: return i.size;
+    }
+}
+
+// By the curl of Windows, which has been there since 2018 and knows the
+// proxies of the system, and else by itself.
+fn download(string file): !void {
+    atomic<int> over;
+    thread<void> t = spawn curl(file, over);
+    while (over.load() == 0) {
+        time.sleep(200ms);
+        say("part", string(size_of(file) * 100 / KIT_SIZE));
+    }
+    wait t;
+    if (size_of(file) == KIT_SIZE) {
+        return;
+    }
+    say("part", "-1");
+    string url = KIT;
+    for (int i = 0; i < 5; i++) {
+        client.reply r = try client.fetch(url, timeout: 60s, max_body: KIT_SIZE + 1);
+        ?string on = r.header("location");
+        if (r.status >= 300 && r.status < 400 && on is string) {
+            url = on;
+            continue;
+        }
+        if (r.status != 200) {
+            return error("the C compiler cannot be downloaded: the server answered {r.status}");
+        }
+        try fs.write_bytes(file, r.body);
+        return;
+    }
+    return error("the C compiler cannot be downloaded: the server sends us round and round");
+}
+
+fn try_out(string dir): !void {
+    string at = path.join(fs.temp_dir(), "ppl-setup-try-" + process.id());
+    try fs.make_dir(at);
+    string file = path.join(at, "hello.ppl");
+    try fs.write_text(file, "echo \"it works\\n\";\n");
+    !process.result r = process.run([path.join(dir, "bin/pplc.exe"), "run", file]);
+    discard fs.remove_all(at);
+    process.result done = try r;
+    if (done.exit_code != 0 || !(try done.out_text()).contains("it works")) {
+        return error("PPL is in place, but a first program could not be made: " + (try done.err_text()));
+    }
+}
+
+// Runs a script of PowerShell, which reads its texts from the environment, so
+// that no name can be taken for a command. Whether it went well.
+fn script(string text, map<string, string> texts): bool {
+    if (r = process.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "$ErrorActionPreference = 'Stop'; " + text], env: texts) is) {
+        error: return false;
+        default: return r.exit_code == 0;
+    }
+}
+
+// Puts `bin` on the PATH of this user, or takes it away. What is there with
+// names such as %USERPROFILE% stays as it is. The last line has Windows tell
+// the programs that run.
+fn tell_path(string dir, bool add): bool {
+    return script("$k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true); $p = [string]$k.GetValue('Path', '', 'DoNotExpandEnvironmentNames'); $all = @($p -split ';' | Where-Object \{ $_ -ne '' -and $_ -ne $env:PPL_SETUP_BIN }); if ($env:PPL_SETUP_ADD -eq '1') \{ $all += $env:PPL_SETUP_BIN }; $k.SetValue('Path', ($all -join ';'), 'ExpandString'); [Environment]::SetEnvironmentVariable('PPL_SETUP_TOLD', $null, 'User')", ["PPL_SETUP_BIN" => shown(path.join(dir, "bin")), "PPL_SETUP_ADD" => add ? "1" : "0"]);
+}
+
+// Puts the programs with windows and the book into the Start menu of this
+// user, or takes them away.
+fn tell_menu(string dir, bool add): bool {
+    return script("$menu = [Environment]::GetFolderPath('Programs'); foreach ($e in @(@('pide', 'bin\\pide.exe', 'pide.ico', 'An IDE for PPL'), @('mdview', 'bin\\mdview.exe', 'mdview.ico', 'Shows Markdown files'), @('PPL documentation', 'share\\doc\\ppl\\html\\index.html', '', 'The tutorial and the reference of PPL'))) \{ $l = Join-Path $menu ($e[0] + '.lnk'); if ($env:PPL_SETUP_ADD -eq '1') \{ $s = (New-Object -ComObject WScript.Shell).CreateShortcut($l); $s.TargetPath = Join-Path $env:PPL_SETUP_DIR $e[1]; $s.WorkingDirectory = [Environment]::GetFolderPath('MyDocuments'); $s.Description = $e[3]; if ($e[2] -ne '') \{ $s.IconLocation = Join-Path $env:PPL_SETUP_DIR ('share\\icons\\' + $e[2]) }; $s.Save() } elseif (Test-Path -LiteralPath $l) \{ Remove-Item -LiteralPath $l -Force } }", ["PPL_SETUP_DIR" => shown(dir), "PPL_SETUP_ADD" => add ? "1" : "0"]);
+}
+
+const string APPS = "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\PPL";
+
+fn tell_programs(string dir, string own): bool {
+    return script("$k = '" + APPS + "'; New-Item -Path $k -Force | Out-Null; $q = [char]34; foreach ($e in @(@('DisplayName', 'PPL'), @('DisplayVersion', $env:PPL_SETUP_VERSION), @('Publisher', 'PPL'), @('InstallLocation', $env:PPL_SETUP_DIR), @('UninstallString', ($q + $env:PPL_SETUP_OWN + $q)))) \{ New-ItemProperty -Path $k -Name $e[0] -Value $e[1] -Force | Out-Null }; foreach ($n in 'NoModify', 'NoRepair') \{ New-ItemProperty -Path $k -Name $n -Value 1 -PropertyType DWord -Force | Out-Null }", ["PPL_SETUP_DIR" => shown(dir), "PPL_SETUP_OWN" => shown(own), "PPL_SETUP_VERSION" => payload.VERSION]);
+}
+
+// The folders of the files, each after those in it.
+fn folders(): array<string> {
+    set<string> all = set();
+    foreach (payload.pieces() as p) {
+        string d = path.dir_name(p.path);
+        while (d != "" && d != "." && all.add(d)) {
+            d = path.dir_name(d);
+        }
+    }
+    array<string> out = all.to_array();
+    out.sort_by(fn(string d) => -d.length);
+    return out;
+}
+
+// Removes what `install` put there and nothing else.
+public fn uninstall(string dir): int {
+    if (!fs.exists(path.join(dir, "bin/pplc.exe"))) {
+        say("failed", "PPL is not in " + shown(dir));
+        return 1;
+    }
+    say("step", "Removing PPL");
+    say("part", "-1");
+    bool all = true;
+    foreach (payload.pieces() as p) {
+        string at = path.join(dir, p.path);
+        if (fs.exists(at)) {
+            all = !(fs.remove(at) is error) && all;
+        }
+    }
+    foreach (folders() as d) {
+        // Those that hold something else stay.
+        discard fs.remove(path.join(dir, d));
+    }
+    if (fs.exists(path.join(dir, "mingw64/" + OURS))) {
+        say("step", "Removing the C compiler");
+        all = !(fs.remove_all(path.join(dir, "mingw64")) is error) && all;
+    }
+    discard tell_path(dir, false);
+    discard tell_menu(dir, false);
+    discard script("Remove-Item -Path '" + APPS + "' -Recurse -Force", []);
+    // This program cannot remove itself while it runs, nor can one that ends
+    // with it: another waits for up to ten minutes until its window is closed.
+    discard script("Start-Process -WindowStyle Hidden -WorkingDirectory $env:TEMP -FilePath powershell.exe -ArgumentList '-NoProfile', '-NonInteractive', '-Command', 'for ($i = 0; $i -lt 600; $i++) \{ Start-Sleep -Seconds 1; try \{ Remove-Item -LiteralPath $env:PPL_SETUP_OWN -Force -ErrorAction Stop; break } catch \{} }; if (-not (Get-ChildItem -LiteralPath $env:PPL_SETUP_DIR -Force)) \{ Remove-Item -LiteralPath $env:PPL_SETUP_DIR }'", ["PPL_SETUP_OWN" => shown(path.join(dir, "uninstall.exe")), "PPL_SETUP_DIR" => shown(dir)]);
+    if (!all) {
+        say("failed", "some files are in use and stay; close the programs of PPL and try again");
+        return 1;
+    }
+    say("done");
+    return 0;
+}

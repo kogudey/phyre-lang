@@ -1,0 +1,341 @@
+// The declarations that one generated C file needs (section 15.9).
+//
+// All types, prototypes and small functions of a program together are a
+// long header, and nearly every change to a program changes something in
+// it. A file that has only what it uses does not change when the rest
+// does, so its compiled form can be used again (`cli/cache.ppl`), and the C
+// compiler has less to read.
+//
+// The text is cut into its top-level pieces: a line of the preprocessor, a
+// declaration up to its `;`, or a function with its body. A piece is needed
+// when a name it declares is used, in the file or in another needed piece.
+// What declares no name that this file finds is always needed, and a piece
+// left out by mistake is an error of the C compiler, never a wrong program.
+
+const int LETTER = 1;
+const int DIGIT = 2;
+
+static readonly array<int> kinds = make_kinds();
+
+fn make_kinds(): array<int> {
+    array<int> out = [];
+    for (int c = 0; c < 256; c++) {
+        bool letter = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95;
+        out.push(letter ? LETTER : (c >= 48 && c <= 57 ? DIGIT : 0));
+    }
+    return out;
+}
+
+static readonly set<string> no_names = set("static", "const", "extern", "typedef", "struct", "union", "enum", "PPL_UNUSED", "PPL_APART", "PPL_STATE", "inline", "volatile", "unsigned", "signed", "void", "bool", "int", "char", "long", "double", "float", "_Thread_local", "_Noreturn", "__attribute__");
+
+// Where the string or character that starts at `at` ends.
+fn after_quoted(bytes b, int at): int {
+    int q = b[at];
+    int i = at + 1;
+    while (i < b.length && b[i] != q) {
+        i += b[i] == 92 ? 2 : 1;
+    }
+    return i + 1;
+}
+
+fn after_comment(bytes b, int at): int {
+    int i = at + 2;
+    while (i + 1 < b.length && !(b[i] == 42 && b[i + 1] == 47)) {
+        i++;
+    }
+    return i + 2;
+}
+
+fn is_comment(bytes b, int i): bool {
+    return b[i] == 47 && i + 1 < b.length && b[i + 1] == 42;
+}
+
+fn slice_text(bytes b, int from, int to): string {
+    if (s = string.from_utf8(b.slice(from, to)) is) {
+        string: return s;
+        default: return "";
+    }
+}
+
+// The names in a piece of C, each once.
+fn names_in(string text): set<string> {
+    bytes b = text.bytes();
+    set<string> out = set();
+    int i = 0;
+    while (i < b.length) {
+        int c = b[i];
+        int k = kinds.get(c) ?? 0;
+        if (k == LETTER) {
+            int from = i;
+            while (i < b.length && (kinds.get(int(b[i])) ?? 0) != 0) {
+                i++;
+            }
+            out.add(slice_text(b, from, i));
+        } elseif (k == DIGIT) {
+            while (i < b.length && (kinds.get(int(b[i])) ?? 0) != 0) {
+                i++;
+            }
+        } elseif (c == 34 || c == 39) {
+            i = after_quoted(b, i);
+        } elseif (is_comment(b, i)) {
+            i = after_comment(b, i);
+        } else {
+            i++;
+        }
+    }
+    return out;
+}
+
+// A piece, with how many pieces have to come before it.
+record leveled {
+    int level;
+    string text;
+    int at;
+}
+
+// A piece without the heading of the header's part that it happens to be
+// the first of, such as `/* Functions */`: a comment with an empty line
+// after it. Which piece is the first depends on the program.
+fn without_heading(string text): string {
+    string rest = text.trim_start();
+    while (rest.starts_with("/*")) {
+        int end = rest.find("*/") ?? -1;
+        if (end < 0 || !rest.slice(end + 2).starts_with("\n\n")) {
+            break;
+        }
+        rest = rest.slice(end + 2).trim_start();
+    }
+    return rest.length == text.trim_start().length ? text : rest;
+}
+
+// One top-level piece and the names it uses.
+class piece {
+    public set<string> uses = set();
+    construct(public string text) {
+        this.uses = names_in(text);
+    }
+}
+
+class decls {
+    array<piece> all = [];
+    // The pieces that declare a name.
+    map<string, array<int>> by_name = [];
+    // Those that every file gets.
+    array<int> always = [];
+    map<string, string> includes = [];
+    map<int, string> header_of = [];
+    // Whether the last `needed` has a header of a C library.
+    public bool took_header = false;
+    // What the runtime uses of them, which every file has.
+    array<string> first = [];
+    // The pieces found so far for a file, and the names still to look up.
+    set<int> want = set();
+    array<string> todo = [];
+
+    // `headers` are the headers of the program's C libraries, each with the
+    // functions it declares: a file has the line that includes one only
+    // when its own module names the header or it calls one of them, so that
+    // the file does not change with the C libraries of other modules.
+    construct(string text, string runtime, public map<string, array<string>> headers) {
+        foreach (headers as h => fns) {
+            this.includes["#include \"{h}\""] = h;
+        }
+        this.cut(text.bytes());
+        foreach (names_in(runtime) as n) {
+            if (this.by_name.has(n)) {
+                this.first.push(n);
+            }
+        }
+    }
+
+    fn add(bytes b, int from, int to, array<string> names) {
+        int at = this.all.length;
+        this.all.push(new piece(without_heading(slice_text(b, from, to))));
+        bool known = false;
+        foreach (names as n) {
+            if (!no_names.has(n)) {
+                array<int> xs = this.by_name.get(n, []);
+                xs.push(at);
+                this.by_name[n] = xs;
+                known = true;
+            }
+        }
+        if (!known) {
+            string h = this.includes.get((this.all.get(at) ?? new piece("")).text.trim(), "");
+            if (h != "") {
+                this.header_of[at] = h;
+            }
+            this.always.push(at);
+        }
+    }
+
+    fn cut(bytes b) {
+        int from = 0;
+        int i = 0;
+        int depth = 0;
+        // The names outside all brackets. A declaration of a type has all
+        // of them; any other its last one before `(`, `=`, `[`, `,` or `;`.
+        array<string> names = [];
+        string last = "";
+        bool fresh = true;
+        bool of_type = false;
+        bool named = false;
+        bool body = false;
+        while (i < b.length) {
+            int c = b[i];
+            int k = kinds.get(c) ?? 0;
+            if (c == 35 && depth == 0 && fresh) {
+                while (i < b.length && b[i] != 10) {
+                    i += b[i] == 92 ? 2 : 1;
+                }
+                i++;
+                this.add(b, from, i.min(b.length), []);
+                from = i;
+                continue;
+            }
+            if (k == LETTER) {
+                int at = i;
+                while (i < b.length && (kinds.get(int(b[i])) ?? 0) != 0) {
+                    i++;
+                }
+                if (depth == 0) {
+                    string n = slice_text(b, at, i);
+                    if (fresh) {
+                        of_type = n == "typedef" || n == "struct" || n == "union" || n == "enum";
+                    }
+                    if (of_type) {
+                        names.push(n);
+                    }
+                    last = n;
+                    fresh = false;
+                }
+                continue;
+            } elseif (k == DIGIT) {
+                while (i < b.length && (kinds.get(int(b[i])) ?? 0) != 0) {
+                    i++;
+                }
+                continue;
+            } elseif (c == 34 || c == 39) {
+                i = after_quoted(b, i);
+                continue;
+            } elseif (is_comment(b, i)) {
+                i = after_comment(b, i);
+                continue;
+            }
+            i++;
+            if (c == 32 || c == 10 || c == 9) {
+                continue;
+            }
+            fresh = false;
+            if (depth == 0 && !of_type && !named && (c == 40 || c == 61 || c == 91 || c == 44 || c == 59)) {
+                // `(`, `=`, `[`, `,` or `;`
+                names.push(last);
+                body = c == 40;
+                named = c != 44;
+            }
+            bool ends = false;
+            if (c == 40 || c == 91 || c == 123) {
+                depth++;
+            } elseif (c == 41 || c == 93 || c == 125) {
+                depth--;
+                ends = depth == 0 && c == 125 && body && !of_type;
+            } elseif (c == 59 && depth == 0) {
+                ends = true;
+            }
+            if (ends) {
+                this.add(b, from, i, names);
+                from = i;
+                names = [];
+                last = "";
+                fresh = true;
+                of_type = false;
+                named = false;
+                body = false;
+            }
+        }
+        if (from < b.length && slice_text(b, from, b.length).trim() != "") {
+            this.add(b, from, b.length, []);
+        }
+    }
+
+    // The pieces that the C in `text` needs, in their order.
+    // `own`: the headers that the file's module names.
+    fn needed(string text, array<string> own): string {
+        this.want = set();
+        this.took_header = false;
+        this.todo = this.first;
+        foreach (this.always as i) {
+            if (!this.header_of.has(i)) {
+                this.take(i);
+            }
+        }
+        foreach (names_in(text) as n) {
+            this.todo.push(n);
+        }
+        set<string> seen = set();
+        while (!this.todo.is_empty()) {
+            string n = this.todo.pop() ?? "";
+            if (!seen.add(n)) {
+                continue;
+            }
+            foreach (this.by_name.get(n, []) as i) {
+                this.take(i);
+            }
+        }
+        foreach (this.header_of as i => h) {
+            if (own.contains(h) || this.headers.get(h, []).any(fn(string n) => seen.has(n))) {
+                discard this.want.add(i);
+                this.took_header = true;
+            }
+        }
+        array<int> order = this.want.to_array();
+        order.sort();
+        return this.in_own_order(order).map(fn(int i): string => (this.all.get(i) ?? new piece("")).text.trim() + "\n").join("");
+    }
+
+    // The pieces `order`, which are in the order of the program's header, in
+    // an order that only they decide: the header has them as the program came
+    // to them, so another program has the same pieces in another order, and
+    // the file would not be the same (section 15.10). The lines of the
+    // preprocessor stay first and as they are. Each other piece comes after
+    // the pieces before it whose names it uses, and those that do not need
+    // each other are in the order of their text.
+    fn in_own_order(array<int> order): array<int> {
+        array<int> out = [];
+        map<int, int> level = [];
+        array<leveled> rest = [];
+        foreach (order as i) {
+            piece p = this.all.get(i) ?? new piece("");
+            if (p.text.trim_start().starts_with("#")) {
+                out.push(i);
+                continue;
+            }
+            int lv = 0;
+            foreach (p.uses as n) {
+                foreach (this.by_name.get(n, []) as j) {
+                    if (j < i && level.has(j)) {
+                        lv = lv.max(level.get(j, 0) + 1);
+                    }
+                }
+            }
+            level[i] = lv;
+            rest.push(leveled(level: lv, text: p.text.trim(), at: i));
+        }
+        rest.sort(fn(leveled a, leveled b): int => a.level != b.level ? a.level <=> b.level : a.text <=> b.text);
+        foreach (rest as r) {
+            out.push(r.at);
+        }
+        return out;
+    }
+
+    fn take(int i) {
+        ?piece p = this.all.get(i);
+        if (p is piece && this.want.add(i)) {
+            foreach (p.uses as n) {
+                if (this.by_name.has(n)) {
+                    this.todo.push(n);
+                }
+            }
+        }
+    }
+}

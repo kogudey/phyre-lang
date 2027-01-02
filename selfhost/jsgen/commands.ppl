@@ -1,0 +1,222 @@
+// The command line of ppljs, the PPL compiler for browsers. It shares its
+// front end with pplc (`syntax/` and `sema/`) and writes JavaScript
+// (`jsgen/`) where pplc writes C. `main.ppl` comes here when
+// the program has the name `ppljs`.
+import std.env;
+import std.fs;
+import std.io;
+import std.process;
+import cli.dsl;
+import cli.messages.{say};
+import cli.paths;
+import cli.project;
+import cli.version.{VERSION};
+import jsgen.html;
+import jsgen.tests;
+
+const string USAGE = "usage: ppljs build <file.ppl> [-o out.js] [--page out.html]\n       ppljs -c <start.ppl> <project dir or project.ini> [-o out.js] [--page out.html]\n       ppljs -c <project dir or project.ini> [-o out.js] [--page out.html]\n       ppljs run <file.ppl> [args…]      (with node)\n       ppljs test [<project dir, project.ini or file.ppl>] [--filter <text>] [-j <n>] [--test-timeout <s>]      (with node)\n       ppljs check <file.ppl>\n       ppljs --help | --version\nWith `-o` and `--page` the page loads the script from its file; with `--page`\nalone it has all of the script in it. `--program <name> <script.js>` puts another\nscript into the page, which std.ui.task starts by that name.\nDSL plugins: -dsl:<name> <path>  --dsl-set <name>.<key>=<value>  --dsl-time <seconds>  --verbose  --trusted-only\n";
+
+fn usage(): int {
+    say(USAGE.trim_end());
+    return 2;
+}
+
+fn command(array<string> all): int {
+    dsl.config plugins = dsl.config();
+    array<string> args = [];
+    if (l = dsl.take(all) is) {
+        error: {
+            say("ppljs: " + l.message);
+            return usage();
+        }
+        dsl.command_line: {
+            args = l.rest;
+            plugins = l.dsl;
+        }
+    }
+    string cmd = args.get(0) ?? "";
+    array<string> rest = args.slice(1);
+    string file = rest.get(0) ?? "";
+    if (cmd ==) {
+        "--help", "-h", "help": {
+            echo USAGE;
+            return 0;
+        }
+        "--version", "-V": {
+            echo "ppljs ", VERSION, "\n";
+            return 0;
+        }
+        "build", "check": {
+            if (file == "" || file.starts_with("-")) {
+                return usage();
+            }
+            ?outs o = options(rest.slice(1));
+            if (o is null) {
+                return usage();
+            }
+            string out = o.out == "" ? paths.without_extension(file) + ".js" : o.out;
+            return make(paths.folder_of(file), file, false, plugins, cmd == "check" ? "" : out, o.page, o.out != "", o.programs);
+        }
+        "-c": return project_build(rest, plugins);
+        "test": return tests.command(rest, plugins);
+        "run": return file == "" ? usage() : run(file, rest.slice(1), plugins);
+        default: return usage();
+    }
+}
+
+record outs {
+    string out = "";
+    string page = "";
+    // Other scripts for the page, by the names that std.ui.task starts them by.
+    map<string, string> programs = [];
+}
+
+// Nothing when an option is unknown or misses its value.
+fn options(array<string> args): ?outs {
+    outs o = outs();
+    int i = 0;
+    while (i < args.length) {
+        string a = args.get(i) ?? "";
+        ?string v = args.get(i + 1);
+        if (a == "--program") {
+            ?string file = args.get(i + 2);
+            if (v is null || file is null) {
+                say("ppljs: `--program` needs a name and a script");
+                return null;
+            }
+            o.programs[v] = file;
+            i += 3;
+            continue;
+        }
+        if (v is null || a != "-o" && a != "--page") {
+            say("ppljs: " + (a == "-o" || a == "--page" ? "`{a}` needs a file" : "unknown option `{a}`"));
+            return null;
+        }
+        if (a == "-o") {
+            o.out = v;
+        } else {
+            o.page = v;
+        }
+        i += 2;
+    }
+    return o;
+}
+
+fn project_build(array<string> args, dsl.config plugins): int {
+    string a = args.get(0) ?? "-";
+    string b = args.get(1) ?? "-";
+    bool two = a.ends_with(".ppl") && !b.starts_with("-");
+    if (!two && a.starts_with("-")) {
+        return usage();
+    }
+    string where = two ? b : a;
+    ?outs o = options(args.slice(two ? 2 : 1));
+    if (o is null) {
+        return usage();
+    }
+    project.place place = project.place(root: "");
+    if (p = project.find_place(where) is) {
+        error: {
+            say("ppljs: " + p.message);
+            return 1;
+        }
+        default: place = p;
+    }
+    if (place.kind == "library") {
+        say("ppljs: this project is a library, which is built into the programs that use it");
+        return 1;
+    }
+    if (place.kind != "") {
+        say("ppljs: this project is a site, which runs on the server");
+        return 1;
+    }
+    string start = two ? a : place.start;
+    if (start == "" || !paths.is_file(start)) {
+        say(start == "" ? "ppljs: no start file: give one, or set `start` under `[project]` in project.ini" : "ppljs: cannot read the start file {start}");
+        return 1;
+    }
+    string plain = place.name == "" ? paths.without_extension(start) : paths.joined(place.root, place.name);
+    return make(place.root, start, true, dsl.over(plugins, place.plugins), o.out == "" ? plain + ".js" : o.out, o.page, o.out != "", o.programs, texts: paths.file_name(plain));
+}
+
+// Builds `start` into the script `out`, unless that is "", and writes a page
+// for it when `page` names one: with `linked` the page loads `out`, else it has
+// all of the script in it.
+fn make(string root, string start, bool whole, dsl.config plugins, string out, string page, bool linked, map<string, string> others = [], string texts = ""): int {
+    ?string code = tests.script(root, start, whole, plugins, texts);
+    if (code is null) {
+        return 1;
+    }
+    if (out == "") {
+        return 0;
+    }
+    if (out.lower().ends_with(".ppl")) {
+        say("ppljs: {out} is a source file");
+        return 1;
+    }
+    if (page != "" && paths.file_key(page) == paths.file_key(out)) {
+        say("ppljs: `-o` and `--page` name the same file");
+        return 1;
+    }
+    if (e = fs.write_text(out, code) is) {
+        error: {
+            say("ppljs: cannot write {out}: {e.message}");
+            return 1;
+        }
+        void: {}
+    }
+    if (page != "") {
+        string title = paths.file_name(paths.without_extension(start));
+        map<string, string> programs = [];
+        foreach (others as name => file) {
+            if (t = fs.read_text(file) is) {
+                error: {
+                    say("ppljs: cannot read {file}: {t.message}");
+                    return 1;
+                }
+                string: programs[name] = t;
+            }
+        }
+        string text = linked ? html.loading(title, html.link_to(page, out), programs) : html.holding(title, code, programs);
+        if (e = fs.write_text(page, text) is) {
+            error: {
+                say("ppljs: cannot write {page}: {e.message}");
+                return 1;
+            }
+            void: {}
+        }
+    }
+    return 0;
+}
+
+// `ppljs run`: the program in node, for a program that does not need a
+// page.
+fn run(string file, array<string> args, dsl.config plugins): int {
+    ?string code = tests.script(paths.folder_of(file), file, false, plugins);
+    if (code is null) {
+        return 1;
+    }
+    string out = paths.joined(env.temp_dir(), "ppljs-" + process.id() + ".js");
+    if (e = fs.write_text(out, code) is) {
+        error: {
+            say("ppljs: cannot write {out}: {e.message}");
+            return 1;
+        }
+        void: {}
+    }
+    array<string> cmd = [env.get("PPLJS_NODE") ?? "node", "--stack-size=3900", out];
+    foreach (args as a) {
+        cmd.push(a);
+    }
+    int status = 1;
+    if (r = process.run(cmd) is) {
+        error: say("ppljs: cannot run node: {r.message}");
+        default: {
+            discard io.stdout.write_bytes(r.out);
+            discard io.stderr.write_bytes(r.err);
+            status = r.exit_code;
+        }
+    }
+    discard fs.remove(out);
+    return status;
+}

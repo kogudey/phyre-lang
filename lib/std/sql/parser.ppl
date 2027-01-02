@@ -1,0 +1,2628 @@
+// std.sql.parser (section 19.22): reads SQL as SQLite, MySQL or PostgreSQL
+// does and gives what it says as the classes of `std.sql.tree`. It looks at
+// the text alone; whether tables and columns exist is for
+// `std.sql.schema`.
+@hosting_safe;
+
+import std.sql.tokens.{dialect, token, token_kind, tokenizer};
+import std.sql.tokens;
+import std.sql.tree.{alter_table, change_kind, column_def, common_table, create_index, create_table, create_view, delete_rows, drop_table, expr, expr_kind, insert_row, join_kind, key_def, key_kind, named, order_item, other_statement, references, select_core, select_item, select_query, set_item, source, statement, table_change, type_name, update_rows, window};
+
+// A mistake in a text, from the byte `lo` to `hi`.
+public error record bad_sql {
+    int lo;
+    int hi;
+}
+
+public class parsed {
+    construct(public readonly array<statement> statements, public readonly array<bad_sql> problems) {}
+}
+
+// Reads every statement of a text, as of a `.sql` file. After a mistake it
+// goes on with the next statement.
+public fn parse(string text, dialect of): parsed {
+    parser p = new parser(text, of);
+    return p.all();
+}
+
+// Reads a text that is one statement; a `;` may follow it.
+public fn parse_one(string text, dialect of): !statement {
+    parser p = new parser(text, of);
+    return try p.only();
+}
+
+// Whether a word may be the name of a table or a column without quotes.
+public fn is_plain_name(string name, dialect of): bool {
+    tokenizer t = new tokenizer(name, of);
+    token first = t.tokens.get(0) ?? NOTHING;
+    return t.tokens.length == 2 && first.kind == token_kind.word && !reserved(of).has(first.low);
+}
+
+fn reserved(dialect of): set<string> {
+    return if (of ==) {
+        dialect.sqlite: SQLITE_WORDS;
+        dialect.mysql: MYSQL_WORDS;
+        default: POSTGRES_WORDS;
+    }
+}
+
+// An operator that stands between two values.
+record operation {
+    string text;
+    int power;
+    // How many tokens it takes.
+    int length = 1;
+}
+
+// How deep a text may be nested, so that one made to be harmful cannot use
+// up the stack.
+const int DEEPEST = 200;
+
+static readonly token NOTHING = token(kind: token_kind.end, lo: 0, hi: 0, value: "");
+
+fn last_of(array<named> path): named {
+    return path.last() ?? named(name: "", lo: 0, hi: 0);
+}
+
+// The part before the last one, as the schema in `schema.name`.
+fn before_last(array<named> path): ?named {
+    return path.length > 1 ? path.get(path.length - 2) : null;
+}
+
+class parser {
+    readonly array<token> t;
+    readonly array<tokens.comment> comments;
+    readonly bytes b;
+    readonly set<string> words;
+    int i = 0;
+    int deep = 0;
+    array<bad_sql> problems = [];
+
+    construct(string text, readonly dialect of) {
+        tokenizer k = new tokenizer(text, of);
+        this.t = k.tokens;
+        this.comments = k.comments;
+        this.b = text.bytes();
+        this.words = reserved(of);
+    }
+
+    // -------------------------------------------------------- tokens
+
+    fn now(): token {
+        return this.token_at(this.i);
+    }
+
+    fn token_at(int i): token {
+        return this.t.get(i) ?? NOTHING;
+    }
+
+    fn ahead(int n): token {
+        return this.token_at((this.i + n).min(this.t.length - 1));
+    }
+
+    fn step(): token {
+        token x = this.now();
+        if (this.i < this.t.length - 1) {
+            this.i++;
+        }
+        return x;
+    }
+
+    fn last_end(): int {
+        return this.i == 0 ? 0 : this.token_at(this.i - 1).hi;
+    }
+
+    fn at(string w): bool {
+        return this.now().low == w;
+    }
+
+    fn at_ahead(int n, string w): bool {
+        return this.ahead(n).low == w;
+    }
+
+    fn at_sign(string s): bool {
+        token x = this.now();
+        return x.kind == token_kind.sign && x.value == s;
+    }
+
+    fn sign_ahead(int n, string s): bool {
+        token x = this.ahead(n);
+        return x.kind == token_kind.sign && x.value == s;
+    }
+
+    fn eat(string w): bool {
+        if (this.at(w)) {
+            discard this.step();
+            return true;
+        }
+        return false;
+    }
+
+    // Two words, or none.
+    fn eat_two(string a, string b): bool {
+        if (this.at(a) && this.at_ahead(1, b)) {
+            this.i += 2;
+            return true;
+        }
+        return false;
+    }
+
+    fn eat_sign(string s): bool {
+        if (this.at_sign(s)) {
+            discard this.step();
+            return true;
+        }
+        return false;
+    }
+
+    fn need(string w): !void {
+        if (!this.eat(w)) {
+            return this.wrong("`" + w + "`");
+        }
+    }
+
+    fn need_sign(string s): !void {
+        if (!this.eat_sign(s)) {
+            return this.wrong("`" + s + "`");
+        }
+    }
+
+    // What was expected where the reading is now.
+    fn wrong(string expected): bad_sql {
+        token x = this.now();
+        if (x.kind == token_kind.bad) {
+            return bad_sql(message: x.value, lo: x.lo, hi: x.hi);
+        }
+        string found = if (x.kind ==) {
+            token_kind.end: "the end";
+            token_kind.text: "a text";
+            token_kind.parameter: "a parameter";
+            token_kind.word: (this.words.has(x.low) ? "the word `" : "`") + x.value + "`";
+            default: "`" + this.said(x.lo, x.hi) + "`";
+        }
+        return bad_sql(message: "expected " + expected + ", found " + found, lo: x.lo, hi: x.hi);
+    }
+
+    fn problem(string message, int lo, int hi): bad_sql {
+        return bad_sql(message: message, lo: lo, hi: hi);
+    }
+
+    fn said(int lo, int hi): string {
+        if (s = string.from_utf8(this.b.slice(lo, hi)) is) {
+            string: return s;
+            error: return "";
+        }
+    }
+
+    // --------------------------------------------------------- names
+
+    fn is_name(token x): bool {
+        return x.kind == token_kind.quoted || x.kind == token_kind.word && !this.words.has(x.low);
+    }
+
+    fn named_of(token x): named {
+        return named(name: x.value, lo: x.lo, hi: x.hi, quoted: x.kind == token_kind.quoted);
+    }
+
+    fn name(string what): !named {
+        if (!this.is_name(this.now())) {
+            token x = this.now();
+            if (x.kind == token_kind.word && this.words.has(x.low)) {
+                string q = this.of == dialect.mysql ? "`" : "\"";
+                return this.problem("expected " + what + ", but `" + x.value + "` is a word of SQL; as a name it goes in quotes: " + q + x.value + q, x.lo, x.hi);
+            }
+            return this.wrong(what);
+        }
+        return this.named_of(this.step());
+    }
+
+    // The part of a name after a `.`, where MySQL and PostgreSQL take every
+    // word.
+    fn name_after_dot(string what): !named {
+        if (this.now().kind == token_kind.word && this.of != dialect.sqlite) {
+            return this.named_of(this.step());
+        }
+        return try this.name(what);
+    }
+
+    // `name` or `schema.name`; the last one is the table.
+    fn path(string what): !array<named> {
+        array<named> out = [try this.name(what)];
+        while (this.eat_sign(".")) {
+            out.push(try this.name_after_dot(what));
+        }
+        return out;
+    }
+
+    // `(a, b)`, also with the length and the order that a key has.
+    fn name_list(string what): !array<named> {
+        try this.need_sign("(");
+        array<named> out = [];
+        do {
+            named n = try this.name(what);
+            while (this.eat_sign(".")) {
+                n = try this.name_after_dot(what);
+            }
+            out.push(n);
+            if (this.at_sign("(")) {
+                try this.skip_parens();
+            }
+            discard this.eat("asc") || this.eat("desc");
+        } while (this.eat_sign(","));
+        try this.need_sign(")");
+        return out;
+    }
+
+    // Goes over what is in parentheses, and them.
+    fn skip_parens(): !void {
+        int open = this.i;
+        int level = 0;
+        while (this.now().kind != token_kind.end && this.now().kind != token_kind.bad) {
+            token x = this.step();
+            if (x.kind == token_kind.sign && x.value == "(") {
+                level++;
+            } elseif (x.kind == token_kind.sign && x.value == ")") {
+                level--;
+                if (level == 0) {
+                    return;
+                }
+            }
+        }
+        return this.problem("this `(` has no `)`", this.token_at(open).lo, this.token_at(open).hi);
+    }
+
+    // The name after `as`, or one without it.
+    fn alias(bool of_table): !?named {
+        bool said_as = this.eat("as");
+        token x = this.now();
+        if (!said_as && of_table && (x.low == "set" || x.low == "window" && this.at_ahead(2, "as"))) {
+            // These go on with the statement, though they are no reserved words
+            // everywhere.
+            return null;
+        }
+        if (x.kind == token_kind.quoted || x.kind == token_kind.text && this.of != dialect.postgres && !of_table) {
+            return this.named_of(this.step());
+        }
+        if (x.kind == token_kind.word) {
+            bool ok = if (this.of ==) {
+                dialect.sqlite: !SQLITE_WORDS.has(x.low) && (said_as || !SQLITE_NO_ALIAS.has(x.low));
+                dialect.mysql: !MYSQL_WORDS.has(x.low) && !MYSQL_NO_ALIAS.has(x.low);
+                default: of_table ? !POSTGRES_WORDS.has(x.low) : (said_as || !POSTGRES_NO_ALIAS.has(x.low));
+            }
+            if (ok) {
+                return this.named_of(this.step());
+            }
+        }
+        if (said_as) {
+            return try this.name("a name");
+        }
+        return null;
+    }
+
+    // ---------------------------------------------------- statements
+
+    fn all(): parsed {
+        array<statement> out = [];
+        while (this.now().kind != token_kind.end) {
+            if (this.eat_sign(";")) {
+                continue;
+            }
+            int from = this.i;
+            if (s = this.whole() is) {
+                statement: out.push(s);
+                bad_sql: this.recover(s, from);
+                error: this.recover(this.problem(s.message, this.now().lo, this.now().hi), from);
+            }
+        }
+        this.notes(out);
+        return new parsed(out, this.problems);
+    }
+
+    // Goes to the end of the statement that starts at the token `from`.
+    fn recover(bad_sql e, int from) {
+        this.problems.push(e);
+        this.i = from;
+        discard this.step();
+        this.deep = 0;
+        while (this.now().kind != token_kind.end && !this.at_sign(";")) {
+            discard this.step();
+        }
+    }
+
+    fn only(): !statement {
+        statement s = try this.whole();
+        discard this.eat_sign(";");
+        if (this.now().kind != token_kind.end) {
+            return this.wrong("the end, because this is one statement");
+        }
+        return s;
+    }
+
+    // One statement with nothing after it but `;` or the end.
+    fn whole(): !statement {
+        statement s = try this.statement();
+        if (this.now().kind != token_kind.end && !this.at_sign(";")) {
+            return this.wrong("the end of the statement");
+        }
+        s.hi = this.last_end();
+        return s;
+    }
+
+    fn statement(): !statement {
+        token x = this.now();
+        if (this.at_sign("(")) {
+            return try this.query();
+        }
+        if (x.kind != token_kind.word) {
+            return this.wrong("a statement");
+        }
+        if (x.low == "select" || x.low == "values") {
+            return try this.query();
+        }
+        if (x.low == "with") {
+            return try this.with_statement();
+        }
+        if (x.low == "insert" || x.low == "replace" && this.of != dialect.postgres) {
+            return try this.insert();
+        }
+        if (x.low == "update") {
+            return try this.update();
+        }
+        if (x.low == "delete") {
+            return try this.delete();
+        }
+        if (x.low == "create") {
+            return try this.create();
+        }
+        if (x.low == "alter" && this.at_ahead(1, "table")) {
+            return try this.alter();
+        }
+        if (x.low == "drop" && (this.at_ahead(1, "table") || this.at_ahead(1, "view"))) {
+            return try this.drop();
+        }
+        if (x.low == "rename" && this.at_ahead(1, "table") && this.of == dialect.mysql) {
+            return try this.rename();
+        }
+        if (STATEMENTS.has(x.low)) {
+            return this.other();
+        }
+        return this.wrong("a statement");
+    }
+
+    // What starts with `with`.
+    fn with_statement(): !statement {
+        int lo = this.now().lo;
+        try this.need("with");
+        bool again = this.eat("recursive");
+        array<common_table> tables = [];
+        do {
+            named n = try this.name("the name of a common table expression");
+            array<named> columns = this.at_sign("(") ? try this.name_list("a column") : [];
+            try this.need("as");
+            discard this.eat("not");
+            discard this.eat("materialized");
+            try this.need_sign("(");
+            statement body = try this.inner_statement();
+            try this.need_sign(")");
+            tables.push(new common_table(n, columns, body));
+        } while (this.eat_sign(","));
+        statement s = try this.after_with();
+        s.with_tables = tables;
+        s.recursive = again;
+        s.lo = lo;
+        return s;
+    }
+
+    fn after_with(): !statement {
+        if (this.at("insert") || this.at("replace")) {
+            return try this.insert();
+        }
+        if (this.at("update")) {
+            return try this.update();
+        }
+        if (this.at("delete")) {
+            return try this.delete();
+        }
+        return try this.query();
+    }
+
+    // In a common table expression PostgreSQL also takes a statement that
+    // changes rows.
+    fn inner_statement(): !statement {
+        return this.of == dialect.postgres ? try this.after_with() : try this.query();
+    }
+
+    // One that the library does not look into.
+    fn other(): statement {
+        token x = this.step();
+        other_statement s = new other_statement(x.lo, x.hi, x.low);
+        if (x.low == "delimiter") {
+            // Up to where the client's delimiter is `;` again.
+            while (this.now().kind != token_kind.end && !(this.at("delimiter") && this.sign_ahead(1, ";"))) {
+                discard this.step();
+            }
+            discard this.step();
+            return s;
+        }
+        this.skip_body(x.low == "create" ? this.has_body() : false);
+        s.hi = this.last_end();
+        return s;
+    }
+
+    // Whether `create …` has statements between `begin` and `end`.
+    fn has_body(): bool {
+        for (int n = 0; n < 8; n++) {
+            string w = this.ahead(n).low;
+            if (w == "trigger" || w == "procedure" || w == "function" || w == "event") {
+                return this.of != dialect.postgres;
+            }
+        }
+        return false;
+    }
+
+    fn skip_body(bool has_body) {
+        int level = 0;
+        while (this.now().kind != token_kind.end) {
+            if (this.at_sign(";") && level == 0) {
+                return;
+            }
+            token x = this.step();
+            if (has_body && (x.low == "begin" || x.low == "case")) {
+                level++;
+            } elseif (has_body && x.low == "end") {
+                if (this.at("if") || this.at("loop") || this.at("while") || this.at("repeat")) {
+                    discard this.step();
+                } else {
+                    discard this.eat("case");
+                    level--;
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------- queries
+
+    fn starts_query(): bool {
+        return this.at("select") || this.at("with") || this.at("values");
+    }
+
+    fn query(): !select_query {
+        try this.go_in();
+        if (this.at("with")) {
+            token x = this.now();
+            statement s = try this.with_statement();
+            this.deep--;
+            if (s is select_query) {
+                return s;
+            }
+            return this.problem("a query is expected here", x.lo, x.hi);
+        }
+        select_query q = new select_query(this.now().lo, 0);
+        string link = "";
+        do {
+            select_core c = try this.core();
+            c.link = link;
+            q.cores.push(c);
+            link = "";
+            foreach (["union", "intersect", "except"] as w) {
+                if (this.at(w)) {
+                    link = w;
+                    discard this.step();
+                    if (this.eat("all")) {
+                        link += " all";
+                    } else {
+                        discard this.eat("distinct");
+                    }
+                    break;
+                }
+            }
+        } while (link != "");
+        if (this.at("order")) {
+            q.order = try this.order_by();
+        }
+        try this.limits(q);
+        try this.locking();
+        q.hi = this.last_end();
+        this.deep--;
+        return q;
+    }
+
+    fn go_in(): !void {
+        this.deep++;
+        if (this.deep > DEEPEST) {
+            return this.problem("this is nested too deeply", this.now().lo, this.now().hi);
+        }
+    }
+
+    fn limits(select_query q): !void {
+        // PostgreSQL takes them in either order.
+        while (true) {
+            if (this.eat("limit")) {
+                if (this.eat("all")) {
+                    continue;
+                }
+                q.limit = try this.expression();
+                if (this.of != dialect.postgres && this.eat_sign(",")) {
+                    q.offset = q.limit;
+                    q.limit = try this.expression();
+                } elseif (this.of != dialect.postgres && this.eat("offset")) {
+                    q.offset = try this.expression();
+                }
+            } elseif (this.of == dialect.postgres && this.eat("offset")) {
+                q.offset = try this.expression();
+                discard this.eat("row") || this.eat("rows");
+            } elseif (this.of == dialect.postgres && this.at("fetch")) {
+                discard this.step();
+                discard this.eat("first") || this.eat("next");
+                if (!this.at("row") && !this.at("rows")) {
+                    q.limit = try this.expression();
+                }
+                if (!this.eat("rows")) {
+                    try this.need("row");
+                }
+                if (!this.eat_two("with", "ties")) {
+                    try this.need("only");
+                }
+            } else {
+                return;
+            }
+        }
+    }
+
+    // `for update` and its kin, which say nothing about the result.
+    fn locking(): !void {
+        if (this.of == dialect.sqlite) {
+            return;
+        }
+        while (this.at("for") || this.at("lock") && this.of == dialect.mysql) {
+            if (this.eat("lock")) {
+                try this.need("in");
+                try this.need("share");
+                try this.need("mode");
+                continue;
+            }
+            discard this.step();
+            discard this.eat("no");
+            discard this.eat("key");
+            if (!this.eat("update")) {
+                try this.need("share");
+            }
+            if (this.eat("of")) {
+                do {
+                    discard try this.path("a table");
+                } while (this.eat_sign(","));
+            }
+            discard this.eat("nowait") || this.eat_two("skip", "locked");
+        }
+    }
+
+    fn core(): !select_core {
+        int lo = this.now().lo;
+        select_core c = new select_core(lo, lo);
+        if (this.at_sign("(") && this.of != dialect.sqlite) {
+            discard this.step();
+            c.inner = try this.query();
+            try this.need_sign(")");
+            c.hi = this.last_end();
+            return c;
+        }
+        if (this.eat("values")) {
+            do {
+                discard this.of == dialect.mysql && this.eat("row");
+                c.rows.push(try this.value_row(false));
+            } while (this.eat_sign(","));
+            c.hi = this.last_end();
+            return c;
+        }
+        try this.need("select");
+        while (this.of == dialect.mysql && SELECT_WORDS.has(this.now().low)) {
+            discard this.step();
+        }
+        if (this.eat("distinct") || this.of == dialect.mysql && this.eat("distinctrow")) {
+            c.distinct = true;
+            if (this.of == dialect.postgres && this.eat("on")) {
+                discard try this.value_row(false);
+            }
+        } else {
+            discard this.eat("all");
+        }
+        while (this.of == dialect.mysql && SELECT_WORDS.has(this.now().low)) {
+            discard this.step();
+        }
+        if (this.of != dialect.postgres || !this.at("from")) {
+            c.items = try this.select_items();
+        }
+        if (this.eat("from") && !(this.of == dialect.mysql && this.eat("dual"))) {
+            c.from = try this.sources();
+        }
+        if (this.eat("where")) {
+            c.where = try this.expression();
+        }
+        if (this.eat("group")) {
+            try this.need("by");
+            c.group = try this.expressions();
+            discard this.eat_two("with", "rollup");
+        }
+        if (this.eat("having")) {
+            c.having = try this.expression();
+        }
+        if (this.at("window") && this.ahead(1).kind == token_kind.word) {
+            discard this.step();
+            do {
+                named n = try this.name("the name of a window");
+                try this.need("as");
+                c.windows[n.name.lower()] = try this.window_in();
+            } while (this.eat_sign(","));
+        }
+        c.hi = this.last_end();
+        return c;
+    }
+
+    // `(1, 2)`; with `fallback`, `default` may stand for a value.
+    fn value_row(bool fallback): !array<expr> {
+        try this.need_sign("(");
+        array<expr> out = [];
+        if (this.of == dialect.mysql && this.at_sign(")") && fallback) {
+            discard this.step();
+            return out;
+        }
+        do {
+            out.push(try this.value(fallback));
+        } while (this.eat_sign(","));
+        try this.need_sign(")");
+        return out;
+    }
+
+    fn value(bool fallback): !expr {
+        if (fallback && this.at("default") && this.of != dialect.sqlite && !this.sign_ahead(1, "(")) {
+            token x = this.step();
+            return new expr(expr_kind.word, x.lo, x.hi, "default");
+        }
+        return try this.expression();
+    }
+
+    fn select_items(): !array<select_item> {
+        array<select_item> out = [];
+        do {
+            int lo = this.now().lo;
+            expr e = try this.item();
+            ?named alias = e.kind == expr_kind.star ? null : try this.alias(false);
+            out.push(new select_item(e, alias, lo, this.last_end()));
+        } while (this.eat_sign(","));
+        return out;
+    }
+
+    // A value, `*` or `t.*`.
+    fn item(): !expr {
+        int lo = this.now().lo;
+        if (this.at_sign("*")) {
+            discard this.step();
+            return new expr(expr_kind.star, lo, this.last_end());
+        }
+        int n = 0;
+        while (this.is_name(this.ahead(n)) && this.sign_ahead(n + 1, ".")) {
+            n += 2;
+        }
+        if (n > 0 && this.sign_ahead(n, "*")) {
+            expr e = new expr(expr_kind.star, lo, this.ahead(n).hi);
+            for (int k = 0; k < n; k += 2) {
+                e.names.push(this.named_of(this.ahead(k)));
+            }
+            this.i += n + 1;
+            return e;
+        }
+        return try this.expression();
+    }
+
+    fn sources(): !array<source> {
+        array<source> out = [try this.one_source()];
+        while (true) {
+            if (this.eat_sign(",")) {
+                source s = try this.one_source();
+                s.join = join_kind.cross;
+                out.push(s);
+                continue;
+            }
+            token first = this.now();
+            bool natural = false;
+            bool any = false;
+            join_kind k = join_kind.inner;
+            if (this.eat("natural")) {
+                natural = true;
+                any = true;
+            }
+            if (this.at("left") || this.at("right") || this.at("full") && this.of != dialect.mysql) {
+                k = this.at("left") ? join_kind.left : (this.at("right") ? join_kind.right : join_kind.full);
+                discard this.step();
+                discard this.eat("outer");
+                any = true;
+            } elseif (this.eat("inner")) {
+                any = true;
+            } elseif (this.eat("cross")) {
+                k = join_kind.cross;
+                any = true;
+            } elseif (this.of == dialect.mysql && this.eat("straight_join")) {
+                source s = try this.one_source();
+                s.join = k;
+                try this.join_rule(s, first);
+                out.push(s);
+                continue;
+            }
+            if (any) {
+                try this.need("join");
+            } elseif (!this.eat("join")) {
+                return out;
+            }
+            source s = try this.one_source();
+            s.join = k;
+            s.natural = natural;
+            try this.join_rule(s, first);
+            out.push(s);
+        }
+    }
+
+    fn join_rule(source s, token first): !void {
+        if (this.eat("on")) {
+            s.on = try this.expression();
+        } elseif (this.eat("using")) {
+            s.using_columns = try this.name_list("a column");
+        } elseif (!s.natural && this.of != dialect.sqlite && s.join != join_kind.cross && (this.of == dialect.postgres || s.join != join_kind.inner)) {
+            return this.problem("this join needs `on` or `using`", first.lo, this.last_end());
+        }
+    }
+
+    fn one_source(): !source {
+        try this.go_in();
+        source s = try this.source_body();
+        this.deep--;
+        s.hi = this.last_end();
+        return s;
+    }
+
+    fn source_body(): !source {
+        source s = new source(this.now().lo, 0);
+        discard this.of != dialect.sqlite && this.eat("lateral");
+        if (this.at_sign("(")) {
+            int n = 1;
+            while (this.sign_ahead(n, "(")) {
+                n++;
+            }
+            bool query = this.at_ahead(n, "select") || this.at_ahead(n, "with") || this.at_ahead(n, "values");
+            if (query && (n == 1 || this.of != dialect.sqlite)) {
+                int from = this.i;
+                int was = this.deep;
+                discard this.step();
+                if (n > 1 && n <= 4) {
+                    // `((select …) x join …)` or `((select …) union …)`.
+                    if (q = this.query() is) {
+                        select_query: s.inner = this.at_sign(")") ? q : null;
+                        error: s.inner = null;
+                    }
+                } else {
+                    s.inner = try this.query();
+                }
+                if (s.inner is select_query) {
+                    try this.need_sign(")");
+                    try this.source_alias(s);
+                    if (s.alias is null && this.of == dialect.mysql) {
+                        return this.wrong("`as` and a name for this query");
+                    }
+                    return s;
+                }
+                this.i = from;
+                this.deep = was;
+            }
+            discard this.step();
+            s.nested = try this.sources();
+            try this.need_sign(")");
+            try this.source_alias(s);
+            return s;
+        }
+        array<named> path = try this.path("a table");
+        s.table = last_of(path);
+        s.schema = before_last(path);
+        if (this.at_sign("(")) {
+            s.call = try this.call(last_of(path), s.lo);
+        }
+        if (this.of == dialect.mysql && this.at("partition") && this.sign_ahead(1, "(")) {
+            discard this.step();
+            discard try this.name_list("a partition");
+        }
+        try this.source_alias(s);
+        // Hints about the index to take.
+        if (this.eat("indexed")) {
+            try this.need("by");
+            discard try this.name("an index");
+        } elseif (this.of == dialect.sqlite && this.eat_two("not", "indexed")) {
+            return s;
+        }
+        while (this.of == dialect.mysql && (this.at("use") || this.at("force") || this.at("ignore")) && (this.at_ahead(1, "index") || this.at_ahead(1, "key"))) {
+            this.i += 2;
+            if (this.eat("for")) {
+                discard this.eat("join") || this.eat_two("order", "by") || this.eat_two("group", "by");
+            }
+            try this.skip_parens();
+        }
+        return s;
+    }
+
+    fn source_alias(source s): !void {
+        s.alias = try this.alias(true);
+        if (s.alias is null && s.call is expr) {
+            discard this.eat_two("with", "ordinality");
+        }
+        if (s.alias is named && this.at_sign("(") && this.of != dialect.sqlite) {
+            s.columns = try this.name_list("a column");
+        }
+    }
+
+    fn order_by(): !array<order_item> {
+        try this.need("order");
+        try this.need("by");
+        array<order_item> out = [];
+        do {
+            expr e = try this.expression();
+            bool down = this.eat("desc");
+            if (!down) {
+                discard this.eat("asc");
+            }
+            out.push(new order_item(e, down));
+            if (this.of != dialect.mysql && this.eat("nulls")) {
+                if (!this.eat("first")) {
+                    try this.need("last");
+                }
+            }
+        } while (this.eat_sign(","));
+        return out;
+    }
+
+    // ------------------------------------------------- changing rows
+
+    fn insert(): !statement {
+        int lo = this.now().lo;
+        string how = this.step().low;
+        if (this.of == dialect.mysql) {
+            discard this.eat("low_priority") || this.eat("high_priority") || this.eat("delayed");
+            if (this.eat("ignore")) {
+                how += " or ignore";
+            }
+        } elseif (this.of == dialect.sqlite && this.eat("or")) {
+            how += " or " + try this.conflict_word();
+        }
+        if (!this.eat("into") && this.of != dialect.mysql) {
+            return this.wrong("`into`");
+        }
+        source table = try this.target_table();
+        insert_row s = new insert_row(lo, lo, table, how);
+        if (this.at_sign("(") && !this.at_ahead(1, "select") && !this.at_ahead(1, "with")) {
+            if (this.of == dialect.mysql && this.sign_ahead(1, ")")) {
+                this.i += 2;
+            } else {
+                s.columns = try this.name_list("a column");
+            }
+        }
+        if (this.of == dialect.postgres && this.eat("overriding")) {
+            discard this.eat("system") || this.eat("user");
+            try this.need("value");
+        }
+        if (this.eat("values") || this.of == dialect.mysql && this.eat("value")) {
+            do {
+                discard this.of == dialect.mysql && this.eat("row");
+                s.rows.push(try this.value_row(true));
+            } while (this.eat_sign(","));
+        } elseif (this.of != dialect.mysql && this.eat_two("default", "values")) {
+            s.rows.push([]);
+        } elseif (this.of == dialect.mysql && this.eat("set")) {
+            array<expr> row = [];
+            foreach (try this.set_list() as x) {
+                foreach (x.columns as c) {
+                    s.columns.push(last_of(c.names));
+                }
+                row.push(x.value);
+            }
+            s.rows.push(row);
+        } elseif (this.starts_query() || this.at_sign("(")) {
+            s.from = try this.query();
+        } else {
+            return this.wrong("`values` or `select`");
+        }
+        if (this.of == dialect.mysql && s.rows.length > 0 && this.eat("as")) {
+            s.table.alias = try this.name("a name for the new row");
+            if (this.at_sign("(")) {
+                discard try this.name_list("a column");
+            }
+        }
+        if (this.of == dialect.mysql && this.eat("on")) {
+            try this.need("duplicate");
+            try this.need("key");
+            try this.need("update");
+            s.changes = try this.set_list();
+        }
+        while (this.of != dialect.mysql && this.eat("on")) {
+            try this.on_conflict(s);
+        }
+        s.returning = try this.returning();
+        return s;
+    }
+
+    fn conflict_word(): !string {
+        foreach (["ignore", "replace", "abort", "fail", "rollback"] as w) {
+            if (this.eat(w)) {
+                return w;
+            }
+        }
+        return this.wrong("`ignore`, `replace`, `abort`, `fail` or `rollback`");
+    }
+
+    fn on_conflict(insert_row s): !void {
+        try this.need("conflict");
+        if (this.eat_sign("(")) {
+            do {
+                s.conflict.push(try this.expression());
+                discard this.eat("asc") || this.eat("desc");
+            } while (this.eat_sign(","));
+            try this.need_sign(")");
+            if (this.eat("where")) {
+                discard try this.expression();
+            }
+        } elseif (this.of == dialect.postgres && this.eat("on")) {
+            try this.need("constraint");
+            discard try this.name("a constraint");
+        }
+        try this.need("do");
+        if (this.eat("nothing")) {
+            return;
+        }
+        try this.need("update");
+        try this.need("set");
+        s.changes = try this.set_list();
+        if (this.eat("where")) {
+            s.where = try this.expression();
+        }
+    }
+
+    fn returning(): !array<select_item> {
+        if (this.eat("returning")) {
+            return try this.select_items();
+        }
+        return [];
+    }
+
+    // The table of `insert` and `update`: no joins, and `as` needs saying
+    // where a word could be one of SQL.
+    fn target_table(): !source {
+        source s = new source(this.now().lo, 0);
+        array<named> path = try this.path("a table");
+        s.table = last_of(path);
+        s.schema = before_last(path);
+        if (this.at("as") && !(this.of == dialect.mysql)) {
+            s.alias = try this.alias(true);
+        }
+        s.hi = this.last_end();
+        return s;
+    }
+
+    fn set_list(): !array<set_item> {
+        array<set_item> out = [];
+        do {
+            array<expr> columns = [];
+            int lo = this.now().lo;
+            if (this.of != dialect.mysql && this.eat_sign("(")) {
+                do {
+                    columns.push(try this.set_column());
+                } while (this.eat_sign(","));
+                try this.need_sign(")");
+            } else {
+                columns.push(try this.set_column());
+            }
+            if (!(this.of == dialect.mysql && this.eat_sign(":="))) {
+                try this.need_sign("=");
+            }
+            if (columns.length > 1 && this.at_sign("(") && !this.at_ahead(1, "select") && !this.at_ahead(1, "with")) {
+                expr row = new expr(expr_kind.row, lo, lo);
+                row.args = try this.value_row(true);
+                row.hi = this.last_end();
+                out.push(new set_item(columns, row));
+            } else {
+                out.push(new set_item(columns, try this.value(true)));
+            }
+        } while (this.eat_sign(","));
+        return out;
+    }
+
+    fn set_column(): !expr {
+        int lo = this.now().lo;
+        expr e = new expr(expr_kind.column, lo, lo);
+        e.names = try this.path("a column");
+        e.hi = this.last_end();
+        return e;
+    }
+
+    fn update(): !statement {
+        int lo = this.step().lo;
+        if (this.of == dialect.mysql) {
+            discard this.eat("low_priority");
+            discard this.eat("ignore");
+        } elseif (this.of == dialect.sqlite && this.eat("or")) {
+            discard try this.conflict_word();
+        }
+        array<source> tables = [];
+        if (this.of == dialect.mysql) {
+            tables = try this.sources();
+        } else {
+            discard this.of == dialect.postgres && this.eat("only");
+            tables.push(try this.one_source());
+        }
+        update_rows s = new update_rows(lo, lo, tables);
+        try this.need("set");
+        s.changes = try this.set_list();
+        if (this.of != dialect.mysql && this.eat("from")) {
+            s.from = try this.sources();
+        }
+        if (this.eat("where")) {
+            s.where = try this.expression();
+        }
+        if (this.of == dialect.mysql) {
+            if (this.at("order")) {
+                s.order = try this.order_by();
+            }
+            if (this.eat("limit")) {
+                s.limit = try this.expression();
+            }
+        } else {
+            s.returning = try this.returning();
+        }
+        return s;
+    }
+
+    fn delete(): !statement {
+        int lo = this.step().lo;
+        array<named> only = [];
+        if (this.of == dialect.mysql) {
+            discard this.eat("low_priority");
+            discard this.eat("quick");
+            discard this.eat("ignore");
+            if (!this.at("from")) {
+                do {
+                    array<named> path = try this.path("a table");
+                    only.push(last_of(path));
+                    if (this.eat_sign(".")) {
+                        try this.need_sign("*");
+                    }
+                } while (this.eat_sign(","));
+            }
+        }
+        try this.need("from");
+        discard this.of == dialect.postgres && this.eat("only");
+        array<source> tables = this.of == dialect.mysql ? try this.sources() : [this.of == dialect.sqlite ? try this.target_table() : try this.one_source()];
+        delete_rows s = new delete_rows(lo, lo, tables);
+        s.only = only;
+        if (this.of != dialect.sqlite && this.eat("using")) {
+            s.from = try this.sources();
+        }
+        if (this.eat("where")) {
+            s.where = try this.expression();
+        }
+        if (this.of == dialect.mysql) {
+            if (this.at("order")) {
+                s.order = try this.order_by();
+            }
+            if (this.eat("limit")) {
+                s.limit = try this.expression();
+            }
+        }
+        // MariaDB has it too.
+        s.returning = try this.returning();
+        return s;
+    }
+
+    // -------------------------------------------------------- tables
+
+    fn create(): !statement {
+        int from = this.i;
+        int lo = this.step().lo;
+        bool replaces = this.eat_two("or", "replace");
+        bool temporary = this.eat("temporary") || this.eat("temp");
+        discard this.of == dialect.postgres && this.eat("unlogged");
+        // `algorithm = …`, `definer = …` and `sql security …` of a view.
+        for (int n = 0; n < 12 && this.of == dialect.mysql && !this.at("table"); n++) {
+            if (this.at_ahead(n, "view")) {
+                this.i += n;
+                break;
+            }
+        }
+        bool table = this.at("table");
+        if (this.at("index") || (this.at("unique") || this.at("fulltext") || this.at("spatial")) && this.at_ahead(1, "index")) {
+            return try this.create_index(lo);
+        }
+        if (!table && !this.at("view")) {
+            if (!(this.of == dialect.postgres ? CREATE_WORDS_POSTGRES : CREATE_WORDS).has(this.now().low)) {
+                return this.wrong("`table`, `view`, `index` or `trigger`");
+            }
+            this.i = from;
+            return this.other();
+        }
+        discard this.step();
+        bool if_missing = false;
+        if (this.eat("if")) {
+            try this.need("not");
+            try this.need("exists");
+            if_missing = true;
+        }
+        array<named> path = try this.path(table ? "the name of the table" : "the name of the view");
+        named name = last_of(path);
+        ?named schema = before_last(path);
+        if (!table) {
+            create_view v = new create_view(lo, lo, name);
+            v.schema = schema;
+            v.replaces = replaces;
+            if (this.at_sign("(")) {
+                v.columns = try this.name_list("a column");
+            }
+            try this.need("as");
+            v.from = try this.query();
+            if (this.eat("with")) {
+                discard this.eat("cascaded") || this.eat("local");
+                try this.need("check");
+                try this.need("option");
+            }
+            return v;
+        }
+        create_table s = new create_table(lo, lo, name);
+        s.schema = schema;
+        s.if_missing = if_missing;
+        s.temporary = temporary;
+        if (this.eat("like")) {
+            s.like = last_of(try this.path("a table"));
+            return s;
+        }
+        if (this.at_sign("(") && this.at_ahead(1, "like")) {
+            this.i += 2;
+            s.like = last_of(try this.path("a table"));
+            while (this.eat("including") || this.eat("excluding")) {
+                discard this.step();
+            }
+            try this.need_sign(")");
+            return s;
+        }
+        if (this.at_sign("(") && !this.at_ahead(1, "select")) {
+            discard this.step();
+            do {
+                if (this.starts_key()) {
+                    s.keys.push(try this.key());
+                } else {
+                    s.columns.push(try this.column(s));
+                }
+            } while (this.eat_sign(","));
+            try this.need_sign(")");
+        }
+        try this.table_options(s);
+        discard this.of == dialect.mysql && (this.eat("ignore") || this.eat("replace"));
+        if (this.eat("as") || this.of == dialect.mysql && (this.starts_query() || this.at_sign("("))) {
+            s.from = try this.query();
+        }
+        if (s.columns.length == 0 && s.from is null) {
+            return this.wrong("`(` and the columns of the table");
+        }
+        return s;
+    }
+
+    fn create_index(int lo): !statement {
+        bool unique = this.at("unique");
+        if (!this.at("index")) {
+            discard this.step();
+        }
+        try this.need("index");
+        discard this.of == dialect.postgres && this.eat("concurrently");
+        if (this.eat("if")) {
+            try this.need("not");
+            try this.need("exists");
+        }
+        ?named name = null;
+        if (this.of != dialect.postgres || !this.at("on")) {
+            name = last_of(try this.path("the name of the index"));
+        }
+        if (this.of == dialect.mysql && this.eat("using")) {
+            discard this.step();
+        }
+        try this.need("on");
+        discard this.of == dialect.postgres && this.eat("only");
+        named table = last_of(try this.path("a table"));
+        if (this.of == dialect.postgres && this.eat("using")) {
+            discard this.step();
+        }
+        array<named> columns = try this.key_columns();
+        if (this.of == dialect.mysql) {
+            try this.key_options();
+        } else {
+            if (this.of == dialect.postgres && this.eat("include")) {
+                discard try this.name_list("a column");
+            }
+            if (this.of == dialect.postgres && this.at("with") && this.sign_ahead(1, "(")) {
+                discard this.step();
+                try this.skip_parens();
+            }
+            if (this.eat("where")) {
+                discard try this.expression();
+            }
+        }
+        return new create_index(lo, lo, name, table, columns, unique);
+    }
+
+    // Whether what comes between the commas of a table is a key and no
+    // column.
+    fn starts_key(): bool {
+        token x = this.now();
+        if (x.kind != token_kind.word) {
+            return false;
+        }
+        if (this.of == dialect.mysql && (x.low == "key" || x.low == "index" || x.low == "fulltext" || x.low == "spatial")) {
+            return true;
+        }
+        return x.low == "constraint" || x.low == "primary" || x.low == "unique" || x.low == "foreign" || x.low == "check" || x.low == "exclude" && this.of == dialect.postgres;
+    }
+
+    fn key(): !key_def {
+        int lo = this.now().lo;
+        ?named name = null;
+        if (this.eat("constraint") && this.is_name(this.now())) {
+            name = this.named_of(this.step());
+        }
+        key_kind k = key_kind.plain;
+        bool excludes = false;
+        if (this.eat("primary")) {
+            try this.need("key");
+            k = key_kind.primary;
+        } elseif (this.eat("unique")) {
+            k = key_kind.unique;
+        } elseif (this.eat("foreign")) {
+            try this.need("key");
+            k = key_kind.foreign;
+        } elseif (this.eat("check")) {
+            k = key_kind.check;
+        } elseif (this.eat("exclude")) {
+            excludes = true;
+            k = key_kind.check;
+            while (!this.at_sign("(") && this.now().kind != token_kind.end) {
+                discard this.step();
+            }
+        } elseif (this.of == dialect.mysql) {
+            discard this.eat("fulltext") || this.eat("spatial");
+        } else {
+            return this.wrong("`primary key`, `unique`, `foreign key` or `check`");
+        }
+        key_def d = new key_def(k, lo, lo);
+        if (k == key_kind.check) {
+            if (this.at_sign("(") && !excludes) {
+                discard this.step();
+                d.rule = try this.expression();
+                try this.need_sign(")");
+            } else {
+                try this.skip_parens();
+            }
+            if (this.of == dialect.sqlite && this.eat_two("on", "conflict")) {
+                discard try this.conflict_word();
+            }
+            if (this.of == dialect.mysql) {
+                discard this.eat("not");
+                discard this.eat("enforced");
+            }
+        } else {
+            if (this.of == dialect.mysql) {
+                discard this.eat("key") || this.eat("index");
+                if (this.is_name(this.now()) && !this.at("using")) {
+                    name = name ?? this.named_of(this.step());
+                }
+                if (this.eat("using")) {
+                    discard this.step();
+                }
+            }
+            d.columns = try this.key_columns();
+            if (k == key_kind.foreign) {
+                d.target = try this.references();
+            }
+            try this.key_options();
+        }
+        d.name = name;
+        d.hi = this.last_end();
+        return d;
+    }
+
+    // The columns of a key; one that is an expression has no name here.
+    fn key_columns(): !array<named> {
+        try this.need_sign("(");
+        array<named> out = [];
+        do {
+            expr e = try this.expression();
+            if (e.kind == expr_kind.collate) {
+                e = e.args.get(0) ?? e;
+            }
+            if (e.kind == expr_kind.column) {
+                out.push(last_of(e.names));
+            } elseif (e.kind == expr_kind.call && e.args.length == 1 && (e.args.get(0) ?? e).kind == expr_kind.whole) {
+                // `name(20)`: the first 20 characters.
+                out.push(named(name: e.text, lo: e.lo, hi: e.lo + e.text.length));
+            }
+            if (this.of == dialect.postgres && this.is_name(this.now())) {
+                // The class of the operators.
+                discard try this.path("a name");
+            }
+            discard this.eat("asc") || this.eat("desc");
+            if (this.of == dialect.postgres && this.eat("nulls") && !this.eat("first")) {
+                try this.need("last");
+            }
+        } while (this.eat_sign(","));
+        try this.need_sign(")");
+        return out;
+    }
+
+    fn key_options(): !void {
+        while (true) {
+            if (this.of == dialect.mysql && this.eat("using")) {
+                discard this.step();
+            } elseif (this.of == dialect.mysql && this.eat("comment")) {
+                discard this.step();
+            } elseif (this.of == dialect.mysql && this.eat("key_block_size")) {
+                discard this.eat_sign("=");
+                discard this.step();
+            } elseif (this.of == dialect.sqlite && this.eat_two("on", "conflict")) {
+                discard try this.conflict_word();
+            } elseif (!this.deferring()) {
+                return;
+            }
+        }
+    }
+
+    // `deferrable initially deferred`.
+    fn deferring(): bool {
+        if (this.at("not") && this.at_ahead(1, "deferrable") || this.at("initially")) {
+            this.i += 2;
+            return true;
+        }
+        return this.eat("deferrable");
+    }
+
+    fn references(): !references {
+        try this.need("references");
+        array<named> path = try this.path("a table");
+        array<named> columns = this.at_sign("(") ? try this.name_list("a column") : [];
+        while (true) {
+            if (this.at("on") && (this.at_ahead(1, "delete") || this.at_ahead(1, "update"))) {
+                this.i += 2;
+                if (!(this.eat("cascade") || this.eat("restrict") || this.eat_two("set", "null") || this.eat_two("set", "default") || this.eat_two("no", "action"))) {
+                    return this.wrong("`cascade`, `restrict`, `set null`, `set default` or `no action`");
+                }
+            } elseif (this.eat("match")) {
+                discard this.step();
+            } elseif (!this.deferring()) {
+                return new references(last_of(path), columns);
+            }
+        }
+    }
+
+    fn column(create_table s): !column_def {
+        int lo = this.now().lo;
+        named n = try this.name("a column");
+        type_name of = try this.type_of(true);
+        column_def c = new column_def(n, of, lo, lo);
+        if (of.name == "serial" || of.name == "bigserial" || of.name == "smallserial") {
+            c.automatic = true;
+            c.nullable = false;
+        }
+        while (true) {
+            if (this.eat("constraint")) {
+                discard try this.name("the name of the constraint");
+                continue;
+            }
+            if (!(try this.column_rule(c))) {
+                break;
+            }
+        }
+        c.hi = this.last_end();
+        return c;
+    }
+
+    // One thing after the type of a column; false when there is none.
+    fn column_rule(column_def c): !bool {
+        bool my = this.of == dialect.mysql;
+        bool lite = this.of == dialect.sqlite;
+        if (this.at("not") && this.at_ahead(1, "null") || this.at("null")) {
+            c.nullable = !this.eat("not");
+            discard this.step();
+            try this.on_conflict_word();
+        } elseif (this.at("primary") || my && this.at("key")) {
+            discard this.eat("primary");
+            try this.need("key");
+            c.primary = true;
+            discard this.eat("asc") || this.eat("desc");
+            try this.on_conflict_word();
+        } elseif (this.eat("unique")) {
+            discard my && this.eat("key");
+            c.unique = true;
+            try this.on_conflict_word();
+        } elseif (my && this.eat("auto_increment") || lite && this.eat("autoincrement")) {
+            c.automatic = true;
+        } elseif (this.eat("default")) {
+            c.fallback = try this.fallback();
+        } elseif (my && this.at("on") && this.at_ahead(1, "update")) {
+            this.i += 2;
+            discard try this.expression();
+        } elseif (this.eat("collate")) {
+            discard this.step();
+        } elseif (my && (this.eat_two("character", "set") || this.eat("charset"))) {
+            discard this.step();
+        } elseif (my && this.eat("comment")) {
+            if (this.now().kind != token_kind.text) {
+                return this.wrong("the text of the comment");
+            }
+            c.comment = this.step().value;
+        } elseif (this.at("references")) {
+            c.target = try this.references();
+        } elseif (this.eat("check")) {
+            try this.need_sign("(");
+            c.rule = try this.expression();
+            try this.need_sign(")");
+        } elseif (this.at("generated") || this.at("as")) {
+            if (this.eat("generated")) {
+                if (!this.eat("always")) {
+                    try this.need("by");
+                    try this.need("default");
+                }
+            }
+            try this.need("as");
+            if (this.of == dialect.postgres && this.eat("identity")) {
+                c.automatic = true;
+                c.nullable = false;
+                if (this.at_sign("(")) {
+                    try this.skip_parens();
+                }
+            } else {
+                try this.need_sign("(");
+                c.generated = try this.expression();
+                try this.need_sign(")");
+                discard this.eat("stored") || this.eat("virtual") || this.eat("persistent");
+            }
+        } elseif (my && (this.eat("invisible") || this.eat("visible"))) {
+            return true;
+        } else {
+            return this.deferring();
+        }
+        return true;
+    }
+
+    fn on_conflict_word(): !void {
+        if (this.of == dialect.sqlite && this.eat_two("on", "conflict")) {
+            discard try this.conflict_word();
+        }
+    }
+
+    // What follows `default`: a value without operators, or any in
+    // parentheses. PostgreSQL takes any.
+    fn fallback(): !expr {
+        if (this.of == dialect.postgres) {
+            return try this.expression_at(UNARY_POWER);
+        }
+        return try this.prefix();
+    }
+
+    fn type_of(bool of_column): !type_name {
+        token x = this.now();
+        bool lite = this.of == dialect.sqlite;
+        array<string> words = [];
+        array<string> args = [];
+        bool unsigned = false;
+        bool list = false;
+        if (lite) {
+            while ((this.is_name(this.now()) || this.now().kind == token_kind.text) && !(this.at("generated") && this.at_ahead(1, "always"))) {
+                words.push(this.step().value.lower());
+            }
+            if (words.length == 0 && !of_column) {
+                return this.wrong("a type");
+            }
+        } else {
+            if (x.kind != token_kind.word && x.kind != token_kind.quoted) {
+                return this.wrong("a type");
+            }
+            string first = this.step().value.lower();
+            words.push(first);
+            while (this.of == dialect.postgres && this.eat_sign(".")) {
+                words = [(try this.name_after_dot("a type")).name.lower()];
+            }
+            array<string> more = if (first ==) {
+                "double": ["precision"];
+                "character", "char", "bit", "nchar": ["varying"];
+                "long": ["varchar", "varbinary"];
+                "national": ["varchar", "character", "char"];
+                default: [];
+            }
+            foreach (more as w) {
+                if (this.eat(w)) {
+                    words.push(w);
+                }
+            }
+        }
+        if (this.at_sign("(") && words.length > 0) {
+            discard this.step();
+            do {
+                bool minus = this.eat_sign("-");
+                token a = this.now();
+                if (a.kind != token_kind.number && a.kind != token_kind.text && a.kind != token_kind.word) {
+                    return this.wrong("a length");
+                }
+                args.push((minus ? "-" : "") + this.step().value);
+            } while (this.eat_sign(","));
+            try this.need_sign(")");
+        }
+        if (this.of == dialect.mysql) {
+            while (true) {
+                if (this.eat("unsigned")) {
+                    unsigned = true;
+                } elseif (this.eat("zerofill")) {
+                    unsigned = true;
+                } elseif (this.eat_two("character", "set") || this.eat_two("char", "set") || this.eat("charset") || this.at("collate") && of_column && this.eat("collate")) {
+                    discard this.step();
+                } elseif (!(this.eat("signed") || this.eat("binary") || ((words.get(0) ?? "") == "unsigned" || (words.get(0) ?? "") == "signed") && (this.eat("integer") || this.eat("int")))) {
+                    break;
+                }
+            }
+        }
+        if (this.of == dialect.postgres) {
+            if (((words.get(0) ?? "") == "timestamp" || (words.get(0) ?? "") == "time") && (this.at("with") || this.at("without")) && this.at_ahead(1, "time")) {
+                if (this.at("with")) {
+                    words.push("with time zone");
+                }
+                this.i += 3;
+            }
+            while (this.at_sign("[")) {
+                discard this.step();
+                discard this.now().kind == token_kind.number && this.step().hi > 0;
+                try this.need_sign("]");
+                list = true;
+            }
+            if (this.eat("array")) {
+                list = true;
+            }
+        }
+        return type_name(name: words.join(" "), args: args, unsigned: unsigned, list: list, lo: x.lo, hi: words.length == 0 ? x.lo : this.last_end());
+    }
+
+    // What follows the `)` of a table: `engine = InnoDB`, `strict` and so on.
+    fn table_options(create_table s): !void {
+        while (this.now().kind == token_kind.word && !this.at("as") && !this.at("select") && !this.at("with") && !this.at("ignore") && !this.at("replace") || this.at_sign(",")) {
+            if (this.of == dialect.sqlite) {
+                if (this.eat_two("without", "rowid")) {
+                    s.without_rowid = true;
+                } elseif (!this.eat("strict") && !this.eat_sign(",")) {
+                    return this.wrong("`without rowid`, `strict` or the end of the statement");
+                }
+            } elseif (this.eat("comment")) {
+                discard this.eat_sign("=");
+                if (this.now().kind != token_kind.text) {
+                    return this.wrong("the text of the comment");
+                }
+                s.comment = this.step().value;
+            } elseif (this.eat("partition")) {
+                this.skip_body(false);
+            } elseif (this.at_sign("(")) {
+                try this.skip_parens();
+            } else {
+                discard this.step();
+                discard this.eat_sign("=");
+                if (this.now().kind != token_kind.end && !this.at_sign(";") && this.now().kind != token_kind.word) {
+                    if (this.at_sign("(")) {
+                        try this.skip_parens();
+                    } else {
+                        discard this.step();
+                    }
+                }
+            }
+        }
+        if (this.of == dialect.postgres && this.at("with") && this.sign_ahead(1, "(")) {
+            discard this.step();
+            try this.skip_parens();
+        }
+    }
+
+    fn drop(): !statement {
+        int lo = this.step().lo;
+        bool view = this.step().low == "view";
+        bool if_exists = false;
+        if (this.eat("if")) {
+            try this.need("exists");
+            if_exists = true;
+        }
+        array<named> names = [];
+        do {
+            names.push(last_of(try this.path(view ? "a view" : "a table")));
+        } while (this.eat_sign(","));
+        discard this.eat("cascade") || this.eat("restrict");
+        return new drop_table(lo, lo, names, view, if_exists);
+    }
+
+    // `rename table a to b`; of several, a change for each but one statement
+    // can only name one table, so they are taken one by one.
+    fn rename(): !statement {
+        int lo = this.now().lo;
+        this.i += 2;
+        named from = last_of(try this.path("a table"));
+        try this.need("to");
+        alter_table s = new alter_table(lo, lo, from);
+        table_change c = new table_change(change_kind.rename_table, from.lo, from.hi);
+        c.new_name = last_of(try this.path("the new name"));
+        c.hi = this.last_end();
+        s.changes.push(c);
+        if (this.at_sign(",")) {
+            return this.problem("rename one table at a time here", this.now().lo, this.now().hi);
+        }
+        return s;
+    }
+
+    fn alter(): !statement {
+        int lo = this.now().lo;
+        this.i += 2;
+        if (this.eat("if")) {
+            try this.need("exists");
+        }
+        discard this.of == dialect.postgres && this.eat("only");
+        array<named> path = try this.path("a table");
+        alter_table s = new alter_table(lo, lo, last_of(path));
+        s.schema = before_last(path);
+        create_table holder = new create_table(lo, lo, last_of(path));
+        do {
+            try this.change(s, holder);
+        } while (this.of != dialect.sqlite && this.eat_sign(","));
+        return s;
+    }
+
+    fn change(alter_table s, create_table holder): !void {
+        int lo = this.now().lo;
+        table_change c = new table_change(change_kind.other, lo, lo);
+        if (this.eat("add")) {
+            if (this.starts_key()) {
+                c = new table_change(change_kind.add_key, lo, lo);
+                c.key = try this.key();
+            } else {
+                discard this.eat("column");
+                if (this.eat("if")) {
+                    try this.need("not");
+                    try this.need("exists");
+                }
+                if (this.of == dialect.mysql && this.eat_sign("(")) {
+                    do {
+                        table_change more = new table_change(change_kind.add_column, lo, lo);
+                        more.column = try this.column(holder);
+                        more.hi = this.last_end();
+                        s.changes.push(more);
+                    } while (this.eat_sign(","));
+                    try this.need_sign(")");
+                    return;
+                }
+                c = new table_change(change_kind.add_column, lo, lo);
+                c.column = try this.column(holder);
+                try this.place(c);
+            }
+        } elseif (this.eat("drop")) {
+            if (this.at("primary") || this.at("foreign") || this.at("constraint") || this.at("check") || this.of == dialect.mysql && (this.at("key") || this.at("index"))) {
+                c = new table_change(change_kind.drop_key, lo, lo);
+                bool primary = this.step().low == "primary";
+                discard this.eat("key");
+                if (!primary) {
+                    if (this.eat("if")) {
+                        try this.need("exists");
+                    }
+                    c.name = try this.name("the name of the key");
+                }
+            } else {
+                discard this.eat("column");
+                if (this.eat("if")) {
+                    try this.need("exists");
+                }
+                c = new table_change(change_kind.drop_column, lo, lo);
+                c.name = try this.name("a column");
+            }
+            discard this.eat("cascade") || this.eat("restrict");
+        } elseif (this.of == dialect.mysql && (this.at("modify") || this.at("change"))) {
+            bool renames = this.step().low == "change";
+            discard this.eat("column");
+            c = new table_change(change_kind.replace_column, lo, lo);
+            if (renames) {
+                c.name = try this.name("a column");
+            }
+            column_def d = try this.column(holder);
+            c.column = d;
+            if (!renames) {
+                c.name = d.name;
+            }
+            try this.place(c);
+        } elseif (this.eat("rename")) {
+            if (this.eat("to") || this.of == dialect.mysql && this.eat("as")) {
+                c = new table_change(change_kind.rename_table, lo, lo);
+            } elseif (this.of != dialect.sqlite && (this.eat("index") || this.eat("key") || this.eat("constraint"))) {
+                discard try this.name("a name");
+                try this.need("to");
+            } else {
+                discard this.eat("column");
+                c = new table_change(change_kind.rename_column, lo, lo);
+                c.name = try this.name("a column");
+                try this.need("to");
+            }
+            c.new_name = last_of(try this.path("the new name"));
+        } elseif (this.of != dialect.sqlite && this.eat("alter") && !this.at("index")) {
+            discard this.eat("column");
+            named n = try this.name("a column");
+            c = try this.change_column(lo, n);
+        } elseif (this.of == dialect.sqlite) {
+            return this.wrong("`add`, `drop` or `rename`");
+        } else {
+            // Something that changes no column, as `engine = InnoDB`.
+            while (this.now().kind != token_kind.end && !this.at_sign(";") && !this.at_sign(",")) {
+                if (this.at_sign("(")) {
+                    try this.skip_parens();
+                } else {
+                    discard this.step();
+                }
+            }
+        }
+        c.hi = this.last_end();
+        s.changes.push(c);
+    }
+
+    // `first` or `after name`.
+    fn place(table_change c): !void {
+        if (this.of != dialect.mysql) {
+            return;
+        }
+        if (this.eat("first")) {
+            c.first = true;
+        } elseif (this.eat("after")) {
+            c.after = try this.name("a column");
+        }
+    }
+
+    fn change_column(int lo, named n): !table_change {
+        table_change c = new table_change(change_kind.other, lo, lo);
+        if (this.eat_two("set", "default")) {
+            c = new table_change(change_kind.set_default, lo, lo);
+            c.value = try this.expression();
+        } elseif (this.eat_two("drop", "default")) {
+            c = new table_change(change_kind.drop_default, lo, lo);
+        } elseif (this.of == dialect.postgres && (this.eat("type") || this.at("set") && this.at_ahead(1, "data"))) {
+            if (this.eat("set")) {
+                discard this.step();
+                try this.need("type");
+            }
+            c = new table_change(change_kind.set_type, lo, lo);
+            c.of = try this.type_of(false);
+            if (this.eat("collate")) {
+                discard this.step();
+            }
+            if (this.eat("using")) {
+                discard try this.expression();
+            }
+        } elseif (this.at("set") && this.at_ahead(1, "not") || this.at("drop") && this.at_ahead(1, "not")) {
+            c = new table_change(this.at("set") ? change_kind.set_not_null : change_kind.drop_not_null, lo, lo);
+            this.i += 2;
+            try this.need("null");
+        } else {
+            while (this.now().kind != token_kind.end && !this.at_sign(";") && !this.at_sign(",")) {
+                discard this.step();
+            }
+        }
+        c.name = n;
+        return c;
+    }
+
+    // Gives what a `--` comment says to the column, or the table, that it
+    // follows on the same line.
+    fn notes(array<statement> all) {
+        foreach (all as s) {
+            if (s is create_table) {
+                int from = s.name.hi;
+                if (s.comment == "") {
+                    ?column_def first = s.columns.get(0);
+                    s.comment = first is column_def ? this.note_after(from, first.lo) : "";
+                }
+                foreach (s.columns as i => c) {
+                    if (c.comment == "") {
+                        ?column_def next = s.columns.get(i + 1);
+                        c.comment = this.note_after(c.hi, next is column_def ? next.lo : this.b.length);
+                    }
+                }
+            }
+        }
+    }
+
+    fn note_after(int from, int to): string {
+        foreach (this.comments as c) {
+            if (c.lo >= from && c.lo < to) {
+                string between = this.said(from, c.lo);
+                if (between.contains("\n") || between.replace(",", "").replace("(", "").trim() != "" || !this.said(c.lo, c.hi).starts_with("--")) {
+                    return "";
+                }
+                return this.said(c.lo + 2, c.hi).trim();
+            }
+        }
+        return "";
+    }
+
+    // -------------------------------------------------------- values
+
+    fn expressions(): !array<expr> {
+        array<expr> out = [];
+        do {
+            out.push(try this.expression());
+        } while (this.eat_sign(","));
+        return out;
+    }
+
+    fn expression(): !expr {
+        return try this.expression_at(0);
+    }
+
+    // A value whose operators bind at least as strongly as `power`.
+    fn expression_at(int power): !expr {
+        try this.go_in();
+        if (power > 30 && this.at("not") && this.of != dialect.sqlite) {
+            return this.wrong("a value, or `not` and what follows it in parentheses");
+        }
+        expr left = try this.prefix();
+        int highest = 200;
+        while (true) {
+            ?operation op = this.operation();
+            if (op is operation && op.power >= power && op.power <= highest) {
+                left = try this.after(left, op);
+                if (this.of == dialect.mysql && op.power <= 45) {
+                    // `a is null + 1` is no SQL there.
+                    highest = op.power;
+                }
+                if (this.of == dialect.postgres && (op.power == 40 || op.power == 45)) {
+                    ?operation next = this.operation();
+                    if (next is operation && next.power == op.power) {
+                        return this.problem("`" + op.text + "` and `" + next.text + "` need parentheses here, which say what goes first", this.now().lo, this.now().hi);
+                    }
+                }
+            } else {
+                this.deep--;
+                return left;
+            }
+        }
+    }
+
+    // The operator that comes next.
+    fn operation(): ?operation {
+        token x = this.now();
+        if (x.kind == token_kind.sign) {
+            int p = this.sign_power(x.value);
+            return p > 0 ? operation(text: x.value, power: p) : null;
+        }
+        if (x.kind != token_kind.word) {
+            return null;
+        }
+        bool my = this.of == dialect.mysql;
+        bool lite = this.of == dialect.sqlite;
+        bool pg = this.of == dialect.postgres;
+        int among = lite ? 40 : 45;
+        string n = this.ahead(1).low;
+        return if (x.low ==) {
+            "or": operation(text: "or", power: 10);
+            "and": operation(text: "and", power: 20);
+            "xor": my ? operation(text: "xor", power: 15) : null;
+            "div", "mod": my ? operation(text: x.low, power: 80) : null;
+            "is": n == "not" ? (this.at_ahead(2, "distinct") ? operation(text: "is not distinct from", power: pg ? 35 : 40, length: 4) : operation(text: "is not", power: pg ? 35 : 40, length: 2)) : (n == "distinct" ? operation(text: "is distinct from", power: pg ? 35 : 40, length: 3) : operation(text: "is", power: pg ? 35 : 40));
+            "in", "between", "like": operation(text: x.low, power: among);
+            "regexp": pg ? null : operation(text: "regexp", power: among);
+            "rlike": my ? operation(text: "regexp", power: among) : null;
+            "glob", "match": lite ? operation(text: x.low, power: among) : null;
+            "ilike": pg ? operation(text: "ilike", power: among) : null;
+            "similar": pg ? operation(text: "similar to", power: among, length: 2) : null;
+            "overlaps": pg ? operation(text: "overlaps", power: among) : null;
+            "sounds": my && n == "like" ? operation(text: "sounds like", power: among, length: 2) : null;
+            "isnull": my ? null : operation(text: "isnull", power: pg ? 35 : 40);
+            "notnull": my ? null : operation(text: "notnull", power: pg ? 35 : 40);
+            "not": n == "null" && lite ? operation(text: "notnull", power: 40, length: 2) : (NOT_WORDS.has(n) && (n != "ilike" && n != "similar" || pg) ? operation(text: n == "rlike" ? "not regexp" : (n == "similar" ? "not similar to" : "not " + n), power: among, length: n == "similar" ? 3 : 2) : null);
+            "collate": operation(text: "collate", power: 100);
+            "at": pg && n == "time" ? operation(text: "at time zone", power: 87, length: 3) : null;
+            default: null;
+        }
+    }
+
+    // How strongly a sign binds; 0 when it is no operator between values.
+    fn sign_power(string s): int {
+        if (this.of == dialect.sqlite) {
+            return if (s ==) {
+                "=", "==", "!=", "<>": 40;
+                "<", "<=", ">", ">=": 50;
+                "&", "|", "<<", ">>": 60;
+                "+", "-": 70;
+                "*", "/", "%": 80;
+                "||", "->", "->>": 90;
+                default: 0;
+            }
+        }
+        if (this.of == dialect.mysql) {
+            return if (s ==) {
+                ":=": 5;
+                "||": 10;
+                "&&": 20;
+                "=", "<=>", "!=", "<>", "<", "<=", ">", ">=": 40;
+                "|": 50;
+                "&": 55;
+                "<<", ">>": 60;
+                "+", "-": 70;
+                "*", "/", "%": 80;
+                "^": 85;
+                "->", "->>": 110;
+                default: 0;
+            }
+        }
+        return if (s ==) {
+            "=", "!=", "<>", "<", "<=", ">", ">=": 40;
+            "+", "-": 70;
+            "*", "/", "%": 80;
+            "^": 85;
+            "::", "[": 110;
+            "||", "->", "->>", "#>", "#>>", "@>", "<@", "&&", "@@", "~", "~*", "!~", "!~*", "&", "|", "#", "<<", ">>": 50;
+            default: 0;
+        }
+    }
+
+    // What follows an operator, put together with what came before it.
+    fn after(expr left, operation op): !expr {
+        token first = this.now();
+        this.i += op.length;
+        string w = op.text;
+        bool no = w.starts_with("not ");
+        string plain = no ? w.slice(4, w.length) : w;
+        if (w == "isnull" || w == "notnull") {
+            return this.made(expr_kind.unary, left.lo, w, [left]);
+        }
+        if (w == "is" || w == "is not") {
+            token x = this.now();
+            // In SQLite any value may follow, also `null + 1`.
+            if (this.of != dialect.sqlite) {
+                if (!IS_WORDS.has(x.low)) {
+                    return this.wrong("`null`, `true`, `false` or `unknown`");
+                }
+                discard this.step();
+                return this.made(expr_kind.binary, left.lo, w, [left, new expr(expr_kind.word, x.lo, x.hi, x.low)]);
+            }
+        }
+        if (w == "collate") {
+            named n = this.now().kind == token_kind.word || this.now().kind == token_kind.quoted || this.now().kind == token_kind.text ? this.named_of(this.step()) : try this.name("a collation");
+            return this.made(expr_kind.collate, left.lo, n.name, [left]);
+        }
+        if (w == "::") {
+            expr e = this.made(expr_kind.cast, left.lo, "", [left]);
+            e.of = try this.type_of(false);
+            e.hi = this.last_end();
+            return e;
+        }
+        if (w == "[") {
+            array<expr> args = [left];
+            if (!this.at_sign(":")) {
+                args.push(try this.expression());
+            }
+            if (this.eat_sign(":") && !this.at_sign("]")) {
+                args.push(try this.expression());
+            }
+            try this.need_sign("]");
+            return this.made(expr_kind.item, left.lo, "", args);
+        }
+        if (plain == "between") {
+            discard this.of == dialect.postgres && this.eat("symmetric");
+            expr low = try this.expression_at(this.of == dialect.sqlite ? 21 : (this.of == dialect.mysql ? op.power : op.power + 1));
+            try this.need("and");
+            expr high = try this.expression_at(this.of == dialect.mysql ? op.power : op.power + 1);
+            return this.made(expr_kind.between, left.lo, w, [left, low, high]);
+        }
+        if (plain == "in") {
+            return try this.in_list(left, w);
+        }
+        if (this.of != dialect.sqlite && (this.at("any") || this.at("some") || this.at("all")) && this.sign_ahead(1, "(")) {
+            expr e = new expr(expr_kind.any_of, this.now().lo, 0, this.now().low == "all" ? "all" : "any");
+            this.i += 2;
+            if (this.starts_query()) {
+                e.inner = try this.query();
+            } else {
+                e.args = [try this.expression()];
+            }
+            try this.need_sign(")");
+            e.hi = this.last_end();
+            return this.made(expr_kind.binary, left.lo, w, [left, e]);
+        }
+        expr right = try this.expression_at(op.power + 1);
+        array<expr> args = [left, right];
+        if ((plain == "like" || plain == "ilike" || plain == "similar to") && this.eat("escape")) {
+            args.push(try this.expression_at(op.power + 1));
+        }
+        if (w == "==") {
+            w = "=";
+        } elseif (w == "!=") {
+            w = "<>";
+        } elseif (w == "&&" && this.of == dialect.mysql) {
+            w = "and";
+        } elseif (w == "||" && this.of == dialect.mysql) {
+            w = "or";
+        }
+        discard first;
+        return this.made(expr_kind.binary, left.lo, w, args);
+    }
+
+    fn made(expr_kind k, int lo, string text, array<expr> args): expr {
+        expr e = new expr(k, lo, this.last_end(), text);
+        e.args = args;
+        return e;
+    }
+
+    fn in_list(expr left, string w): !expr {
+        expr e = new expr(expr_kind.in_list, left.lo, 0, w);
+        e.args = [left];
+        if (this.of == dialect.sqlite && !this.at_sign("(")) {
+            // `x in t`: the rows of a table.
+            source s = try this.target_table();
+            select_query q = new select_query(s.lo, s.hi);
+            select_core c = new select_core(s.lo, s.hi);
+            c.items = [new select_item(new expr(expr_kind.star, s.lo, s.hi), null, s.lo, s.hi)];
+            c.from = [s];
+            q.cores = [c];
+            e.inner = q;
+            e.hi = this.last_end();
+            return e;
+        }
+        try this.need_sign("(");
+        if (this.starts_query()) {
+            e.inner = try this.query();
+        } elseif (!(this.of == dialect.sqlite && this.at_sign(")"))) {
+            foreach (try this.expressions() as x) {
+                e.args.push(x);
+            }
+        }
+        try this.need_sign(")");
+        e.hi = this.last_end();
+        return e;
+    }
+
+    // A value with what stands before it, up to the first operator.
+    fn prefix(): !expr {
+        token x = this.now();
+        if (x.kind == token_kind.sign) {
+            if (x.value == "-" || x.value == "+" || x.value == "~" || x.value == "!" && this.of == dialect.mysql) {
+                discard this.step();
+                expr v = try this.expression_at(x.value == "~" && this.of == dialect.postgres ? 51 : UNARY_POWER);
+                return this.made(expr_kind.unary, x.lo, x.value, [v]);
+            }
+            if (x.value == "(") {
+                return try this.parens();
+            }
+            return this.wrong("a value");
+        }
+        if (x.kind == token_kind.number) {
+            discard this.step();
+            bool whole = !x.value.contains(".") && (x.value.lower().starts_with("0x") || !x.value.lower().contains("e"));
+            return new expr(whole ? expr_kind.whole : expr_kind.fraction, x.lo, x.hi, x.value);
+        }
+        if (x.kind == token_kind.text) {
+            string s = this.step().value;
+            // Texts that follow each other are one, but in SQLite.
+            while (this.of != dialect.sqlite && this.now().kind == token_kind.text) {
+                s += this.step().value;
+            }
+            return new expr(expr_kind.text, x.lo, this.last_end(), s);
+        }
+        if (x.kind == token_kind.blob || x.kind == token_kind.parameter || x.kind == token_kind.variable) {
+            discard this.step();
+            return new expr(x.kind == token_kind.blob ? expr_kind.blob : (x.kind == token_kind.parameter ? expr_kind.parameter : expr_kind.variable), x.lo, x.hi, x.value);
+        }
+        if (x.kind == token_kind.quoted) {
+            return try this.column_or_call();
+        }
+        if (x.kind == token_kind.word) {
+            return try this.word();
+        }
+        return this.wrong("a value");
+    }
+
+    fn parens(): !expr {
+        token open = this.now();
+        int n = 1;
+        while (this.sign_ahead(n, "(")) {
+            n++;
+        }
+        bool query = this.at_ahead(n, "select") || this.at_ahead(n, "with") || this.at_ahead(n, "values");
+        if (query && n <= 4) {
+            int from = this.i;
+            int was = this.deep;
+            discard this.step();
+            if (n == 1) {
+                select_query q = try this.query();
+                try this.need_sign(")");
+                expr e = this.made(expr_kind.query, open.lo, "", []);
+                e.inner = q;
+                return e;
+            }
+            // `((select 1) + 2)` or `((select 1) union …)`.
+            if (q = this.query() is) {
+                select_query: {
+                    if (this.eat_sign(")")) {
+                        expr e = this.made(expr_kind.query, open.lo, "", []);
+                        e.inner = q;
+                        return e;
+                    }
+                }
+                error: {}
+            }
+            this.i = from;
+            this.deep = was;
+        }
+        discard this.step();
+        array<expr> args = [try this.expression()];
+        while (this.eat_sign(",")) {
+            args.push(try this.expression());
+        }
+        try this.need_sign(")");
+        if (args.length > 1) {
+            return this.made(expr_kind.row, open.lo, "", args);
+        }
+        expr one = args.get(0) ?? this.made(expr_kind.word, open.lo, "null", []);
+        one.opens = open.lo;
+        return one;
+    }
+
+    // A value that starts with a word.
+    fn word(): !expr {
+        token x = this.now();
+        bool my = this.of == dialect.mysql;
+        bool lite = this.of == dialect.sqlite;
+        bool open = this.sign_ahead(1, "(");
+        if (x.low == "null" || (x.low == "true" || x.low == "false") && !this.sign_ahead(1, ".")) {
+            discard this.step();
+            return new expr(expr_kind.word, x.lo, x.hi, x.low);
+        }
+        if (x.low == "not") {
+            discard this.step();
+            expr v = try this.expression_at(30);
+            return this.made(expr_kind.unary, x.lo, "not", [v]);
+        }
+        if (x.low == "exists" && open) {
+            this.i += 2;
+            expr e = new expr(expr_kind.exists, x.lo, 0);
+            e.inner = try this.query();
+            try this.need_sign(")");
+            e.hi = this.last_end();
+            return e;
+        }
+        if (x.low == "case") {
+            return try this.case_when();
+        }
+        if (x.low == "cast" && open || my && x.low == "convert" && open) {
+            return try this.cast();
+        }
+        if (my && x.low == "binary" && !open) {
+            discard this.step();
+            expr v = try this.expression_at(UNARY_POWER);
+            return this.made(expr_kind.unary, x.lo, "binary", [v]);
+        }
+        if (!lite && x.low == "interval") {
+            return try this.interval();
+        }
+        if (!lite && x.low == "row" && open || this.of == dialect.postgres && x.low == "array" && this.sign_ahead(1, "[")) {
+            this.i += 2;
+            string shut = x.low == "row" ? ")" : "]";
+            array<expr> args = this.at_sign(shut) ? [] : try this.expressions();
+            try this.need_sign(shut);
+            return this.made(x.low == "row" ? expr_kind.row : expr_kind.list, x.lo, "", args);
+        }
+        if (!lite && (x.low == "date" || x.low == "time" || x.low == "timestamp") && this.ahead(1).kind == token_kind.text) {
+            discard this.step();
+            token v = this.step();
+            expr e = this.made(expr_kind.cast, x.lo, "", [new expr(expr_kind.text, v.lo, v.hi, v.value)]);
+            e.of = type_name(name: x.low, lo: x.lo, hi: x.hi);
+            return e;
+        }
+        if (!open && !this.sign_ahead(1, ".") && (NOW.has(x.low) || !lite && NOW_MORE.has(x.low))) {
+            discard this.step();
+            return new expr(expr_kind.call, x.lo, x.hi, x.low);
+        }
+        if (open && (!this.words.has(x.low) || CALL_WORDS.has(x.low) && !lite)) {
+            named n = this.named_of(this.step());
+            return try this.call(n, x.lo);
+        }
+        if (this.words.has(x.low)) {
+            return this.wrong("a value");
+        }
+        return try this.column_or_call();
+    }
+
+    fn column_or_call(): !expr {
+        int lo = this.now().lo;
+        array<named> path = try this.path("a column");
+        if (this.at_sign("(")) {
+            return try this.call(last_of(path), lo);
+        }
+        expr e = new expr(expr_kind.column, lo, this.last_end());
+        e.names = path;
+        return e;
+    }
+
+    fn case_when(): !expr {
+        token x = this.step();
+        expr e = new expr(expr_kind.case_when, x.lo, 0);
+        if (!this.at("when")) {
+            e.flag = true;
+            e.args.push(try this.expression());
+        }
+        if (!this.at("when")) {
+            return this.wrong("`when`");
+        }
+        while (this.eat("when")) {
+            e.args.push(try this.expression());
+            try this.need("then");
+            e.args.push(try this.expression());
+        }
+        if (this.eat("else")) {
+            e.other = true;
+            e.args.push(try this.expression());
+        }
+        try this.need("end");
+        e.hi = this.last_end();
+        return e;
+    }
+
+    fn cast(): !expr {
+        token x = this.step();
+        try this.need_sign("(");
+        expr v = try this.expression();
+        expr e = new expr(expr_kind.cast, x.lo, 0);
+        e.args = [v];
+        if (x.low == "convert" && this.eat("using")) {
+            // The same text in another character set.
+            token set_name = this.step();
+            e.of = type_name(name: "char", lo: set_name.lo, hi: set_name.hi);
+        } else {
+            if (x.low == "convert") {
+                try this.need_sign(",");
+            } else {
+                try this.need("as");
+            }
+            e.of = try this.type_of(false);
+        }
+        try this.need_sign(")");
+        e.hi = this.last_end();
+        return e;
+    }
+
+    fn interval(): !expr {
+        token x = this.now();
+        if (this.of == dialect.postgres) {
+            discard this.step();
+            if (this.now().kind != token_kind.text) {
+                return this.wrong("a text, as in `interval '1 day'`");
+            }
+            token v = this.step();
+            string unit = UNITS.has(this.now().low) ? this.step().low : "";
+            return this.made(expr_kind.interval, x.lo, unit, [new expr(expr_kind.text, v.lo, v.hi, v.value)]);
+        }
+        int from = this.i;
+        discard this.step();
+        expr v = try this.expression();
+        if (UNITS.has(this.now().low)) {
+            string unit = this.step().low;
+            return this.made(expr_kind.interval, x.lo, unit, [v]);
+        }
+        if (this.token_at(from + 1).value != "(") {
+            return this.wrong("a unit such as `day`");
+        }
+        // The function `interval(n, a, b)`.
+        this.i = from + 1;
+        return try this.call(this.named_of(x), x.lo);
+    }
+
+    // A function; the reading is at its `(`.
+    fn call(named name, int lo): !expr {
+        string n = name.name.lower();
+        expr e = new expr(expr_kind.call, lo, 0, n);
+        e.names = [name];
+        if (this.of == dialect.mysql && this.now().lo > name.hi && CLOSE_WORDS.has(n)) {
+            return this.problem("in MySQL no space may stand between `" + name.name + "` and its `(`", name.lo, this.now().hi);
+        }
+        try this.need_sign("(");
+        if (!this.at_sign(")")) {
+            try this.arguments(e, n);
+        }
+        try this.need_sign(")");
+        if (n == "match" && this.of == dialect.mysql && this.eat("against")) {
+            try this.need_sign("(");
+            // `in` belongs to the mode here.
+            e.args.push(try this.expression_at(50));
+            while (!this.at_sign(")") && this.now().kind == token_kind.word) {
+                discard this.step();
+            }
+            try this.need_sign(")");
+        }
+        if (this.of == dialect.postgres && this.eat_two("within", "group")) {
+            try this.need_sign("(");
+            e.order = try this.order_by();
+            try this.need_sign(")");
+        }
+        if (this.of != dialect.mysql && this.at("filter") && this.sign_ahead(1, "(")) {
+            this.i += 2;
+            try this.need("where");
+            e.filter = try this.expression();
+            try this.need_sign(")");
+        }
+        if ((this.at("ignore") || this.at("respect")) && this.at_ahead(1, "nulls")) {
+            this.i += 2;
+        }
+        if (this.at("over") && (this.sign_ahead(1, "(") || this.is_name(this.ahead(1)))) {
+            discard this.step();
+            if (this.at_sign("(")) {
+                e.over = try this.window_in();
+            } else {
+                window w = new window();
+                w.base = try this.name("a window");
+                e.over = w;
+            }
+        }
+        e.hi = this.last_end();
+        return e;
+    }
+
+    fn arguments(expr e, string n): !void {
+        bool my = this.of == dialect.mysql;
+        bool lite = this.of == dialect.sqlite;
+        if (n == "extract" && !lite) {
+            token unit = this.step();
+            try this.need("from");
+            e.args = [new expr(expr_kind.text, unit.lo, unit.hi, unit.value.lower()), try this.expression()];
+            return;
+        }
+        if (my && (n == "timestampdiff" || n == "timestampadd") && this.now().kind == token_kind.word) {
+            token unit = this.step();
+            e.args.push(new expr(expr_kind.text, unit.lo, unit.hi, unit.low));
+            try this.need_sign(",");
+        } elseif (n == "trim" && !lite) {
+            bool side = this.eat("both") || this.eat("leading") || this.eat("trailing");
+            if (side && this.eat("from")) {
+                e.args = [try this.expression()];
+                return;
+            }
+            expr first = try this.expression();
+            if (this.eat("from")) {
+                e.args = [try this.expression(), first];
+                return;
+            }
+            e.args.push(first);
+            if (!this.eat_sign(",")) {
+                return;
+            }
+        } elseif (n == "position" && !lite) {
+            // `in` stands between the two.
+            e.args.push(try this.expression_at(50));
+            try this.need("in");
+            e.args.push(try this.expression());
+            return;
+        }
+        if (this.eat("distinct")) {
+            e.distinct = true;
+        } else {
+            discard this.eat("all");
+        }
+        do {
+            discard this.of == dialect.postgres && this.eat("variadic");
+            if (this.at_sign("*")) {
+                token s = this.step();
+                e.args.push(new expr(expr_kind.star, s.lo, s.hi));
+            } elseif (this.of == dialect.postgres && this.is_name(this.now()) && this.sign_ahead(1, "=>")) {
+                this.i += 2;
+                e.args.push(try this.expression());
+            } else {
+                e.args.push(this.starts_query() ? try this.bare_query() : try this.expression());
+            }
+        } while (this.eat_sign(","));
+        if ((n == "substring" || n == "substr" || n == "overlay" || n == "mid") && !lite) {
+            while (this.eat("from") || this.eat("for") || this.eat("placing")) {
+                e.args.push(try this.expression());
+            }
+        }
+        if (my && (n == "char" || n == "convert") && this.eat("using")) {
+            discard this.step();
+        }
+        if (this.at("order")) {
+            e.order = try this.order_by();
+        }
+        if (my && this.eat("separator")) {
+            if (this.now().kind != token_kind.text) {
+                return this.wrong("the text of the separator");
+            }
+            discard this.step();
+        }
+        if (my && n == "group_concat" && this.eat("limit")) {
+            discard try this.expression();
+        }
+    }
+
+    // `array(select …)` of PostgreSQL.
+    fn bare_query(): !expr {
+        int lo = this.now().lo;
+        select_query q = try this.query();
+        expr e = this.made(expr_kind.query, lo, "", []);
+        e.inner = q;
+        return e;
+    }
+
+    // Where the rows that a window function looks at start or end.
+    fn frame_end(): !void {
+        if (this.eat_two("current", "row")) {
+            return;
+        }
+        if (!this.eat("unbounded")) {
+            discard try this.expression_at(50);
+        }
+        if (!this.eat("preceding") && !this.eat("following")) {
+            return this.wrong("`preceding` or `following`");
+        }
+    }
+
+    fn window_in(): !window {
+        window w = new window();
+        try this.need_sign("(");
+        if (this.is_name(this.now()) && !this.at("partition") && !this.at("rows") && !this.at("range") && !this.at("groups")) {
+            w.base = try this.name("a window");
+        }
+        if (this.eat("partition")) {
+            try this.need("by");
+            w.partition = try this.expressions();
+        }
+        if (this.at("order")) {
+            w.order = try this.order_by();
+        }
+        if (this.eat("rows") || this.eat("range") || this.of != dialect.mysql && this.eat("groups")) {
+            if (this.eat("between")) {
+                try this.frame_end();
+                try this.need("and");
+            }
+            try this.frame_end();
+            if (this.of != dialect.mysql && this.eat("exclude")) {
+                if (!(this.eat_two("no", "others") || this.eat_two("current", "row") || this.eat("group") || this.eat("ties"))) {
+                    return this.wrong("`no others`, `current row`, `group` or `ties`");
+                }
+            }
+        }
+        try this.need_sign(")");
+        return w;
+    }
+}
+
+// `-a || b` is `(-a) || b`.
+const int UNARY_POWER = 95;
+
+// What SQLite does not take as a name; asked of SQLite 3.53.
+static readonly set<string> SQLITE_WORDS = words(<:txt
+        add all alter and as autoincrement between case check collate commit constraint create default deferrable
+        delete distinct drop else escape except exists foreign from group having in index insert intersect into is
+        isnull join limit not nothing notnull null on or order primary references returning select set table then
+        to transaction union unique update using values when where
+    :>);
+
+// What it does not take as another name without `as`, besides.
+static readonly set<string> SQLITE_NO_ALIAS = words("cross full glob indexed inner left like match natural outer regexp right");
+
+// What MariaDB 10.11 does not take as a name.
+static readonly set<string> MYSQL_WORDS = words(<:txt
+        accessible add all alter analyze and as asc asensitive before between bigint binary blob both by call
+        cascade case change char character check collate column condition constraint continue convert create cross
+        cursor databases day_hour day_microsecond day_minute day_second dec decimal declare default delayed delete
+        desc describe deterministic distinct distinctrow div double drop dual each else elseif enclosed escaped
+        except exists exit explain fetch float float4 float8 for force foreign from fulltext grant group having
+        high_priority hour_microsecond hour_minute hour_second if ignore in index infile inner inout insensitive
+        insert int int1 int2 int3 int4 int8 integer intersect interval into is iterate join key keys kill leading
+        leave left like limit linear lines load lock long longblob longtext loop low_priority match maxvalue
+        mediumblob mediumint mediumtext middleint minute_microsecond minute_second mod modifies natural
+        no_write_to_binlog not null numeric offset on optimize optionally or order out outer outfile over
+        partition precision primary procedure purge range read read_write reads real recursive references regexp
+        release rename repeat replace require resignal restrict return returning revoke right rlike row_number
+        rows schemas second_microsecond select sensitive separator set show signal smallint spatial specific sql
+        sql_big_result sql_calc_found_rows sql_small_result sqlexception sqlstate sqlwarning ssl starting
+        straight_join table terminated then tinyblob tinyint tinytext to trailing trigger undo union unique unlock
+        unsigned update usage use using values varbinary varchar varcharacter varying when where while with write
+        xor year_month zerofill
+    :>);
+
+// What it does not take as another name, besides.
+static readonly set<string> MYSQL_NO_ALIAS = words(<:txt
+        current_date current_role current_time current_timestamp current_user false localtime localtimestamp true
+        utc_date utc_time utc_timestamp window
+    :>);
+
+// What PostgreSQL 16 does not take as the name of a column or a table.
+static readonly set<string> POSTGRES_WORDS = words(<:txt
+        all analyse analyze and any array as asc asymmetric authorization binary both case cast check collate
+        collation column concurrently constraint create cross current_catalog current_date current_role
+        current_schema current_time current_timestamp current_user default deferrable desc distinct do else end
+        except false fetch for foreign freeze from full grant group having ilike in initially inner intersect into
+        is isnull join lateral leading left like limit localtime localtimestamp natural not notnull null offset on
+        only or order outer overlaps placing primary references returning right select session_user similar some
+        symmetric system_user table tablesample then to trailing true union unique user using variadic verbose
+        when where window with
+    :>);
+
+// What it does not take as another name of a column without `as`.
+static readonly set<string> POSTGRES_NO_ALIAS = words(<:txt
+        array as char character create day except fetch filter for from grant group having hour intersect into
+        isnull limit minute month notnull offset on order over overlaps precision returning second to union
+        varying where window with within without year
+    :>);
+
+// The units of `interval 1 day`.
+static readonly set<string> UNITS = words(<:txt
+        day day_hour day_microsecond day_minute day_second hour hour_microsecond hour_minute hour_second
+        microsecond minute minute_microsecond minute_second month quarter second second_microsecond week year
+        year_month
+    :>);
+
+// Functions that are called without parentheses.
+static readonly set<string> NOW = words("current_date current_time current_timestamp");
+
+// And those that SQLite does not have.
+static readonly set<string> NOW_MORE = words(<:txt
+        current_catalog current_role current_schema current_user localtime localtimestamp session_user system_user
+        user utc_date utc_time utc_timestamp
+    :>);
+
+// Statements that are not looked into.
+static readonly set<string> STATEMENTS = words(<:txt
+        alter analyse analyze attach begin call check cluster comment commit copy create deallocate declare
+        delimiter desc describe detach do drop end execute explain flush grant handler kill load lock optimize
+        pragma prepare refresh reindex release repair reset revoke rollback savepoint set show start truncate
+        unlock use vacuum
+    :>);
+
+// What may follow `create`, besides a table, a view and an index.
+static readonly set<string> CREATE_WORDS = words(<:txt
+        aggregate algorithm database definer event function package procedure role schema sequence server sql
+        trigger user virtual
+    :>);
+
+// And in PostgreSQL.
+static readonly set<string> CREATE_WORDS_POSTGRES = words(<:txt
+        access aggregate cast collation constraint conversion database domain event extension foreign function
+        group language materialized operator policy procedure publication role rule schema sequence server
+        statistics subscription tablespace text trigger type user
+    :>);
+
+// Functions whose `(` MySQL wants right after the name.
+static readonly set<string> CLOSE_WORDS = words(<:txt
+        adddate bit_and bit_or bit_xor cast count curdate curtime date_add date_sub extract group_concat max mid
+        min now position session_user std stddev stddev_pop stddev_samp subdate substr substring sum sysdate
+        system_user trim var_pop var_samp variance
+    :>);
+
+// What MySQL takes after `select`.
+static readonly set<string> SELECT_WORDS = words(<:txt
+        high_priority sql_big_result sql_buffer_result sql_cache sql_calc_found_rows sql_no_cache sql_small_result
+        straight_join
+    :>);
+
+// What may follow `not` between two values.
+static readonly set<string> NOT_WORDS = words("between glob ilike in like match regexp rlike similar");
+
+// What may follow `is`.
+static readonly set<string> IS_WORDS = words("false null true unknown");
+
+// Words that are no names and yet are called.
+static readonly set<string> CALL_WORDS = words(<:txt
+        any array authorization binary char coalesce collation concat convert current_schema database default
+        extract format greatest if insert interval json_array json_object least left match mod normalize nullif
+        overlay position repeat replace right row_number schema substring trim values
+    :>);
+
+fn words(string list): set<string> {
+    set<string> out = set();
+    // One word, or none, from each part between white space.
+    foreach (list.replace("\n", " ").split(" ") as w) {
+        if (w != "") {
+            out.add(w);
+        }
+    }
+    return out;
+}

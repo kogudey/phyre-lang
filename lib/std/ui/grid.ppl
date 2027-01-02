@@ -1,0 +1,2046 @@
+// std.ui.grid: `display: grid`. First each item gets its rows and columns, by
+// numbers, names, areas or by itself; then the tracks get their sizes, from
+// what is in them and the room there is; and then the items their places.
+//
+// Tracks are counted from 0 with those that the items need before the first
+// one of the style; `lead` says how many those are.
+
+import std.ui.boxes;
+import std.ui.boxes.{facts, facts_of, putting, way};
+import std.ui.css;
+import std.ui.css.{property, size, unit, value};
+import std.ui.css_math;
+import std.ui.dom;
+import std.ui.dom.{element, rect};
+import std.ui.flex;
+import std.ui.flex.{parts};
+import std.ui.flow;
+import std.ui.fragments;
+import std.ui.flow.{inset, laid, laid_of, margins, widths};
+
+const float INF = boxes.INF;
+
+// ---- tracks ----
+
+// How large a track may be: at least `least` and at most `most`.
+record rule_size {
+    size least = size(unit: unit.auto);
+    size most = size(unit: unit.auto);
+    float fr = 0.0;
+    // The size in `fit-content()`.
+    ?size fit = null;
+    // One of `repeat(auto-fit)`, which is not there when nothing is in it.
+    bool drops = false;
+}
+
+class track {
+    public float base = 0.0;
+    public float limit = INF;
+    public float more = 0.0;
+    public bool gone = false;
+    // Whether its limit may grow without end in the next step.
+    public bool open = false;
+    // Whether something of this round is in it.
+    public bool used = false;
+    // The end of `fit-content()`, while the limits grow.
+    public float cap = INF;
+    // Where it starts.
+    public float at = 0.0;
+
+    construct(public readonly rule_size r) {}
+
+    fn has_least(unit u): bool {
+        return this.r.least.unit == u;
+    }
+
+    // Whether what is in it says how large it is at least, or at most.
+    fn by_content(): bool {
+        return !this.r.least.is_length();
+    }
+
+    fn by_content_most(): bool {
+        return this.r.fr == 0.0 && !this.r.most.is_length();
+    }
+}
+
+// How far lines can be from the first one, and how many tracks a style can have: as in
+// Firefox.
+const int MOST_LINES = 10000;
+
+fn line_within(float v): int {
+    return int(v.clamp(-10000.0, 10000.0));
+}
+
+// The tracks of a style with the names of the lines before each, and after the
+// last.
+class track_list {
+    public array<rule_size> rules = [];
+    public array<array<string>> names = [[]];
+    public bool from_parent = false;
+
+    fn name(array<string> more) {
+        array<string> had = this.names.last() ?? [];
+        had.push(...more);
+        discard this.names.pop();
+        this.names.push(had);
+    }
+
+    fn add(rule_size r) {
+        this.rules.push(r);
+        this.names.push([]);
+    }
+
+    fn append(track_list o, bool drops) {
+        foreach (o.names as i => n) {
+            this.name(n);
+            ?rule_size r = o.rules.get(i);
+            if (r is rule_size && this.rules.length < MOST_LINES) {
+                this.add(r with { drops: drops });
+            }
+        }
+    }
+}
+
+// How many shares of what is left a track has. Those of others count for ever as nothing
+// beside one that is far larger.
+fn share_of(value v): float {
+    return v.number > 0.0 ? v.number.clamp(0.0001, 10000000.0) : 0.0;
+}
+
+fn rule_of(value v): rule_size {
+    if (v.kind == css.kind.call && v.word == "minmax") {
+        array<value> ps = v.parts.filter(fn(value p) => p.kind != css.kind.mark);
+        value a = ps.get(0) ?? css.word("auto");
+        value b = ps.get(1) ?? css.word("auto");
+        if (b.kind == css.kind.length && b.unit == unit.fr) {
+            return rule_size(least: css.size_of(a), fr: share_of(b));
+        }
+        return rule_size(least: css.size_of(a), most: css.size_of(b));
+    }
+    if (v.kind == css.kind.call && v.word == "fit-content") {
+        size s = css.size_of(v.parts.first() ?? css.px(0.0));
+        return rule_size(most: s with { unit: unit.max_content }, fit: s);
+    }
+    if (v.kind == css.kind.length && v.unit == unit.fr) {
+        return rule_size(fr: share_of(v));
+    }
+    size s = css.size_of(v);
+    return rule_size(least: s, most: s);
+}
+
+fn list_of(array<value> ps, float room, float gap, float least): track_list {
+    track_list out = new track_list();
+    int autos = -1;
+    foreach (ps as i => p) {
+        if (p.kind == css.kind.names) {
+            out.name(p.parts.map(fn(value x) => x.word));
+            continue;
+        }
+        if (p.kind == css.kind.call && p.word == "repeat") {
+            int cut = p.parts.index_of(css.mark(",")) ?? 0;
+            value n = p.parts.first() ?? css.number(1.0);
+            array<value> rest = p.parts.slice(cut + 1);
+            if (n.kind == css.kind.word) {
+                // As many as fit: worked out with what is beside it.
+                track_list one = list_of(rest, room, gap, least);
+                float each = 0.0;
+                foreach (one.rules as r) {
+                    each += fixed_of(r, room) + gap;
+                }
+                float beside = 0.0;
+                foreach (ps as k => q) {
+                    if (k != i && q.kind != css.kind.names) {
+                        beside += fixed_of(rule_of(q), room) + gap;
+                    }
+                }
+                int count = 1;
+                if (each > 0.0 && room >= 0.0) {
+                    count = line_within(((room + gap - beside) / each + 0.0001).floor());
+                } elseif (each > 0.0 && least > 0.0) {
+                    count = line_within(((least + gap - beside) / each - 0.0001).ceil());
+                }
+                count = count < 1 ? 1 : count;
+                for (int k = 0; k < count && out.rules.length < MOST_LINES; k++) {
+                    out.append(one, n.word == "auto-fit");
+                }
+            } else {
+                track_list one = list_of(rest, room, gap, least);
+                int count = line_within(css_math.at(n, 0.0));
+                for (int k = 0; k < count && out.rules.length < MOST_LINES; k++) {
+                    out.append(one, false);
+                }
+            }
+            continue;
+        }
+        out.add(rule_of(p));
+    }
+    return out;
+}
+
+// The size that is known before anything is looked at.
+fn fixed_of(rule_size r, float room): float {
+    float out = 0.0;
+    if (r.most.is_length() && !(r.most.has_percent() && room < 0.0)) {
+        out = r.most.px(room);
+        if (r.least.is_length() && r.least.px(room) > out) {
+            out = r.least.px(room);
+        }
+    } elseif (r.least.is_length()) {
+        out = r.least.px(room);
+    }
+    return out < 1.0 ? 1.0 : out;
+}
+
+// ---- lines ----
+
+// What `grid-row-start` and the others say.
+record line_ask {
+    bool free = true;
+    bool span = false;
+    int n = 0;
+    string name = "";
+}
+
+fn line_of(facts f, property p): line_ask {
+    ?value v = f.value_of(p);
+    if (v is null || v.word == "auto") {
+        return line_ask();
+    }
+    line_ask out = line_ask(free: false);
+    foreach (css.pieces(v) as x) {
+        if (x.kind == css.kind.word) {
+            if (x.word == "span") {
+                out.span = true;
+            } else {
+                out.name = x.word;
+            }
+        } else {
+            out.n = line_within(css_math.at(x, 0.0));
+        }
+    }
+    if (out.span && out.n == 0) {
+        out.n = 1;
+    }
+    return out;
+}
+
+// The lines of a grid one way: how many tracks the style has, and the names.
+class line_names {
+    public int count = 0;
+    public array<array<string>> names = [];
+
+    fn has(int line, string name): bool {
+        return (this.names.get(line) ?? []).contains(name);
+    }
+
+    // The place of a line, which may be before 0 or after the last one.
+    fn find(line_ask a, bool start): int {
+        if (a.name == "") {
+            return a.n > 0 ? a.n - 1 : this.count + 1 + a.n;
+        }
+        if (a.n == 0) {
+            string side = a.name + (start ? "-start" : "-end");
+            for (int i = 0; i <= this.count; i++) {
+                if (this.has(i, side)) {
+                    return i;
+                }
+            }
+        }
+        int left = a.n == 0 ? 1 : a.n;
+        if (left > 0) {
+            for (int i = 0; i <= this.count; i++) {
+                if (this.has(i, a.name)) {
+                    left--;
+                    if (left == 0) {
+                        return i;
+                    }
+                }
+            }
+            return this.count + left;
+        }
+        for (int i = this.count; i >= 0; i--) {
+            if (this.has(i, a.name)) {
+                left++;
+                if (left == 0) {
+                    return i;
+                }
+            }
+        }
+        return left;
+    }
+
+    // `n` lines with a name from `from` on, one way or the other.
+    fn step(int from, line_ask a, int way): int {
+        if (a.name == "") {
+            return from + a.n * way;
+        }
+        int left = a.n;
+        int i = from;
+        while (left > 0) {
+            i += way;
+            if (i < 0 || i > this.count || this.has(i, a.name)) {
+                left--;
+            }
+        }
+        return i;
+    }
+
+    // From which line to which one: `[from, to]`, or `[-span]` when it has no
+    // place by itself.
+    fn range(line_ask a, line_ask b): array<int> {
+        bool free_a = a.free || a.span;
+        bool free_b = b.free || b.span;
+        if (free_a && free_b) {
+            int n = a.span ? (a.name == "" ? a.n : 1) : (b.span && b.name == "" ? b.n : 1);
+            return [-n];
+        }
+        int from = 0;
+        int to = 0;
+        if (!free_a) {
+            from = this.find(a, true);
+        }
+        if (!free_b) {
+            to = this.find(b, false);
+        }
+        if (free_a) {
+            from = a.span ? this.step(to, a, -1) : to - 1;
+        } elseif (free_b) {
+            to = b.span ? this.step(from, b, 1) : from + 1;
+        }
+        if (from > to) {
+            int x = from;
+            from = to;
+            to = x;
+        }
+        from = from.clamp(-MOST_LINES, MOST_LINES - 1);
+        to = to.clamp(1 - MOST_LINES, MOST_LINES);
+        return [from, from == to ? to + 1 : to];
+    }
+}
+
+// ---- items ----
+
+class item {
+    public int c0 = 0;
+    public int c1 = 0;
+    public int r0 = 0;
+    public int r1 = 0;
+    public bool c_free = false;
+    public bool r_free = false;
+    // Room that it needs beside its margins to stand on the baseline of others:
+    // before and after it, along the lines and across them.
+    public float fore = 0.0;
+    public float aft = 0.0;
+    public float over = 0.0;
+    public float under = 0.0;
+    public string align = "normal";
+    public bool align_safe = false;
+    public string justify = "normal";
+    public bool justify_safe = false;
+    // Its height, once the columns are known.
+    public float high = -1.0;
+    construct(public readonly element e, public readonly facts f) {}
+
+    fn from(bool columns): int {
+        return columns ? this.c0 : this.r0;
+    }
+
+    fn to(bool columns): int {
+        return columns ? this.c1 : this.r1;
+    }
+}
+
+// What asks for room in some tracks: an item of the grid, or one of a grid that
+// has its tracks from this one.
+class asker {
+    // Which tracks, and what is around it there, on each side.
+    public int from = 0;
+    public int to = 0;
+    public float before = 0.0;
+    public float after = 0.0;
+    // For its baseline.
+    public float shim = 0.0;
+    // Only what is around it counts.
+    public bool empty = false;
+
+    // `own` says whether these are columns in the grid `of` that it is in.
+    construct(public readonly item t, public readonly grid_maker of, public readonly bool own) {}
+
+    fn span(): int {
+        return this.to - this.from;
+    }
+
+    fn around(): float {
+        return this.before + this.after;
+    }
+}
+
+// How far from the start of a track the baseline is that those in it share, and
+// how far from its end; below 0 without one.
+class feet {
+    public array<float> start = [];
+    public array<float> end = [];
+
+    construct(int n) {
+        for (int i = 0; i < n; i++) {
+            this.start.push(-1.0);
+            this.end.push(-1.0);
+        }
+    }
+}
+
+// What a grid is after its layout, for what is placed in it.
+public class grid_look {
+    public float width = 0.0;
+    public array<track> columns = [];
+    public array<track> rows = [];
+    public line_names column_lines = new line_names();
+    public line_names row_lines = new line_names();
+    public int lead_c = 0;
+    public int lead_r = 0;
+    public bool backward = false;
+}
+
+// The tracks that a grid in another one has from that: how large each is, and
+// the room between them.
+public class lent {
+    public array<float> columns = [];
+    public array<float> rows = [];
+    public array<array<string>> column_names = [];
+    public array<array<string>> row_names = [];
+    public float column_gap = 0.0;
+    public float row_gap = 0.0;
+    public bool has_columns = false;
+    public bool has_rows = false;
+    public ?feet column_feet = null;
+    public ?feet row_feet = null;
+}
+
+fn is_sub(facts f, bool columns): bool {
+    css.display d = f.c.display;
+    if (d != css.display.grid && d != css.display.inline_grid) {
+        return false;
+    }
+    ?value v = f.value_of(columns ? property.grid_template_columns : property.grid_template_rows);
+    return v is value && (css.pieces(v).first() ?? v).word == "subgrid" && !f.contains("layout") && !f.contains("paint") && f.word_of(property.container_type, "normal") == "normal";
+}
+
+// Whether an item of a grid that goes as `w` has the tracks of that one for its
+// own: `columns` says which ones there.
+fn takes(facts f, way w, bool columns): bool {
+    return is_sub(f, columns != (f.way.vertical != w.vertical));
+}
+
+public fn widths_in(element e, facts f): widths {
+    grid_maker g = new grid_maker(e, f, new laid(dom.tree_of(e).no_more), -1.0, known_down(f), -1.0, laid_of(e).more.lent);
+    g.keep = false;
+    g.place_items();
+    g.size_columns(1);
+    float least = g.length_of(g.columns, g.gap_c);
+    g.size_columns(2);
+    return widths(least: least, most: g.length_of(g.columns, g.gap_c));
+}
+
+// The height of the content when the style says it, or below 0.
+fn known_down(facts f): float {
+    if (!f.web || !is_sub(f, true)) {
+        return -1.0;
+    }
+    float p = flow.inset_of(f, f.way, 0.0).down();
+    float h = flow.given(f, f.wide(!f.way.vertical), -1.0, p);
+    return h < 0.0 ? h : h - p;
+}
+
+public fn lay_grid(element e, facts f, laid x, float cw, float ch, float least): float {
+    return new grid_maker(e, f, x, cw, ch, least, x.more.lent).run();
+}
+
+class grid_maker {
+    readonly way w;
+    float gap_c;
+    float gap_r;
+    public bool keep = true;
+    // Whether the rows have their heights, for a second look at the columns.
+    bool has_rows = false;
+    array<item> items = [];
+    // What asks for columns and for rows.
+    array<asker> ask_c = [];
+    array<asker> ask_r = [];
+    array<asker> found = [];
+    feet feet_c = new feet(0);
+    feet feet_r = new feet(0);
+    array<element> out = [];
+    ?parts of = null;
+    array<track> columns = [];
+    array<track> rows = [];
+    int lead_c = 0;
+    int lead_r = 0;
+    line_names column_lines = new line_names();
+    line_names row_lines = new line_names();
+    track_list column_list = new track_list();
+    track_list row_list = new track_list();
+
+    construct(readonly element e, readonly facts f, readonly laid x, readonly float cw, readonly float ch, readonly float least, readonly ?lent lent) {
+        this.w = f.way;
+        this.gap_c = lent is lent && lent.has_columns ? lent.column_gap : f.gap(false).px(positive(cw));
+        this.gap_r = lent is lent && lent.has_rows ? lent.row_gap : f.gap(true).px(positive(ch));
+    }
+
+    // ---- which tracks an item is in ----
+
+    fn place_items() {
+        parts of = new parts(this.e, this.x, this.keep);
+        this.out = of.out;
+        this.of = of;
+        this.column_list = this.tracks_of(true);
+        this.row_list = this.tracks_of(false);
+        this.take_areas();
+        foreach (of.items as k) {
+            facts kf = facts_of(k);
+            item t = new item(k, kf);
+            array<int> c = this.column_lines.range(line_of(kf, property.grid_column_start), line_of(kf, property.grid_column_end));
+            array<int> r = this.row_lines.range(line_of(kf, property.grid_row_start), line_of(kf, property.grid_row_end));
+            t.c_free = c.length == 1;
+            t.r_free = r.length == 1;
+            t.c0 = t.c_free ? 0 : c.get(0) ?? 0;
+            t.c1 = t.c_free ? -(c.get(0) ?? -1) : c.get(1) ?? 1;
+            t.r0 = t.r_free ? 0 : r.get(0) ?? 0;
+            t.r1 = t.r_free ? -(r.get(0) ?? -1) : r.get(1) ?? 1;
+            this.hold(t);
+            putting a = kf.align_self();
+            a = a.how == "auto" ? this.f.align_items() : a;
+            putting j = kf.justify_self();
+            j = j.how == "auto" ? this.f.justify_items() : j;
+            t.align = a.how;
+            t.align_safe = a.safe;
+            t.justify = j.how;
+            t.justify_safe = j.safe;
+            this.items.push(t);
+        }
+        // Tracks before the first ones.
+        foreach (this.items as t) {
+            this.lead_c = !t.c_free && -t.c0 > this.lead_c ? -t.c0 : this.lead_c;
+            this.lead_r = !t.r_free && -t.r0 > this.lead_r ? -t.r0 : this.lead_r;
+        }
+        foreach (this.items as t) {
+            if (!t.c_free) {
+                t.c0 += this.lead_c;
+                t.c1 += this.lead_c;
+            }
+            if (!t.r_free) {
+                t.r0 += this.lead_r;
+                t.r1 += this.lead_r;
+            }
+        }
+        this.place_free();
+        this.columns = this.make_tracks(true);
+        this.rows = this.make_tracks(false);
+        foreach (this.items as t) {
+            // How many tracks it has is known now; how large they are, later.
+            if (is_sub(t.f, true) || is_sub(t.f, false)) {
+                laid y = laid_of(t.e);
+                if (this.keep || y.more.lent is null) {
+                    y.mine().lent = this.lend(t);
+                }
+            }
+        }
+    }
+
+    // An item of a grid in a grid stays in the tracks that it has.
+    private fn hold(item t) {
+        ?lent l = this.lent;
+        if (l is null) {
+            return;
+        }
+        if (l.has_columns && !t.c_free) {
+            int n = l.columns.length;
+            t.c0 = t.c0 < 0 ? 0 : (t.c0 >= n ? n - 1 : t.c0);
+            t.c1 = t.c1 > n ? n : (t.c1 <= t.c0 ? t.c0 + 1 : t.c1);
+        }
+        if (l.has_rows && !t.r_free) {
+            int n = l.rows.length;
+            t.r0 = t.r0 < 0 ? 0 : (t.r0 >= n ? n - 1 : t.r0);
+            t.r1 = t.r1 > n ? n : (t.r1 <= t.r0 ? t.r0 + 1 : t.r1);
+        }
+    }
+
+    private fn tracks_of(bool columns): track_list {
+        ?lent l = this.lent;
+        ?value v = this.f.value_of(columns ? property.grid_template_columns : property.grid_template_rows);
+        track_list out = new track_list();
+        if (is_sub(this.f, columns)) {
+            int n = l is lent && (columns ? l.has_columns : l.has_rows) ? (columns ? l.columns.length : l.rows.length) : 0;
+            if (n > 0 && l is lent) {
+                out.from_parent = true;
+                out.names = columns ? l.column_names : l.row_names;
+                foreach (columns ? l.columns : l.rows as s) {
+                    size z = size(value: s);
+                    out.rules.push(rule_size(least: z, most: z));
+                }
+                // Names of its own for the same lines.
+                if (v is value) {
+                    int at = 0;
+                    foreach (sub_names(css.pieces(v).slice(1), n) as names) {
+                        if (at <= n) {
+                            array<string> had = out.names.get(at) ?? [];
+                            had.push(...names);
+                            discard out.names[at] = had;
+                        }
+                        at++;
+                    }
+                }
+            } elseif (v is value) {
+                out.rules = [];
+            }
+        } elseif (v is value && v.word != "none" && (css.pieces(v).first() ?? v).word != "subgrid") {
+            float room = columns ? this.cw : this.ch;
+            float least = -1.0;
+            bool tall = columns == this.w.vertical;
+            if (room < 0.0) {
+                size most = this.f.most(tall);
+                size low = this.f.least(tall);
+                inset p = flow.inset_of(this.f, this.w, 0.0);
+                float around = columns ? p.along() : p.down();
+                float r = flow.given(this.f, most, -1.0, around);
+                room = r >= 0.0 ? r - around : -1.0;
+                least = flow.given(this.f, low, -1.0, around);
+                least = least >= 0.0 ? least - around : -1.0;
+            }
+            out = list_of(css.pieces(v), room, columns ? this.gap_c : this.gap_r, least);
+        }
+        line_names n = columns ? this.column_lines : this.row_lines;
+        n.count = out.rules.length;
+        n.names = out.names;
+        return out;
+    }
+
+    // `grid-template-areas` names lines too, and says how many tracks there are
+    // at least.
+    private fn take_areas() {
+        ?value v = this.f.value_of(property.grid_template_areas);
+        if (v is null || v.word == "none" && v.kind == css.kind.word) {
+            return;
+        }
+        map<string, array<int>> all = [];
+        int wide = 0;
+        array<value> texts = css.pieces(v);
+        foreach (texts as r => t) {
+            array<string> cells = t.word.replace("\n", " ").replace("\t", " ").split(" ").filter(fn(string s) => s != "");
+            wide = cells.length > wide ? cells.length : wide;
+            foreach (cells as c => name) {
+                if (name.starts_with(".")) {
+                    continue;
+                }
+                array<int> had = all.get(name, [r, c, r, c]);
+                all[name] = [had.get(0) ?? r, had.get(1) ?? c, r, c > (had.get(3) ?? c) ? c : had.get(3) ?? c];
+            }
+        }
+        this.widen(this.column_lines, wide);
+        this.widen(this.row_lines, texts.length);
+        foreach (all as name => a) {
+            this.name_line(this.row_lines, a.get(0) ?? 0, name + "-start");
+            this.name_line(this.column_lines, a.get(1) ?? 0, name + "-start");
+            this.name_line(this.row_lines, (a.get(2) ?? 0) + 1, name + "-end");
+            this.name_line(this.column_lines, (a.get(3) ?? 0) + 1, name + "-end");
+        }
+    }
+
+    private fn widen(line_names n, int to) {
+        while (n.count < to) {
+            n.count++;
+        }
+        while (n.names.length <= n.count) {
+            n.names.push([]);
+        }
+    }
+
+    private fn name_line(line_names n, int at, string name) {
+        array<string> had = n.names.get(at) ?? [];
+        had.push(name);
+        discard n.names[at] = had;
+    }
+
+    // Items without a place take the next one that is free.
+    private fn place_free() {
+        ?value v = this.f.value_of(property.grid_auto_flow);
+        array<string> words = v is value ? css.pieces(v).map(fn(value p) => p.word) : [];
+        bool by_column = words.contains("column");
+        bool dense = words.contains("dense");
+        bool sub = this.lent is lent;
+        cells taken = new cells();
+        int most = by_column ? this.row_lines.count + this.lead_r : this.column_lines.count + this.lead_c;
+        foreach (this.items as t) {
+            // How many there are across the way that it goes.
+            int end = by_column ? (t.r_free ? t.r1 : t.r1) : (t.c_free ? t.c1 : t.c1);
+            most = end > most ? end : most;
+            if (!t.c_free && !t.r_free) {
+                taken.take(t);
+            }
+        }
+        most = most < 1 ? 1 : most;
+        // Those that say the row, when rows are filled.
+        map<int, int> next = [];
+        foreach (this.items as t) {
+            bool fixed = by_column ? !t.c_free && t.r_free : !t.r_free && t.c_free;
+            if (!fixed) {
+                continue;
+            }
+            int row = by_column ? t.c0 : t.r0;
+            int span = by_column ? t.r1 : t.c1;
+            int at = dense ? 0 : next.get(row, 0);
+            while (taken.has_item(t, by_column, at, row)) {
+                at++;
+            }
+            put(t, by_column, at, span);
+            next[row] = at + span;
+            most = at + span > most ? at + span : most;
+            taken.take(t);
+        }
+        int cur_a = 0;
+        int cur_b = 0;
+        foreach (this.items as t) {
+            if (!t.c_free && !t.r_free || (by_column ? !t.c_free : !t.r_free)) {
+                // It has its place.
+                continue;
+            }
+            bool fixed = by_column ? !t.r_free : !t.c_free;
+            if (dense) {
+                cur_a = 0;
+                cur_b = 0;
+            }
+            int span_a = by_column ? (t.r_free ? t.r1 : t.r1 - t.r0) : (t.c_free ? t.c1 : t.c1 - t.c0);
+            int span_b = by_column ? t.c1 : t.r1;
+            if (fixed) {
+                int a = by_column ? t.r0 : t.c0;
+                if (a < cur_a) {
+                    cur_b++;
+                }
+                cur_a = a;
+                while (taken.has_any(by_column, a, span_a, cur_b, span_b)) {
+                    cur_b++;
+                }
+            } else {
+                while (true) {
+                    if (cur_a + span_a > most) {
+                        cur_a = 0;
+                        cur_b++;
+                        continue;
+                    }
+                    if (!taken.has_any(by_column, cur_a, span_a, cur_b, span_b)) {
+                        break;
+                    }
+                    cur_a++;
+                }
+                put(t, by_column, cur_a, span_a);
+            }
+            put(t, !by_column, cur_b, span_b);
+            taken.take(t);
+        }
+    }
+
+    // The tracks with those that no style names.
+    private fn make_tracks(bool columns): array<track> {
+        track_list of = columns ? this.column_list : this.row_list;
+        int lead = columns ? this.lead_c : this.lead_r;
+        int count = columns ? this.column_lines.count : this.row_lines.count;
+        int end = lead + count;
+        foreach (this.items as t) {
+            end = t.to(columns) > end ? t.to(columns) : end;
+        }
+        ?value v = this.f.value_of(columns ? property.grid_auto_columns : property.grid_auto_rows);
+        array<rule_size> autos = v is value ? css.pieces(v).map(fn(value p) => rule_of(p)) : [rule_size()];
+        int n = autos.length;
+        array<track> out = [];
+        for (int i = 0; i < end; i++) {
+            int at = i - lead;
+            ?rule_size r = at >= 0 ? of.rules.get(at) : null;
+            if (r is rule_size) {
+                track t = new track(r);
+                if (r.drops && !this.items.any(fn(item x) => x.from(columns) <= i && x.to(columns) > i)) {
+                    t.gone = true;
+                }
+                out.push(t);
+            } else {
+                int k = at < 0 ? ((at % n) + n) % n : (at - of.rules.length) % n;
+                out.push(new track(autos.get(k) ?? rule_size()));
+            }
+        }
+        return out;
+    }
+
+    // What asks for the columns, or for the rows, with what is in grids in this
+    // one that have their tracks from it.
+    private fn askers(bool columns): array<asker> {
+        this.found = [];
+        foreach (this.items as t) {
+            this.gather(this, t, columns, columns, t.from(columns), t.to(columns), 0.0, 0.0);
+        }
+        return this.found;
+    }
+
+    private fn gather(grid_maker of, item t, bool own, bool columns, int from, int to, float before, float after) {
+        if (!is_sub(t.f, own != (t.f.way.vertical != of.w.vertical))) {
+            asker a = new asker(t, of, own);
+            a.from = from;
+            a.to = to;
+            a.before = before;
+            a.after = after;
+            this.found.push(a);
+            return;
+        }
+        inset p = flow.inset_of(t.f, this.w, 0.0);
+        margins m = flow.margins_of(t.f, this.w, 0.0);
+        float a = before + (columns ? p.from + m.from : p.first + m.first);
+        float b = after + (columns ? p.to + m.to : p.last + m.last);
+        asker edge = new asker(t, of, own);
+        edge.empty = true;
+        edge.from = from;
+        edge.to = from + 1;
+        edge.before = a;
+        this.found.push(edge);
+        if (to - from == 1) {
+            edge.after = b;
+        } else {
+            asker other = new asker(t, of, own);
+            other.empty = true;
+            other.from = to - 1;
+            other.to = to;
+            other.after = b;
+            this.found.push(other);
+        }
+        grid_maker g = of.inner(t, columns);
+        bool mine = own != (t.f.way.vertical != of.w.vertical);
+        bool back = (mine ? t.f.way.from : t.f.way.first) != (columns ? this.w.from : this.w.first);
+        int n = to - from;
+        float half = ((mine ? g.gap_c : g.gap_r) - (columns ? this.gap_c : this.gap_r)) / 2.0;
+        foreach (g.items as k) {
+            int lo = k.from(mine);
+            int hi = k.to(mine);
+            if (back) {
+                int x = lo;
+                lo = n - hi;
+                hi = n - x;
+            }
+            this.gather(g, k, mine, columns, from + lo, from + hi, lo <= 0 ? a : half, hi >= n ? b : half);
+        }
+    }
+
+    // The grid that an item is, with its items in their tracks. For the rows here
+    // it has its columns too.
+    private fn inner(item t, bool columns): grid_maker {
+        lent l = this.lend(t);
+        float wide = -1.0;
+        float high = -1.0;
+        if (!columns) {
+            float room = this.room_of(this.columns, t.c0, t.c1, this.gap_c);
+            margins m = flow.margins_of(t.f, this.w, room);
+            wide = this.width_of(t, m, positive(room), -1.0) - flow.inset_of(t.f, this.w, room).along();
+        } else {
+            float p = flow.inset_of(t.f, t.f.way, 0.0).down();
+            high = flow.given(t.f, t.f.wide(!t.f.way.vertical), -1.0, p);
+            high = high < 0.0 ? high : high - p;
+            if (high < 0.0 && t.f.wide(!t.f.way.vertical).is_auto() && t.f.way.vertical == this.w.vertical && (t.align == "normal" || t.align == "stretch")) {
+                float rows = this.known_rows(t);
+                high = rows < 0.0 ? rows : positive(rows - p - flow.margins_of(t.f, this.w, 0.0).down());
+            }
+        }
+        bool same = t.f.way.vertical == this.w.vertical;
+        grid_maker g = new grid_maker(t.e, t.f, new laid(dom.tree_of(t.e).no_more), same ? wide : -1.0, same ? high : -1.0, -1.0, l);
+        g.keep = false;
+        g.place_items();
+        if (!columns && same) {
+            g.size_columns(0);
+        }
+        return g;
+    }
+
+    // What an item that is a grid gets of the tracks here.
+    private fn lend(item t): lent {
+        lent l = new lent();
+        inset p = flow.inset_of(t.f, this.w, 0.0);
+        margins m = flow.margins_of(t.f, this.w, 0.0);
+        bool across = t.f.way.vertical != this.w.vertical;
+        foreach ([true, false] as columns) {
+            // Its own columns are the rows here when its lines go across.
+            bool own = columns != across;
+            if (!is_sub(t.f, own)) {
+                continue;
+            }
+            array<track> all = (columns ? this.columns : this.rows).slice(t.from(columns), t.to(columns));
+            float gap = columns ? this.gap_c : this.gap_r;
+            float a = columns ? p.from + m.from : p.first + m.first;
+            float b = columns ? p.to + m.to : p.last + m.last;
+            float all_of = this.length_of(all, gap) - a - b;
+            float between = t.f.has_usual_gap(!own) ? gap : t.f.gap(!own).px(all_of);
+            array<float> sizes = parts_of(all, a, b, gap, between);
+            array<array<string>> names = this.names_at(columns ? this.column_lines : this.row_lines, columns ? this.lead_c : this.lead_r, t.from(columns), t.to(columns));
+            feet z = new feet(0);
+            feet of = columns ? this.feet_c : this.feet_r;
+            foreach (sizes as i => s) {
+                float half = (between - gap) / 2.0;
+                float up = of.start.get(t.from(columns) + i) ?? -1.0;
+                float down = of.end.get(t.from(columns) + i) ?? -1.0;
+                z.start.push(up < 0.0 ? up : up - (i == 0 ? a : half));
+                z.end.push(down < 0.0 ? down : down - (i == sizes.length - 1 ? b : half));
+            }
+            if ((own ? t.f.way.from : t.f.way.first) != (columns ? this.w.from : this.w.first)) {
+                // Its first line is the last one here.
+                sizes.reverse();
+                names.reverse();
+                array<float> x = z.start;
+                x.reverse();
+                z.start = z.end;
+                z.start.reverse();
+                z.end = x;
+            }
+            if (own) {
+                l.has_columns = true;
+                l.columns = sizes;
+                l.column_names = names;
+                l.column_gap = between;
+                l.column_feet = z;
+            } else {
+                l.has_rows = true;
+                l.rows = sizes;
+                l.row_names = names;
+                l.row_gap = between;
+                l.row_feet = z;
+            }
+        }
+        return l;
+    }
+
+    fn names_at(line_names n, int lead, int from, int to): array<array<string>> {
+        array<array<string>> out = [];
+        for (int i = from; i <= to; i++) {
+            out.push(n.names.get(i - lead) ?? []);
+        }
+        return out;
+    }
+
+    // ---- how large the tracks are ----
+
+    fn length_of(array<track> all, float gap): float {
+        float out = 0.0;
+        bool any = false;
+        foreach (all as t) {
+            if (!t.gone) {
+                out += t.base + (any ? gap : 0.0);
+                any = true;
+            }
+        }
+        return out;
+    }
+
+    // `ask` is 0 for the room that there is, 1 for the least and 2 for the
+    // most that they need.
+    fn size_columns(int ask) {
+        if (this.ask_c.is_empty()) {
+            this.ask_c = this.askers(true);
+            this.feet_c = this.find_feet(this.ask_c, true);
+        }
+        this.size_tracks(this.columns, this.ask_c, true, this.cw, ask, -1.0);
+    }
+
+    private fn size_tracks(array<track> all, array<asker> items, bool columns, float room, int ask, float least) {
+        float gap = columns ? this.gap_c : this.gap_r;
+        foreach (all as t) {
+            rule_size r = t.r;
+            t.base = !t.gone && r.least.is_length() && !(r.least.has_percent() && room < 0.0) ? r.least.px(room) : 0.0;
+            t.limit = r.fr == 0.0 && r.most.is_length() && !(r.most.has_percent() && room < 0.0) ? r.most.px(room) : INF;
+            t.limit = t.gone ? 0.0 : (t.limit < t.base ? t.base : t.limit);
+            t.open = false;
+        }
+        array<int> spans = [];
+        bool any = all.any(fn(track t) => !t.gone && (!is_known(t.r.least, room) || t.r.fr == 0.0 && !is_known(t.r.most, room)));
+        if (any) {
+            // Those in one track first, and those that are in more after them;
+            // last, those that are in one that shares the free room.
+            array<asker> simple = [];
+            array<asker> free = [];
+            foreach (items as t) {
+                bool flexes = false;
+                for (int i = t.from; i < t.to; i++) {
+                    ?track k = all.get(i);
+                    flexes = flexes || k is track && k.r.fr > 0.0;
+                }
+                if (flexes) {
+                    free.push(t);
+                } else {
+                    simple.push(t);
+                    int n = t.span();
+                    if (!spans.contains(n)) {
+                        spans.push(n);
+                    }
+                }
+            }
+            spans.sort(fn(int a, int b) => a <=> b);
+            foreach (spans as n) {
+                this.fill(all, simple.filter(fn(asker t) => t.span() == n), columns, room, ask, false);
+            }
+            if (!free.is_empty()) {
+                this.fill(all, free, columns, room, ask, true);
+            }
+        }
+        foreach (all as t) {
+            t.limit = t.limit >= INF ? t.base : t.limit;
+        }
+        // Up to their limits, when there is room.
+        if (ask == 2 || ask == 0 && room < 0.0) {
+            foreach (all as t) {
+                t.base = t.limit;
+            }
+            if (least >= 0.0 && ask == 0) {
+                room = -1.0;
+            }
+        } elseif (ask == 0) {
+            float free = room - this.length_of(all, gap);
+            discard share(all.filter(fn(track t) => !t.gone && t.r.fr == 0.0), free, true);
+            foreach (all as t) {
+                t.base += t.more;
+                t.more = 0.0;
+            }
+        }
+        this.size_flexible(all, items, columns, room, ask, least, gap);
+        // `auto` ones take what is left.
+        putting how = columns ? this.f.justify_content() : this.f.align_content();
+        if (ask == 0 && (how.how == "normal" || how.how == "stretch")) {
+            float to = room >= 0.0 ? room : least;
+            float free = to - this.length_of(all, gap);
+            array<track> autos = all.filter(fn(track t) => !t.gone && t.r.fr == 0.0 && t.r.most.is_auto());
+            if (free > 0.0 && !autos.is_empty() && to >= 0.0) {
+                foreach (autos as t) {
+                    t.base += free / float(autos.length);
+                }
+            }
+        }
+    }
+
+    private fn size_flexible(array<track> all, array<asker> items, bool columns, float room, int ask, float least, float gap) {
+        if (!all.any(fn(track t) => t.r.fr > 0.0 && !t.gone)) {
+            return;
+        }
+        float one = 0.0;
+        if (ask == 0 && room >= 0.0) {
+            one = part_of(all, room, gap);
+        } elseif (ask != 1) {
+            foreach (all as t) {
+                if (t.r.fr > 0.0) {
+                    float v = t.base / (t.r.fr > 1.0 ? t.r.fr : 1.0);
+                    one = v > one ? v : one;
+                }
+            }
+            foreach (items as t) {
+                array<track> its = all.slice(t.from, t.to);
+                if (its.any(fn(track k) => k.r.fr > 0.0)) {
+                    float v = part_of(its, this.need(t, columns, 2, all, -1.0), gap);
+                    one = v > one ? v : one;
+                }
+            }
+            // No lower than `min-height` says.
+            if (least >= 0.0) {
+                float sum = gap * float(all.filter(fn(track t) => !t.gone).length - 1);
+                foreach (all.filter(fn(track t) => !t.gone) as t) {
+                    float v = one * t.r.fr;
+                    sum += t.r.fr > 0.0 && v > t.base ? v : t.base;
+                }
+                if (sum < least) {
+                    one = part_of(all, least, gap);
+                }
+            }
+        }
+        foreach (all as t) {
+            if (!t.gone && t.r.fr > 0.0 && one * t.r.fr > t.base) {
+                t.base = one * t.r.fr;
+            }
+        }
+    }
+
+    // One round for items that are in the same number of tracks.
+    private fn fill(array<track> all, array<asker> items, bool columns, float room, int ask, bool flexes) {
+        for (int step = 0; step < 5; step++) {
+            bool base = step < 3;
+            array<track> affected = [];
+            foreach (all as t) {
+                t.more = 0.0;
+                t.used = false;
+                bool on = false;
+                size a = t.r.least;
+                size z = t.r.most;
+                bool open = !is_known(a, room);
+                if (step == 0) {
+                    on = open;
+                } elseif (step == 1) {
+                    on = open && (a.unit == unit.min_content || a.unit == unit.max_content);
+                } elseif (step == 2) {
+                    on = open && (a.unit == unit.max_content || ask == 2 && !a.is_length() && a.unit != unit.min_content);
+                } else {
+                    on = t.r.fr == 0.0 && !is_known(z, room) && (step == 3 || z.unit != unit.min_content);
+                }
+                ?size fit = t.r.fit;
+                t.cap = INF;
+                if (step == 4 && fit is size && !(fit.has_percent() && room < 0.0)) {
+                    // `fit-content()` ends there, and what is over goes to the others.
+                    t.cap = max_of(fit.px(room), t.limit >= INF ? t.base : t.limit);
+                }
+                if (on && !t.gone && (!flexes || t.r.fr > 0.0)) {
+                    affected.push(t);
+                }
+            }
+            if (affected.is_empty() || flexes && step > 2) {
+                if (step == 2) {
+                    raise(all);
+                }
+                continue;
+            }
+            foreach (items as t) {
+                array<track> its = all.slice(t.from, t.to);
+                array<track> grows = its.filter(fn(track k) => affected.contains(k));
+                if (grows.is_empty()) {
+                    continue;
+                }
+                int kind = step == 0 ? (ask == 1 || ask == 2 && false ? 1 : 0) : (step == 1 || step == 3 ? 1 : 2);
+                float need = this.need(t, columns, kind, all, room);
+                if (base && kind > 0 && ask > 0 && this.f.web && its.all(fn(track k) => k.r.least.is_auto() && k.r.fr == 0.0 && is_known(k.r.most, room))) {
+                    // `auto` goes by the content, but not over the limits.
+                    float upto = this.need(t, columns, 0, all, room);
+                    float limits = (columns ? this.gap_c : this.gap_r) * float(its.length - 1);
+                    foreach (its as k) {
+                        limits += k.limit;
+                    }
+                    upto = limits > upto ? limits : upto;
+                    need = need > upto ? upto : need;
+                }
+                float gap = columns ? this.gap_c : this.gap_r;
+                int shown = 0;
+                foreach (its as k) {
+                    need -= base ? k.base : (k.limit >= INF ? k.base : k.limit);
+                    shown += k.gone ? 0 : 1;
+                }
+                need -= gap * float(shown - 1);
+                foreach (grows as k) {
+                    k.used = true;
+                }
+                if (need <= 0.0) {
+                    continue;
+                }
+                array<float> had = grows.map(fn(track k) => k.more);
+                foreach (grows as k) {
+                    k.more = 0.0;
+                }
+                if (flexes) {
+                    float sum = grows.reduce(0.0, fn(float s, track k) => s + k.r.fr);
+                    foreach (grows as k) {
+                        k.more = sum > 0.0 ? need * k.r.fr / sum : need / float(grows.length);
+                    }
+                } else {
+                    float left = base ? share(grows, need, true) : share_limits(grows, need);
+                    if (left > 0.001) {
+                        // Over their limits, those that go by content first.
+                        array<track> over = grows.filter(fn(track k) => k.r.fr == 0.0 && !is_known(k.r.most, room) && (step != 2 || k.r.most.unit != unit.min_content));
+                        over = over.is_empty() ? grows : over;
+                        if (base) {
+                            foreach (over as k) {
+                                k.more += left / float(over.length);
+                            }
+                        } else {
+                            share_caps(over, left);
+                        }
+                    }
+                }
+                foreach (grows as i => k) {
+                    float before = had.get(i) ?? 0.0;
+                    k.more = before > k.more ? before : k.more;
+                }
+            }
+            foreach (affected as t) {
+                if (base) {
+                    t.base += t.more;
+                } elseif (t.used || !this.f.web) {
+                    float from = t.limit >= INF ? t.base : t.limit;
+                    t.open = step == 3 && t.limit >= INF;
+                    t.limit = from + t.more;
+                    t.limit = t.limit > t.cap ? t.cap : t.limit;
+                    if (step == 4) {
+                        t.open = false;
+                    }
+                }
+                t.more = 0.0;
+            }
+            if (step == 2) {
+                raise(all);
+            }
+        }
+    }
+
+    // How much room something asks for: `kind` 0 for the least that it can be, 1
+    // for its narrowest content and 2 for its widest.
+    private fn need(asker a, bool columns, int kind, array<track> all, float room): float {
+        float around = a.around() + a.shim;
+        if (a.empty) {
+            return around;
+        }
+        item t = a.t;
+        way w = this.w;
+        if (columns || a.of.w.vertical != w.vertical) {
+            // Along the lines of this grid, or of the one that it is in.
+            w = columns ? w : a.of.w;
+            widths x = flow.part_widths(t.e, w);
+            if (t.f.ratio > 0.0 && t.f.wide(w.vertical).is_auto() && a.of == this) {
+                float by = this.by_rows(t);
+                if (by >= 0.0) {
+                    return by + around;
+                }
+            }
+            if (t.f.way.vertical != w.vertical && a.of.w.vertical == w.vertical && t.e.css_box.flows) {
+                float by = a.of.across(t);
+                if (by >= 0.0) {
+                    x = widths(least: by, most: by);
+                }
+            }
+            if (x.most >= 1.0e5 && this.f.web) {
+                // A table may ask for a width without an end.
+                x.most = max_of(x.least, room);
+            }
+            if (kind == 2) {
+                return x.most + around;
+            }
+            size s = t.f.wide(w.vertical);
+            size m = t.f.least(w.vertical);
+            if (kind == 0 && (!s.is_length() || s.has_percent()) && m.is_auto()) {
+                margins g = flow.margins_of(t.f, w, 0.0);
+                inset p = flow.inset_of(t.f, w, 0.0);
+                if (!this.has_auto_least(a, all)) {
+                    return p.along() + g.along() + around;
+                }
+                // No more than tracks of a known size have.
+                float most = 0.0;
+                bool known = true;
+                for (int i = a.from; i < a.to; i++) {
+                    ?track k = all.get(i);
+                    if (k is track) {
+                        known = known && k.r.fr == 0.0 && is_known(k.r.most, room);
+                        most += k.limit;
+                    }
+                }
+                if (known && most < x.least) {
+                    float low = p.along() + g.along();
+                    return (most > low ? most : low) + around;
+                }
+            } elseif (kind == 0 && (!s.is_length() || s.has_percent())) {
+                margins g = flow.margins_of(t.f, w, 0.0);
+                inset p = flow.inset_of(t.f, w, 0.0);
+                float v = m.has_percent() ? p.along() : flow.given(t.f, m, -1.0, p.along());
+                return (v >= 0.0 ? v : x.least - g.along()) + g.along() + around;
+            }
+            return x.least + around;
+        }
+        if (kind < 2 && this.f.web && t.f.way.vertical != w.vertical && a.of == this && t.e.css_box.flows && t.f.wide(!w.vertical).is_auto() && t.f.ratio <= 0.0 && (kind == 1 || this.has_auto_least(a, all) && t.f.least(!w.vertical).is_auto())) {
+            // Its lines go down here, and may be broken.
+            float most = this.height_of(t);
+            float least = flow.limited(t.e, t.f, flow.widths_of(t.e).least, false, w, -1.0, flow.inset_of(t.f, w, 0.0).down(), -1.0) + flow.margins_of(t.f, w, 0.0).down();
+            return (least < most ? least : most) + around;
+        }
+        if (kind == 0 && this.f.web && (t.f.wide(!w.vertical).is_auto() || t.f.wide(!w.vertical).has_percent()) && t.f.least(!w.vertical).is_auto()) {
+            // No more than rows of a known size have.
+            float most = 0.0;
+            bool known = true;
+            for (int i = a.from; i < a.to; i++) {
+                ?track k = all.get(i);
+                if (k is track) {
+                    known = known && k.r.fr == 0.0 && is_known(k.r.most, room);
+                    most += k.limit;
+                }
+            }
+            if (known) {
+                margins g = flow.margins_of(t.f, w, 0.0);
+                float low = flow.inset_of(t.f, w, 0.0).down() + g.down();
+                float own = a.of.height_of(t) + a.shim;
+                low = most > low ? most : low;
+                return (own < low ? own : low) + a.around();
+            }
+        }
+        if (kind == 0 && this.f.web && t.f.least(!w.vertical).has_percent() && (t.f.wide(!w.vertical).is_auto() || t.f.wide(!w.vertical).has_percent())) {
+            return flow.inset_of(t.f, w, 0.0).down() + flow.margins_of(t.f, w, 0.0).down() + a.around();
+        }
+        if (kind == 0 && !this.has_auto_least(a, all) && t.f.c.height.is_auto() && t.f.c.min_height.is_auto()) {
+            margins g = flow.margins_of(t.f, w, 0.0);
+            return flow.inset_of(t.f, w, 0.0).down() + g.down() + a.around();
+        }
+        return a.of.height_of(t) + around;
+    }
+
+    // How wide an item is whose lines go across those here, when the height of its
+    // rows is known before the columns; below 0 when it is not.
+    fn across(item t): float {
+        float high = this.known_rows(t);
+        if (high < 0.0 || !t.f.wide(this.w.vertical).is_auto()) {
+            return -1.0;
+        }
+        margins m = flow.margins_of(t.f, this.w, 0.0);
+        float along = t.align == "stretch" || t.align == "normal" ? high - m.down() : -1.0;
+        if (!t.f.wide(!this.w.vertical).is_auto() || along < 0.0) {
+            return -1.0;
+        }
+        float out = flow.lay_box(t.e, along, -1.0, high, -1.0);
+        laid y = laid_of(t.e);
+        y.w = out;
+        y.mine().own_base = y.base;
+        y.mine().own_base_last = y.base_last;
+        return out + m.along();
+    }
+
+    // How high the rows of an item are, when they do not go by what is in them.
+    private fn known_rows(item t): float {
+        if (this.has_rows) {
+            return this.room_of(this.rows, t.r0, t.r1, this.gap_r);
+        }
+        float high = 0.0;
+        bool parts = false;
+        for (int i = t.r0; i < t.r1; i++) {
+            rule_size r = (this.rows.get(i) ?? new track(rule_size())).r;
+            if (r.fr > 0.0 ? this.ch < 0.0 : !is_known(r.most, this.ch)) {
+                return -1.0;
+            }
+            parts = parts || r.fr > 0.0;
+            high += (r.fr > 0.0 ? 0.0 : r.most.px(this.ch)) + (i > t.r0 ? this.gap_r : 0.0);
+        }
+        if (!parts) {
+            return high;
+        }
+        array<track> all = this.rows.map(fn(track k) => new track(k.r));
+        foreach (all as i => k) {
+            k.gone = (this.rows.get(i) ?? k).gone;
+        }
+        this.size_tracks(all, [], false, this.ch, 0, -1.0);
+        return this.room_of(all, t.r0, t.r1, this.gap_r);
+    }
+
+    // How wide an item is by `aspect-ratio`, with its margins, when the height of
+    // its rows is known before them; below 0 when it is not.
+    private fn by_rows(item t): float {
+        float high = 0.0;
+        for (int i = t.r0; i < t.r1; i++) {
+            rule_size r = (this.row_list.rules.get(i - this.lead_r) ?? rule_size());
+            if (r.fr > 0.0 || !is_known(r.least, this.ch) || !is_known(r.most, this.ch)) {
+                return -1.0;
+            }
+            high += r.least.px(this.ch) + (i > t.r0 ? this.gap_r : 0.0);
+        }
+        margins m = flow.margins_of(t.f, this.w, 0.0);
+        inset p = flow.inset_of(t.f, this.w, 0.0);
+        size s = t.f.wide(!this.w.vertical);
+        float h = flow.given(t.f, s, high, p.down());
+        if (h < 0.0 && s.is_auto() && t.align == "stretch" && !m.auto_first && !m.auto_last) {
+            h = high - m.down();
+        }
+        return h < 0.0 ? h : flow.limited(t.e, t.f, flow.ratio_along(t.e, t.f, this.w, h), true, this.w, -1.0, p.along(), -1.0) + m.along();
+    }
+
+    private fn has_auto_least(asker a, array<track> all): bool {
+        facts f = a.t.f;
+        if (f.over_x != "visible" && f.over_x != "clip" || f.over_y != "visible" && f.over_y != "clip") {
+            return false;
+        }
+        bool found = false;
+        bool flexes = false;
+        for (int i = a.from; i < a.to; i++) {
+            ?track k = all.get(i);
+            if (k is track) {
+                found = found || !k.r.least.is_length();
+                flexes = flexes || k.r.fr > 0.0;
+            }
+        }
+        return found && !(flexes && a.span() > 1);
+    }
+
+    // The room of the columns that an item is in.
+    private fn room_of(array<track> all, int from, int to, float gap): float {
+        float out = 0.0;
+        bool any = false;
+        for (int i = from; i < to; i++) {
+            ?track t = all.get(i);
+            if (t is track && !t.gone) {
+                out += t.base + (any ? gap : 0.0);
+                any = true;
+            }
+        }
+        return out;
+    }
+
+    // How high an item is with its margins, in its columns.
+    private fn height_of(item t): float {
+        if (t.high >= 0.0) {
+            return t.high;
+        }
+        float room = positive(this.room_of(this.columns, t.c0, t.c1, this.gap_c));
+        margins m = flow.margins_of(t.f, this.w, room);
+        float wide = this.width_of(t, m, room, -2.0);
+        this.lend_to(t);
+        float h = flow.height_given(t.e, t.f, this.w, wide, room, -2.0);
+        if (h >= 0.0 && t.align.ends_with("baseline")) {
+            // Only this says where its lines are.
+            discard flow.lay(t.e, this.w, wide, h, room, -2.0);
+        }
+        t.high = (h >= 0.0 ? h : flow.ask(t.e, this.w, wide, h, room, -2.0)) + m.down();
+        return t.high;
+    }
+
+    private fn lend_to(item t) {
+        laid y = laid_of(t.e);
+        bool c = is_sub(t.f, true);
+        bool r = is_sub(t.f, false);
+        y.mine().lent = c || r ? this.lend(t) : null;
+        if (c || r) {
+            flow.forget(y);
+        }
+    }
+
+    private fn width_of(item t, margins m, float room, float high): float {
+        float free = room - m.along();
+        size s = t.f.wide(this.w.vertical);
+        if (takes(t.f, this.w, true)) {
+            return free;
+        }
+        if (!s.is_auto()) {
+            return flow.width_in(t.e, t.f, this.w, free, room, high);
+        }
+        inset p = flow.inset_of(t.f, this.w, room);
+        float h = flow.given(t.f, t.f.wide(!this.w.vertical), high, p.down());
+        bool wide = t.justify == "stretch" && !m.auto_from && !m.auto_to;
+        if (h < 0.0 && t.f.ratio > 0.0 && high >= 0.0 && t.align == "stretch" && !wide && !m.auto_first && !m.auto_last) {
+            h = high - m.down();
+        }
+        float by = h >= 0.0 ? flow.ratio_along(t.e, t.f, this.w, h) : -1.0;
+        float out = free;
+        bool fills = (t.justify == "stretch" || t.justify == "normal" && !(t.f.web && flow.is_atom(t.e))) && !m.auto_from && !m.auto_to;
+        if (by >= 0.0 && !(t.f.web && t.justify == "stretch" && fills)) {
+            out = by;
+        } elseif (t.f.web && t.f.own_w > 0.0 && !fills) {
+            return flow.picture_along(t.e, t.f, this.w, room, high);
+        } elseif (!fills || !t.f.web && t.f.c.display == css.display.table) {
+            out = t.f.way.vertical != this.w.vertical && t.e.css_box.flows ? flow.part_widths(t.e, this.w).most - m.along() : flow.shrunk(t.e, free);
+        }
+        return flow.limited(t.e, t.f, out, true, this.w, room, p.along(), free);
+    }
+
+    // ---- the places ----
+
+    fn run(): float {
+        this.place_items();
+        this.size_columns(0);
+        ?lent l = this.lent;
+        this.put_tracks(this.columns, this.f.justify_content(), this.cw, this.gap_c, this.column_list.from_parent);
+        this.ask_r = this.askers(false);
+        this.feet_r = this.find_feet(this.ask_r, false);
+        this.size_tracks(this.rows, this.ask_r, false, this.ch, 0, this.least);
+        if (this.f.web && this.items.any(fn(item t) => t.f.way.vertical != this.w.vertical && t.e.css_box.flows)) {
+            // How wide those are goes by how high their rows are.
+            array<float> had = this.columns.map(fn(track t) => t.base);
+            this.has_rows = true;
+            this.size_columns(0);
+            this.has_rows = false;
+            bool other = false;
+            foreach (this.columns as i => t) {
+                float d = t.base - (had.get(i) ?? 0.0);
+                other = other || d > 0.01 || d < -0.01;
+            }
+            if (other) {
+                this.put_tracks(this.columns, this.f.justify_content(), this.cw, this.gap_c, this.column_list.from_parent);
+                this.size_tracks(this.rows, this.ask_r, false, this.ch, 0, this.least);
+            }
+        }
+        float high = this.length_of(this.rows, this.gap_r);
+        float parts = this.rows.reduce(0.0, fn(float sum, track t) => sum + (t.gone ? 0.0 : t.r.fr));
+        if (this.ch < 0.0 && (parts > 0.0 && parts < 1.0 && this.f.web || this.rows.any(fn(track t) => t.r.least.has_percent() || t.r.most.has_percent()))) {
+            // Percentages are of the height that this gave.
+            this.size_tracks(this.rows, this.ask_r, false, high, 0, -1.0);
+        }
+        float down = this.ch >= 0.0 ? this.ch : (this.least > high ? this.least : high);
+        if (this.ch < 0.0 && this.f.gap(true).has_percent()) {
+            // A part of the height that this gave, which stays.
+            this.gap_r = this.f.gap(true).px(down);
+        }
+        this.put_tracks(this.rows, this.f.align_content(), down, this.gap_r, this.row_list.from_parent);
+        foreach (this.items as t) {
+            this.settle(t);
+        }
+        ?fragments.paging page = this.x.page;
+        if (page is fragments.paging) {
+            float by = this.cut_rows(page);
+            high += by;
+            down += by;
+        }
+        foreach (this.out as k) {
+            laid y = laid_of(k);
+            y.mine().static_in = this.e;
+            if (!y.more.is_none) {
+                y.more.static_l = 0.0;
+                y.more.static_b = 0.0;
+            }
+            y.mine().static_w = this.cw;
+            y.mine().static_h = down;
+            y.on_line = false;
+            this.x.inside.push(k);
+        }
+        ?parts of = this.of;
+        this.x.inside = of is parts ? of.drawn(this.x.inside) : this.x.inside;
+        grid_look look = new grid_look();
+        look.width = this.cw;
+        look.columns = this.columns;
+        look.rows = this.rows;
+        look.column_lines = this.column_lines;
+        look.row_lines = this.row_lines;
+        look.lead_c = this.lead_c;
+        look.lead_r = this.lead_r;
+        look.backward = this.w.backward;
+        this.x.mine().grid = look;
+        track last_c = this.columns.last() ?? new track(rule_size());
+        track last_r = this.rows.last() ?? new track(rule_size());
+        this.x.reach_l = last_c.at + last_c.base > this.x.reach_l ? last_c.at + last_c.base : this.x.reach_l;
+        this.x.reach_b = last_r.at + last_r.base > this.x.reach_b ? last_r.at + last_r.base : this.x.reach_b;
+        return high;
+    }
+
+    // Moves the rows down where what is in them stands over the end of a column;
+    // returns how much higher it gets.
+    private fn cut_rows(fragments.paging page): float {
+        array<fragments.row> rows = this.rows.map(fn(track t) => new fragments.row(t.at, t.base));
+        array<fragments.held> held = [];
+        foreach (this.items as t) {
+            laid y = laid_of(t.e);
+            track c0 = this.columns.get(t.c0) ?? new track(rule_size());
+            track c1 = this.columns.get(t.c1 - 1) ?? c0;
+            track r0 = this.rows.get(t.r0) ?? new track(rule_size());
+            track r1 = this.rows.get(t.r1 - 1) ?? r0;
+            fragments.held h = new fragments.held(t.e);
+            margins m = flow.margins_of(t.f, this.w, c1.at + c1.base - c0.at);
+            h.of = c1.at + c1.base - c0.at;
+            h.ph = r1.at + r1.base - r0.at;
+            h.open = t.f.wide(!this.w.vertical).is_auto();
+            h.fills = h.open && (t.align == "stretch" || t.align == "normal" && t.f.ratio <= 0.0) && !m.auto_first && !m.auto_last;
+            if (h.fills) {
+                // Rows of a size that is said do not get higher.
+                bool fixed = this.ch >= 0.0;
+                for (int i = t.r0; i < t.r1; i++) {
+                    track of = this.rows.get(i) ?? r0;
+                    fixed = fixed || of.r.most.is_length();
+                }
+                h.open = !fixed;
+            }
+            h.after = m.last;
+            h.from = t.r0;
+            h.to = t.r1;
+            h.down = y.b - r0.at;
+            held.push(h);
+        }
+        float by = fragments.cut(rows, held, this.w, this.x.page_at + flow.inset_of(this.f, this.w, this.cw).first, page);
+        foreach (this.rows as i => t) {
+            ?fragments.row r = rows.get(i);
+            if (r is fragments.row) {
+                t.at = r.at;
+                t.base = r.h;
+            }
+        }
+        return by;
+    }
+
+    // Items of a row, or of a column, that stand on one baseline need more room
+    // before them or after them.
+    private fn find_feet(array<asker> all, bool columns): feet {
+        ?lent l = this.lent;
+        ?feet given = l is lent ? (columns ? l.column_feet : l.row_feet) : null;
+        feet out = given is feet ? given : new feet((columns ? this.columns : this.rows).length);
+        array<asker> on = all.filter(fn(asker a) => !a.empty && (a.own ? a.t.justify : a.t.align).ends_with("baseline"));
+        array<foot> each = [];
+        foreach (on as a) {
+            foot k = this.foot_of(a, columns);
+            each.push(k);
+            if (k.far < 0.0) {
+                continue;
+            }
+            if (k.at_end) {
+                discard out.end[a.to - 1] = max_of(out.end.get(a.to - 1) ?? -1.0, k.far);
+            } else {
+                discard out.start[a.from] = max_of(out.start.get(a.from) ?? -1.0, k.far);
+            }
+        }
+        foreach (on as i => a) {
+            foot k = each.get(i) ?? foot();
+            if (k.far < 0.0) {
+                continue;
+            }
+            a.shim = positive(((k.at_end ? out.end.get(a.to - 1) : out.start.get(a.from)) ?? 0.0) - k.far);
+            if (a.of == this) {
+                item t = a.t;
+                float before = k.at_end ? 0.0 : a.shim;
+                float after = k.at_end ? a.shim : 0.0;
+                if (columns) {
+                    t.fore = before;
+                    t.aft = after;
+                } else {
+                    t.over = before;
+                    t.under = after;
+                }
+                if (k.at_end) {
+                    // From the end of its tracks.
+                    t.justify = columns ? "end baseline" : t.justify;
+                    t.align = columns ? t.align : "end baseline";
+                }
+            }
+        }
+        return out;
+    }
+
+    // Where the baseline of an item is, from the edge of its tracks.
+    private fn foot_of(asker a, bool columns): foot {
+        item t = a.t;
+        way w = this.w;
+        way k = t.f.way;
+        bool last = (a.own ? t.justify : t.align) != "baseline";
+        margins m = flow.margins_of(t.f, w, 0.0);
+        bool vertical = columns == w.vertical;
+        bool has = k.vertical != vertical;
+        bool at_end = last;
+        if (has) {
+            at_end = (last ? k.last : k.first) != (columns ? w.from : w.first);
+        }
+        float edge = columns ? (at_end ? m.to : m.from) : (at_end ? m.last : m.first);
+        edge += at_end ? a.after : a.before;
+        size s = t.f.wide(vertical);
+        if (s.has_percent()) {
+            // Its size goes by that of its tracks, which would go by its baseline.
+            array<track> all = (columns ? this.columns : this.rows).slice(a.from, a.to);
+            float room = columns ? this.cw : this.ch;
+            if (!all.all(fn(track x) => x.r.fr == 0.0 && is_known(x.r.least, room) && is_known(x.r.most, room))) {
+                return foot();
+            }
+        }
+        laid y = laid_of(t.e);
+        if (columns) {
+            float wide = flow.part_widths(t.e, w).most - m.along();
+            if (!has) {
+                return foot(far: edge + synthetic(t, vertical, w.from, last, wide), at_end: at_end);
+            }
+            float high = a.of == this ? this.across(t) : -1.0;
+            if (high < 0.0) {
+                discard flow.lay(t.e, w, wide, -1.0, 0.0, -1.0);
+            }
+            return foot(far: edge + this.own_foot(t, last, y.w), at_end: at_end);
+        }
+        float high = a.of.w.vertical == w.vertical ? a.of.height_of(t) - m.down() : flow.part_widths(t.e, a.of.w).most - m.down();
+        if (!has) {
+            return foot(far: edge + synthetic(t, vertical, w.first, last, high), at_end: at_end);
+        }
+        if (k.vertical != a.of.w.vertical) {
+            discard flow.lay(t.e, a.of.w, high, -1.0, 0.0, -1.0);
+            return foot(far: edge + this.own_foot(t, last, high), at_end: at_end);
+        }
+        float base = last ? (y.base_last >= 0.0 ? y.h - y.base_last : y.h - foot_side(t.f, y.h)) : (y.base >= 0.0 ? y.base : foot_side(t.f, y.h));
+        return foot(far: edge + base, at_end: at_end);
+    }
+
+    private fn own_foot(item t, bool last, float size): float {
+        laid y = laid_of(t.e);
+        float base = last ? y.more.own_base_last : y.more.own_base;
+        base = base < 0.0 ? foot_side(t.f, size) : base;
+        return last ? size - base : base;
+    }
+
+    private fn put_tracks(array<track> all, putting how, float room, float gap, bool from_parent) {
+        int n = 0;
+        foreach (all as t) {
+            n += t.gone ? 0 : 1;
+        }
+        bool back = all == this.columns && this.w.backward;
+        putting h = how;
+        if (h.how == "left" || h.how == "right") {
+            h.how = (h.how == "left") != back ? "start" : "end";
+        }
+        array<float> sp = from_parent ? [0.0, gap] : flex.spread(h, n, room - this.length_of(all, gap), gap, false, false);
+        float at = sp.get(0) ?? 0.0;
+        foreach (all as t) {
+            t.at = at;
+            if (!t.gone) {
+                at += t.base + (sp.get(1) ?? 0.0);
+            }
+        }
+    }
+
+    private fn settle(item t) {
+        element k = t.e;
+        laid y = laid_of(k);
+        track c0 = this.columns.get(t.c0) ?? new track(rule_size());
+        track c1 = this.columns.get(t.c1 - 1) ?? c0;
+        track r0 = this.rows.get(t.r0) ?? new track(rule_size());
+        track r1 = this.rows.get(t.r1 - 1) ?? r0;
+        float room = positive(c1.at + c1.base - c0.at);
+        float down = positive(r1.at + r1.base - r0.at);
+        margins m = flow.margins_of(t.f, this.w, room);
+        inset p = flow.inset_of(t.f, this.w, room);
+        float wide = this.width_of(t, m, room, down);
+        this.lend_to(t);
+        float high = flow.height_given(k, t.f, this.w, wide, room, down);
+        size s = t.f.wide(!this.w.vertical);
+        bool fills = (t.align == "stretch" || t.align == "normal" && t.f.ratio <= 0.0 && !(t.f.web && flow.is_atom(k))) && !m.auto_first && !m.auto_last && s.is_auto();
+        if (takes(t.f, this.w, false)) {
+            high = down - m.down();
+        } elseif ((high < 0.0 || t.f.web && t.f.ratio > 0.0 && t.align == "stretch") && fills && (t.f.web || t.f.c.display != css.display.table) || s.unit == unit.stretch) {
+            high = flow.limited(k, t.f, down - m.down(), false, this.w, down, p.down(), wide);
+        }
+        high = flow.lay(k, this.w, wide, high, room, down);
+        y.on_line = false;
+        float free = room - wide - m.along();
+        float left = m.from;
+        // `start` is where the lines of the grid start.
+        bool back = this.w.backward;
+        if (m.auto_from || m.auto_to) {
+            float more = free > 0.0 ? free : 0.0;
+            left += m.auto_from && m.auto_to ? more / 2.0 : (m.auto_from ? more : 0.0);
+        } else {
+            string how = t.justify_safe && free < 0.0 ? "start" : t.justify;
+            left += t.fore;
+            if (how == "end baseline") {
+                left -= t.aft;
+                how = "end";
+            } elseif (how == "last baseline") {
+                how = "self-end";
+            }
+            if (how.starts_with("self-")) {
+                back = t.f.way.backward;
+                how = how.slice(5);
+            }
+            left += flow.put_in(how, free, back);
+        }
+        float gone = down - high - m.down();
+        float top = m.first;
+        if (m.auto_first || m.auto_last) {
+            float more = gone > 0.0 ? gone : 0.0;
+            top += m.auto_first && m.auto_last ? more / 2.0 : (m.auto_first ? more : 0.0);
+        } elseif (t.align == "end baseline") {
+            top += gone - t.under;
+        } elseif (t.align == "last baseline") {
+            top += gone;
+        } else {
+            top += flow.put_in(t.align_safe && gone < 0.0 ? "start" : t.align, gone, false) + t.over;
+        }
+        float at = this.w.backward ? this.cw - c0.at - room : c0.at;
+        y.l = at + left;
+        y.b = r0.at + top;
+        flow.moved(y, t.f, this.w, room, down);
+        flow.reach_with(this.x, y, m);
+        this.x.inside.push(k);
+        if (t.r0 == 0 && (this.x.base < 0.0 || t.align == "baseline")) {
+            this.x.base = y.b + (y.base >= 0.0 ? y.base : y.h);
+            this.x.base = this.f.cuts_off() ? positive(this.x.base) : this.x.base;
+        }
+        if (t.r1 == this.rows.length) {
+            this.x.base_last = y.b + (y.base_last >= 0.0 ? y.base_last : y.h);
+        }
+    }
+}
+
+// How far the baseline of something is from the start of its tracks, or from their
+// end; `far` below 0 when it stands on none.
+record foot {
+    float far = -1.0;
+    bool at_end = false;
+}
+
+// Where the baseline of something without a text is, from its first side: at its
+// foot, or at its left for lines that go down.
+fn foot_side(facts f, float size): float {
+    return f.way.vertical && f.way.first == boxes.LEFT ? 0.0 : size;
+}
+
+// Where the baseline of something is whose lines go another way than those that it
+// stands beside: at its foot, or at its left for lines that go down. From the
+// side `start`, or with `last` from the other one.
+fn synthetic(item t, bool vertical, int start, bool last, float size): float {
+    float out = vertical ? size : (flex.says_sideways(t.e) ? 0.0 : size / 2.0);
+    if (start == boxes.BOTTOM || start == boxes.RIGHT) {
+        out = size - out;
+    }
+    return last ? size - out : out;
+}
+
+fn max_of(float a, float b): float {
+    return a > b ? a : b;
+}
+
+fn positive(float v): float {
+    return v < 0.0 ? 0.0 : v;
+}
+
+// The names after `subgrid`, one group for each line.
+fn sub_names(array<value> ps, int n): array<array<string>> {
+    array<array<string>> out = [];
+    int fixed = 0;
+    foreach (ps as p) {
+        value c = p.parts.first() ?? css.number(0.0);
+        if (p.kind == css.kind.names) {
+            fixed++;
+        } elseif (p.kind == css.kind.call && c.kind != css.kind.word) {
+            fixed += line_within(css_math.at(c, 0.0)) * p.parts.filter(fn(value x) => x.kind == css.kind.names).length;
+        }
+    }
+    foreach (ps as p) {
+        if (p.kind == css.kind.names) {
+            out.push(p.parts.map(fn(value x) => x.word));
+        } elseif (p.kind == css.kind.call) {
+            array<value> own = p.parts.filter(fn(value x) => x.kind == css.kind.names);
+            value c = p.parts.first() ?? css.number(1.0);
+            int times = c.kind == css.kind.word ? (own.is_empty() ? 0 : (n + 1 - fixed) / own.length) : line_within(css_math.at(c, 0.0));
+            for (int i = 0; i < times && out.length <= n; i++) {
+                foreach (own as x) {
+                    out.push(x.parts.map(fn(value y) => y.word));
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// The sizes of tracks for a grid in them, which has its own edge around them
+// and its own room between them.
+fn parts_of(array<track> all, float from, float to, float gap, float own): array<float> {
+    array<float> out = [];
+    foreach (all as i => t) {
+        float v = t.base;
+        v -= i == 0 ? from : (own - gap) / 2.0;
+        v -= i == all.length - 1 ? to : (own - gap) / 2.0;
+        // One may be less than nothing: the next one still has its place.
+        out.push(v);
+    }
+    return out;
+}
+
+fn is_known(size s, float room): bool {
+    return s.is_length() && !(s.has_percent() && room < 0.0);
+}
+
+// A limit is never below what a track has.
+fn raise(array<track> all) {
+    foreach (all as t) {
+        t.limit = t.limit < t.base ? t.base : t.limit;
+    }
+}
+
+// Gives each track the same part of `free`, up to its limit; returns what is
+// left.
+fn share(array<track> all, float free, bool limited): float {
+    float left = free;
+    array<track> now = all;
+    while (left > 0.001 && !now.is_empty()) {
+        float each = left / float(now.length);
+        array<track> next = [];
+        foreach (now as t) {
+            float room = t.limit - t.base - t.more;
+            if (room <= each) {
+                t.more += room > 0.0 ? room : 0.0;
+                left -= room > 0.0 ? room : 0.0;
+            } else {
+                next.push(t);
+            }
+        }
+        if (next.length == now.length) {
+            foreach (now as t) {
+                t.more += each;
+            }
+            return 0.0;
+        }
+        now = next;
+    }
+    return left;
+}
+
+// The same for the limits: only those that had none before can grow.
+fn share_limits(array<track> all, float free): float {
+    array<track> open = all.filter(fn(track t) => t.limit >= INF || t.open);
+    if (!open.is_empty()) {
+        share_caps(open, free);
+        return 0.0;
+    }
+    return free;
+}
+
+// The same up to the end of `fit-content()`.
+fn share_caps(array<track> all, float free) {
+    float left = free;
+    array<track> now = all;
+    while (left > 0.001 && !now.is_empty()) {
+        float each = left / float(now.length);
+        array<track> next = [];
+        foreach (now as t) {
+            float room = t.cap - (t.limit >= INF ? t.base : t.limit) - t.more;
+            if (room <= each) {
+                t.more += room > 0.0 ? room : 0.0;
+                left -= room > 0.0 ? room : 0.0;
+            } else {
+                next.push(t);
+            }
+        }
+        if (next.length == now.length) {
+            foreach (now as t) {
+                t.more += each;
+            }
+            return;
+        }
+        now = next;
+    }
+}
+
+// How large `1fr` is when tracks fill `room`.
+fn part_of(array<track> all, float room, float gap): float {
+    array<bool> fixed = all.map(fn(track t) => t.r.fr == 0.0);
+    int shown = 0;
+    foreach (all as t) {
+        shown += t.gone ? 0 : 1;
+    }
+    while (true) {
+        float free = room - gap * float(shown - 1);
+        float sum = 0.0;
+        foreach (all as i => t) {
+            if (fixed.get(i) ?? true) {
+                free -= t.base;
+            } elseif (!t.gone) {
+                sum += t.r.fr;
+            }
+        }
+        if (sum <= 0.0) {
+            return 0.0;
+        }
+        float one = free / (sum < 1.0 ? 1.0 : sum);
+        one = one < 0.0 ? 0.0 : one;
+        bool again = false;
+        foreach (all as i => t) {
+            if (!t.gone && !(fixed.get(i) ?? true) && one * t.r.fr < t.base) {
+                discard fixed[i] = true;
+                again = true;
+            }
+        }
+        if (!again) {
+            return one;
+        }
+    }
+}
+
+// ---- which cells are taken ----
+
+// How many cells an item may be in for them to be noted one by one.
+const int MANY_CELLS = 64;
+
+class cells {
+    // The cells of the items that are in a few, and all items, in their order.
+    set<string> small = set();
+    array<item> large = [];
+    array<item> all = [];
+
+    fn take(item t) {
+        this.all.push(t);
+        if ((t.r1 - t.r0) * (t.c1 - t.c0) > MANY_CELLS) {
+            this.large.push(t);
+            return;
+        }
+        for (int r = t.r0; r < t.r1; r++) {
+            for (int c = t.c0; c < t.c1; c++) {
+                this.small.add(r + "," + c);
+            }
+        }
+    }
+
+    fn has_item(item t, bool by_column, int at, int row): bool {
+        return by_column ? this.has_any(true, at, t.r1, row, t.c1 - t.c0) : this.has_any(false, at, t.c1, row, t.r1 - t.r0);
+    }
+
+    fn has_any(bool by_column, int a, int span_a, int b, int span_b): bool {
+        int r0 = by_column ? a : b;
+        int r1 = r0 + (by_column ? span_a : span_b);
+        int c0 = by_column ? b : a;
+        int c1 = c0 + (by_column ? span_b : span_a);
+        bool few = span_a * span_b <= this.all.length;
+        foreach (few ? this.large : this.all as t) {
+            if (t.r0 < r1 && t.r1 > r0 && t.c0 < c1 && t.c1 > c0) {
+                return true;
+            }
+        }
+        if (few) {
+            for (int r = r0; r < r1; r++) {
+                for (int c = c0; c < c1; c++) {
+                    if (this.small.has(r + "," + c)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+}
+
+fn put(item t, bool as_row, int at, int span) {
+    if (as_row) {
+        t.r0 = at;
+        t.r1 = at + span;
+    } else {
+        t.c0 = at;
+        t.c1 = at + span;
+    }
+}
+
+// The part of the grid `e` that something `position: absolute` in it goes by:
+// `box` is all of it.
+public fn area_for(element e, element k, rect box): rect {
+    css.display d = e.computed.display;
+    if (d != css.display.grid && d != css.display.inline_grid) {
+        return box;
+    }
+    ?grid_look g = laid_of(e).more.grid;
+    facts f = facts_of(k);
+    if (g is null) {
+        return box;
+    }
+    way w = facts_of(e).way;
+    float bw = w.vertical ? box.h : box.w;
+    float bh = w.vertical ? box.w : box.h;
+    // The start of the content in the box.
+    css.computed c = e.computed;
+    facts ef = facts_of(e);
+    float pl = ef.padding(w.left, bw);
+    float pt = ef.padding(w.first, bw);
+    array<float> a = ends(g.columns, g.column_lines, g.lead_c, line_of(f, property.grid_column_start), line_of(f, property.grid_column_end));
+    array<float> b = ends(g.rows, g.row_lines, g.lead_r, line_of(f, property.grid_row_start), line_of(f, property.grid_row_end));
+    float l0 = 0.0;
+    float l1 = bw;
+    float from = a.get(0) ?? -INF;
+    float to = a.get(1) ?? INF;
+    if (g.backward) {
+        l0 = to >= INF ? 0.0 : pl + g.width - to;
+        l1 = from <= -INF ? bw : pl + g.width - from;
+    } else {
+        l0 = from <= -INF ? 0.0 : pl + from;
+        l1 = to >= INF ? bw : pl + to;
+    }
+    float t0 = (b.get(0) ?? -INF) <= -INF ? 0.0 : pt + (b.get(0) ?? 0.0);
+    float t1 = (b.get(1) ?? INF) >= INF ? bh : pt + (b.get(1) ?? 0.0);
+    return flow.in_rect(box, w, l0, t0, l1 - l0, t1 - t0, 0.0, 0.0);
+}
+
+fn ends(array<track> all, line_names n, int lead, line_ask a, line_ask b): array<float> {
+    float from = -INF;
+    float to = INF;
+    if (!(a.free || a.span) || !(b.free || b.span)) {
+        array<int> r = n.range(a, b);
+        int i = (r.get(0) ?? 0) + lead;
+        int k = (r.get(1) ?? 0) + lead;
+        if (!a.free && i >= 0 && i <= all.length) {
+            ?track t = all.get(i);
+            ?track last = all.last();
+            from = t is track ? t.at : (last is track ? last.at + last.base : 0.0);
+        }
+        if (!b.free && k >= 0 && k <= all.length) {
+            ?track t = all.get(k - 1);
+            to = t is track ? t.at + t.base : 0.0;
+        }
+    }
+    return [from, to];
+}

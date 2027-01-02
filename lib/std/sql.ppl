@@ -1,0 +1,1050 @@
+// std.sql (section 19.9): what every SQL database driver shares.
+//
+// A driver, such as `std.sql.sqlite`, gives a connection type that
+// implements `connection`. The calls of a program are extension methods of
+// it: `fetch_all`, `fetch_one`, `get`, `run`, `stream`, `fetch_multi`,
+// `insert`, `update`, `delete` and `begin`. They take a query, which is an
+// `sql` block or what `raw` makes of a text. Values reach the database only
+// as values, so one can never change the SQL.
+
+// A value sent to or read from a database. A `bool` is sent as the
+// dialect's true or false; SQLite stores it as 1 or 0 and reads it back
+// as an `int`.
+@hosting_safe;
+
+import std.collation.{collation};
+import std.condition.{and_or, column_name, condition, condition_list, condition_operator, operand};
+import std.data;
+import std.iter;
+import std.sql.ddl;
+import std.sql.ddl.{table_of};
+import std.sql.tokens;
+import std.time;
+
+// What a column can hold.
+public type value = data.value;
+
+// An error from the database: the SQL that caused it, and the driver's own error
+// code: a number, or for a server the five characters of SQL's own `sqlstate`, such as
+// "23505" for a key that is there already. PostgreSQL has only the second.
+public error record sql_error {
+    string sql;
+    int code;
+    string state = "";
+}
+
+// An open connection to a database: what a driver gives. A program uses the
+// extension methods below, `exec` and `quote`.
+public interface connection {
+    // "sqlite", "mysql" or "postgres".
+    fn dialect(): string;
+
+    // Runs SQL without values; it may hold several statements.
+    fn exec(string sql): !void;
+
+    // A value written as this database's SQL literal, for logs and
+    // debugging.
+    fn quote(value v): string;
+
+    // Whether a statement goes to the database with its values written in
+    // it, as to a server, on which nothing is prepared then for a statement
+    // that runs once.
+    fn writes_values(): bool;
+
+    // Runs one statement and reads all its rows: those of its first result.
+    fn read(command c): !raw_rows;
+
+    // Runs one statement and reads every result that has columns.
+    fn read_all(command c): !array<raw_rows>;
+
+    // Runs one statement whose rows are read a few at a time.
+    fn open(command c): !row_source;
+
+    // How many transactions are open, one inside another; 0 for none.
+    fn depth(): int;
+}
+
+// One statement for a driver.
+public record command {
+    string sql;
+    // The values of its `?`, in their order.
+    array<value> values = [];
+    // The text is sent as it is, and has no `?` with a value.
+    bool as_text = false;
+}
+
+// The rows of a statement that runs. Closing it ends the statement.
+public interface row_source {
+    // The next rows, at most `most` of them; null after the last one.
+    fn next(int most): !?raw_rows;
+}
+
+// Rows that were read before, for a driver that cannot read them a few at a
+// time.
+public resource rows_read implements row_source {
+    private ?raw_rows rows = null;
+
+    construct(raw_rows rows) {
+        this.rows = rows;
+    }
+
+    fn next(int most): !?raw_rows {
+        ?raw_rows r = this.rows;
+        this.rows = null;
+        return r;
+    }
+
+    destruct {}
+}
+
+// What a statement that gives no rows did: how many rows it changed, and
+// the key that the database made for a new one.
+public record done {
+    int affected;
+    ?int last_id = null;
+}
+
+// A statement's rows as one list of values, `names.length` to a row, and
+// what the statement changed.
+public class raw_rows {
+    construct(
+        public readonly array<string> names,
+        public readonly array<value> values,
+        public readonly int changed,
+        public readonly ?int last,
+    ) {}
+
+    // The rows as `any_row`s, which share the names.
+    public fn rows(): array<any_row> {
+        array<any_row> out = [];
+        int width = this.names.length;
+        if (width == 0) {
+            return out;
+        }
+        for (int at = 0; at + width <= this.values.length; at += width) {
+            out.push(new data.row(this.names, this.values.slice(at, at + width)));
+        }
+        return out;
+    }
+}
+
+// One row whose columns are known only while the program runs. A program
+// makes one with `new data.row(names, values)` (std.data).
+public type any_row = data.row;
+
+// ------------------------------------------------------------ blocks
+
+// A piece of a statement: SQL as it is written, or a value.
+public record bound {
+    value value;
+}
+
+// A part of a statement: its text, or a value for a `?`.
+public type piece = string|bound;
+
+// SQL as text, with the values of its `?` in their order.
+public record written_sql {
+    string text;
+    array<value> values;
+}
+
+// A statement: what the `sql` plugin makes of a block (section 14.16), or
+// `raw` of a text. It runs nothing; a connection does.
+public class block {
+    // `prepared`: the block has the mode `prep`, so a server keeps the
+    // statement and gets only the values when the same text runs again.
+    // `own`: it is this text, and has no pieces.
+    construct(public readonly array<piece> pieces, public readonly bool prepared = false, public readonly ?written_sql own = null) {}
+
+    // The text with its values written in it by the rules of `db`, for logs
+    // and debugging.
+    public fn sql(connection db): string {
+        ?written_sql w = this.own;
+        if (w is written_sql) {
+            if (p = split(db, w) is) {
+                error: return w.text;
+                default: return written_for(db, p);
+            }
+        }
+        return written_for(db, this.pieces);
+    }
+}
+
+// One that gives no rows, such as an `insert`.
+public class change extends block {
+    construct(array<piece> pieces, bool prepared = false) {
+        parent.construct(pieces, prepared);
+    }
+}
+
+// One that gives rows of type `R`.
+public class query_of<R> extends block {
+    public readonly fn(raw_rows): !array<R> read;
+
+    construct(array<piece> pieces, fn(raw_rows): !array<R> read, bool prepared = false, ?written_sql own = null) {
+        parent.construct(pieces, prepared, own);
+        this.read = read;
+    }
+}
+
+// One whose rows have a single column, of type `V`.
+public class value_of<R, V> extends query_of<R> {
+    public readonly fn(R): V only;
+
+    construct(array<piece> pieces, fn(raw_rows): !array<R> read, fn(R): V only, bool prepared = false, ?written_sql own = null) {
+        parent.construct(pieces, read, prepared, own);
+        this.only = only;
+    }
+}
+
+// SQL as text, for what a block cannot say: a statement put together while
+// the program runs, a table whose name is in a variable, or something that
+// only one database has. A value goes into a `?` and never into the text.
+//
+// `row` is what a row is read as: a record, whose fields take the columns of
+// the same names; a simple type such as `int` for a query of one column; or
+// `any_row`, whose columns are looked up while the program runs.
+public fn raw<T>(type<T> row, string sql, array<value> values = []): value_of<T, T> {
+    return new value_of<T, T>([], fn(raw_rows t): !array<T> => __sql_in(t.names, t.values, row), fn(T v) => v, false, written_sql(text: sql, values: values));
+}
+
+extend connection {
+    // Every row.
+    fn fetch_all<R>(query_of<R> q): !array<R> {
+        return try q.read(try this.read(try asked(this, q)));
+    }
+
+    // The first row, or null when there is none.
+    fn fetch_one<R>(query_of<R> q): !?R {
+        return (try q.read(try this.read(try asked(this, q)))).first();
+    }
+
+    // The value of the first row. Without a row it is `fallback`, or an
+    // error when there is none.
+    fn get<R, V>(value_of<R, V> q, undefined|V fallback = undefined): !V {
+        ?R row = (try q.read(try this.read(try asked(this, q)))).first();
+        if (row is R) {
+            return q.only(row);
+        }
+        if (fallback is undefined) {
+            return error("the query gave no row, so it has no value");
+        }
+        return fallback;
+    }
+
+    // Runs a statement for what it changes.
+    fn run(block q): !done {
+        raw_rows r = try this.read(try asked(this, q));
+        return done(affected: r.changed, last_id: r.last);
+    }
+
+    // The rows one at a time, for more of them than should be in memory:
+    // `foreach (try db.stream(q) as row)`. The connection is held until the
+    // cursor closes.
+    @holds(this) fn stream<R>(query_of<R> q): !cursor<R> {
+        row_source rows = try this.open(try asked(this, q));
+        return new cursor<R>(move rows, q.read);
+    }
+
+    // The rows of every result, for a procedure that gives several.
+    fn fetch_multi<R>(query_of<R> q): !array<array<R>> {
+        array<array<R>> out = [];
+        foreach (try this.read_all(try asked(this, q)) as r) {
+            out.push(try q.read(r));
+        }
+        return out;
+    }
+
+    // Starts a transaction, or a part of the one that this is. What it does is
+    // undone when it closes without `commit()`. The connection is held until
+    // then.
+    @holds(this) fn begin(): !transaction {
+        int inside = this.depth();
+        if (inside > 0) {
+            try this.exec("savepoint ppl_{inside}");
+        } else {
+            // SQLite's plain `begin` takes no lock, and then the first change
+            // fails when another connection has made one since the first read.
+            try this.exec(this.dialect() == "sqlite" ? "begin immediate" : "begin");
+        }
+        return new transaction(new link(this), inside);
+    }
+
+    // Inserts a row with the columns that `r` says something about. The
+    // record is the table's own (section 14.15).
+    fn insert<R>(table_of<R> t, R r): !done {
+        return try ddl.insert(this, t, r);
+    }
+
+    // Writes the columns that `r` says something about to the row with the
+    // primary key in `r`; gives the number of rows changed.
+    fn update<R>(table_of<R> t, R r): !int {
+        return try ddl.update(this, t, r);
+    }
+
+    // Deletes the row with that primary key, or with the one in a record.
+    fn delete<R>(table_of<R> t, data.value|R key_or_row): !int {
+        return try ddl.delete(this, t, key_or_row);
+    }
+}
+
+// How many rows a cursor asks the driver for at a time.
+const int BATCH = 100;
+
+// The rows of a query, one at a time. After an error there are no more.
+public resource cursor<R> implements iter.iterator<!R> {
+    private row_source rows;
+    private fn(raw_rows): !array<R> read;
+    private array<R> ready = [];
+    private int at = 0;
+    private bool over = false;
+
+    construct(move row_source rows, fn(raw_rows): !array<R> read) {
+        this.rows = move rows;
+        this.read = read;
+    }
+
+    fn next(): !R|iter.end {
+        while (this.at >= this.ready.length) {
+            if (this.over) {
+                return iter.end();
+            }
+            if (e = this.more() is) {
+                error: {
+                    this.over = true;
+                    return e;
+                }
+                default: {}
+            }
+        }
+        this.at++;
+        return this.ready[this.at - 1];
+    }
+
+    private fn more(): !void {
+        this.ready = [];
+        this.at = 0;
+        ?raw_rows t = try this.rows.next(BATCH);
+        if (t is null) {
+            this.over = true;
+            return;
+        }
+        this.ready = try this.read(t);
+    }
+
+    destruct {}
+}
+
+// How a transaction gets to the connection that it is on.
+class link {
+    construct(public readonly connection db) {}
+}
+
+// A transaction: a connection whose changes are kept by `commit()`, and are
+// undone when it closes without one.
+public resource transaction implements connection {
+    private link on;
+    // How many transactions are around it.
+    private int inside;
+    private bool over = false;
+    // The database ended it, as MySQL does at a deadlock.
+    private bool lost = false;
+
+    construct(link on, int inside) {
+        this.on = on;
+        this.inside = inside;
+    }
+
+    // Keeps what was changed.
+    fn commit(): !void {
+        try this.usable("commit");
+        try this.on.db.exec(this.inside > 0 ? "release savepoint ppl_{this.inside}" : "commit");
+        this.over = true;
+    }
+
+    // Undoes what was changed, at once.
+    fn rollback(): !void {
+        try this.usable("rollback");
+        this.over = true;
+        if (this.inside > 0) {
+            try this.on.db.exec("rollback to savepoint ppl_{this.inside}");
+            try this.on.db.exec("release savepoint ppl_{this.inside}");
+        } else {
+            try this.on.db.exec("rollback");
+        }
+    }
+
+    private fn usable(string sql): !void {
+        if (this.over) {
+            return sql_error(sql: sql, code: 0, message: "this transaction is over; start another one with `begin()`");
+        }
+        if (this.lost) {
+            return sql_error(sql: sql, code: 0, message: "the database has ended this transaction, and undone or kept what it did; start another one with `begin()`");
+        }
+    }
+
+    // Whether the database still has it, after a statement: some errors end a
+    // transaction, and so do some statements of MySQL, such as `create table`.
+    private fn look() {
+        this.lost = this.on.db.depth() < this.inside.max(1);
+    }
+
+    fn dialect(): string {
+        return this.on.db.dialect();
+    }
+
+    fn quote(value v): string {
+        return this.on.db.quote(v);
+    }
+
+    fn writes_values(): bool {
+        return this.on.db.writes_values();
+    }
+
+    fn depth(): int {
+        return this.over || this.lost ? 0 : this.inside + 1;
+    }
+
+    fn exec(string sql): !void {
+        try this.usable(sql);
+        !void r = this.on.db.exec(sql);
+        this.look();
+        try r;
+    }
+
+    fn read(command c): !raw_rows {
+        try this.usable(c.sql);
+        !raw_rows r = this.on.db.read(c);
+        this.look();
+        return try r;
+    }
+
+    fn read_all(command c): !array<raw_rows> {
+        try this.usable(c.sql);
+        !array<raw_rows> r = this.on.db.read_all(c);
+        this.look();
+        return try r;
+    }
+
+    fn open(command c): !row_source {
+        try this.usable(c.sql);
+        return try this.on.db.open(c);
+    }
+
+    destruct {
+        if (!this.over && !this.lost) {
+            discard this.rollback();
+        }
+    }
+}
+
+// The command for a query on `db`.
+fn asked(connection db, block q): !command {
+    ?written_sql w = q.own;
+    if (w is null) {
+        return command_of(db, q.pieces, q.prepared);
+    }
+    if (w.values.is_empty() || !db.writes_values()) {
+        // The driver finds the `?` and counts them.
+        return command(sql: w.text, values: w.values, as_text: db.writes_values());
+    }
+    return command(sql: written_for(db, try split(db, w)), as_text: true);
+}
+
+// A text with values as pieces, by where the `?` stand for this database: one
+// in a text, in a quoted name or in a comment is no parameter.
+fn split(connection db, written_sql w): !array<piece> {
+    tokens.dialect of = tokens.dialect.from(db.dialect()) ?? tokens.dialect.sqlite;
+    // A server whose `sql_mode` takes `\\` for itself writes one as one.
+    bool backslashes = db.quote("\\").length > 3;
+    tokens.tokenizer t = new tokens.tokenizer(w.text, of, backslashes: backslashes);
+    array<piece> out = [];
+    bytes all = w.text.bytes();
+    int from = 0;
+    int n = 0;
+    foreach (t.tokens as k) {
+        if (k.kind != tokens.token_kind.parameter || k.hi != k.lo + 1) {
+            continue;
+        }
+        out.push(try string.from_utf8(all.slice(from, k.lo)));
+        out.push(bound(value: w.values.get(n)));
+        from = k.hi;
+        n += 1;
+    }
+    if (n != w.values.length) {
+        return sql_error(sql: w.text, code: 0, message: "the SQL wants {n} values for its `?` parameters, but {w.values.length} were given");
+    }
+    out.push(try string.from_utf8(all.slice(from)));
+    return out;
+}
+
+// The pieces with the values written in them.
+fn written_for(connection db, array<piece> pieces): string {
+    array<string> values = [];
+    foreach (pieces as p) {
+        values.push(p is string ? "" : db.quote(p.value));
+    }
+    return joined(pieces, values);
+}
+
+// The pieces as one text, with `values` for those that are values. One gets
+// room around it where it could join a word or a sign beside it: two `-`
+// would begin a comment, and two texts in quotes would be one.
+fn joined(array<piece> pieces, array<string> values): string {
+    string out = "";
+    bool open = false;
+    foreach (pieces as i => p) {
+        string s = p is string ? p : (values.get(i) ?? "");
+        if (s == "") {
+            continue;
+        }
+        string last = out.slice(out.length - 1, out.length);
+        bool room = open && !" ),;\n\t".contains(s.slice(0, 1)) || !(p is string) && last != "" && !" (,\n\t".contains(last);
+        out += (room ? " " : "") + s;
+        open = !(p is string);
+    }
+    return out;
+}
+
+// The command for the pieces of one statement. With `prepared` the values are
+// parameters for every connection, and a driver keeps the statement by its
+// text.
+fn command_of(connection db, array<piece> pieces, bool prepared = false): command {
+    if (!prepared && db.writes_values()) {
+        return command(sql: written_for(db, pieces), as_text: true);
+    }
+    array<value> values = [];
+    foreach (pieces as p) {
+        if (!(p is string)) {
+            values.push(p.value);
+        }
+    }
+    return command(sql: joined(pieces, pieces.map(fn(piece p) => p is string ? "" : "?")), values: values);
+}
+
+// Runs the pieces of one statement, for the module `ddl` of the sql plugin.
+public fn send(connection db, array<piece> pieces): !raw_rows {
+    return try db.read(command_of(db, pieces));
+}
+
+// ---- what the code of a block is made of ----
+
+// The parts of some statements as one.
+public fn pieces(array<array<piece>> parts): array<piece> {
+    array<piece> out = [];
+    foreach (parts as l) {
+        foreach (l as p) {
+            out.push(p);
+        }
+    }
+    return out;
+}
+
+// What a function gives: a loop of a block.
+public fn built(fn(): array<piece> make): array<piece> {
+    return make();
+}
+
+// A text of SQL as a part of a statement.
+public fn words(string sql): array<piece> {
+    return [sql];
+}
+
+// A value for a place of any type.
+public fn bind(value v): array<piece> {
+    return [bound(value: v)];
+}
+
+// A value for a place that takes a `T`, as beside a column of that type.
+public fn fit<T>(T v): array<piece> {
+    return [bound(value: v)];
+}
+
+// Any value of type `T`; it only says what a place takes.
+public fn given<T>(T v): T {
+    return v;
+}
+
+// The values of an `in (…)`.
+public fn list<T>(array<T> all): array<value> {
+    array<value> out = [];
+    foreach (all as v) {
+        out.push(v);
+    }
+    return out;
+}
+
+// The same for a column of numbers up to 18,446,744,073,709,551,615.
+public fn fit_big(int|uint64|null v): array<piece> {
+    return [bound(value: v is uint64 ? string(v) : v)];
+}
+
+// The rows of a query whose columns are known only while the program runs.
+public fn any_rows(raw_rows t): !array<any_row> {
+    return t.rows();
+}
+
+// The same when the column's type has a rule: the values may have it or not,
+// so each is looked at by itself.
+public fn listed(fn(): array<value> make): array<value> {
+    return make();
+}
+
+// `head`, which ends with `in (`, and the values of a list; for an empty
+// one the whole test is true or false.
+public fn among(string head, array<value> values, bool if_empty): array<piece> {
+    if (values.is_empty()) {
+        return [if_empty ? " 1 = 1 " : " 1 = 0 "];
+    }
+    array<piece> out = [head];
+    foreach (values as i => v) {
+        if (i > 0) {
+            out.push(",");
+        }
+        out.push(bound(value: v));
+    }
+    out.push(")");
+    return out;
+}
+
+// The rows as records of type `T`. `names` are the fields for the columns,
+// in order; without them the columns are found by their names.
+public fn records<T>(raw_rows t, array<string> names, type<T> target): !array<T> {
+    return try __sql_in(names.is_empty() ? t.names : names, t.values, target);
+}
+
+// A part of a statement, and the values of its `?` in their order.
+public record clause {
+    string text;
+    array<value> params;
+}
+
+// `c` for after `where` in a statement of `db`: it chooses the rows that
+// `c.matches` accepts. Values are parameters and names of columns are
+// quoted, so neither can change the SQL.
+//
+// `columns` says which names `c` may use, and the SQL each stands for,
+// such as `["city": "c.name"]`; another name is an error. Without it, a
+// name is that of a column, or of a table and a column, as "u.name".
+// Conditions that come from outside the program, as from a web page,
+// should always be given with `columns`.
+public fn where(connection db, condition|condition_list c, ?map<string, string> columns = null, ?collation order = null): !clause {
+    string named = "";
+    if (order is collation) {
+        ?collation known = collation.find(order.name);
+        if (db.dialect() != "sqlite" || known is null || known != order) {
+            return error("sql.where: the database does not know the collation `" + order.name + "`");
+        }
+        named = order.name;
+    }
+    foreach (c is condition ? c.columns() : c.columns() as n) {
+        if (columns is null ? n.contains("\u{0}") || n.split(".").contains("") : !columns.has(n)) {
+            return error("sql.where: there is no column `{n}` to filter by");
+        }
+    }
+    clause_writer w = new clause_writer(db.dialect(), columns, named);
+    string text = c is condition ? w.one(c, false) : w.list(c, false);
+    return clause(text: text == "" ? "1 = 1" : text, params: w.params);
+}
+
+class clause_writer {
+    public array<value> params = [];
+
+    construct(string dialect, ?map<string, string> columns, string order) {
+        this.dialect = dialect;
+        this.columns = columns;
+        this.order = order;
+    }
+
+    string dialect;
+    ?map<string, string> columns;
+    string order;
+
+    fn name(string n): string {
+        ?map<string, string> known = this.columns;
+        if (known is map<string, string>) {
+            return known.get(n, "");
+        }
+        // SQLite takes a name in double quotes that no column has for a
+        // text, so it gets the other quotes that it knows.
+        string q = this.dialect == "postgres" ? "\"" : "`";
+        return n.split(".").map(fn(string part) => q + part.replace(q, q + q) + q).join(".");
+    }
+
+    fn param(value v): string {
+        this.params.push(v);
+        return "?";
+    }
+
+    // A group, or "" when it is empty. `total`: it must give false and not
+    // null for a row it does not accept, as a `not` is around it.
+    fn list(condition_list l, bool total): string {
+        array<string> parts = [];
+        foreach (l.conditions as c) {
+            string s = c is condition ? this.one(c, total || l.negated) : this.list(c, total || l.negated);
+            if (s != "") {
+                parts.push(c is condition_list && !c.negated && parts_of(c) > 1 ? "(" + s + ")" : s);
+            }
+        }
+        if (parts.is_empty()) {
+            return "";
+        }
+        string s = parts.join(l.operator == and_or.and ? " and " : " or ");
+        return l.negated ? "not (" + s + ")" : s;
+    }
+
+    fn one(condition c, bool total): string {
+        string a = this.name(c.left);
+        string says = this.bare(c, a);
+        if (!total || never_null(c)) {
+            return says;
+        }
+        operand r = c.right;
+        return "(" + a + " is not null and " + (r is column_name ? this.name(r.name) + " is not null and " : "") + says + ")";
+    }
+
+    fn bare(condition c, string a): string {
+        operand r = c.right;
+        condition_operator o = c.operator;
+        if (o == condition_operator.is_null) {
+            return a + " is null";
+        }
+        if (o == condition_operator.not_null) {
+            return a + " is not null";
+        }
+        if (r is array<value>) {
+            if (o == condition_operator.between) {
+                if (r.any(fn(value v) => v is null)) {
+                    return "1 = 0";
+                }
+                string from = this.param(r.get(0));
+                return "(" + a + this.collate() + " >= " + from + " and " + a + this.collate() + " <= " + this.param(r.get(1)) + ")";
+            }
+            return this.one_of(a, r, o == condition_operator.is_in);
+        }
+        if (o ==) {
+            condition_operator.contains: return this.search("contains", a, r);
+            condition_operator.starts_with: return this.search("starts_with", a, r);
+            condition_operator.ends_with: return this.search("ends_with", a, r);
+            condition_operator.like: return this.search("like_text", a, r);
+            condition_operator.not_like: return "(" + a + " is null or not " + this.search("like_text", a, r) + ")";
+            default: {}
+        }
+        if (r is column_name) {
+            string b = this.name(r.name);
+            if (o ==) {
+                condition_operator.eq: return same_columns(a, b);
+                condition_operator.ne: return "not " + same_columns(a, b);
+                default: return a + this.collate() + sign(o) + b;
+            }
+        }
+        if (r is null) {
+            if (o ==) {
+                condition_operator.eq: return a + " is null";
+                condition_operator.ne: return a + " is not null";
+                default: return "1 = 0";
+            }
+        }
+        if (o == condition_operator.ne) {
+            return "(" + a + " <> " + this.param(r) + " or " + a + " is null)";
+        }
+        return a + (o == condition_operator.eq ? "" : this.collate()) + sign(o) + this.param(r);
+    }
+
+    fn collate(): string {
+        return this.order == "" ? "" : " collate " + this.order;
+    }
+
+    fn one_of(string a, array<value> values, bool wanted): string {
+        array<value> given = values.filter(fn(value v) => !(v is null));
+        bool with_null = given.length < values.length;
+        string list = given.map(fn(value v) => this.param(v)).join(", ");
+        if (wanted) {
+            if (list == "") {
+                return with_null ? a + " is null" : "1 = 0";
+            }
+            return with_null ? "(" + a + " in (" + list + ") or " + a + " is null)" : a + " in (" + list + ")";
+        }
+        if (list == "") {
+            return with_null ? a + " is not null" : "1 = 1";
+        }
+        return with_null ? "(" + a + " not in (" + list + ") and " + a + " is not null)" : "(" + a + " not in (" + list + ") or " + a + " is null)";
+    }
+
+    // SQLite has functions of std.sql.sqlite for these; another database
+    // searches with its own `like`.
+    fn search(string how, string a, operand part): string {
+        string s = part is string ? part : "";
+        if (this.dialect == "sqlite") {
+            return how + "(" + a + ", " + this.param(s) + ", '" + (this.order == "" ? "general" : this.order) + "')";
+        }
+        string plain = s.replace("!", "!!").replace("%", "!%").replace("_", "!_");
+        if (how ==) {
+            "contains": plain = "%" + plain + "%";
+            "starts_with": plain = plain + "%";
+            "ends_with": plain = "%" + plain;
+            default: plain = other_escapes(s);
+        }
+        return a + " like " + this.param(plain) + " escape '!'";
+    }
+}
+
+// A pattern that escapes with `\`, as one that does with `!`.
+fn other_escapes(string pattern): string {
+    string out = "";
+    bool plain = false;
+    foreach (pattern.chars() as ch) {
+        if (!plain && ch == "\\") {
+            plain = true;
+            continue;
+        }
+        out += ch == "!" || plain && (ch == "%" || ch == "_") ? "!" + ch : ch;
+        plain = false;
+    }
+    return out;
+}
+
+// Whether what `bare` writes for `c` is true or false for a row with a
+// null too.
+fn never_null(condition c): bool {
+    condition_operator o = c.operator;
+    operand r = c.right;
+    if (o == condition_operator.is_null || o == condition_operator.not_null || o == condition_operator.ne || o == condition_operator.not_in || o == condition_operator.not_like) {
+        return true;
+    }
+    if (r is column_name) {
+        return o == condition_operator.eq;
+    }
+    if (r is array<value>) {
+        return r.is_empty() || r.any(fn(value v) => v is null);
+    }
+    return r is null;
+}
+
+fn same_columns(string a, string b): string {
+    return "(" + a + " = " + b + " and " + a + " is not null and " + b + " is not null or " + a + " is null and " + b + " is null)";
+}
+
+fn parts_of(condition_list l): int {
+    return l.conditions.filter(fn(condition|condition_list c) => c is condition || c is condition_list && !c.is_empty()).length;
+}
+
+fn sign(condition_operator o): string {
+    if (o ==) {
+        condition_operator.lt: return " < ";
+        condition_operator.le: return " <= ";
+        condition_operator.gt: return " > ";
+        condition_operator.ge: return " >= ";
+        default: return " = ";
+    }
+}
+
+// A value as text: numbers as PPL writes them, `bytes` as hex digits,
+// and null as "null".
+public fn text(value v): string {
+    return data.text(v);
+}
+
+// `b` as upper-case hex digits, two for each byte.
+public fn hex(bytes b): string {
+    return data.hex(b);
+}
+
+// The position of the column called `name`, or -1 when there is none. The
+// field for a column whose name PPL reserves ends with a `_`, as `type_`.
+public fn column_index(array<string> names, string name): int {
+    int i = data.column_index(names, name);
+    return i < 0 && name.ends_with("_") ? data.column_index(names, name.slice(0, name.length - 1)) : i;
+}
+
+// The errors the code that reads rows as records gives back.
+fn missing_column(string field, string record_name, array<string> names): error {
+    string have = names.join(", ");
+    return error("the query has no column for field `{field}` of `{record_name}`; its columns are {have}");
+}
+
+// A decimal, a date or a time as the text SQL writes it, for a database
+// that has no such kind of value or takes it as text: `12.50`,
+// `2026-12-24`, `15:16:26.5`, `2026-12-24 15:16:26`. A moment is written
+// as its date and time in UTC. Null for every other kind of value.
+public fn written(value v): ?string {
+    if (v is decimal) {
+        return string(v);
+    }
+    if (v is time.date) {
+        return v.to_string();
+    }
+    if (v is time.clock_time) {
+        return v.to_string();
+    }
+    if (v is time.datetime) {
+        return v.date().to_string() + " " + v.clock().to_string();
+    }
+    if (v is time.instant) {
+        time.datetime t = v.in_zone(time.utc());
+        return t.date().to_string() + " " + t.clock().to_string();
+    }
+    return null;
+}
+
+// What a record's field takes from a row when the column holds another
+// kind of value than the field's own: null when it does not fit. SQLite
+// keeps dates, times and decimals as text or numbers, so they are read
+// back from those.
+fn as_decimal(value v): ?decimal {
+    if (v is decimal) {
+        return v;
+    }
+    if (v is int) {
+        return decimal(v);
+    }
+    if (v is float && v.is_finite()) {
+        return decimal(v);
+    }
+    if (v is string) {
+        if (d = decimal.parse(v) is) {
+            decimal: return d;
+            default: return null;
+        }
+    }
+    return null;
+}
+
+// A whole number that comes as a decimal, as the `sum` of a column of numbers
+// does from MySQL.
+fn as_whole(value v): ?int {
+    if (!(v is decimal)) {
+        return null;
+    }
+    string s = string(v);
+    if (s.contains(".")) {
+        while (s.ends_with("0")) {
+            s = s.slice(0, s.length - 1);
+        }
+        if (!s.ends_with(".")) {
+            return null;
+        }
+        s = s.slice(0, s.length - 1);
+    }
+    if (n = int.parse(s) is) {
+        int: return n;
+        default: return null;
+    }
+}
+
+fn as_date(value v): ?time.date {
+    if (v is time.date) {
+        return v;
+    }
+    if (v is string) {
+        if (d = time.parse_date(v) is) {
+            time.date: return d;
+            default: return null;
+        }
+    }
+    return null;
+}
+
+fn as_clock(value v): ?time.clock_time {
+    if (v is time.clock_time) {
+        return v;
+    }
+    if (v is string) {
+        if (t = time.parse_clock(v) is) {
+            time.clock_time: return t;
+            default: return null;
+        }
+    }
+    return null;
+}
+
+fn as_datetime(value v): ?time.datetime {
+    if (v is time.datetime) {
+        return v;
+    }
+    if (v is string) {
+        if (t = time.parse_datetime(v) is) {
+            time.datetime: return t;
+            default: return null;
+        }
+    }
+    return null;
+}
+
+// A moment: an instant, text with `Z` or an offset, a date and time taken
+// as UTC, or a whole number of seconds since 1970.
+fn as_instant(value v): ?time.instant {
+    if (v is time.instant) {
+        return v;
+    }
+    if (v is time.datetime) {
+        return v.to_instant(time.utc());
+    }
+    if (v is int) {
+        return time.from_unix(v);
+    }
+    if (v is string) {
+        if (t = time.parse_instant(v) is) {
+            time.instant: return t;
+            default: {}
+        }
+        if (t = time.parse_datetime(v) is) {
+            time.datetime: return t.to_instant(time.utc());
+            default: return null;
+        }
+    }
+    return null;
+}
+
+// A number up to 18,446,744,073,709,551,615, as MySQL's `bigint unsigned`.
+fn as_uint64(value v): ?uint64 {
+    string s = v is int || v is decimal || v is string ? text(v) : "";
+    if (n = uint64.parse(s) is) {
+        uint64: return n;
+        default: return null;
+    }
+}
+
+fn no_uint64(): uint64 {
+    return 0;
+}
+
+// What a field holds before its row is read.
+fn no_date(): time.date {
+    return time.date(year: 1970, month: 1, day: 1);
+}
+
+fn no_clock(): time.clock_time {
+    return time.clock_time(hour: 0, minute: 0, second: 0, nanosecond: 0);
+}
+
+fn no_datetime(): time.datetime {
+    return no_date().at(no_clock());
+}
+
+fn no_instant(): time.instant {
+    return time.from_unix(0);
+}
+
+fn row_of(array<string> names, array<value> values): any_row {
+    return new data.row(names, values);
+}
+
+// A query whose rows are one simple value each.
+fn many_columns(array<string> names, string want): error {
+    return error("a query read as `{want}` has one column, and this one has {names.length}: " + names.join(", "));
+}
+
+fn wrong_value(string field, string record_name, string want, value v): error {
+    string got = text(v);
+    if (v is string) {
+        got = "'" + v + "'";
+    }
+    return error("column `{field}` holds {got}, which does not fit `{want}`" + (record_name == "" ? "" : " in `{record_name}`"));
+}
+
+// A value that breaks a rule of its field's type (section 3.12).
+fn broken_rule(string field, string record_name, string want, value v, string reason): error {
+    string got = v is string ? "'" + v + "'" : text(v);
+    return error("column `{field}` holds {got}, which `{want}`" + (record_name == "" ? "" : " in `{record_name}`") + " does not take: {reason}");
+}

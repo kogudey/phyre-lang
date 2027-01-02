@@ -1,0 +1,262 @@
+// std.sql.tokens, std.sql.tree and std.sql.parser (section 19.22): what the
+// parser makes of statements of the three databases.
+import std.sql.parser;
+import std.sql.tokens.{dialect};
+import std.sql.tokens;
+import std.sql.tree.{alter_table, change_kind, column_def, create_index, create_table, create_view, delete_rows, drop_table, expr, expr_kind, insert_row, join_kind, key_kind, named, other_statement, references, select_query, set_item, source, statement, type_name, update_rows};
+
+// Every value in parentheses of its own, so that one sees what goes first.
+fn w(?expr x): string {
+    if (x is null) {
+        return "";
+    }
+    expr e = x;
+    string all = e.args.map(fn(expr y) => w(y)).join(", ");
+    return if (e.kind ==) {
+        expr_kind.word, expr_kind.whole, expr_kind.fraction, expr_kind.variable: e.text;
+        expr_kind.text: "'" + e.text + "'";
+        expr_kind.blob: "x'" + e.text + "'";
+        expr_kind.parameter: ":" + e.text;
+        expr_kind.column: path(e.names);
+        expr_kind.star: e.names.is_empty() ? "*" : path(e.names) + ".*";
+        expr_kind.unary: "(" + e.text + " " + all + ")";
+        expr_kind.binary: "(" + e.args.map(fn(expr y) => w(y)).join(" " + e.text + " ") + ")";
+        expr_kind.between, expr_kind.in_list: "(" + e.text + " " + all + inner(e) + ")";
+        expr_kind.call: e.text + "(" + (e.distinct ? "distinct " : "") + all + ")" + (e.filter is expr ? " filter" : "") + (e.over is null ? "" : " over");
+        expr_kind.cast: "cast(" + all + " as " + type_of(e.of) + ")";
+        expr_kind.case_when: "case(" + all + ")";
+        expr_kind.query, expr_kind.exists, expr_kind.any_of: e.text + inner(e) + all;
+        expr_kind.row: "row(" + all + ")";
+        expr_kind.interval: "interval " + all + " " + e.text;
+        expr_kind.list: "[" + all + "]";
+        expr_kind.item: "item(" + all + ")";
+        expr_kind.collate: "(" + all + " collate " + e.text + ")";
+    }
+}
+
+fn inner(expr e): string {
+    ?select_query q = e.inner;
+    return q is select_query ? "\{" + query(q) + "}" : "";
+}
+
+fn path(array<named> names): string {
+    return names.map(fn(named n) => n.name).join(".");
+}
+
+fn type_of(?type_name x): string {
+    return x is type_name ? x.name + (x.args.is_empty() ? "" : "(" + x.args.join(",") + ")") + (x.unsigned ? " unsigned" : "") + (x.list ? "[]" : "") : "";
+}
+
+fn one_source(source s): string {
+    string how = if (s.join ==) {
+        join_kind.first: "";
+        join_kind.cross: "cross ";
+        join_kind.inner: "inner ";
+        join_kind.left: "left ";
+        join_kind.right: "right ";
+        join_kind.full: "full ";
+    };
+    ?named t = s.table;
+    ?named a = s.alias;
+    ?select_query q = s.inner;
+    string what = t is named ? t.name : (q is select_query ? "\{" + query(q) + "}" : "[" + sources(s.nested) + "]");
+    return how + what + (a is named ? " as " + a.name : "") + (s.on is null ? "" : " on " + w(s.on)) + (s.using_columns.is_empty() ? "" : " using " + path(s.using_columns));
+}
+
+fn sources(array<source> l): string {
+    return l.map(fn(source s) => one_source(s)).join("; ");
+}
+
+fn query(select_query q): string {
+    array<string> out = [];
+    foreach (q.with_tables as c) {
+        statement b = c.body;
+        out.push("with " + c.name.name + " \{" + (b is select_query ? query(b) : "…") + "}");
+    }
+    foreach (q.cores as c) {
+        if (c.link != "") {
+            out.push(c.link);
+        }
+        array<string> items = [];
+        foreach (c.items as i) {
+            ?named a = i.alias;
+            items.push(w(i.value) + (a is named ? " as " + a.name : ""));
+        }
+        ?select_query q2 = c.inner;
+        out.push(q2 is select_query ? "\{" + query(q2) + "}" : (c.rows.is_empty() ? "select " + items.join(", ") : "{c.rows.length} rows"));
+        if (!c.from.is_empty()) {
+            out.push("from " + sources(c.from));
+        }
+        if (!(c.where is null)) {
+            out.push("where " + w(c.where));
+        }
+        if (!c.group.is_empty()) {
+            out.push("group " + c.group.map(fn(expr y) => w(y)).join(", "));
+        }
+    }
+    foreach (q.order as o) {
+        out.push("order " + w(o.value) + (o.descending ? " down" : ""));
+    }
+    if (!(q.limit is null)) {
+        out.push("limit " + w(q.limit) + (q.offset is null ? "" : " from " + w(q.offset)));
+    }
+    return out.join(" ");
+}
+
+fn column(column_def c): string {
+    ?bool n = c.nullable;
+    return c.name.name + ": " + type_of(c.of) + (n is bool ? (n ? " null" : " not null") : "") + (c.primary ? " primary" : "") + (c.unique ? " unique" : "") + (c.automatic ? " automatic" : "") + (c.fallback is null ? "" : " default " + w(c.fallback)) + (c.generated is null ? "" : " = " + w(c.generated)) + (c.rule is null ? "" : " check " + w(c.rule)) + refers(c.target) + (c.comment == "" ? "" : " // " + c.comment);
+}
+
+fn refers(?references r): string {
+    return r is references ? " -> " + r.table.name + "(" + path(r.columns) + ")" : "";
+}
+
+fn show(statement s): string {
+    if (s is select_query) {
+        return query(s);
+    }
+    if (s is insert_row) {
+        ?select_query q = s.from;
+        array<string> rows = s.rows.map(fn(array<expr> r) => "(" + r.map(fn(expr y) => w(y)).join(", ") + ")");
+        return s.how + " " + one_source(s.table) + "(" + path(s.columns) + ") " + (q is select_query ? query(q) : rows.join(" ")) + changes(s.changes) + (s.returning.is_empty() ? "" : " returning {s.returning.length}");
+    }
+    if (s is update_rows) {
+        return "update " + sources(s.tables) + changes(s.changes) + (s.from.is_empty() ? "" : " from " + sources(s.from)) + " where " + w(s.where);
+    }
+    if (s is delete_rows) {
+        return "delete " + path(s.only) + " from " + sources(s.tables) + " where " + w(s.where);
+    }
+    if (s is create_table) {
+        array<string> out = ["table " + s.name.name + (s.comment == "" ? "" : " // " + s.comment)];
+        foreach (s.columns as c) {
+            out.push("    " + column(c));
+        }
+        foreach (s.keys as k) {
+            string kind = if (k.kind ==) {
+                key_kind.primary: "primary key ";
+                key_kind.unique: "unique ";
+                key_kind.plain: "key ";
+                key_kind.foreign: "foreign key ";
+                key_kind.check: "check ";
+            }
+            out.push("    " + kind + path(k.columns) + w(k.rule) + refers(k.target));
+        }
+        return out.join("\n");
+    }
+    if (s is create_index) {
+        return (s.unique ? "unique " : "") + "index on " + s.table.name + ": " + path(s.columns);
+    }
+    if (s is create_view) {
+        ?select_query q = s.from;
+        return "view " + s.name.name + " " + (q is select_query ? query(q) : "");
+    }
+    if (s is drop_table) {
+        return (s.view ? "drop view " : "drop table ") + path(s.names);
+    }
+    if (s is alter_table) {
+        array<string> out = ["alter " + s.name.name];
+        foreach (s.changes as c) {
+            ?named n = c.name;
+            ?named m = c.new_name;
+            ?named after = c.after;
+            ?column_def d = c.column;
+            string kind = if (c.kind ==) {
+                change_kind.add_column: "add";
+                change_kind.replace_column: "replace";
+                change_kind.drop_column: "drop";
+                change_kind.rename_column, change_kind.rename_table: "rename";
+                change_kind.add_key: "add key";
+                change_kind.drop_key: "drop key";
+                default: "other";
+            }
+            out.push("    " + kind + (n is named ? " " + n.name : "") + (m is named ? " to " + m.name : "") + (d is column_def ? " " + column(d) : "") + (c.first ? " first" : "") + (after is named ? " after " + after.name : ""));
+        }
+        return out.join("\n");
+    }
+    return s is other_statement ? "(" + s.word + ")" : "?";
+}
+
+fn changes(array<set_item> l): string {
+    return l.is_empty() ? "" : " set " + l.map(fn(set_item i) => i.columns.map(fn(expr y) => w(y)).join(", ") + " = " + w(i.value)).join("; ");
+}
+
+fn read(string text, dialect of) {
+    parser.parsed p = parser.parse(text, of);
+    foreach (p.statements as s) {
+        echo show(s), "\n";
+    }
+    foreach (p.problems as e) {
+        tokens.position at = tokens.position_of(text, e.lo);
+        echo "  ", at.line, ":", at.column, ": ", e.message, "\n";
+    }
+}
+
+echo "--- what goes first\n";
+
+const string FIRST = "select not a = 1 + b * 2 and c is null or d between 1 and 2 and -e";
+
+read(FIRST, dialect.sqlite);
+read(FIRST, dialect.mysql);
+read(FIRST, dialect.postgres);
+read("select a || b, a ->> 'x' = 1, ~a + 1", dialect.sqlite);
+read("select a || b, a ->> 'x' = 1, ~a + 1", dialect.mysql);
+read("select a || b, a ->> 'x' = 1, ~a + 1", dialect.postgres);
+
+echo "--- queries\n";
+read("select c.id, c.name, o.total t from contacts c left join orders as o on o.contact_id = c.id where c.name like :search order by 2 desc, c.id limit 10 offset 20", dialect.sqlite);
+read("select u.*, count(distinct o.id) from user u join orders o using (user_id), (select 1 as x) y group by u.id", dialect.mysql);
+read("with a as (select 1), b as (select 2) select * from a union all select * from b intersect select 3", dialect.postgres);
+read("(select 1) union (select 2 limit 1) limit 5, 10", dialect.mysql);
+read("select * from (a join b on a.x = b.x) left join (select 1) c on true", dialect.sqlite);
+read("select sum(x) over (partition by y order by z), max(x) filter (where x > 1), (select 1), exists (select 2) from t", dialect.postgres);
+read("select case x when 1 then 'a' else 'b' end, cast(x as decimal(10,2)), x::int[], a[1], array[1, 2], date '2026-01-01'", dialect.postgres);
+read("select id from t where id in (1, 2) and x not in (select y from z) and (a, b) = (1, 2) and s = 'it''s' and h = x'00ff'", dialect.sqlite);
+read("select date_add(d, interval 1 day), `a b`, \"text\", 'a\\'b' 'c', @v from t", dialect.mysql);
+
+echo "--- changing rows\n";
+read("insert into t (a, b) values (1, 'x'), (:a, null) on conflict (a) do update set b = excluded.b returning id, a", dialect.sqlite);
+read("insert ignore into t set a = 1, b = default", dialect.mysql);
+read("replace into t (a) select a from u; insert into t default values", dialect.sqlite);
+read("update t join u on t.id = u.id set t.a = u.b, t.c = c + 1 where t.id > 5 limit 3", dialect.mysql);
+read("update t set (a, b) = (1, 2) from u where t.id = u.id returning *", dialect.postgres);
+read("delete a, b from a join b on a.x = b.x where a.y = 1; delete from t", dialect.mysql);
+
+echo "--- tables\n";
+read(<:txt
+    create table user ( -- row:person
+        id int unsigned not null auto_increment,
+        name varchar(100) not null default 'x' comment 'validate:human',
+        kind enum('a', 'b') null, -- label:Kind
+        /* not this */ total decimal(10,2) default -1.5,
+        twice int generated always as (total * 2) stored,
+        boss int references user (id) on delete set null, # nor this
+        primary key (id), unique key by_name (name(20), kind), key (total desc),
+        constraint c check (total > 0), foreign key (boss) references user (id)
+    ) engine=InnoDB comment='row:person'
+    :>, dialect.mysql);
+read(<:txt
+    create table if not exists t (id integer primary key autoincrement, a, b varying character (20) collate nocase unique, -- validate:email
+        c text check (c <> '')) strict; create temp table u as select * from t
+    :>, dialect.sqlite);
+read("create table p (id serial primary key, at timestamp with time zone default now(), l text[], n double precision, m character varying(5), i int generated always as identity)", dialect.postgres);
+read("alter table t add column c int not null after a, change b bb text first, drop column d, add unique (a), drop primary key, engine = InnoDB; alter table t rename column a to b; rename table t to u", dialect.mysql);
+read("create unique index i on t (a, lower(b), c desc); create view v as select 1; drop table if exists a, b; drop view v", dialect.postgres);
+read("create trigger x after insert on t begin update t set a = 1; delete from u; end; select 1; pragma user_version = 2; begin; commit", dialect.sqlite);
+
+echo "--- mistakes\n";
+read("select a frm t", dialect.sqlite);
+read("select a from t where;\nselect 1;\n  select b from order", dialect.mysql);
+read("select 'ğü', 'open", dialect.sqlite);
+read("select count (*) from t", dialect.mysql);
+read("select a = b = c", dialect.postgres);
+read("select a from t left join u; select a from t where b is 1", dialect.postgres);
+read("create table t (a int,)", dialect.sqlite);
+read("insert into t (a, group) values (1)", dialect.postgres);
+read("selct 1", dialect.sqlite);
+read("select " + "(".repeat(5000) + "1", dialect.sqlite);
+if (s = parser.parse_one("select 1; select 2", dialect.sqlite) is) {
+    statement: echo "one\n";
+    error: echo s.message, "\n";
+}
+echo parser.is_plain_name("user", dialect.sqlite), " ", parser.is_plain_name("user", dialect.postgres), " ", parser.is_plain_name("order", dialect.mysql), " ", parser.is_plain_name("a b", dialect.mysql), "\n";

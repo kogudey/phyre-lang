@@ -1,0 +1,280 @@
+// Restricted builds (section 15.11): what a host lets uploaded code do.
+//
+// `--restricted` refuses, in the program's own files, `unsafe;`,
+// `extern c`, `export c`, and the import of a standard module that does
+// not carry the mark `@hosting_safe;`. `--no-threads` refuses `spawn`,
+// `shared`, `lock`, `wait`, `select` and the types `thread`, `atomic` and
+// `channel`. Both look at the syntax trees, before anything is checked,
+// so a refused file is told at the line and nothing of it is compiled.
+//
+// The modules of the standard library are never looked at: they are part
+// of the compiler, and the mark says which of them uploaded code may use.
+import sema.load.{file, program, said};
+import syntax.ast.{tree, node, nk};
+import syntax.token.{diag};
+
+// What a build may not do.
+record rules {
+    bool restricted = false;
+    bool no_threads = false;
+    // `--reflect-allow`: the namespaces that reflection lists; with none,
+    // every namespace of the program.
+    array<string> reflect_allow = [];
+    // `--site`: "site" or "pages" for a site library (spec/ocak.md), the
+    // kind that project.ini names; "" for any other build.
+    string site = "";
+    // What `ppl_site_info` says of the build: the memory manager.
+    string memory_name = "rc";
+    // `--target=windows`: modules of std may have a form of their own there.
+    bool windows = false;
+    // Modules of std that ppljs has in a form of its own, by their name: their
+    // source.
+    map<string, string> modules = [];
+}
+
+// Whether reflection may list what is in the module `name`. A pattern is
+// a namespace, or a namespace and `.*` for it and all below it, or `*`.
+fn listed(array<string> patterns, string name): bool {
+    if (patterns.is_empty()) {
+        return true;
+    }
+    foreach (patterns as p) {
+        if (p == "*" || p == name) {
+            return true;
+        }
+        if (p.ends_with(".*")) {
+            string base = p.slice(0, p.length - 2);
+            if (name == base || name.starts_with(base + ".")) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// What is wrong with a `--reflect-allow` pattern, or "".
+fn pattern_trouble(string p): string {
+    if (p == "*") {
+        return "";
+    }
+    string base = p.ends_with(".*") ? p.slice(0, p.length - 2) : p;
+    foreach (base.split(".") as part) {
+        bytes b = part.bytes();
+        if (b.is_empty()) {
+            return "a namespace, as in `shop.*`, not `{p}`";
+        }
+        for (int i = 0; i < b.length; i++) {
+            int c = b[i];
+            bool letter = (c >= 97 && c <= 122) || c == 95;
+            if (!letter && !(i > 0 && c >= 48 && c <= 57)) {
+                return "a namespace, as in `shop.*`, not `{p}`";
+            }
+        }
+    }
+    return "";
+}
+
+fn qual(tree t, int q): string {
+    if (q < 0) {
+        return "";
+    }
+    int l = t.get(q).a;
+    array<string> out = [];
+    for (int i = 0; i < t.count(l); i++) {
+        out.push(t.get(t.item(l, i)).text);
+    }
+    return out.join(".");
+}
+
+// Whether a file of the standard library carries `@hosting_safe;`.
+fn marked(file f): bool {
+    return f.t.get(f.t.root).e >= 0;
+}
+
+// The functions of a file of the standard library marked
+// `@hosting_refused`, as "std.net.listen_tcp".
+fn refused_in(file f): array<string> {
+    tree t = f.t;
+    node root = t.get(t.root);
+    array<string> out = [];
+    for (int i = 0; i < t.count(root.d); i++) {
+        node item = t.get(t.item(root.d, i));
+        node d = t.get(item.c);
+        if (d.k != nk.fn_decl || d.a < 0) {
+            continue;
+        }
+        for (int j = 0; j < t.count(item.a); j++) {
+            if (qual(t, t.get(t.item(item.a, j)).a) == "hosting_refused") {
+                out.push(f.module + "." + t.get(d.a).text);
+            }
+        }
+    }
+    return out;
+}
+
+class looker {
+    // The marked modules of the standard library.
+    set<string> safe = set();
+    // Functions of marked modules that uploaded code may still not call.
+    set<string> refused = set();
+    construct(public program p, public rules r) {
+        foreach (p.files as f) {
+            if (f.module.starts_with("std.") && marked(f)) {
+                this.safe.add(f.module);
+                foreach (refused_in(f) as name) {
+                    this.refused.add(name);
+                }
+            }
+        }
+    }
+
+    // Calls of functions marked `@hosting_refused`, by the names that the
+    // file's imports give them: `net.listen_tcp`, `n.listen_tcp` after
+    // `import std.net as n`, or `listen_tcp` after
+    // `import std.net.{listen_tcp}`.
+    fn refused_calls(int number, file f) {
+        if (this.refused.is_empty()) {
+            return;
+        }
+        tree t = f.t;
+        node root = t.get(t.root);
+        map<string, string> modules = [];
+        map<string, string> names = [];
+        for (int i = 0; i < t.count(root.c); i++) {
+            node im = t.get(t.item(root.c, i));
+            string name = qual(t, im.a);
+            if (!name.starts_with("std.")) {
+                continue;
+            }
+            if (im.b >= 0) {
+                for (int j = 0; j < t.count(im.b); j++) {
+                    node one = t.get(t.item(im.b, j));
+                    string fname = one.a >= 0 ? t.get(one.a).text : "";
+                    string local = one.b >= 0 ? t.get(one.b).text : fname;
+                    names[local] = name + "." + fname;
+                }
+            } else {
+                array<string> parts = name.split(".");
+                modules[im.c >= 0 ? t.get(im.c).text : (parts.last() ?? name)] = name;
+            }
+        }
+        foreach (t.nodes as n) {
+            if (n.k != nk.ident) {
+                continue;
+            }
+            string full = "";
+            ?int dot = n.text.find(".");
+            if (dot is int) {
+                string head = n.text.slice(0, dot);
+                if (modules.has(head)) {
+                    full = modules.get(head, "") + n.text.slice(dot);
+                }
+            } elseif (names.has(n.text)) {
+                full = names.get(n.text, "");
+            }
+            if (full != "" && this.refused.has(full)) {
+                string shown = full.slice(4);
+                this.problem(number, n, "a restricted build cannot call `{shown}`: it is not for uploaded code, since the host does that for the site (section 15.11)");
+            }
+        }
+    }
+
+    fn problem(int f, node at, string message) {
+        this.p.dsl.push(said(file: f, d: diag(lo: at.lo, hi: at.hi, message: message), warning: false));
+    }
+
+    // The mark belongs to the standard library alone.
+    fn mark(int number, file f) {
+        tree t = f.t;
+        int m = t.get(t.root).e;
+        if (m >= 0) {
+            this.problem(number, t.get(m), "`@hosting_safe;` is the mark of a module of the standard library that uploaded code may import; a program's own file cannot carry it (section 15.11)");
+        }
+    }
+
+    fn restricted(int number, file f) {
+        tree t = f.t;
+        node root = t.get(t.root);
+        if (root.b >= 0) {
+            this.problem(number, t.get(root.b), "a restricted build has no `unsafe;` modules: uploaded code does not reach memory or C directly (section 15.11)");
+        }
+        for (int i = 0; i < t.count(root.c); i++) {
+            node im = t.get(t.item(root.c, i));
+            string name = qual(t, im.a);
+            if ((name == "std" || name.starts_with("std.")) && !this.safe.has(name) && this.known(name)) {
+                this.problem(number, t.get(im.a), "a restricted build cannot import `{name}`: it is not one of the standard modules marked `@hosting_safe;` for uploaded code (section 15.11)");
+            }
+        }
+        this.refused_calls(number, f);
+        foreach (t.nodes as n) {
+            if (n.k == nk.extern_block) {
+                this.problem(number, n, "a restricted build has no `extern c`: uploaded code calls only PPL (section 15.11)");
+            } elseif (n.k == nk.item && n.b >= 0) {
+                this.problem(number, t.get(n.b), "a restricted build has no `export c`: the compiler writes the only way into uploaded code itself (section 15.11)");
+            }
+        }
+    }
+
+    // Whether the standard library has the module; one it does not have
+    // is told by the checker in its own words.
+    fn known(string name): bool {
+        foreach (this.p.files as f) {
+            if (f.module == name) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn no_threads(int number, file f) {
+        tree t = f.t;
+        string tail = ": this build has no threads of its own (`--no-threads`, section 15.11)";
+        foreach (t.nodes as n) {
+            if (n.k ==) {
+                nk.spawn, nk.spawnblock: this.problem(number, n, "`spawn` cannot be used" + tail);
+                nk.select_s: this.problem(number, n, "`select` cannot be used" + tail);
+                nk.lock_s, nk.lockx: this.problem(number, n, "`lock` cannot be used" + tail);
+                nk.wait_s, nk.waitx: this.problem(number, n, "`wait` cannot be used" + tail);
+                nk.var_s: {
+                    if ((n.f & 1) != 0) {
+                        this.problem(number, n, "`shared` cannot be used" + tail);
+                    }
+                }
+                nk.class_decl: {
+                    if ((n.f & 8) != 0) {
+                        this.problem(number, n, "a `shared class` cannot be declared" + tail);
+                    }
+                }
+                nk.prefix, nk.mod_word: {
+                    if (n.text == "shared") {
+                        this.problem(number, n, "`shared` cannot be used" + tail);
+                    }
+                }
+                nk.named: {
+                    string name = qual(t, n.a);
+                    if (name == "thread" || name == "atomic" || name == "channel") {
+                        this.problem(number, n, "the type `{name}` cannot be used" + tail);
+                    }
+                }
+                default: {}
+            }
+        }
+    }
+}
+
+// Adds what the rules refuse to the program's messages.
+fn look(program p, rules r) {
+    looker all = new looker(p, r);
+    foreach (p.files as i => f) {
+        if (f.module.starts_with("std.")) {
+            continue;
+        }
+        all.mark(i, f);
+        if (r.restricted) {
+            all.restricted(i, f);
+        }
+        if (r.no_threads) {
+            all.no_threads(i, f);
+        }
+    }
+}

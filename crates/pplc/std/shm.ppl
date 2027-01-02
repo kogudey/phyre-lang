@@ -1,0 +1,338 @@
+// std.shm (section 19.10): memory that several processes share.
+//
+// A `block` is a piece of memory the operating system can hand to other
+// processes: children made with fork after it was created see it at
+// once, and any other process can be sent it over a `link`. The block is
+// counted in bytes, and also as 8-byte slots that hold `int` counters
+// changed with atomic operations, so processes never need a lock between
+// them. A link also carries sockets from std.net, so one process can hand
+// a client's connection to another. C only, and Linux only for now.
+
+import std.net;
+
+// The other end of a link was closed, so nothing more can come.
+public error record closed {}
+
+// A piece of shared memory. Bytes are read and written with `read` and
+// `write`; slot `i` is the 8 bytes from `i * 8`, changed atomically with
+// `add`, `load`, `store` and `compare_exchange`. A position outside the
+// block, or a write to a block that is not writable, panics.
+public resource block {
+    int handle;
+
+    construct(int handle) {
+        this.handle = handle;
+    }
+
+    // The size in bytes.
+    public fn size(): int {
+        return size_c(this.handle);
+    }
+
+    // How many whole 8-byte slots the block holds.
+    public fn slots(): int {
+        return size_c(this.handle) / 8;
+    }
+
+    // False for a read-only view, a sealed block, or one received without
+    // write access.
+    public fn is_writable(): bool {
+        return writable_c(this.handle);
+    }
+
+    // Whether the block is sealed, by this process or another one.
+    public fn is_sealed(): bool {
+        return sealed_c(this.handle);
+    }
+
+    // The operating system's number for the block, for C code such as
+    // sendfile. The block still owns it.
+    public fn fd(): int {
+        return fd_c(this.handle);
+    }
+
+    // A copy of `count` bytes from position `at`.
+    public fn read(int at, int count): bytes {
+        this.range(at, count, "read");
+        return read_c(this.handle, at, count);
+    }
+
+    // Copies `data` into the block from position `at`.
+    public fn write(int at, bytes data) {
+        this.can_write("write");
+        this.range(at, data.length, "write");
+        write_c(this.handle, at, data);
+    }
+
+    // Adds `amount` to slot `slot` and gives the new value. Overflow
+    // panics, as for `atomic<int>`.
+    public fn add(int slot, int amount): int {
+        this.can_write("add");
+        this.slot(slot, "add");
+        int now = add_c(this.handle, slot, amount);
+        if (overflowed_c()) {
+            panic("shm: integer overflow in add to slot " + slot);
+        }
+        return now;
+    }
+
+    public fn load(int slot): int {
+        this.slot(slot, "load");
+        return load_c(this.handle, slot);
+    }
+
+    public fn store(int slot, int value) {
+        this.can_write("store");
+        this.slot(slot, "store");
+        store_c(this.handle, slot, value);
+    }
+
+    // Sets slot `slot` to `new_value` when it holds `old_value`, and says
+    // whether it did.
+    public fn compare_exchange(int slot, int old_value, int new_value): bool {
+        this.can_write("compare_exchange");
+        this.slot(slot, "compare_exchange");
+        return cas_c(this.handle, slot, old_value, new_value);
+    }
+
+    // Fixes the contents and the size for good: nobody can write to the
+    // block or resize it any more, in any process, so a receiver can trust
+    // what it reads. Fails while another holder still has it writable.
+    public fn seal(): !void {
+        if (!seal_c(this.handle)) {
+            return error(last_message());
+        }
+    }
+
+    // A second view of the same memory that cannot write, with its own
+    // read-only descriptor, so a process it is sent to gets no way to write
+    // by mistake. It is no protection from a hostile program of the same
+    // user, which can open the descriptor again for writing; `seal` is.
+    public fn read_only(): !block {
+        int h = read_only_c(this.handle);
+        if (h == 0) {
+            return error(last_message());
+        }
+        return new block(h);
+    }
+
+    fn range(int at, int count, string what) {
+        int size = size_c(this.handle);
+        if (at < 0 || count < 0 || at > size || count > size - at) {
+            panic("shm: {what} of {count} bytes at {at} is outside the block of {size} bytes");
+        }
+    }
+
+    fn slot(int slot, string what) {
+        int slots = size_c(this.handle) / 8;
+        if (slot < 0 || slot >= slots) {
+            panic("shm: {what} of slot {slot} is outside the block's {slots} slots");
+        }
+    }
+
+    fn can_write(string what) {
+        if (!writable_c(this.handle)) {
+            panic("shm: {what} on a block that is not writable");
+        }
+    }
+
+    destruct {
+        free_c(this.handle);
+    }
+}
+
+// A new block of `size` bytes, all zero, writable.
+public fn create(int size): !block {
+    if (size <= 0) {
+        return error("a shared block needs a size of at least 1 byte");
+    }
+    int h = create_c(size);
+    if (h == 0) {
+        return error(last_message());
+    }
+    return new block(h);
+}
+
+// One end of a two-way channel between processes that carries blocks,
+// connections and listeners: a Unix stream socket. A process receives
+// what was sent in the same order, and must receive each thing as what it
+// is; anything else is an error, and what came is closed.
+public resource link {
+    int handle;
+
+    construct(int handle) {
+        this.handle = handle;
+    }
+
+    // The socket's number, for C code. The link still owns it.
+    public fn fd(): int {
+        return this.handle;
+    }
+
+    // Sends `b`. The receiver gets the same memory, writable when `b` is
+    // writable and not sealed. This end keeps its own `b`.
+    public fn send(block b): !void {
+        if (!send_c(this.handle, b.fd(), 66, b"")) {
+            return error(last_message());
+        }
+    }
+
+    // Waits for the next block. `shm.closed` when the other end was closed.
+    public fn receive(): !block {
+        int fd = try this.next(66, "a block");
+        int h = block_from_c(fd);
+        if (h == 0) {
+            return error(last_message());
+        }
+        return new block(h);
+    }
+
+    // Hands `c` to the other process, with any bytes this side has read
+    // from it but not used, so the receiver reads them first. This side's
+    // copy closes; the socket stays open in the receiver.
+    public fn send_connection(move net.connection c): !void {
+        bytes rest = net.take_buffer(c);
+        if (!send_c(this.handle, net.connection_fd(c), 67, rest)) {
+            return error(last_message());
+        }
+    }
+
+    public fn receive_connection(): !net.connection {
+        int fd = try this.next(67, "a connection");
+        return net.adopt(fd, extra_c());
+    }
+
+    // Sends a listening socket. This side keeps listening too, so a new
+    // process can take over while the old one finishes.
+    public fn send_listener(net.listener l): !void {
+        if (!send_c(this.handle, l.fd(), 76, b"")) {
+            return error(last_message());
+        }
+    }
+
+    // A listener that came over the link. Closing it never removes a Unix
+    // socket file, since this process did not make it.
+    public fn receive_listener(): !net.listener {
+        int fd = try this.next(76, "a listener");
+        return net.adopt_listener(fd);
+    }
+
+    fn next(int tag, string want): !int {
+        int fd = receive_c(this.handle);
+        if (fd < 0) {
+            if (last_kind() == 1) {
+                return closed(message: last_message());
+            }
+            return error(last_message());
+        }
+        int got = tag_c();
+        if (got != tag) {
+            close_c(fd);
+            discard extra_c();
+            return error("expected {want} on the link, but " + kind_name(got) + " came");
+        }
+        return fd;
+    }
+
+    destruct {
+        close_c(this.handle);
+    }
+}
+
+fn kind_name(int tag): string {
+    if (tag == 66) {
+        return "a block";
+    }
+    if (tag == 67) {
+        return "a connection";
+    }
+    return "a listener";
+}
+
+// Both ends of a new link. Each end is taken once; an end that was not
+// taken is closed with the pair. After a fork, each process takes the end
+// it uses, and lets the pair close the other.
+public resource pair {
+    int first_end;
+    int second_end;
+
+    construct(int first_end, int second_end) {
+        this.first_end = first_end;
+        this.second_end = second_end;
+    }
+
+    public fn take_first(): link {
+        if (this.first_end < 0) {
+            panic("shm: the first end of the pair was already taken");
+        }
+        int h = this.first_end;
+        this.first_end = -1;
+        return new link(h);
+    }
+
+    public fn take_second(): link {
+        if (this.second_end < 0) {
+            panic("shm: the second end of the pair was already taken");
+        }
+        int h = this.second_end;
+        this.second_end = -1;
+        return new link(h);
+    }
+
+    destruct {
+        close_c(this.first_end);
+        close_c(this.second_end);
+    }
+}
+
+// A new link, as its two ends.
+public fn link_pair(): !pair {
+    if (!pair_c()) {
+        return error(last_message());
+    }
+    return new pair(pair_fd_c(0), pair_fd_c(1));
+}
+
+// Takes over a Unix socket that C code opened, such as one end of a
+// socket handed over by another process. The link closes it.
+public fn adopt_link(int fd): link {
+    return new link(fd);
+}
+
+// Turns a Unix socket connection from std.net into a link, so programs
+// that found each other by a socket path can send blocks. Fails when bytes
+// were read from it but not used, since a link has no place for them.
+public fn link_over(move net.connection c): !link {
+    if (net.buffered(c) > 0) {
+        return error("cannot make a link: bytes were read from the connection but not used");
+    }
+    return new link(net.detach(c));
+}
+
+extern c {
+    fn last_kind(): int;
+    fn last_message(): string;
+    fn create_c(int size): int;
+    fn size_c(int handle): int;
+    fn writable_c(int handle): bool;
+    fn sealed_c(int handle): bool;
+    fn fd_c(int handle): int;
+    fn read_c(int handle, int at, int count): bytes;
+    fn write_c(int handle, int at, bytes data);
+    fn add_c(int handle, int slot, int amount): int;
+    fn overflowed_c(): bool;
+    fn load_c(int handle, int slot): int;
+    fn store_c(int handle, int slot, int value);
+    fn cas_c(int handle, int slot, int old_value, int new_value): bool;
+    fn seal_c(int handle): bool;
+    fn read_only_c(int handle): int;
+    fn free_c(int handle);
+    fn pair_c(): bool;
+    fn pair_fd_c(int which): int;
+    fn close_c(int fd);
+    fn send_c(int socket, int fd, int tag, bytes extra): bool;
+    fn receive_c(int socket): int;
+    fn tag_c(): int;
+    fn extra_c(): bytes;
+    fn block_from_c(int fd): int;
+}

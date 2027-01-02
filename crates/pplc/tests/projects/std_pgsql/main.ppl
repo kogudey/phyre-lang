@@ -1,0 +1,317 @@
+import answers;
+import std.condition.{condition, condition_operator};
+import std.env;
+import std.net;
+import std.sql;
+import std.sql.pgsql;
+import std.time;
+
+// std.sql.pgsql against a server: `PPL_TEST_PGSQL` holds where it is, as
+// `user:password@host:port/database` or `user:password@/folder/of/socket/database`. The
+// test makes and drops its own tables (`ppl_t_…`) in that database. `PPL_TEST_PGSQL_CA`
+// may name the authority of the server's certificate, and then TLS is tried too.
+
+record product {
+    int id;
+    string name;
+    decimal price;
+    ?string note;
+    bool active;
+    int stock = 7;
+}
+
+fn where_to(): pgsql.options {
+    string all = env.get("PPL_TEST_PGSQL") ?? "";
+    int at = all.find("@") ?? 0;
+    array<string> who = all.slice(0, at).split(":");
+    string rest = all.slice(at + 1);
+    int slash = rest.find_last("/") ?? 0;
+    string place = rest.slice(0, slash);
+    pgsql.options o = pgsql.options(user: who.first() ?? "", password: who.slice(1).join(":"), database: rest.slice(slash + 1));
+    if (place.starts_with("/")) {
+        return o with { socket: place };
+    }
+    array<string> parts = place.split(":");
+    net.port port = 5432;
+    if (n = int.parse(parts.get(1) ?? "5432") is) {
+        int: {
+            auto said = net.port.checked(n);
+            if (said is net.port) {
+                port = said;
+            }
+        }
+        default: {}
+    }
+    return o with { host: parts.first() ?? "127.0.0.1", port: port };
+}
+
+fn show(sql.value v): string {
+    if (v is string) {
+        return "'" + v + "'";
+    } elseif (v is bytes) {
+        return "x" + sql.hex(v);
+    } elseif (v is float) {
+        return string(v) + "f";
+    } elseif (v is decimal) {
+        return "decimal " + string(v);
+    } elseif (v is time.date) {
+        return "date " + v.to_string();
+    } elseif (v is time.clock_time) {
+        return "clock " + v.to_string();
+    } elseif (v is time.datetime) {
+        return "datetime " + v.to_string();
+    } elseif (v is time.instant) {
+        return "instant " + v.to_string();
+    }
+    return sql.text(v);
+}
+
+// The rows of a prepared statement.
+fn rows(sql.connection db, string q, array<sql.value> p = []): !string {
+    answers.answer<sql.any_row> r = try answers.ask(db, q, p);
+    return r.all().map(fn(sql.any_row x) => r.columns().map(fn(string n) => n + "=" + show(x.get(n))).join(" ")).join(" | ");
+}
+
+fn code(error e): string {
+    return e is sql.sql_error ? "error " + e.state : "another error: " + e.message;
+}
+
+fn told(!string r): string {
+    return r is error ? code(r) : r;
+}
+
+fn products(pgsql.database db): !void {
+    echo db.dialect(), " ", db.server_version().length > 0, "\n";
+    try db.exec("drop table if exists ppl_t_products; create table ppl_t_products (id serial primary key, name varchar(100), price numeric(10,2), note text, active boolean)");
+    array<array<sql.value>> items = [["Pen", 2, null, true], ["Ink", 4.5, "blue", false], ["Pad", 3.25d, "a5", true]];
+    foreach (items as p) {
+        sql.done d = try db.run(sql.raw(sql.any_row, "insert into ppl_t_products (name, price, note, active) values (?, ?, ?, ?) returning id", p));
+        echo "id ", d.last_id ?? -1, ", changed ", d.affected, "\n";
+    }
+    foreach (try db.fetch_all(sql.raw(product, "select * from ppl_t_products where price > ? order by price", [2.5])) as p) {
+        echo p.id, " ", p.name, " ", p.price, " ", p.note ?? "-", " ", p.active, " ", p.stock, "\n";
+    }
+    echo "missing: ", (try db.fetch_one(sql.raw(product, "select * from ppl_t_products where id = ?", [99]))) is null, "\n";
+    sql.done same = try db.run(sql.raw(sql.any_row, "update ppl_t_products set active = true where name = ?", ["Pen"]));
+    echo "update to the same value: changed ", same.affected, ", id ", same.last_id ?? -1, "\n";
+    echo "a count: ", try db.get(sql.raw(int, "select count(*) from ppl_t_products")), "\n";
+    sql.clause w = try sql.where(db, new condition(condition_operator.ends_with, "name", "d"));
+    echo w.text, ": ", try rows(db, "select name from ppl_t_products where " + w.text, w.params), "\n";
+}
+
+fn kinds(pgsql.database db): !void {
+    try db.exec("drop table if exists ppl_t_kinds; create table ppl_t_kinds (a smallint, b integer, c bigint, f real, g double precision, h numeric(20,6), n numeric, t boolean, d date, ti time(3), ts timestamp, tz timestamptz, j jsonb, u uuid, x text, by bytea, l int[], ch char(3), iv interval)");
+    try db.exec("insert into ppl_t_kinds values (-32768, 2147483647, -9223372036854775808, 1.5, -2.25e-300, 123456789012.345678, 1234567890123456789012345678901234567890.5, true, '2026-12-24', '10:15:00.25', '2026-12-24 10:15:00.123456', '2026-12-24 10:15:00+03', '[1, 2]', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'ğüş €𝄞', '\\x00ff10', '\{1,null,3}', 'ab', '1 day 02:00'), (0, 0, 9223372036854775807, 'infinity', 'NaN', -0.000001, 'NaN', false, 'infinity', '24:00', '0044-03-15 12:00 BC', '-infinity', 'null', null, '', '', '\{}', '', '0'), (null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null)");
+    string prepared = try rows(db, "select * from ppl_t_kinds");
+    echo prepared.replace(" | ", "\n"), "\n";
+    sql.raw_rows plain = try db.read(sql.command(sql: "select * from ppl_t_kinds", as_text: true));
+    echo "the same as text: ", plain.values.map(fn(sql.value v) => show(v)).join(" ") == (try answers.ask(db, "select * from ppl_t_kinds", [])).all().map(fn(sql.any_row r) => r.values.map(fn(sql.value v) => show(v)).join(" ")).join(" "), "\n";
+    // Values that go apart from the SQL, and those that are written in it.
+    string q = "select ?::int as i, ?::text as n, ?::float8 as f, ?::text as s, ?::bytea as b, ?::bool as t, ?::text as e, ?::float8 as inf, ?::numeric as m, ?::date as d, ?::time as ti, ?::timestamp as ts, ?::timestamptz as tz";
+    time.instant made = try time.parse_instant("2026-12-24T10:00:00.5+03:00");
+    array<sql.value> all = [-5, null, 0.1, "ğ'\"\\ $1 ?", b"\x00\xff'\\", true, "", 1.0 / 0.0, 12.50d, try time.make_date(2026, 12, 24), try time.parse_clock("12:30:15.25"), try time.parse_datetime("2026-12-24T23:59:59.123456"), made];
+    string apart = try rows(db, q, all);
+    echo apart, "\n";
+    sql.raw_rows inside = try db.read(sql.command(sql: sql.raw(sql.any_row, q, all).sql(db), as_text: true));
+    echo "written in the SQL: ", inside.names.map(fn(string n) => n + "=" + show(inside.values.get(inside.names.index_of(n) ?? 0))).join(" ") == apart, "\n";
+    foreach ([0.0, 0.1, -2.5, 1e300, 5e-324, 2.2250738585072014e-308, 1.7976931348623157e308] as f) {
+        echo f, (try db.get(sql.raw(float, "select ?::float8", [f]))) == f ? " comes back the same" : " comes back as another number", "\n";
+    }
+    echo "sum: ", try db.get(sql.raw(int, "select sum(b) from ppl_t_kinds")), "\n";
+    try db.exec("set time zone 'Asia/Kolkata'");
+    echo "in another zone: ", try rows(db, "select ?::timestamptz as t, ?::timestamptz = '2026-12-24 07:00:00.5+00' as same", [made, made]), "\n";
+    try db.exec("reset time zone");
+}
+
+fn quoting(pgsql.database db): !void {
+    array<sql.value> odd = ["it's", "back\\slash", "\\'; drop table x; --", "line\nfeed\r\t", "ğ€𝄞", b"\x00'\\", 1.25, -7, true, 3.10d];
+    foreach (["on", "off"] as mode) {
+        try db.exec("set standard_conforming_strings = " + mode);
+        echo "strings {mode}: ", odd.map(fn(sql.value v) => told(rows(db, "select ? = " + db.quote(v) + " as same", [v]))).join(" "), "\n";
+    }
+    try db.exec("set standard_conforming_strings = on");
+    echo db.quote(null), " ", db.quote(1.0 / 0.0), " ", db.quote("a'b"), " ", db.quote("a\\b"), " ", db.quote(b"\x01"), "\n";
+    echo "a sign before a value: ", try db.get(sql.raw(int, "select 5 -?", [-3])), "\n";
+}
+
+fn errors(pgsql.database db): !void {
+    foreach (["select * from ppl_t_nothing", "selec 1", "insert into ppl_t_products (name) values (?)", "select 1; select 2", "select 1 / 0", "copy ppl_t_products from stdin", "copy ppl_t_products to stdout", "select 'a\u{0}b'"] as q) {
+        if (r = db.read(sql.command(sql: q, as_text: !q.contains("?"))) is) {
+            error: echo q.replace("\u{0}", "[NUL]"), ": ", code(r), "\n";
+            default: echo q, ": no error\n";
+        }
+    }
+    if (r = db.run(sql.raw(sql.any_row, "insert into ppl_t_products (id, name) values (1, 'again')")) is) {
+        error: echo r.message, " ", code(r), "\n";
+        default: echo "twice\n";
+    }
+    if (e = db.exec("insert into ppl_t_products (name) values ('x'); insert into ppl_t_nothing values (1)") is) {
+        error: echo "exec with a bad statement: ", code(e), "\n";
+        default: echo "exec: no error\n";
+    }
+    echo "both undone, and it goes on: ", try rows(db, "select string_agg(name, ',' order by id) as names from ppl_t_products"), "\n";
+    foreach (["select id from ppl_t_products where name = ?", "select nam from ppl_t_products", "delete from ppl_t_products", "select ? is null"] as q) {
+        if (c = db.check(q) is) {
+            error: echo "check: ", c.message, "\n";
+            default: echo "check: right\n";
+        }
+    }
+    pgsql.options o = where_to();
+    if (other = pgsql.connect(o with { password: o.password + "-wrong" }) is) {
+        error: echo "wrong password: ", code(other), "\n";
+        default: echo "wrong password: let in\n";
+    }
+    if (other = pgsql.connect(o with { host: "127.0.0.1", port: 1, socket: "", timeout: 2s }) is) {
+        error: echo "nobody listens: ", code(other), "\n";
+        default: echo "nobody listens: connected\n";
+    }
+}
+
+fn transactions(pgsql.database db): !void {
+    try db.exec("drop table if exists ppl_t_n; create table ppl_t_n (n int primary key)");
+    {
+        sql.transaction t = try db.begin();
+        discard try t.run(sql.raw(sql.any_row, "insert into ppl_t_n values (1)"));
+    }
+    echo "given up: ", try rows(db, "select count(*) as n from ppl_t_n"), "\n";
+    {
+        sql.transaction t = try db.begin();
+        discard try t.run(sql.raw(sql.any_row, "insert into ppl_t_n values (1)"));
+        {
+            sql.transaction inner = try t.begin();
+            echo "twice: ", inner.run(sql.raw(sql.any_row, "insert into ppl_t_n values (1)")) is error, "\n";
+            try inner.rollback();
+        }
+        discard try t.run(sql.raw(sql.any_row, "insert into ppl_t_n values (2)"));
+        try t.commit();
+    }
+    echo "kept: ", try rows(db, "select n from ppl_t_n order by n"), "\n";
+    {
+        sql.transaction t = try db.begin();
+        discard try t.run(sql.raw(sql.any_row, "insert into ppl_t_n values (3)"));
+        echo "a failed statement: ", told(rows(t, "select * from ppl_t_nothing")), "\n";
+        echo "and after it: ", told(rows(t, "select 1 as n")), "\n";
+        if (c = t.commit() is) {
+            error: echo "commit: ", code(c), "\n";
+            default: echo "commit: done\n";
+        }
+    }
+    echo "still: ", try rows(db, "select count(*) as n from ppl_t_n"), "\n";
+}
+
+fn streams(pgsql.database db): !void {
+    int sum = 0;
+    foreach (try db.stream(sql.raw(int, "select n from generate_series(1, 5432) as n")) as r) {
+        sum += try r;
+    }
+    echo "streamed: ", sum, "\n";
+    int n = 0;
+    foreach (try db.stream(sql.raw(int, "select n from generate_series(1, 100000000) as n")) as r) {
+        n += try r;
+        if (n > 1000) {
+            break;
+        }
+    }
+    echo "left early: ", n, ", and on: ", try db.get(sql.raw(int, "select 1")), "\n";
+    foreach (try db.stream(sql.raw(int, "select 10 / (1500 - n) from generate_series(1, 2000) as n")) as r) {
+        if (r is error) {
+            echo "an error in the middle: ", code(r), "\n";
+        }
+    }
+    if (none = db.stream(sql.raw(int, "select n from ppl_t_nothing")) is) {
+        error: echo "a stream of nothing: ", code(none), "\n";
+        default: echo "a stream of nothing\n";
+    }
+    echo "and on: ", try db.get(sql.raw(int, "select 2")), "\n";
+}
+
+fn prepared(pgsql.database db): !void {
+    int sum = 0;
+    for (int round = 0; round < 2; round++) {
+        for (int i = 0; i < 80; i++) {
+            sql.value n = (try answers.ask(db, "select ?::int + {i} as n", [round])).all().first()?.at(0);
+            sum += n is int ? n : 0;
+        }
+    }
+    echo "80 texts twice: ", sum, ", kept ", try db.get(sql.raw(int, "select count(*) from pg_prepared_statements")), "\n";
+    string q = "select * from ppl_t_n where n = ?";
+    echo try rows(db, q, [1]), "\n";
+    try db.exec("alter table ppl_t_n add column more text default 'm'");
+    echo "after another column: ", try rows(db, q, [1]), "\n";
+    try db.exec("deallocate all");
+    echo "after `deallocate all`: ", try rows(db, q, [2]), "\n";
+    string text = "0123456789".repeat(120000);
+    try db.exec("drop table if exists ppl_t_big; create table ppl_t_big (t text, b bytea)");
+    foreach ([true, false] as as_text) {
+        sql.block both = sql.raw(sql.any_row, "insert into ppl_t_big values (?, ?)", [text, text.bytes()]);
+        discard try db.read(as_text ? sql.command(sql: both.sql(db), as_text: true) : sql.command(sql: "insert into ppl_t_big values (?, ?)", values: [text, text.bytes()]));
+    }
+    foreach (try db.fetch_all(sql.raw(sql.any_row, "select t, b from ppl_t_big")) as x) {
+        sql.value t = x.at(0);
+        sql.value b = x.at(1);
+        echo "1.2 MB: ", t is string && t == text, " ", b is bytes && b == text.bytes(), "\n";
+    }
+}
+
+fn again(): !void {
+    pgsql.options o = where_to() with { application: "ppl test" };
+    string q = "select pg_backend_pid()";
+    int first = 0;
+    {
+        pgsql.database db = try pgsql.reuse(o);
+        first = try db.get(sql.raw(int, q));
+        try db.exec("set time zone 'Asia/Tokyo'; begin; create temp table ppl_t_mine (n int)");
+        discard try answers.ask(db, "select 1", []);
+    }
+    pgsql.database db = try pgsql.reuse(o);
+    echo "reused: ", (try db.get(sql.raw(int, q))) == first, " ", db.depth(), " ", try rows(db, "select current_setting('TimeZone') as z, current_setting('application_name') as a, to_regclass('ppl_t_mine') is null as gone"), " ", db.server_version() != "", "\n";
+    pgsql.database second = try pgsql.reuse(o);
+    echo "another one: ", (try second.get(sql.raw(int, q))) != first, "\n";
+}
+
+fn deadline(pgsql.options o): !void {
+    pgsql.database db = try pgsql.connect(o);
+    auto r = time.within(100ms, fn(): !int => db.get(sql.raw(int, "select 1 from pg_sleep(5)")));
+    echo "at the deadline: ", r is time.cancelled, ", then ", told(rows(db, "select 1 as n")), "\n";
+}
+
+fn secure(): !void {
+    ?string ca = env.get("PPL_TEST_PGSQL_CA");
+    pgsql.options o = where_to();
+    if (ca is null || o.socket != "") {
+        return;
+    }
+    foreach ([ca, ""] as file) {
+        if (db = pgsql.connect(o with { tls: true, tls_ca: file }) is) {
+            error: discard io_err(file == "" ? "" : db.message);
+            pgsql.database: discard io_err(try db.get(sql.raw(bool, "select ssl from pg_stat_ssl where pid = pg_backend_pid()")) && file != "" ? "" : "TLS is not as it should be");
+        }
+    }
+}
+
+fn io_err(string s): bool {
+    if (s != "") {
+        echo "TLS: ", s, "\n";
+    }
+    return true;
+}
+
+fn work(): !void {
+    pgsql.database db = try pgsql.connect(where_to());
+    try products(db);
+    try kinds(db);
+    try quoting(db);
+    try errors(db);
+    try transactions(db);
+    try streams(db);
+    try prepared(db);
+    try again();
+    try deadline(where_to());
+    try secure();
+    try db.exec("drop table ppl_t_products, ppl_t_kinds, ppl_t_n, ppl_t_big");
+}
+
+if (e = work() is) {
+    error: echo "failed: ", e.message, " (", code(e), ")\n";
+    default: echo "done\n";
+}

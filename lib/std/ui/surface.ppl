@@ -1,0 +1,1235 @@
+// std.ui.surface: what an element has behind and around its content: shadows,
+// the color and the images of `background`, borders of every kind, and its
+// outline. std.ui.render has the short way for boxes that use only what a
+// window's theme needs.
+
+import std.math;
+import std.ui.boxes;
+import std.ui.boxes.{facts, facts_of};
+import std.ui.css;
+import std.ui.css.{property, size, unit, value};
+import std.ui.css_color;
+import std.ui.css_math;
+import std.ui.dom.{element, rect, tree_of, tree_state};
+import std.ui.draw.{painter};
+import std.ui.flow;
+import std.ui.gradients;
+import std.ui.paths;
+import std.ui.paths.{n, ns, point, round_rect};
+import std.ui.picture.{picture};
+import std.ui.pictures;
+
+// The sides, as in std.ui.boxes.
+const int TOP = 0;
+const int RIGHT = 1;
+const int BOTTOM = 2;
+const int LEFT = 3;
+
+const array<property> STYLES = [property.border_top_style, property.border_right_style, property.border_bottom_style, property.border_left_style];
+const array<property> CORNERS = [property.border_top_left_radius, property.border_top_right_radius, property.border_bottom_right_radius, property.border_bottom_left_radius];
+
+// Whether a style has something that std.ui.render does not paint.
+public fn is_needed(element e): bool {
+    ?css.passed_style p = e.css_box.passed;
+    if (p is css.passed_style && p.web) {
+        return true;
+    }
+    ?css.own_style o = e.css_box.own;
+    if (o is null) {
+        return e.computed.shadow.inset && e.computed.shadow.blur > 0.0;
+    }
+    foreach (o.given as key => v) {
+        if (OWN.has(key) && !(v.kind == css.kind.word && ["solid", "none", "hidden", "border-box"].contains(v.word))) {
+            return true;
+        }
+    }
+    return e.computed.shadow.inset && e.computed.shadow.blur > 0.0;
+}
+
+static map<int, bool> OWN = own_numbers();
+
+fn own_numbers(): map<int, bool> {
+    map<int, bool> out = [];
+    foreach ([property.border_top_style, property.border_right_style, property.border_bottom_style, property.border_left_style, property.border_top_left_radius, property.border_top_right_radius, property.border_bottom_right_radius, property.border_bottom_left_radius, property.border_image_source, property.background_image, property.background_clip, property.outline_style] as p) {
+        out[p.value] = true;
+    }
+    return out;
+}
+
+// The border box of an element with its corners; only the parts that this
+// piece of it has.
+public fn shape_of(element e, rect r): round_rect {
+    css.computed c = e.computed;
+    array<float> radii = [c.radius_tl, c.radius_tl, c.radius_tr, c.radius_tr, c.radius_br, c.radius_br, c.radius_bl, c.radius_bl];
+    ?css.own_style o = e.css_box.own;
+    if (o is css.own_style) {
+        foreach (CORNERS as i => p) {
+            ?value v = o.value_of(p);
+            if (v is value && (radii.get(2 * i) ?? 0.0) + 1.0 > 0.0) {
+                array<value> ps = css.pieces(v);
+                discard radii[2 * i] = css_math.at(ps.first() ?? v, r.w);
+                discard radii[2 * i + 1] = css_math.at(ps.last() ?? v, r.h);
+            }
+        }
+    }
+    return paths.is_square(radii) ? round_rect(box: r) : round_rect(box: r, radii: paths.fitted(radii, r.w, r.h));
+}
+
+public fn padding_shape(element e, rect r): round_rect {
+    css.computed c = e.computed;
+    return shape_of(e, r).inset(c.border_top, c.border_right, c.border_bottom, c.border_left);
+}
+
+fn content_shape(element e, rect r): round_rect {
+    css.computed c = e.computed;
+    // A percentage is of the box around it.
+    float w = e.css_box.flows ? flow.laid_of(e).in_of : r.w;
+    return shape_of(e, r).inset(c.border_top + c.padding_top.px(w), c.border_right + c.padding_right.px(w), c.border_bottom + c.padding_bottom.px(w), c.border_left + c.padding_left.px(w));
+}
+
+// The box that a word of `background-clip` and its like names.
+public fn named_shape(element e, rect r, string name): round_rect {
+    return name == "padding-box" ? padding_shape(e, r) : (name == "content-box" ? content_shape(e, r) : shape_of(e, r));
+}
+
+fn solid(int color): string {
+    return "s " + (color & 0xFFFFFFFF);
+}
+
+fn seen(int color): bool {
+    return (color >> 24) & 255 != 0;
+}
+
+// Fills a box with one color, to whole pixels.
+public fn fill(painter p, round_rect r, int color) {
+    if (!r.is_empty() && seen(color)) {
+        p.shape(r.box, "n" + solid(color) + "|" + r.path(), color);
+    }
+}
+
+// Paints all of it but the outline. `words` paints the text, for
+// `background-clip: text`.
+public fn paint(element e, painter p, rect r, ?fn(painter): void words = null) {
+    css.computed c = e.computed;
+    if (r.w < 0.0 || r.h < 0.0) {
+        return;
+    }
+    round_rect outer = shape_of(e, r);
+    shadows(e, p, outer, false);
+    if (!is_grounded(e)) {
+        background(e, p, r, words);
+    }
+    shadows(e, p, padding_shape(e, r), true);
+    ?css.own_style o = e.css_box.own;
+    ?value image = o is css.own_style ? o.value_of(property.border_image_source) : null;
+    if (image is value && image.word != "none" && o is css.own_style && border_image(e, p, r, image, o)) {
+        return;
+    }
+    border(e, p, outer);
+}
+
+// ---- shadows ----
+
+fn shadows(element e, painter p, round_rect r, bool inside) {
+    css.computed c = e.computed;
+    array<css.shade> all = c.shadow.others;
+    all.insert(0, css.shade(x: c.shadow.x, y: c.shadow.y, blur: c.shadow.blur, spread: c.shadow.spread, color: c.shadow.color, inset: c.shadow.inset));
+    for (int i = all.length - 1; i >= 0; i--) {
+        ?css.shade s = all.get(i);
+        if (s is null || s.inset != inside || !seen(s.color) || r.is_empty() && inside) {
+            continue;
+        }
+        round_rect to = inside ? r.inset(s.spread, s.spread, s.spread, s.spread) : r.inset(-s.spread, -s.spread, -s.spread, -s.spread);
+        to.box.x += s.x;
+        to.box.y += s.y;
+        float far = s.blur * 1.5 + 2.0;
+        if (inside) {
+            // What is outside of the smaller box, as far as the box goes.
+            float more = far + abs(s.x) + abs(s.y) + abs(s.spread) + 10.0;
+            rect all_of = rect(x: r.box.x - more, y: r.box.y - more, w: r.box.w + 2.0 * more, h: r.box.h + 2.0 * more);
+            string hole = to.is_empty() ? "" : " " + to.path();
+            p.begin_group();
+            p.shape(r.box, "e" + (s.blur > 0.0 ? "b " + n(s.blur / 2.0) : "") + solid(s.color) + "|" + paths.boxed(all_of, paths.SQUARE) + hole);
+            p.end_group("P z " + r.path() + " ;", r.box);
+            continue;
+        }
+        if (to.is_empty()) {
+            continue;
+        }
+        rect at = rect(x: to.box.x - far, y: to.box.y - far, w: to.box.w + 2.0 * far, h: to.box.h + 2.0 * far);
+        rect wide = both(at, r.box);
+        // It does not show under the box itself.
+        rect around = rect(x: wide.x - 2.0, y: wide.y - 2.0, w: wide.w + 4.0, h: wide.h + 4.0);
+        p.begin_group();
+        p.shape(at, (s.blur > 0.0 ? "b " + n(s.blur / 2.0) : "n") + solid(s.color) + "|" + to.path());
+        p.end_group("P e " + paths.boxed(around, paths.SQUARE) + (r.is_empty() ? "" : " " + r.path()) + " ;", at);
+    }
+}
+
+fn abs(float v): float {
+    return v < 0.0 ? -v : v;
+}
+
+fn both(rect a, rect b): rect {
+    return flow.around(a, b);
+}
+
+// ---- backgrounds ----
+
+fn has_ground(element e): bool {
+    css.computed c = e.computed;
+    ?css.own_style o = e.css_box.own;
+    ?value v = o is css.own_style ? o.value_of(property.background_image) : null;
+    return seen(c.background) || seen(c.background2) || v is value && layers(v).any(fn(value i) => i.kind != css.kind.word);
+}
+
+// Paints the background of a page, which goes all over the window: that of its
+// root, or of `body` when the root has none.
+public fn canvas(element root, painter p, float w, float h) {
+    tree_state t = tree_of(root);
+    t.grounded = null;
+    if (root.computed.display == css.display.none) {
+        return;
+    }
+    element from = root;
+    if (!has_ground(root) && root.tag == "html" && !boxes.is_contained(root)) {
+        foreach (root.children as k) {
+            if (k.tag == "body" && k.computed.display != css.display.none && k.computed.display != css.display.contents && !boxes.is_contained(k)) {
+                from = k;
+                break;
+            }
+        }
+    }
+    if (!has_ground(from)) {
+        return;
+    }
+    t.ground = rect(w: w, h: h);
+    rect had = from.frame;
+    from.frame = root.frame;
+    background(from, p, root.frame, null);
+    from.frame = had;
+    t.ground = null;
+    t.grounded = from;
+}
+
+fn is_grounded(element e): bool {
+    ?element g = tree_of(e).grounded;
+    return g is element && g == e;
+}
+
+// The layers of a value: what is between its commas.
+public fn layers(?value v): array<value> {
+    if (v is null) {
+        return [];
+    }
+    if (v.kind != css.kind.list || !v.parts.contains(css.mark(","))) {
+        return [v];
+    }
+    return css_math.arguments(v).map(fn(array<value> a) => css.whole(a));
+}
+
+fn of(array<value> all, int i, string otherwise): value {
+    return all.is_empty() ? css.word(otherwise) : all.get(i % all.length) ?? css.word(otherwise);
+}
+
+fn background(element e, painter p, rect r, ?fn(painter): void words) {
+    css.computed c = e.computed;
+    ?css.own_style o = e.css_box.own;
+    array<value> images = o is css.own_style ? layers(o.value_of(property.background_image)) : [];
+    if (c.background != c.background2 || !c.background_stops.is_empty()) {
+        images = [value(kind: css.kind.gradient, color: c.background, color2: c.background2, stops: c.background_stops.is_empty() ? [] : with_first(c))];
+    }
+    array<value> clips = o is css.own_style ? layers(o.value_of(property.background_clip)) : [];
+    int color = c.background == c.background2 && c.background_stops.is_empty() ? c.background : 0;
+    string last = clips.is_empty() ? "border-box" : of(clips, images.length > 0 ? images.length - 1 : clips.length - 1, "border-box").word;
+    array<value> blends = o is css.own_style ? layers(o.value_of(property.background_blend_mode)) : [];
+    bool mixes = blends.any(fn(value b) => b.word != "normal");
+    if (mixes) {
+        p.begin_group();
+    }
+    if (seen(color)) {
+        if (last == "text") {
+            in_text(p, words, r, fn(painter q) {
+                fill(q, shape_of(e, r), color);
+            } using (e, r, color));
+        } elseif (last == "border-area") {
+            in_border(e, p, r, fn(painter q) {
+                fill(q, shape_of(e, r), color);
+            } using (e, r, color));
+        } else {
+            ?rect ground = tree_of(e).ground;
+            rect all = ground ?? r;
+            fill(p, ground is rect ? round_rect(box: all) : named_shape(e, r, last), color);
+        }
+    }
+    if (o is css.own_style || images.length > 0) {
+        for (int i = images.length - 1; i >= 0; i--) {
+            value image = of(images, i, "none");
+            if (image.kind == css.kind.word) {
+                continue;
+            }
+            string blend = of(blends, i, "normal").word;
+            if (blend != "normal") {
+                p.begin_group();
+            }
+            string clip = of(clips, i, "border-box").word;
+            if (clip == "text") {
+                int k = i;
+                in_text(p, words, r, fn(painter q) {
+                    layer(e, q, r, image, k, "border-box");
+                } using (e, r, image, k));
+            } elseif (clip == "border-area") {
+                int k = i;
+                in_border(e, p, r, fn(painter q) {
+                    layer(e, q, r, image, k, "border-box");
+                } using (e, r, image, k));
+            } else {
+                layer(e, p, r, image, i, clip);
+            }
+            if (blend != "normal") {
+                p.end_group("B " + blend_number(blend));
+            }
+        }
+    }
+    if (mixes) {
+        p.end_group("A");
+    }
+}
+
+fn with_first(css.computed c): array<css.stop> {
+    array<css.stop> out = c.background_stops;
+    css.stop first = out.first() ?? css.stop(at: 0.0, color: c.background);
+    if (first.at > 0.0) {
+        out.insert(0, css.stop(at: 0.0, color: c.background));
+    }
+    return out;
+}
+
+const array<string> BLENDS = ["normal", "multiply", "screen", "overlay", "darken", "lighten", "color-dodge", "color-burn", "hard-light", "soft-light", "difference", "exclusion", "hue", "saturation", "color", "luminosity", "plus-lighter"];
+
+public fn blend_number(string name): int {
+    return BLENDS.index_of(name) ?? 0;
+}
+
+// Paints with `what` where there is text.
+fn in_text(painter p, ?fn(painter): void words, rect r, fn(painter): void what) {
+    if (words is null) {
+        return;
+    }
+    p.begin_group();
+    what(p);
+    p.begin_group();
+    words(p);
+    p.end_group("K a", rect(x: r.x - 50.0, y: r.y - 50.0, w: r.w + 100.0, h: r.h + 100.0));
+    p.end_group("A");
+}
+
+// Paints with `what` where the border is.
+fn in_border(element e, painter p, rect r, fn(painter): void what) {
+    p.begin_group();
+    what(p);
+    p.begin_group();
+    css.computed had = e.computed;
+    css.computed c = had;
+    c.border_top_color = 0xFF000000;
+    c.border_right_color = 0xFF000000;
+    c.border_bottom_color = 0xFF000000;
+    c.border_left_color = 0xFF000000;
+    e.computed = c;
+    border(e, p, shape_of(e, r));
+    e.computed = had;
+    p.end_group("K a", r);
+    p.end_group("A");
+}
+
+// One image of `background`.
+fn layer(element e, painter p, rect r, value image, int i, string clip) {
+    ?css.own_style o = e.css_box.own;
+    fn(property, string): value get = fn(property q, string otherwise): value => of(o is css.own_style ? layers(o.value_of(q)) : [], i, otherwise);
+    string origin = get(property.background_origin, "padding-box").word;
+    string stays = get(property.background_attachment, "scroll").word;
+    // That of `body` all over a page is placed in the root.
+    ?element above = e.parent;
+    rect area = named_shape(tree_of(e).ground is rect && above is element ? above : e, r, origin).box;
+    if (stays == "fixed") {
+        area = flow.window_of(e);
+    } elseif (stays == "local") {
+        area = rect(x: area.x - e.scroll_x, y: area.y - e.scroll_y, w: e.scroll_w > area.w ? e.scroll_w : area.w, h: e.scroll_h > area.h ? e.scroll_h : area.h);
+    }
+    ?rect ground = tree_of(e).ground;
+    rect all = ground ?? r;
+    round_rect to = ground is rect ? round_rect(box: all) : named_shape(e, r, clip);
+    image_layer(e, p, image, area, to, get(property.background_size, "auto"), [get(property.background_position_x, "left"), get(property.background_position_y, "top")], get(property.background_repeat, "repeat"));
+}
+
+// The width and the height that an image has by itself, below 0 for none, and
+// its ratio, or 0.
+fn natural(element e, value image): array<float> {
+    ?picture pic = pictures.oriented(pictures.of_value(tree_of(e).pictures, image), e.css_box.passed);
+    if (pic is picture && pic.height > 0) {
+        float k = pictures.density(tree_of(e).pictures, image);
+        return [float(pic.width) / k, float(pic.height) / k, float(pic.width) / float(pic.height)];
+    }
+    return [-1.0, -1.0, 0.0];
+}
+
+// How large an image is in `area`, by `background-size` or `mask-size`.
+fn size_in(element e, value image, rect area, value how): array<float> {
+    array<float> own = natural(e, image);
+    float nw = own.get(0) ?? -1.0;
+    float nh = own.get(1) ?? -1.0;
+    float ratio = own.get(2) ?? 0.0;
+    if (how.kind == css.kind.word && (how.word == "cover" || how.word == "contain")) {
+        if (ratio <= 0.0) {
+            return [area.w, area.h];
+        }
+        bool by_width = (area.w / ratio >= area.h) == (how.word == "cover");
+        return by_width ? [area.w, area.w / ratio] : [area.h * ratio, area.h];
+    }
+    array<value> ps = css.pieces(how);
+    size sw = css.size_of(ps.get(0) ?? css.word("auto"));
+    size sh = ps.length > 1 ? css.size_of(ps.get(1) ?? css.word("auto")) : size(unit: unit.auto);
+    float w = sw.is_length() ? sw.px(area.w) : -1.0;
+    float h = sh.is_length() ? sh.px(area.h) : -1.0;
+    if (w < 0.0 && h < 0.0) {
+        return nw >= 0.0 ? [nw, nh] : [area.w, area.h];
+    }
+    if (w < 0.0) {
+        w = ratio > 0.0 ? h * ratio : area.w;
+    } elseif (h < 0.0) {
+        h = ratio > 0.0 ? w / ratio : area.h;
+    }
+    return [w, h];
+}
+
+// The least size of an image that is painted over and over: far less than a pixel.
+const float SMALLEST = 0.01;
+
+// Paints an image over and over from its place in `area`, where `to` is.
+public fn image_layer(element e, painter p, value image, rect area, round_rect to, value how, array<value> at, value again) {
+    if (to.is_empty() || area.w <= 0.0 && area.h <= 0.0) {
+        return;
+    }
+    array<float> s = size_in(e, image, area, how);
+    float w = s.get(0) ?? 0.0;
+    float h = s.get(1) ?? 0.0;
+    if (w <= 0.0 || h <= 0.0) {
+        return;
+    }
+    w = w < SMALLEST ? SMALLEST : w;
+    h = h < SMALLEST ? SMALLEST : h;
+    array<value> ways = css.pieces(again);
+    string across = (ways.get(0) ?? again).word;
+    string down = ways.length > 1 ? (ways.get(1) ?? again).word : across;
+    if (across == "repeat-x") {
+        across = "repeat";
+        down = "no-repeat";
+    } elseif (across == "repeat-y") {
+        across = "no-repeat";
+        down = "repeat";
+    }
+    // `round` makes whole ones fit; the other side goes along when it is auto.
+    array<value> sizes = css.pieces(how);
+    if (across == "round") {
+        float k = (area.w / w).round();
+        float now = area.w / (k < 1.0 ? 1.0 : k);
+        if (down != "round" && (sizes.length < 2 || (sizes.get(1) ?? how).kind != css.kind.length) && how.word != "cover" && how.word != "contain") {
+            h *= now / w;
+        }
+        w = now;
+    }
+    if (down == "round") {
+        float k = (area.h / h).round();
+        float now = area.h / (k < 1.0 ? 1.0 : k);
+        if (across != "round" && (sizes.get(0) ?? how).kind != css.kind.length && how.word != "cover" && how.word != "contain") {
+            w *= now / h;
+        }
+        h = now;
+    }
+    float x = area.x + offset(at.get(0) ?? css.word("left"), area.w - w, area.w);
+    float y = area.y + offset(at.get(1) ?? css.word("top"), area.h - h, area.h);
+    float sx = w;
+    float sy = h;
+    if (across == "space") {
+        float k = (area.w / w + 0.0001).floor();
+        if (k >= 2.0) {
+            sx = w + (area.w - k * w) / (k - 1.0);
+            x = area.x;
+        } else {
+            across = "no-repeat";
+        }
+    }
+    if (down == "space") {
+        float k = (area.h / h + 0.0001).floor();
+        if (k >= 2.0) {
+            sy = h + (area.h - k * h) / (k - 1.0);
+            y = area.y;
+        } else {
+            down = "no-repeat";
+        }
+    }
+    rect box = to.box;
+    rect covers = rect(x: across == "no-repeat" ? x : box.x, y: down == "no-repeat" ? y : box.y, w: across == "no-repeat" ? w : box.w, h: down == "no-repeat" ? h : box.h);
+    covers = common(covers, box);
+    if (covers.w <= 0.0 || covers.h <= 0.0) {
+        return;
+    }
+    rect tile = rect(x: x, y: y, w: w, h: h);
+    bool one = tile.x <= covers.x + 0.001 && tile.y <= covers.y + 0.001 && tile.x + tile.w >= covers.x + covers.w - 0.001 && tile.y + tile.h >= covers.y + covers.h - 0.001;
+    bool round = !paths.is_square(to.radii);
+    if (one && gradients.is_gradient(image)) {
+        bool whole = covers == box;
+        if (whole || !round) {
+            string path = whole ? to.path() : paths.boxed(covers, paths.SQUARE);
+            p.shape(covers, "n" + gradients.fill_of(image, tile) + "|" + path, gradients.about(image));
+            return;
+        }
+    }
+    p.begin_group();
+    if (one) {
+        one_image(e, p, image, tile);
+    } else {
+        bool turned = p.turned;
+        p.begin_group();
+        p.turned = true;
+        one_image(e, p, image, tile);
+        p.turned = turned;
+        p.end_group("W " + [x, y, w, h, sx, sy].map(fn(float v) => paths.exact(v)).join(" ") + " " + ns([covers.x, covers.y, covers.w, covers.h]), covers);
+    }
+    p.end_group("P z " + (round ? to.path() : paths.boxed(covers, paths.SQUARE)) + " ;", covers);
+}
+
+fn common(rect a, rect b): rect {
+    float x = a.x > b.x ? a.x : b.x;
+    float y = a.y > b.y ? a.y : b.y;
+    float r = a.x + a.w < b.x + b.w ? a.x + a.w : b.x + b.w;
+    float u = a.y + a.h < b.y + b.h ? a.y + a.h : b.y + b.h;
+    return rect(x: x, y: y, w: r - x, h: u - y);
+}
+
+// Where `background-position` puts something with `free` left of `all`.
+fn offset(value v, float free, float all): float {
+    if (v.kind == css.kind.list) {
+        // `right 10px`
+        string side = (v.parts.first() ?? v).word;
+        value by = v.parts.last() ?? v;
+        size s = css.size_of(by);
+        float at = by.kind == css.kind.length && by.unit == unit.percent ? free * by.number / 100.0 : s.px(all);
+        return side == "right" || side == "bottom" ? free - at : at;
+    }
+    if (v.kind == css.kind.word) {
+        return v.word == "center" ? free / 2.0 : (v.word == "right" || v.word == "bottom" ? free : 0.0);
+    }
+    if (v.kind == css.kind.length && v.unit == unit.percent) {
+        return free * v.number / 100.0;
+    }
+    // `calc()` counts percentages of what is free.
+    return css_math.has_percent(v) ? css_math.at(v, free) : css_math.at(v, all);
+}
+
+// Paints an image as large as `r`.
+public fn one_image(element e, painter p, value image, rect r) {
+    if (gradients.is_gradient(image)) {
+        p.shape(r, "n" + gradients.fill_of(image, r) + "|" + paths.boxed(r, paths.SQUARE), gradients.about(image));
+        return;
+    }
+    if (image.kind == css.kind.call && image.word == "cross-fade") {
+        cross_fade(e, p, image, r);
+        return;
+    }
+    ?value inner = pictures.chosen(tree_of(e).pictures, image);
+    if (inner is value && gradients.is_gradient(inner)) {
+        one_image(e, p, inner, r);
+        return;
+    }
+    ?picture pic = pictures.oriented(pictures.of_value(tree_of(e).pictures, image), e.css_box.passed);
+    if (pic is picture) {
+        rect to = sharp(p, r);
+        if (is_pixelated(e)) {
+            p.squares(pic, to.x, to.y, to.w, to.h);
+        } else {
+            p.picture(pic, to.x, to.y, to.w, to.h);
+        }
+    }
+}
+
+public fn is_pixelated(element e): bool {
+    ?css.passed_style s = e.css_box.passed;
+    return s is css.passed_style && (s.is(property.image_rendering, "pixelated") || s.is(property.image_rendering, "crisp-edges"));
+}
+
+fn cross_fade(element e, painter p, value image, rect r) {
+    array<array<value>> args = css_math.arguments(image);
+    array<float> parts = [];
+    float said = 0.0;
+    int open = 0;
+    foreach (args as a) {
+        float v = -1.0;
+        foreach (a as q) {
+            if (q.kind == css.kind.length && q.unit == unit.percent) {
+                v = q.number / 100.0;
+            }
+        }
+        parts.push(v);
+        said += v > 0.0 ? v : 0.0;
+        open += v < 0.0 ? 1 : 0;
+    }
+    float rest = open > 0 && said < 1.0 ? (1.0 - said) / float(open) : 0.0;
+    p.begin_group();
+    foreach (args as i => a) {
+        float v = parts.get(i) ?? 0.0;
+        v = v < 0.0 ? rest : v;
+        p.begin_group();
+        foreach (a as q) {
+            if (q.kind == css.kind.color) {
+                fill(p, round_rect(box: r), q.color);
+            } elseif (!(q.kind == css.kind.length)) {
+                one_image(e, p, q, r);
+            }
+        }
+        // They add up, so that two that are full stay so.
+        p.end_group("O " + n(v) + " B " + blend_number("plus-lighter"), r);
+    }
+    p.end_group("A", r);
+}
+
+// ---- borders ----
+
+record side {
+    float width = 0.0;
+    string style = "none";
+    int color = 0;
+}
+
+fn sides_of(element e): array<side> {
+    css.computed c = e.computed;
+    ?css.own_style o = e.css_box.own;
+    array<float> widths = [c.border_top, c.border_right, c.border_bottom, c.border_left];
+    array<int> colors = [c.border_top_color, c.border_right_color, c.border_bottom_color, c.border_left_color];
+    array<side> out = [];
+    foreach (widths as i => w) {
+        ?value s = o is css.own_style ? o.value_of(STYLES.get(i) ?? property.border_top_style) : null;
+        int color = colors.get(i) ?? -1;
+        out.push(side(width: w, style: w <= 0.0 ? "none" : (s is value ? s.word : "solid"), color: color == -1 ? c.color : color));
+    }
+    return out;
+}
+
+// The darker color of a border that looks raised or sunken.
+fn darker(int color): int {
+    int r = (color >> 16) & 255;
+    int g = (color >> 8) & 255;
+    int b = color & 255;
+    int most = r > g ? (r > b ? r : b) : (g > b ? g : b);
+    if (most < 86) {
+        // One that is dark already gets a lighter one beside it.
+        return color;
+    }
+    float k = (float(most) / 255.0 - 0.33) / (float(most) / 255.0);
+    fn(int): int part = fn(int v): int => int(float(v) * k + 0.5);
+    return color & 0xFF000000 | (part(r) << 16) | (part(g) << 8) | part(b);
+}
+
+fn lighter(int color): int {
+    int r = (color >> 16) & 255;
+    int g = (color >> 8) & 255;
+    int b = color & 255;
+    int most = r > g ? (r > b ? r : b) : (g > b ? g : b);
+    return most < 86 ? color & 0xFF000000 | ((r + 76) << 16) | ((g + 76) << 8) | (b + 76) : color;
+}
+
+fn border(element e, painter p, round_rect outer) {
+    array<side> all = sides_of(e);
+    borders(p, outer, all);
+}
+
+fn borders(painter p, round_rect outer, array<side> all) {
+    array<side> shown = all.filter(fn(side s) => s.width > 0.0 && s.style != "none" && s.style != "hidden" && seen(s.color));
+    if (shown.is_empty()) {
+        return;
+    }
+    fn(int): side at = fn(int i): side => all.get(i) ?? side();
+    side one = shown.first() ?? side();
+    fn(float, float): round_rect ring = fn(float from, float of): round_rect => outer.inset(at(TOP).width * from / of, at(RIGHT).width * from / of, at(BOTTOM).width * from / of, at(LEFT).width * from / of);
+    round_rect inner = ring(1.0, 1.0);
+    bool same = all.all(fn(side s) => s.width <= 0.0 || s.style == one.style && s.color == one.color);
+    bool square = paths.is_square(outer.radii);
+    if (same && (one.style == "solid" || one.style == "double")) {
+        if (one.style == "double" && all.any(fn(side s) => s.width >= 3.0)) {
+            between(p, outer, thirds(outer, all, 1), one.color);
+            between(p, thirds(outer, all, 2), inner, one.color);
+        } else {
+            between(p, outer, inner, one.color);
+        }
+        return;
+    }
+    // Each side by itself, up to the lines from the corners inwards.
+    for (int i = 0; i < 4; i++) {
+        side s = at(i);
+        if (s.width <= 0.0 || s.style == "none" || s.style == "hidden" || !seen(s.color)) {
+            continue;
+        }
+        bool alone = all.all(fn(side o) => o.width <= 0.0 || o == s) || at((i + 1) % 4).width <= 0.0 && at((i + 3) % 4).width <= 0.0;
+        string area = corner_area(outer.box, all, i);
+        if (square && s.style == "solid") {
+            // Its own shape is that area.
+            p.shape(outer.box, "n" + solid(s.color) + "|" + (alone ? paths.boxed(strip(outer.box, all, i, 0.0, 1.0), paths.SQUARE) : snug(outer.box, all, i, 0.0, 1.0)), s.color);
+            continue;
+        }
+        if (s.style == "dotted" || s.style == "dashed") {
+            dashes(p, outer, all, i, s, area);
+            continue;
+        }
+        bool first = i == TOP || i == LEFT;
+        array<array<float>> parts = [[0.0, 1.0]];
+        array<int> colors = [s.color];
+        if (s.style == "double" && s.width >= 3.0) {
+            parts = [[0.0, 1.0 / 3.0], [2.0 / 3.0, 1.0]];
+            colors = [s.color, s.color];
+        } elseif (s.style == "inset" || s.style == "outset") {
+            colors = [(s.style == "inset") == first ? darker(s.color) : lighter(s.color)];
+        } elseif (s.style == "groove" || s.style == "ridge") {
+            parts = [[0.0, 0.5], [0.5, 1.0]];
+            bool dark = (s.style == "groove") == first;
+            colors = [dark ? darker(s.color) : lighter(s.color), dark ? lighter(s.color) : darker(s.color)];
+        }
+        foreach (parts as k => t) {
+            float a = t.get(0) ?? 0.0;
+            float z = t.get(1) ?? 1.0;
+            int color = colors.get(k) ?? s.color;
+            if (square) {
+                p.shape(outer.box, "n" + solid(color) + "|" + (alone ? paths.boxed(strip(outer.box, all, i, a, z), paths.SQUARE) : snug(outer.box, all, i, a, z)), color);
+                continue;
+            }
+            p.begin_group();
+            between(p, ring(a, 1.0), ring(z, 1.0), color);
+            p.end_group("P z " + area + " ;", outer.box);
+        }
+    }
+}
+
+// The rings of a `double` border, which take whole pixels.
+fn thirds(round_rect outer, array<side> all, int k): round_rect {
+    array<float> w = all.map(fn(side s): float {
+        float third = (s.width / 3.0 + 0.4).floor();
+        third = third < 1.0 ? 1.0 : third;
+        return s.width < 3.0 ? (k == 1 ? s.width : s.width) : (k == 1 ? third : s.width - third);
+    } using (k));
+    return outer.inset(w.get(0) ?? 0.0, w.get(1) ?? 0.0, w.get(2) ?? 0.0, w.get(3) ?? 0.0);
+}
+
+fn between(painter p, round_rect outer, round_rect inner, int color) {
+    p.shape(outer.box, "en" + solid(color) + "|" + outer.path() + (inner.is_empty() ? "" : " " + inner.path()));
+}
+
+// A side of a border that ends straight, from `a` to `z` of its width.
+fn strip(rect r, array<side> all, int i, float a, float z): rect {
+    float w = (all.get(i) ?? side()).width;
+    if (i == TOP) {
+        return rect(x: r.x, y: r.y + w * a, w: r.w, h: w * (z - a));
+    }
+    if (i == BOTTOM) {
+        return rect(x: r.x, y: r.y + r.h - w * z, w: r.w, h: w * (z - a));
+    }
+    return i == LEFT ? rect(x: r.x + w * a, y: r.y, w: w * (z - a), h: r.h) : rect(x: r.x + r.w - w * z, y: r.y, w: w * (z - a), h: r.h);
+}
+
+// The same with the lines at its corners, where it meets the next ones.
+fn snug(rect r, array<side> all, int i, float a, float z): string {
+    fn(int): float w = fn(int k): float => (all.get(k) ?? side()).width;
+    fn(float): array<point> corners = fn(float t): array<point> => [
+        point(x: r.x + w(LEFT) * t, y: r.y + w(TOP) * t),
+        point(x: r.x + r.w - w(RIGHT) * t, y: r.y + w(TOP) * t),
+        point(x: r.x + r.w - w(RIGHT) * t, y: r.y + r.h - w(BOTTOM) * t),
+        point(x: r.x + w(LEFT) * t, y: r.y + r.h - w(BOTTOM) * t),
+    ];
+    array<point> o = corners(a);
+    array<point> q = corners(z);
+    return polygon([o.get(i) ?? point(), o.get((i + 1) % 4) ?? point(), q.get((i + 1) % 4) ?? point(), q.get(i) ?? point()]);
+}
+
+fn polygon(array<point> all): string {
+    array<string> out = [];
+    foreach (all as i => q) {
+        out.push((i == 0 ? "M " : "L ") + n(q.x) + " " + n(q.y));
+    }
+    return out.join(" ") + " Z";
+}
+
+// All that belongs to a side, also when the corners are round.
+fn corner_area(rect r, array<side> all, int i): string {
+    fn(int): float w = fn(int k): float => (all.get(k) ?? side()).width;
+    // From each corner of the box to where its two lines meet, or the middle.
+    fn(int, float, float, float, float): point inward = fn(int k, float x, float y, float dx, float dy): point {
+        if (dx == 0.0 && dy == 0.0) {
+            dx = 1.0;
+            dy = 1.0;
+        }
+        float t = 1.0e9;
+        if (dx > 0.0) {
+            t = r.w / 2.0 / dx;
+        }
+        if (dy > 0.0 && r.h / 2.0 / dy < t) {
+            t = r.h / 2.0 / dy;
+        }
+        return point(x: x + (k == 1 || k == 2 ? -dx : dx) * t, y: y + (k >= 2 ? -dy : dy) * t);
+    } using (r);
+    float x1 = r.x + r.w;
+    float y1 = r.y + r.h;
+    array<point> outer = [point(x: r.x, y: r.y), point(x: x1, y: r.y), point(x: x1, y: y1), point(x: r.x, y: y1)];
+    array<point> inner = [inward(0, r.x, r.y, w(LEFT), w(TOP)), inward(1, x1, r.y, w(RIGHT), w(TOP)), inward(2, x1, y1, w(RIGHT), w(BOTTOM)), inward(3, r.x, y1, w(LEFT), w(BOTTOM))];
+    return polygon([outer.get(i) ?? point(), outer.get((i + 1) % 4) ?? point(), inner.get((i + 1) % 4) ?? point(), inner.get(i) ?? point()]);
+}
+
+// How many dashes one painting may have on sides that have over a thousand each.
+const int MOST_DASHES = 50000;
+
+// Dots or dashes along the middle of a side, around its half of each corner.
+fn dashes(painter p, round_rect outer, array<side> all, int i, side s, string area) {
+    fn(int): float w = fn(int k): float => (all.get(k) ?? side()).width;
+    round_rect middle = outer.inset(w(TOP) / 2.0, w(RIGHT) / 2.0, w(BOTTOM) / 2.0, w(LEFT) / 2.0);
+    rect b = middle.box;
+    bool square = paths.is_square(outer.radii);
+    array<point> line = [];
+    if (square) {
+        rect o = outer.box;
+        line = i == TOP ? [point(x: o.x, y: b.y), point(x: o.x + o.w, y: b.y)] : (i == RIGHT ? [point(x: b.x + b.w, y: o.y), point(x: b.x + b.w, y: o.y + o.h)] : (i == BOTTOM ? [point(x: o.x, y: b.y + b.h), point(x: o.x + o.w, y: b.y + b.h)] : [point(x: b.x, y: o.y), point(x: b.x, y: o.y + o.h)]));
+    } else {
+        line = side_line(middle, i);
+    }
+    array<float> lengths = [0.0];
+    float total = 0.0;
+    for (int k = 1; k < line.length; k++) {
+        point a = line.get(k - 1) ?? point();
+        point z = line.get(k) ?? point();
+        total += math.sqrt((z.x - a.x) * (z.x - a.x) + (z.y - a.y) * (z.y - a.y));
+        lengths.push(total);
+    }
+    fn(float): array<float> along = fn(float d): array<float> {
+        for (int k = 1; k < line.length; k++) {
+            float from = lengths.get(k - 1) ?? 0.0;
+            float to = lengths.get(k) ?? 0.0;
+            if (d <= to || k == line.length - 1) {
+                point a = line.get(k - 1) ?? point();
+                point z = line.get(k) ?? point();
+                float l = to - from;
+                float t = l > 0.0 ? (d - from) / l : 0.0;
+                return [a.x + (z.x - a.x) * t, a.y + (z.y - a.y) * t, l > 0.0 ? (z.x - a.x) / l : 1.0, l > 0.0 ? (z.y - a.y) / l : 0.0];
+            }
+        }
+        return [0.0, 0.0, 1.0, 0.0];
+    } using (line, lengths);
+    if (p.dashes > MOST_DASHES) {
+        // So many are painted already that no more could be told apart.
+        p.begin_group();
+        between(p, outer, outer.inset(w(TOP), w(RIGHT), w(BOTTOM), w(LEFT)), s.color);
+        p.end_group("P z " + area + " ;", outer.box);
+        return;
+    }
+    array<string> out = [];
+    int many = 0;
+    float width = s.width;
+    // The dashes of a line that is hardly there are not shorter than one can see.
+    float thick = width < 0.5 ? 0.5 : width;
+    bool dots = s.style == "dotted";
+    if (dots && width < 1.5) {
+        dots = false;
+    }
+    if (total <= 0.0) {
+        return;
+    }
+    if (dots) {
+        // One at each end, and as many between as keep a gap of about one.
+        float free = total - width;
+        float each = free <= 0.0 ? 1.0 : (free / (2.0 * width)).round();
+        each = each < 1.0 ? 1.0 : each;
+        float gap = free <= 0.0 ? total : free / each;
+        for (int k = 0; k <= css.as_int(each) && k < 5000; k++) {
+            if (free <= 0.0 && k > 0) {
+                break;
+            }
+            array<float> at = along(width / 2.0 + gap * float(k));
+            float h = width / 2.0;
+            many++;
+            out.push("E " + ns([(at.get(0) ?? 0.0) - h, (at.get(1) ?? 0.0) - h, width, width, h, h, h, h, h, h, h, h]));
+        }
+    } else {
+        float dash = s.style == "dotted" ? thick : (thick >= 3.0 ? 2.0 * thick : 3.0 * thick);
+        float gap = s.style == "dotted" ? thick : (thick >= 3.0 ? thick : 2.0 * thick);
+        // A dash at each end; the gaps give way.
+        float count = ((total + gap) / (dash + gap)).floor();
+        if (count >= 2.0) {
+            float less = (total - count * dash) / (count - 1.0);
+            float more = (total - (count + 1.0) * dash) / count;
+            gap = more <= 0.0 || abs(less - gap) < abs(more - gap) ? less : more;
+            count = more <= 0.0 || abs(less - gap) < 0.0001 ? count : count + 1.0;
+        } else {
+            count = total >= 2.0 * dash ? 2.0 : 1.0;
+            gap = total - 2.0 * dash;
+            dash = count == 1.0 ? total : dash;
+        }
+        // How many lines a dash has at most where it goes around a corner.
+        float finest = count > 200.0 ? 40000.0 / count : 200.0;
+        for (int k = 0; k < css.as_int(count) && k < 5000; k++) {
+            float from = float(k) * (dash + gap);
+            int steps = square ? 1 : 1 + int(dash / 3.0 < finest ? dash / 3.0 : finest);
+            many++;
+            array<string> one = [];
+            array<string> way_back = [];
+            for (int j = 0; j <= steps; j++) {
+                array<float> at = along(from + dash * float(j) / float(steps));
+                float x = at.get(0) ?? 0.0;
+                float y = at.get(1) ?? 0.0;
+                float nx = -(at.get(3) ?? 0.0) * width / 2.0;
+                float ny = (at.get(2) ?? 1.0) * width / 2.0;
+                one.push((j == 0 ? "M " : "L ") + n(x + nx) + " " + n(y + ny));
+                way_back.insert(0, "L " + n(x - nx) + " " + n(y - ny));
+            }
+            out.push(one.join(" ") + " " + way_back.join(" ") + " Z");
+        }
+    }
+    if (many > 1000) {
+        p.dashes += many;
+    }
+    bool meets = w((i + 1) % 4) > 0.0 || w((i + 3) % 4) > 0.0;
+    if (meets) {
+        p.begin_group();
+    }
+    p.shape(outer.box, solid(s.color) + "|" + out.join(" "));
+    if (meets) {
+        p.end_group("P z " + area + " ;", outer.box);
+    }
+}
+
+// The line of a side with half of the corners before and after it.
+fn side_line(round_rect m, int i): array<point> {
+    rect b = m.box;
+    array<float> r = m.radii;
+    fn(int): float at = fn(int k): float => r.get(k) ?? 0.0;
+    float x1 = b.x + b.w;
+    float y1 = b.y + b.h;
+    // The middle of each corner's curve, and where it is straight.
+    array<array<float>> corner = [[b.x + at(0), b.y + at(1), at(0), at(1), 180.0], [x1 - at(2), b.y + at(3), at(2), at(3), 270.0], [x1 - at(4), y1 - at(5), at(4), at(5), 0.0], [b.x + at(6), y1 - at(7), at(6), at(7), 90.0]];
+    array<point> out = [];
+    foreach ([[i, 45], [(i + 1) % 4, 0]] as q) {
+        array<float> c = corner.get(q.get(0) ?? 0) ?? [];
+        int from = q.get(1) ?? 0;
+        for (int k = 0; k <= 12; k++) {
+            float deg = ((c.get(4) ?? 0.0) + float(from) + 45.0 * float(k) / 12.0) * math.pi / 180.0;
+            out.push(point(x: (c.get(0) ?? 0.0) + (c.get(2) ?? 0.0) * math.cos(deg), y: (c.get(1) ?? 0.0) + (c.get(3) ?? 0.0) * math.sin(deg)));
+        }
+    }
+    return out;
+}
+
+// One line by itself, as between columns or cells: along its own way.
+public fn edge(painter p, rect r, bool down, string style, int color) {
+    if (r.w <= 0.0 || r.h <= 0.0 || !seen(color) || style == "none" || style == "hidden") {
+        return;
+    }
+    string s = style == "inset" ? "ridge" : (style == "outset" ? "groove" : style);
+    side one = side(width: down ? r.w : r.h, style: s, color: color);
+    array<side> all = down ? [side(), side(), side(), one] : [one, side(), side(), side()];
+    borders(p, round_rect(box: r), all);
+}
+
+// ---- the outline ----
+
+public fn outline(element e, painter p, rect r) {
+    ?css.own_style o = e.css_box.own;
+    if (o is null) {
+        return;
+    }
+    ?value s = o.value_of(property.outline_style);
+    if (s is null || s.word == "none" || e.computed.display == css.display.table_column || e.computed.display == css.display.column_group) {
+        return;
+    }
+    ?value wide = o.value_of(property.outline_width);
+    float width = wide is value ? (wide.kind == css.kind.word ? line_width(wide.word) : css_math.at(wide, 0.0)) : 3.0;
+    // `auto` is the ring of the focus, as wide as that is.
+    width = s.word == "auto" ? 2.0 : width;
+    if (width <= 0.0) {
+        return;
+    }
+    ?value far = o.value_of(property.outline_offset);
+    float by = far is value ? css_math.at(far, 0.0) : 0.0;
+    ?value ink = o.value_of(property.outline_color);
+    ?css.passed_style q = e.css_box.passed;
+    ?value accent = q is css.passed_style ? q.value_of(property.accent_color) : null;
+    int color = ink is value && ink.kind == css.kind.color ? ink.color : (s.word == "auto" ? (accent is value && accent.kind == css.kind.color ? accent.color : 0xFF1A73E8) : e.computed.color);
+    // It does not get smaller than twice its lines, each way by itself.
+    float across = -r.w / 2.0;
+    float down = -r.h / 2.0;
+    across = (by < across ? across : by) + width;
+    down = (by < down ? down : by) + width;
+    round_rect outer = shape_of(e, r).inset(-down, -across, -down, -across);
+    side one = side(width: width, style: s.word == "auto" ? "solid" : s.word, color: color);
+    borders(p, outer, [one, one, one, one]);
+}
+
+fn line_width(string w): float {
+    return w == "thin" ? 1.0 : (w == "thick" ? 5.0 : 3.0);
+}
+
+// ---- `border-image` ----
+
+fn border_image(element e, painter p, rect r, value image, css.own_style o): bool {
+    css.computed c = e.computed;
+    fn(property, string): array<value> get = fn(property q, string otherwise): array<value> {
+        ?value v = o.value_of(q);
+        return css.pieces(v is value ? v : css.word(otherwise));
+    } using (o);
+    array<float> border = [c.border_top, c.border_right, c.border_bottom, c.border_left];
+    fn(array<float>, int): float at = fn(array<float> a, int i): float => a.get(i) ?? 0.0;
+    array<value> outs = paths.four(get(property.border_image_outset, ""));
+    array<float> out = [];
+    foreach (outs as i => v) {
+        out.push(v.kind == css.kind.word ? 0.0 : (v.kind == css.kind.length && v.unit == unit.number ? v.number * at(border, i) : css_math.at(v, 0.0)));
+    }
+    rect area = rect(x: r.x - at(out, 3), y: r.y - at(out, 0), w: r.w + at(out, 1) + at(out, 3), h: r.h + at(out, 0) + at(out, 2));
+    array<float> own = natural(e, image);
+    float iw = own.get(0) ?? -1.0;
+    float ih = own.get(1) ?? -1.0;
+    bool drawn = pictures.of_value(tree_of(e).pictures, image) is picture || gradients.is_gradient(image) || image.kind == css.kind.call;
+    if (!drawn) {
+        return false;
+    }
+    if (iw <= 0.0 || ih <= 0.0) {
+        iw = area.w;
+        ih = area.h;
+    }
+    array<value> slices = get(property.border_image_slice, "100%");
+    bool middle = slices.contains(css.word("fill"));
+    slices = paths.four(slices.filter(fn(value v) => v.word != "fill"));
+    array<float> cut = [];
+    foreach (slices as i => v) {
+        float of_all = i % 2 == 0 ? ih : iw;
+        float s = v.kind == css.kind.word ? of_all : (v.unit == unit.percent ? of_all * v.number / 100.0 : css_math.at(v, 0.0));
+        cut.push(s > of_all ? of_all : s);
+    }
+    array<value> widths = paths.four(get(property.border_image_width, ""));
+    array<float> wide = [];
+    foreach (widths as i => v) {
+        float of_all = i % 2 == 0 ? area.h : area.w;
+        wide.push(v.kind == css.kind.word && v.word == "auto" || v.kind == css.kind.length && v.unit == unit.auto ? at(cut, i) : (v.kind == css.kind.word ? at(border, i) : (v.unit == unit.number && v.kind == css.kind.length ? v.number * at(border, i) : css_math.at(v, of_all))));
+    }
+    float k = 1.0;
+    float sum_w = at(wide, 1) + at(wide, 3);
+    float sum_h = at(wide, 0) + at(wide, 2);
+    k = sum_w > area.w && sum_w > 0.0 ? area.w / sum_w : k;
+    k = sum_h > area.h && sum_h > 0.0 && area.h / sum_h < k ? area.h / sum_h : k;
+    wide = wide.map(fn(float v) => v * k);
+    array<value> ways = get(property.border_image_repeat, "stretch");
+    string across = (ways.get(0) ?? css.word("stretch")).word;
+    string down = ways.length > 1 ? (ways.get(1) ?? css.word("stretch")).word : across;
+    // The lines between the nine parts, of the image and of the place.
+    array<float> sx = [0.0, at(cut, 3), iw - at(cut, 1), iw];
+    array<float> sy = [0.0, at(cut, 0), ih - at(cut, 2), ih];
+    array<float> dx = [area.x, area.x + at(wide, 3), area.x + area.w - at(wide, 1), area.x + area.w];
+    array<float> dy = [area.y, area.y + at(wide, 0), area.y + area.h - at(wide, 2), area.y + area.h];
+    if (!p.turned) {
+        // To whole pixels, so that no line is seen between two of them.
+        dx = dx.map(fn(float v) => (v + 0.5).floor());
+        dy = dy.map(fn(float v) => (v + 0.5).floor());
+    }
+    for (int row = 0; row < 3; row++) {
+        for (int col = 0; col < 3; col++) {
+            if (row == 1 && col == 1 && !middle) {
+                continue;
+            }
+            rect from = rect(x: at(sx, col), y: at(sy, row), w: at(sx, col + 1) - at(sx, col), h: at(sy, row + 1) - at(sy, row));
+            rect to = rect(x: at(dx, col), y: at(dy, row), w: at(dx, col + 1) - at(dx, col), h: at(dy, row + 1) - at(dy, row));
+            if (from.w <= 0.0 || from.h <= 0.0 || to.w <= 0.0 || to.h <= 0.0) {
+                continue;
+            }
+            // How large a part of the image is there.
+            float kx = to.w / from.w;
+            float ky = to.h / from.h;
+            if (col == 1) {
+                kx = row == 0 ? to.h / from.h : (row == 2 ? to.h / from.h : (at(cut, 0) > 0.0 && at(wide, 0) > 0.0 ? at(wide, 0) / at(cut, 0) : (at(cut, 2) > 0.0 && at(wide, 2) > 0.0 ? at(wide, 2) / at(cut, 2) : 1.0)));
+            }
+            if (row == 1) {
+                ky = col == 0 ? to.w / from.w : (col == 2 ? to.w / from.w : (at(cut, 3) > 0.0 && at(wide, 3) > 0.0 ? at(wide, 3) / at(cut, 3) : (at(cut, 1) > 0.0 && at(wide, 1) > 0.0 ? at(wide, 1) / at(cut, 1) : 1.0)));
+            }
+            string a = col == 1 ? across : "stretch";
+            string b = row == 1 ? down : "stretch";
+            nine(e, p, image, from, to, iw, ih, a == "stretch" ? to.w / from.w : kx, b == "stretch" ? to.h / from.h : ky, a, b);
+        }
+    }
+    return true;
+}
+
+// One of the nine parts: the piece `from` of the image over and over in `to`.
+fn nine(element e, painter p, value image, rect from, rect to, float iw, float ih, float kx0, float ky0, string across, string down) {
+    float kx = kx0;
+    float ky = ky0;
+    if (across == "round") {
+        float k = (to.w / (from.w * kx)).round();
+        kx = to.w / from.w / (k < 1.0 ? 1.0 : k);
+    }
+    if (down == "round") {
+        float k = (to.h / (from.h * ky)).round();
+        ky = to.h / from.h / (k < 1.0 ? 1.0 : k);
+    }
+    kx = from.w * kx < SMALLEST ? SMALLEST / from.w : kx;
+    ky = from.h * ky < SMALLEST ? SMALLEST / from.h : ky;
+    float w = from.w * kx;
+    float h = from.h * ky;
+    // `repeat` has one in the middle, `space` whole ones with room between.
+    float x = across == "repeat" ? to.x + (to.w - w) / 2.0 : to.x;
+    float y = down == "repeat" ? to.y + (to.h - h) / 2.0 : to.y;
+    float sx = w;
+    float sy = h;
+    if (across == "space") {
+        float k = (to.w / w + 0.0001).floor();
+        if (k < 1.0) {
+            return;
+        }
+        sx = w + (to.w - k * w) / (k + 1.0);
+        x = to.x + sx - w;
+    }
+    if (down == "space") {
+        float k = (to.h / h + 0.0001).floor();
+        if (k < 1.0) {
+            return;
+        }
+        sy = h + (to.h - k * h) / (k + 1.0);
+        y = to.y + sy - h;
+    }
+    bool turned = p.turned;
+    p.begin_group();
+    p.turned = true;
+    ?picture pic = pictures.oriented(pictures.of_value(tree_of(e).pictures, image), e.css_box.passed);
+    bool whole = false;
+    if (pic is picture) {
+        // The piece alone, so that nothing beside it gets into its edges.
+        float zx = float(pic.largest().width) / iw;
+        float zy = float(pic.largest().height) / ih;
+        int l = css.as_int((from.x * zx).round());
+        int t = css.as_int((from.y * zy).round());
+        int pw = css.as_int((from.w * zx).round());
+        int ph = css.as_int((from.h * zy).round());
+        fn(float, int): bool near = fn(float v, int i): bool => (v - float(i)).abs() < 0.02;
+        if (pw > 0 && ph > 0 && near(from.x * zx, l) && near(from.y * zy, t) && near(from.w * zx, pw) && near(from.h * zy, ph) && l + pw <= pic.largest().width && t + ph <= pic.largest().height) {
+            whole = true;
+            picture piece = pic.piece(l, t, pw, ph);
+            if (is_pixelated(e)) {
+                p.squares(piece, x, y, w, h);
+            } else {
+                p.picture(piece, x, y, w, h);
+            }
+        }
+    }
+    if (!whole) {
+        one_image(e, p, image, rect(x: x - from.x * kx, y: y - from.y * ky, w: iw * kx, h: ih * ky));
+    }
+    // Of one that is larger than its place, no more than what is seen.
+    if (w > to.w) {
+        x = to.x;
+        w = to.w;
+        sx = to.w;
+    }
+    if (h > to.h) {
+        y = to.y;
+        h = to.h;
+        sy = to.h;
+    }
+    p.end_group("W " + [x, y, w, h, sx, sy].map(fn(float v) => paths.exact(v)).join(" ") + " " + ns([to.x, to.y, to.w, to.h]), to);
+    p.turned = turned;
+}
+
+// ---- pictures ----
+
+// To whole pixels, unless something turns it.
+fn sharp(painter p, rect r): rect {
+    if (p.turned) {
+        return r;
+    }
+    float x = (r.x + 0.5).floor();
+    float y = (r.y + 0.5).floor();
+    return rect(x: x, y: y, w: (r.x + r.w + 0.5).floor() - x, h: (r.y + r.h + 0.5).floor() - y);
+}
+
+// The picture of an element, as `object-fit` and `object-position` say.
+public fn replaced(element e, painter p, picture s) {
+    rect r = e.content;
+    ?css.own_style o = e.css_box.own;
+    ?css.passed_style up = e.css_box.passed;
+    ?value fit = o is css.own_style ? o.value_of(property.object_fit) : null;
+    bool web = up is css.passed_style && up.web;
+    string how = fit is value ? fit.word : (web ? "fill" : "scale-down");
+    float w = float(s.width);
+    float h = float(s.height);
+    float k = r.w / w < r.h / h ? r.w / w : r.h / h;
+    if (fit is null && !web) {
+        // As large as fits, larger too.
+        how = "contain";
+    }
+    if (how ==) {
+        "fill": {
+            w = r.w;
+            h = r.h;
+        }
+        "cover": {
+            k = r.w / w > r.h / h ? r.w / w : r.h / h;
+            w *= k;
+            h *= k;
+        }
+        "contain": {
+            w *= k;
+            h *= k;
+        }
+        "scale-down": {
+            w *= k < 1.0 ? k : 1.0;
+            h *= k < 1.0 ? k : 1.0;
+        }
+        default: {}
+    }
+    array<value> at = [css.word("center"), css.word("center")];
+    ?value pos = o is css.own_style ? o.value_of(property.object_position) : null;
+    if (pos is value) {
+        at = axes(pos);
+    }
+    rect to = rect(x: r.x + offset(at.get(0) ?? css.word("center"), r.w - w, r.w), y: r.y + offset(at.get(1) ?? css.word("center"), r.h - h, r.h), w: w, h: h);
+    if (web) {
+        to = sharp(p, to);
+    }
+    round_rect inner = content_shape(e, e.frame);
+    bool round = !paths.is_square(inner.radii);
+    bool over = to.x < r.x - 0.5 || to.y < r.y - 0.5 || to.x + to.w > r.x + r.w + 0.5 || to.y + to.h > r.y + r.h + 0.5;
+    if (round) {
+        p.begin_group();
+    } elseif (over) {
+        p.clip(r.x, r.y, r.w, r.h);
+    }
+    if (is_pixelated(e)) {
+        p.squares(s, to.x, to.y, to.w, to.h);
+    } else {
+        p.picture(s, to.x, to.y, to.w, to.h, e.disabled ? 0.4 : 1.0);
+    }
+    if (round) {
+        p.end_group("P z " + inner.path() + " ;", r);
+    } elseif (over) {
+        p.unclip();
+    }
+}
+
+// A position as one of each axis.
+public fn axes(value v): array<value> {
+    array<value> ps = css.pieces(v);
+    fn(value): bool down = fn(value x): bool => x.kind == css.kind.word && (x.word == "top" || x.word == "bottom");
+    if (ps.length == 4) {
+        return down(ps.get(0) ?? v) ? [css.whole(ps.slice(2)), css.whole(ps.slice(0, 2))] : [css.whole(ps.slice(0, 2)), css.whole(ps.slice(2))];
+    }
+    if (ps.length == 3) {
+        bool first = (ps.get(1) ?? v).kind != css.kind.word;
+        if (down(ps.get(0) ?? v) || !first && !down(ps.get(1) ?? v)) {
+            return first ? [ps.get(2) ?? v, css.whole(ps.slice(0, 2))] : [css.whole(ps.slice(1)), ps.get(0) ?? v];
+        }
+        return first ? [css.whole(ps.slice(0, 2)), ps.get(2) ?? v] : [ps.get(0) ?? v, css.whole(ps.slice(1))];
+    }
+    value a = ps.get(0) ?? css.word("center");
+    value b = ps.get(1) ?? css.word("center");
+    bool swap = a.kind == css.kind.word && (a.word == "top" || a.word == "bottom") || b.kind == css.kind.word && (b.word == "left" || b.word == "right");
+    return swap ? [b, a] : [a, b];
+}

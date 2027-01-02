@@ -1,0 +1,122 @@
+// The program that tools/fuzz-http.py feeds: it reads cases from standard
+// input and gives each to the request reader of std.http, once whole and
+// once in small pieces. A case is 4 bytes of length, the lowest first, and
+// then that many bytes; the first byte of a case is the size of the pieces.
+//
+// With the argument `form` and a folder, each case is a
+// `multipart/form-data` body with the boundary `b`, given to the reader of
+// forms; the folder takes the temporary files, which are removed again.
+//
+// With the argument `cgi`, each case is the answer of a CGI program, given
+// to `http.read_gateway_head`; a case whose first byte has the bit 16 set
+// is read as an NPH answer. With `fastcgi`, each case is FastCGI records,
+// given to `fastcgi.read_all`, which also decodes their parameters. With
+// `websocket`, each case is WebSocket frames, given to
+// `websocket.read_all`; a case whose first byte has the bit 16 set is read
+// as a client reads, without masks.
+//
+// It prints one line per case: the number of requests read and the status
+// of a refusal, or 0. The exit code is 0, or 3 when the two ways of
+// reading a case did not agree; a panic ends it with 101.
+import std.http;
+import std.http.fastcgi;
+import std.http.websocket;
+import std.io;
+import std.process;
+
+resource pieces implements io.reader {
+    bytes data;
+    int step;
+    int at = 0;
+
+    construct(bytes data, int step) {
+        this.data = data;
+        this.step = step;
+    }
+
+    public fn read(int max): !bytes {
+        int n = this.step < max ? this.step : max;
+        bytes out = this.data.slice(this.at, this.at + n);
+        this.at += out.length;
+        return out;
+    }
+
+    destruct {}
+}
+
+// Where the assembler's answers go: nowhere.
+resource dropped implements io.writer {
+    construct() {}
+
+    public fn write_bytes(bytes data): !void {}
+
+    public fn flush(): !void {}
+
+    destruct {}
+}
+
+fn run(): !int {
+    bytes all = try io.stdin.read_all_bytes();
+    http.limits lim = http.limits(head: 2048, headers: 20, body: 4096);
+    string mode = process.args().get(1) ?? "";
+    bool form = mode == "form";
+    bool cgi = mode == "cgi";
+    bool fcgi = mode == "fastcgi";
+    bool ws = mode == "websocket";
+    string dir = process.args().get(2) ?? "";
+    int at = 0;
+    int cases = 0;
+    while (at + 4 <= all.length) {
+        int length = int(all[at]) + int(all[at + 1]) * 256 + int(all[at + 2]) * 65536 + int(all[at + 3]) * 16777216;
+        at += 4;
+        if (length < 1 || at + length > all.length) {
+            break;
+        }
+        int step = int(all[at]) % 16 + 1;
+        bytes data = all.slice(at + 1, at + length);
+        at += length;
+        pieces whole = new pieces(data, 65536);
+        pieces slow = new pieces(data, step);
+        array<string> got = [];
+        array<string> again = [];
+        if (ws) {
+            bool masked = (int(all[at - length]) & 16) == 0;
+            dropped to = new dropped();
+            got = websocket.read_all(whole, to, masked, max_message: 2048);
+            again = websocket.read_all(slow, to, masked, max_message: 2048);
+        } elseif (fcgi) {
+            got = fastcgi.read_all(whole, max_pairs: 50);
+            again = fastcgi.read_all(slow, max_pairs: 50);
+        } elseif (cgi) {
+            bool nph = (int(all[at - length]) & 16) != 0;
+            got = [http.read_gateway_all(whole, nph, max: 2048, max_fields: 20)];
+            again = [http.read_gateway_all(slow, nph, max: 2048, max_fields: 20)];
+        } else {
+            got = form ? http.read_form_all(whole, "b", dir, lim) : http.read_all(whole, lim);
+            again = form ? http.read_form_all(slow, "b", dir, lim) : http.read_all(slow, lim);
+        }
+        if (got != again) {
+            echo "case ", cases, " differs:\n  ", got.join(" | "), "\n  ", again.join(" | "), "\n";
+            return 3;
+        }
+        string last = got.last() ?? "";
+        string status = last.starts_with("refused ") ? last.slice(8, 11) : "0";
+        if (fcgi) {
+            status = last.contains("refused") ? "bad" : "0";
+        }
+        if (ws) {
+            status = last.starts_with("closed ") ? last.slice(7, 11) : "0";
+        }
+        echo got.length, " ", status, "\n";
+        cases += 1;
+    }
+    return 0;
+}
+
+if (r = run() is) {
+    error: {
+        echo "error: ", r.message, "\n";
+        process.exit(2);
+    }
+    default: process.exit(r);
+}

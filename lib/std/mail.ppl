@@ -1,0 +1,388 @@
+@hosting_safe;
+
+// std.mail (section 19.38): writes messages as mail has them (RFC 5322 and MIME). std.mail.smtp
+// sends them.
+import std.encoding;
+import std.fs;
+import std.json;
+import std.random;
+import std.time;
+import std.url.punycode;
+
+// Something in the message cannot be sent: an address that is none, or a line end in a head.
+public error record bad_message {}
+
+// A file that goes with a message.
+public record file {
+    string name;
+    bytes data;
+    string mime = "application/octet-stream";
+    // For a picture in the HTML: `<img src="cid:logo">` shows the one with this id.
+    string id = "";
+}
+
+// Addresses are written `ada@example.org` or `Ada Lovelace <ada@example.org>`.
+public record message {
+    string from;
+    array<string> to = [];
+    string subject = "";
+    // One of these, or both for readers that show no HTML.
+    string text = "";
+    string html = "";
+    array<string> cc = [];
+    // They get it, and no one sees that.
+    array<string> bcc = [];
+    string reply_to = "";
+    array<file> files = [];
+    // More lines of the head, as `List-Unsubscribe`.
+    map<string, string> headers = [];
+    ?time.instant date = null;
+}
+
+// The host does not take the message: who it is from, what it is, or how many
+// wait already.
+public error record refused {}
+
+// What a host says about its mail: the folder that it takes messages from, the
+// domains that they may be from, and how many may wait.
+record host_mail {
+    string folder = "";
+    array<string> domains = [];
+    int max_waiting = 1000;
+    int max_size = 26214400;
+    int max_recipients = 50;
+}
+
+// Where `send` puts messages in a program that no host runs.
+static shared string own_folder = "";
+
+// For trying a site without ocak: each message of `send` is a file in this
+// folder, `….eml`, which a mail program opens.
+public fn folder(string path) {
+    lock (own_folder) {
+        own_folder = path;
+    }
+}
+
+// Gives a message to the host, such as ocak, which passes it on to the mail
+// server that its administrator has set (section 19.38, The mail of the host).
+// It does not wait for that server.
+public fn send(message m): !void {
+    array<string> to = try recipients(m);
+    string from = (try read_address(m.from)).address;
+    bytes text = (try write(m)).bytes();
+    string said = site_mail_c();
+    string name = ("" + time.now().unix_nanos() / 1000000).pad_start(15, "0") + "-" + random.token(6);
+    if (said == "") {
+        string place = "";
+        lock (own_folder) {
+            place = own_folder;
+        }
+        if (place == "") {
+            return refused(message: "there is no host that takes mail; `mail.folder(…)` names a folder for trying, and std.mail.smtp sends to a mail server");
+        }
+        try fs.write_bytes(place + "/" + name + ".eml", text);
+        return;
+    }
+    host_mail h = try json.decode(said, host_mail);
+    string domain = (from.split("@").last() ?? "").lower();
+    if (!h.domains.contains(domain)) {
+        return refused(message: "`{from}` is not of this site: a message is from " + h.domains.map(fn(string d) => "@" + d).join(", ") + ", and who wrote to the site belongs in `reply_to`");
+    }
+    if (to.length > h.max_recipients) {
+        return refused(message: "it goes to " + to.length + " addresses; at most {h.max_recipients} are allowed in one message");
+    }
+    if (text.length > h.max_size) {
+        return refused(message: "it is larger than {h.max_size} bytes");
+    }
+    string place = h.folder + "/new/";
+    if (names = fs.list(place) is) {
+        // ocak makes the folder when it starts.
+        error: return names;
+        default: {
+            if (names.length >= h.max_waiting) {
+                return refused(message: "{h.max_waiting} messages wait already");
+            }
+        }
+    }
+    string head = try json.encode(envelope(from: from, to: to));
+    // Written beside, and moved into place whole.
+    try fs.write_bytes(place + "." + name + ".mail", (head + "\n").bytes() + text);
+    try fs.rename(place + "." + name + ".mail", place + name + ".mail");
+}
+
+// The first line of a message for the host.
+record envelope {
+    string from;
+    array<string> to;
+}
+
+extern c {
+    fn site_mail_c(): string;
+}
+
+// The name, "" without one, and the address of `Ada <ada@example.org>`. A domain in other letters
+// is in the form of the network.
+public record mailbox {
+    string name;
+    string address;
+}
+
+public fn read_address(string text): !mailbox {
+    string t = text.trim();
+    string name = "";
+    string address = t;
+    if (t.ends_with(">")) {
+        int cut = t.find_last("<") ?? 0;
+        name = t.slice(0, cut).trim();
+        address = t.slice(cut + 1, t.length - 1).trim();
+        if (name.length > 1 && name.starts_with("\"") && name.ends_with("\"")) {
+            name = name.slice(1, name.length - 1).replace("\\\"", "\"").replace("\\\\", "\\");
+        }
+    }
+    int at = address.find_last("@") ?? -1;
+    string own = address.slice(0, at.max(0));
+    string domain = punycode.to_ascii(address.slice(at + 1)) ?? "";
+    if (at < 1 || has_controls(t) || !plain(own, " <>()[],;:\\\"@") || domain == "" || !plain(domain, " <>()[],;:\\\"@") || domain.starts_with(".") || domain.ends_with(".") || domain.contains("..") || own.starts_with(".") || own.ends_with(".") || own.contains("..")) {
+        return bad_message(message: "`{t}` is no address for mail");
+    }
+    return mailbox(name: name, address: own + "@" + domain);
+}
+
+fn has_controls(string s): bool {
+    foreach (s.bytes() as b) {
+        if (b < 32 || b == 127) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether a text is of the signs of ASCII that can be seen, without some.
+fn plain(string s, string but): bool {
+    foreach (s.chars() as c) {
+        if (c < " " || c > "~" || but.contains(c)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The addresses that a message goes to, each once.
+public fn recipients(message m): !array<string> {
+    array<string> out = [];
+    foreach ([m.to, m.cc, m.bcc] as some) {
+        foreach (some as a) {
+            out.push((try read_address(a)).address);
+        }
+    }
+    if (out.is_empty()) {
+        return bad_message(message: "the message goes to nobody");
+    }
+    return out.unique();
+}
+
+// The whole message as it is sent, with `\r\n` at the ends of its lines. `bcc` is not in it.
+public fn write(message m): !string {
+    mailbox from = try read_address(m.from);
+    if (m.to.is_empty() && m.cc.is_empty() && m.bcc.is_empty()) {
+        return bad_message(message: "the message goes to nobody");
+    }
+    array<string> out = ["Date: " + date_text(m.date ?? time.now())];
+    out.push("From: " + shown([from]));
+    if (m.reply_to != "") {
+        out.push("Reply-To: " + shown([try read_address(m.reply_to)]));
+    }
+    foreach (["To" => m.to, "Cc" => m.cc] as name => some) {
+        if (!some.is_empty()) {
+            array<mailbox> all = [];
+            foreach (some as a) {
+                all.push(try read_address(a));
+            }
+            out.push(name + ": " + shown(all));
+        }
+    }
+    out.push("Subject: " + try words(m.subject, 9));
+    out.push("Message-ID: <" + random.token(16) + "@" + (from.address.split("@").last() ?? "") + ">");
+    foreach (m.headers as name => value) {
+        if (name == "" || !plain(name, " :") || ["date", "from", "to", "cc", "bcc", "subject", "message-id", "reply-to", "mime-version", "content-type", "content-transfer-encoding"].contains(name.lower())) {
+            return bad_message(message: "`{name}` cannot be a line of its own in the head of a message");
+        }
+        out.push(name + ": " + try words(value, name.length + 2));
+    }
+    out.push("MIME-Version: 1.0");
+    return out.join("\r\n") + "\r\n" + try body(m);
+}
+
+const array<string> DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const array<string> MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+// `Thu, 31 Dec 2026 20:21:44 +0000`.
+fn date_text(time.instant at): string {
+    time.datetime t = at.in_zone(time.utc());
+    // 1970-01-01 was a Thursday.
+    int day = ((t.wall_seconds() / 86400 + 3) % 7 + 7) % 7;
+    return (DAYS.get(day) ?? "") + ", " + t.day + " " + (MONTHS.get(t.month - 1) ?? "") + " " + t.year + " " + [int(t.hour), int(t.minute), int(t.second)].map(fn(int n) => string(n).pad_start(2, "0")).join(":") + " +0000";
+}
+
+// Addresses in a line of the head, each on a line of its own when there are several.
+fn shown(array<mailbox> all): string {
+    return all.map(fn(mailbox m): string {
+        if (m.name == "") {
+            return m.address;
+        }
+        if (!plain(m.name.replace(" ", ""), "")) {
+            return encoded(m.name, 12) + " <" + m.address + ">";
+        }
+        string name = plain(m.name.replace(" ", ""), "<>()[],;:\\\"@.") ? m.name : "\"" + m.name.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
+        return name + " <" + m.address + ">";
+    }).join(",\r\n ");
+}
+
+// A text in a line of the head, of which `used` signs are there already. Lines are at most 78
+// long where there are blanks.
+fn words(string s, int used): !string {
+    if (has_controls(s)) {
+        return bad_message(message: "a line of the head of a message has the end of a line in it");
+    }
+    if (!plain(s.replace(" ", ""), "") || s.contains("=?")) {
+        return encoded(s, used);
+    }
+    string out = "";
+    int at = used;
+    foreach (s.split(" ") as i => w) {
+        if (i > 0) {
+            // A line that is folded goes on with a blank, and never has only blanks in it.
+            bool folds = at + 1 + w.length > 78 && w != "" && at > used;
+            out += folds ? "\r\n " : " ";
+            at = folds ? 1 : at + 1;
+        }
+        out += w;
+        at += w.length;
+    }
+    return out;
+}
+
+// The form for other letters (RFC 2047), in pieces that are not longer than 75 and cut no letter.
+fn encoded(string s, int used): string {
+    array<string> out = [];
+    string part = "";
+    int room = ((75 - used - 12) / 4 * 3).max(9);
+    foreach (s.chars() as c) {
+        if (part.bytes().length + c.bytes().length > room) {
+            out.push(part);
+            part = "";
+            room = 45;
+        }
+        part += c;
+    }
+    out.push(part);
+    return out.map(fn(string p) => "=?UTF-8?B?" + encoding.base64(p.bytes()) + "?=").join("\r\n ");
+}
+
+// The lines that say what a part is, an empty line, and the part.
+fn body(message m): !string {
+    array<file> inside = m.html == "" ? [] : m.files.filter(fn(file f) => f.id != "");
+    array<file> beside = m.html == "" ? m.files : m.files.filter(fn(file f) => f.id == "");
+    string html = "";
+    if (m.html != "") {
+        array<string> parts = [text_part(m.html, "html")];
+        foreach (inside as f) {
+            parts.push(try file_part(f, true));
+        }
+        html = several("related", parts);
+    }
+    array<string> kinds = [];
+    if (m.text != "" || m.html == "") {
+        kinds.push(text_part(m.text, "plain"));
+    }
+    if (html != "") {
+        kinds.push(html);
+    }
+    array<string> all = [several("alternative", kinds)];
+    foreach (beside as f) {
+        all.push(try file_part(f, false));
+    }
+    return several("mixed", all);
+}
+
+fn several(string how, array<string> parts): string {
+    if (parts.length == 1) {
+        return parts.first() ?? "";
+    }
+    string between = "=_" + random.token(16);
+    return "Content-Type: multipart/{how}; boundary=\"{between}\"\r\n\r\n" + parts.map(fn(string p) => "--{between}\r\n{p}\r\n").join("") + "--{between}--\r\n";
+}
+
+fn text_part(string text, string kind): string {
+    string lines = text.replace("\r\n", "\n").replace("\r", "\n");
+    return "Content-Type: text/{kind}; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n" + quoted_printable(lines);
+}
+
+// Text whose lines end with `\n`, so that it is safe on every way (RFC 2045): lines of at most 76
+// signs, all of ASCII.
+fn quoted_printable(string text): string {
+    array<string> out = [];
+    bytes hex = b"0123456789ABCDEF";
+    foreach (text.split("\n") as line) {
+        bytes b = line.bytes();
+        array<byte> row = [];
+        foreach (b as i => c) {
+            bool last = i == b.length - 1;
+            // A blank at the end of a line gets lost.
+            bool same = c >= 33 && c <= 126 && c != 61 || (c == 32 || c == 9) && !last;
+            if (row.length + (same ? 1 : 3) > (last ? 76 : 75)) {
+                row.push(61);
+                out.push(text_of(row));
+                row = [];
+            }
+            if (same) {
+                row.push(c);
+            } else {
+                row.push(61, hex[int(c >> 4)], hex[int(c & 15)]);
+            }
+        }
+        out.push(text_of(row));
+    }
+    return out.join("\r\n");
+}
+
+fn text_of(array<byte> b): string {
+    if (s = string.from_utf8(bytes.of(b)) is) {
+        string: return s;
+        error: return "";
+    }
+}
+
+fn file_part(file f, bool inside): !string {
+    if (has_controls(f.name + f.mime + f.id) || !plain(f.mime, " \"<>") || !plain(f.id, " \"<>")) {
+        string name = f.name;
+        return bad_message(message: "the file `{name}` has a name, a type or an id that a message cannot have");
+    }
+    // The name for old readers, and as it is (RFC 2231).
+    string simple = f.name.chars().map(fn(string c) => c >= " " && c <= "~" && c != "\"" && c != "\\" ? c : "_").join("");
+    string name = "filename=\"{simple}\"";
+    if (simple != f.name) {
+        name += ";\r\n filename*=UTF-8''" + percent(f.name);
+    }
+    string head = "Content-Type: " + f.mime + "\r\nContent-Transfer-Encoding: base64\r\n" + (inside ? "Content-ID: <" + f.id + ">\r\nContent-Disposition: inline; " : "Content-Disposition: attachment; ") + name + "\r\n\r\n";
+    array<string> lines = [];
+    string all = encoding.base64(f.data);
+    bytes b = all.bytes();
+    for (int i = 0; i < b.length; i += 76) {
+        if (s = string.from_utf8(b.slice(i, i + 76)) is) {
+            string: lines.push(s);
+            error: {}
+        }
+    }
+    return head + lines.join("\r\n");
+}
+
+fn percent(string s): string {
+    string out = "";
+    foreach (s.bytes() as c) {
+        bool same = c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 45 || c == 46 || c == 95;
+        out += same ? text_of([c]) : "%" + int(c).to_base(16).upper().pad_start(2, "0");
+    }
+    return out;
+}

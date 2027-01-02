@@ -1,0 +1,391 @@
+// Files that plugins write (section 14.12): the first step of a project's
+// build, and of the language server's check when an input has changed. A
+// plugin is asked when the project gives it settings, in a section with its
+// name as `[sql]`. What it answers goes to `generated/<name>/`.
+import std.fs;
+import cli.dsl;
+import cli.host;
+import cli.libraries;
+import cli.messages.{say};
+import cli.paths;
+import cli.progress;
+import cli.project;
+import lsp.json;
+import lsp.json.{jv};
+
+// The first line of every file that this writes starts with this. A file
+// without it is the user's, and is neither replaced nor removed.
+const string MARK = "// Made by pplc with the plugin `";
+
+// Something wrong: at a place in one of the inputs, whose line and column
+// count from 1, or with no place when `file` is "".
+record trouble {
+    string file = "";
+    int line = 0;
+    int column = 0;
+    int length = 1;
+    bool warning = false;
+    string message;
+}
+
+// The plugins that a project may want files of.
+fn wanted(dsl.config c): array<string> {
+    array<string> out = [];
+    foreach (c.settings as name => s) {
+        out.push(name);
+    }
+    foreach (c.generate as name => p) {
+        if (!out.contains(name)) {
+            out.push(name);
+        }
+    }
+    return out.sorted();
+}
+
+// The files that a plugin's patterns mean: paths from the project's folder,
+// in order. A pattern has `*` in its last part only.
+fn inputs(string root, array<string> patterns): !array<string> {
+    array<string> out = [];
+    foreach (patterns as p) {
+        if (paths.is_absolute(p) || p.split("/").contains("..")) {
+            return error("`{p}` is outside of the project's folder");
+        }
+        int cut = (p.find_last("/") ?? -1) + 1;
+        string dir = p.slice(0, cut);
+        string last = p.slice(cut);
+        if (dir.contains("*")) {
+            return error("`{p}`: a `*` stands in the last part of a path only");
+        }
+        if (!last.contains("*")) {
+            if (!paths.is_file(paths.joined(root, p))) {
+                return error("there is no file `{p}`");
+            }
+            out.push(p);
+            continue;
+        }
+        string folder = dir == "" ? root : paths.joined(root, dir);
+        if (!paths.is_dir(folder)) {
+            return error("there is no folder `{dir}`");
+        }
+        foreach (try fs.list(folder) as name) {
+            if (fits(last, name) && !name.starts_with(".") && paths.is_file(paths.joined(folder, name))) {
+                out.push(dir + name);
+            }
+        }
+    }
+    array<string> sorted = [];
+    foreach (out.sorted() as p) {
+        if (!sorted.contains(p)) {
+            sorted.push(p);
+        }
+    }
+    return sorted;
+}
+
+// Whether a name fits a pattern whose `*` stand for any text.
+fn fits(string pattern, string name): bool {
+    array<string> parts = pattern.split("*");
+    string first = parts.first() ?? "";
+    string last = parts.last() ?? "";
+    if (!name.starts_with(first) || !name.ends_with(last) || name.length < first.length + last.length) {
+        return false;
+    }
+    string rest = name.slice(first.length, name.length - last.length);
+    foreach (parts.slice(1, parts.length - 1) as p) {
+        ?int at = rest.find(p);
+        if (at is null) {
+            return false;
+        }
+        rest = rest.slice(at + p.length);
+    }
+    return true;
+}
+
+// Asks every plugin that the project wants files of, and writes them. When
+// one of them says that something is wrong, nothing is written.
+fn make(dsl.plugins all, string root): array<trouble> {
+    array<trouble> out = [];
+    map<string, string> files = [];
+    foreach (wanted(all.c) as name) {
+        if (e = ask(all, root, name) is) {
+            error: out.push(trouble(message: e.message));
+            given: {
+                foreach (e.troubles as t) {
+                    out.push(t);
+                }
+                foreach (e.files as path => text) {
+                    files[path] = text;
+                }
+            }
+        }
+    }
+    if (out.any(fn(trouble t) => !t.warning) || wanted(all.c).is_empty()) {
+        return out;
+    }
+    if (e = put(root, files) is) {
+        error: out.push(trouble(message: e.message));
+        default: {}
+    }
+    return out;
+}
+
+// What a plugin answered: its files, by their paths from the project's
+// folder, and what it says is wrong.
+record given {
+    map<string, string> files = [];
+    array<trouble> troubles = [];
+}
+
+fn ask(dsl.plugins all, string root, string name): !given {
+    if (!all.knows(name)) {
+        return error("project.ini has settings for the plugin `{name}`, which is not there: name it under `[dsl]`, as in `{name} = tools/{name}`, or install it (section 14.4)");
+    }
+    string parameter = all.c.generate.get(name, all.c.settings.get(name, []).get("generate", ""));
+    ?array<string> patterns = try all.reads(name);
+    if (patterns is null && parameter == "") {
+        // It writes no files.
+        return given();
+    }
+    if (list = inputs(root, patterns ?? []) is) {
+        error: return error("the files of the plugin `{name}`: " + list.message);
+        default: return try asked(all, name, parameter, list);
+    }
+}
+
+fn asked(dsl.plugins all, string name, string parameter, array<string> list): !given {
+    ?jv a = try all.generate(name, parameter, list);
+    if (a is null) {
+        return given();
+    }
+    given out = given();
+    bool bad = false;
+    foreach (a.get("errors").items as e) {
+        bool warning = (e.get("severity").str() ?? "error") == "warning";
+        bad = bad || !warning;
+        out.troubles.push(trouble(
+            file: e.get("file").str() ?? "",
+            line: e.get("line").int_of() ?? 1,
+            column: e.get("column").int_of() ?? 1,
+            length: e.get("length").int_of() ?? 1,
+            warning: warning,
+            message: e.get("message").str() ?? "",
+        ));
+    }
+    if (bad) {
+        return out;
+    }
+    foreach (a.get("files").items as f) {
+        ?string path = f.get("path").str();
+        ?string code = f.get("code").str();
+        if (path is null || code is null) {
+            return error("the plugin `{name}` answered `generate` with a file that has no `path` or no `code`");
+        }
+        if (!is_inside(path)) {
+            return error("the plugin `{name}` wants to write `{path}`; a path has names of letters, digits, `_`, `-` and `.`, stays in the plugin's folder and ends with `.ppl` (section 14.12)");
+        }
+        out.files["generated/{name}/{path}"] = MARK + name + "`. Do not edit: the next build writes it again.\n" + code;
+    }
+    return out;
+}
+
+fn is_inside(string path): bool {
+    return path.ends_with(".ppl") && path.split("/").all(fn(string p) => dsl.is_file_name(p));
+}
+
+// Writes the files that are not as they should be, and takes away those of
+// an earlier build that no plugin gave now.
+fn put(string root, map<string, string> files): !void {
+    foreach (files as path => text) {
+        string full = paths.joined(root, path);
+        if (paths.is_file(full)) {
+            string old = try fs.read_text(full);
+            if (old == text) {
+                continue;
+            }
+            if (!old.starts_with(MARK)) {
+                return error("{path} was not made by pplc, so it is not replaced; move it away, as a plugin writes a file of that name");
+            }
+        }
+        string dir = "";
+        foreach (paths.folder_of(path).split("/") as part) {
+            dir = dir == "" ? part : dir + "/" + part;
+            string at = paths.joined(root, dir);
+            if (!paths.is_dir(at)) {
+                if (e = fs.make_dir(at) is) {
+                    error: return error("cannot make the folder {dir}: " + paths.os_text(e));
+                    default: {}
+                }
+            }
+            if (!is_own(root, dir)) {
+                return error("{path} would be written through a link; {dir} has to be a folder of the project");
+            }
+        }
+        if (e = fs.write_text(full, text) is) {
+            error: return error("cannot write {path}: " + paths.os_text(e));
+            default: {}
+        }
+    }
+    try clean(root, "generated", files);
+}
+
+fn clean(string root, string dir, map<string, string> files): !void {
+    string full = paths.joined(root, dir);
+    if (!paths.is_dir(full) || !is_own(root, dir)) {
+        return;
+    }
+    foreach (try fs.list(full) as name) {
+        string path = dir + "/" + name;
+        string at = paths.joined(root, path);
+        if (paths.is_dir(at)) {
+            // A link may lead to anywhere, so it is not followed.
+            if (is_own(root, path)) {
+                try clean(root, path, files);
+            }
+        } elseif (name.ends_with(".ppl") && !files.has(path) && is_ours(at)) {
+            try fs.remove(at);
+        }
+    }
+    if ((try fs.list(full)).is_empty()) {
+        try fs.remove(full);
+    }
+}
+
+// Whether the folder `path` of the project is there itself, and not
+// through a link.
+fn is_own(string root, string path): bool {
+    return (host.real_path(paths.joined(root, path)) ?? "") == paths.joined(host.real_path(root) ?? root, path);
+}
+
+fn is_ours(string path): bool {
+    if (t = fs.read_text(path) is) {
+        string: return t.starts_with(MARK);
+        error: return false;
+    }
+}
+
+// Prints what is wrong, as the compiler's own messages; whether one of it
+// is an error.
+fn report(string root, array<trouble> all, string shown = ""): bool {
+    bool bad = false;
+    foreach (all as t) {
+        bad = bad || !t.warning;
+        if (t.file == "") {
+            say("pplc: " + t.message);
+            continue;
+        }
+        string text = "";
+        if (s = fs.read_text(paths.joined(root, t.file)) is) {
+            error: text = "";
+            string: text = (s.split("\n").get(t.line - 1) ?? "").trim_end();
+        }
+        string pad = "";
+        foreach (text.chars() as i => c) {
+            if (i >= t.column - 1) {
+                break;
+            }
+            pad += c == "\t" ? "\t" : " ";
+        }
+        int width = t.length.min(text.length - t.column + 1).max(1);
+        say(shown + t.file + ":" + t.line + ":" + t.column + ": " + (t.warning ? "warning" : "error") + ": " + t.message + "\n    " + text + "\n    " + pad + "^".repeat(width));
+    }
+    return bad;
+}
+
+// The step in a build of the project in `root`: whether the build goes on.
+fn step(dsl.plugins all, string root): bool {
+    if (wanted(all.c).is_empty()) {
+        return true;
+    }
+    progress.step("asking plugins for files");
+    return !report(root, make(all, root));
+}
+
+// The same for the libraries that the project uses (section 15.13), each with its own
+// plugins and settings.
+fn step_of_libraries(dsl.plugins all, string root): bool {
+    if (found = libraries.find(root) is) {
+        // It is told when the program is read.
+        error: return true;
+        default: {
+            bool good = true;
+            foreach (found.all as l) {
+                dsl.plugins own = all.of_library(l.root, l.of.plugins);
+                if (!wanted(own.c).is_empty()) {
+                    progress.step("asking plugins for files");
+                    good = !report(l.root, make(own, l.root), l.root + "/") && good;
+                }
+            }
+            return good;
+        }
+    }
+}
+
+// What the files of a project depend on, to see whether they have to be
+// made again.
+fn state_of(dsl.plugins all, string root): string {
+    string out = "";
+    foreach (wanted(all.c) as name) {
+        out += name + "\n" + dsl.shown_stamp(all.path_of(name)) + "\n";
+        foreach (all.c.settings.get(name, []) as k => v) {
+            out += "{k}={v}\n";
+        }
+        if (list = inputs(root, all.read_last(name)) is) {
+            error: out += list.message;
+            default: {
+                foreach (list as p) {
+                    out += p + " " + dsl.shown_stamp(paths.joined(root, p)) + "\n";
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// Makes the files again when what they depend on has changed since the last
+// time: for the language server, whose `all` stays from check to check. A
+// plugin that the user does not trust is not asked, and its files stay.
+fn refresh(dsl.plugins all, string root) {
+    array<string> names = wanted(all.c);
+    if (names.is_empty() || names.any(fn(string n) => all.knows(n) && !all.may_run(n, all.path_of(n)))) {
+        all.distrusted = all.distrusted || !names.is_empty();
+        return;
+    }
+    string now = state_of(all, root);
+    if (now != all.made_from) {
+        all.made_from = now;
+        all.troubles = make(all, root);
+    }
+}
+
+// The same for the libraries of the project. What is wrong in one shows when it is opened.
+fn refresh_libraries(dsl.plugins all, string root) {
+    if (found = libraries.find(root) is) {
+        error: {}
+        default: {
+            foreach (found.all as l) {
+                refresh(all.of_library(l.root, l.of.plugins), l.root);
+            }
+        }
+    }
+}
+
+// `pplc --generate <project>`: this step alone.
+fn command(string where, dsl.config options): int {
+    if (p = project.find_place(where == "" ? "." : where) is) {
+        error: {
+            say("pplc: " + p.message);
+            return 1;
+        }
+        default: {
+            dsl.config c = dsl.over(options, p.plugins);
+            if (wanted(c).is_empty()) {
+                say("pplc: no plugin of this project has settings to make files by, as the section `[sql]` in project.ini has them");
+                return 1;
+            }
+            dsl.plugins all = new dsl.plugins(c, p.root, false);
+            bool bad = report(p.root, make(all, p.root));
+            all.finish();
+            return bad ? 1 : 0;
+        }
+    }
+}

@@ -1,0 +1,805 @@
+// std.ui.anchors: what is out of the flow and stands beside another element,
+// its anchor (CSS's anchor positioning).
+//
+// The places that `anchor()`, `anchor-size()` and `position-area` ask for are
+// worked out as lengths once the anchor has its place, and the element is put
+// there by std.ui.flow as if its style said those. When it does not fit, each of
+// `position-try-fallbacks` is tried in its turn.
+
+import std.ui.boxes;
+import std.ui.boxes.{facts, facts_of, way};
+import std.ui.css;
+import std.ui.css.{property, value};
+import std.ui.css_math;
+import std.ui.dom.{element, rect, tree_of};
+import std.ui.effects;
+import std.ui.flow;
+import std.ui.paths;
+
+const array<property> SIDES = [property.top, property.right, property.bottom, property.left];
+
+// What a try may set.
+const array<property> PLACING = [property.top, property.right, property.bottom, property.left, property.width, property.height, property.min_width, property.min_height, property.max_width, property.max_height, property.margin_top, property.margin_right, property.margin_bottom, property.margin_left, property.align_self, property.justify_self, property.position_area, property.position_anchor];
+
+fn own(element e, property p): ?value {
+    ?css.own_style o = e.css_box.own;
+    return o is css.own_style ? o.value_of(p) : null;
+}
+
+// Whether the place of an element depends on an anchor, or may be another one.
+public fn uses(element e): bool {
+    ?css.own_style o = e.css_box.own;
+    if (o is null) {
+        return false;
+    }
+    foreach (o.given as p => v) {
+        if (p == property.position_area.value || p == property.position_try_fallbacks.value) {
+            if (v.kind != css.kind.word || v.word != "none") {
+                return true;
+            }
+        } elseif (p == property.position_visibility.value) {
+            if (css.pieces(v).any(fn(value x) => x.word == "no-overflow")) {
+                return true;
+            }
+        } elseif ((p == property.align_self.value || p == property.justify_self.value) && says_middle(v) || v.kind == css.kind.call && css_math.asks_anchor(v)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The elements that `anchor-name` gives a name to, and `k`.
+fn named(element root, string name, element k, array<element> had): array<element> {
+    array<element> out = had;
+    if (root == k) {
+        out.push(k);
+        return out;
+    }
+    ?value v = own(root, property.anchor_name);
+    if (v is value && css.pieces(v).any(fn(value p) => p.word == name)) {
+        out.push(root);
+    }
+    if (root.computed.display != css.display.none) {
+        ?element first = root.css_box.rare?.first;
+        if (first is element) {
+            out = named(first, name, k, out);
+        }
+        foreach (root.children as c) {
+            out = named(c, name, k, out);
+        }
+        ?element last = root.css_box.rare?.last;
+        if (last is element) {
+            out = named(last, name, k, out);
+        }
+    }
+    return out;
+}
+
+fn is_in(element e, element outer): bool {
+    ?element at = e;
+    while (at is element) {
+        if (at == outer) {
+            return true;
+        }
+        at = at.parent;
+    }
+    return false;
+}
+
+// The anchor of a name for `k`: the last one in the tree that has its place
+// before it.
+fn anchor_of(element holder, element k, string name): ?element {
+    element root = k;
+    ?element up = k.parent;
+    while (up is element) {
+        root = up;
+        up = up.parent;
+    }
+    ?element out = null;
+    bool after = false;
+    foreach (named(root, name, k, []) as a) {
+        after = after || a == k;
+        if (a == k || is_in(a, k) || a == holder || !(holder.parent is null) && !is_in(a, holder) || !is_visible_to(a, k, name)) {
+            continue;
+        }
+        // One that is placed after `k` has no place yet.
+        if (!after || !waits(a, holder)) {
+            out = a;
+        }
+    }
+    return out;
+}
+
+// Whether an element is out of the flow of the box that holds it.
+fn waits(element a, element holder): bool {
+    ?element at = a;
+    while (at is element && at != holder) {
+        ?element by = flow.laid_of(at).holder;
+        if (facts_of(at).is_out() && (by is null || by == holder)) {
+            return true;
+        }
+        at = at.parent;
+    }
+    return false;
+}
+
+// `anchor-scope`: a name counts only for what is in the element that says so.
+fn is_visible_to(element a, element k, string name): bool {
+    ?element at = a;
+    while (at is element) {
+        ?value v = own(at, property.anchor_scope);
+        if (v is value && css.pieces(v).any(fn(value p) => p.word == "all" || p.word == name) && !is_in(k, at)) {
+            return false;
+        }
+        at = at.parent;
+    }
+    return true;
+}
+
+// The rectangle around one that a matrix turns.
+fn bounds_of(rect r, array<float> m): rect {
+    float x0 = 1.0e30;
+    float y0 = 1.0e30;
+    float x1 = -1.0e30;
+    float y1 = -1.0e30;
+    foreach ([[r.x, r.y], [r.x + r.w, r.y], [r.x, r.y + r.h], [r.x + r.w, r.y + r.h]] as c) {
+        paths.point q = paths.put(m, c.get(0) ?? 0.0, c.get(1) ?? 0.0);
+        x0 = q.x < x0 ? q.x : x0;
+        y0 = q.y < y0 ? q.y : y0;
+        x1 = q.x > x1 ? q.x : x1;
+        y1 = q.y > y1 ? q.y : y1;
+    }
+    return rect(x: x0, y: y0, w: x1 - x0, h: y1 - y0);
+}
+
+class finder {
+    readonly element k;
+    readonly way w;
+    // What the element goes by.
+    readonly element holder;
+    public rect box = rect();
+    string main = "";
+    // Whether `position-area` places it.
+    bool areas = false;
+    bool failed = false;
+
+    construct(element holder, element k, way w) {
+        this.holder = holder;
+        this.k = k;
+        this.w = w;
+    }
+
+    // The anchor that is meant where none is named.
+    fn usual(): ?element {
+        if (this.main != "" && this.main != "none" && this.main != "auto" && this.main != "normal") {
+            return anchor_of(this.holder, this.k, this.main);
+        }
+        // A part made by the style is beside its element.
+        return this.k.tag.starts_with("#") && (this.main == "auto" || this.main != "none" && this.areas) ? this.k.parent : null;
+    }
+
+    // Where an anchor is seen, with the transforms between it and the box.
+    fn frame_of(element a): rect {
+        rect r = a.frame;
+        ?element at = a;
+        while (at is element && at != this.holder) {
+            if (at.css_box.own is css.own_style && effects.is_turned(at)) {
+                r = bounds_of(r, effects.matrix_of(at));
+            }
+            at = at.parent;
+        }
+        return r;
+    }
+
+    fn find(string name): ?element {
+        return name == "" ? this.usual() : anchor_of(this.holder, this.k, name);
+    }
+
+    // A value with the lengths that its anchors give; null when there is no such
+    // anchor.
+    fn known(property p, value v): ?value {
+        if (v.kind == css.kind.call && (v.word == "anchor" || v.word == "anchor-size")) {
+            int comma = v.parts.length;
+            foreach (v.parts as i => x) {
+                if (x.kind == css.kind.mark && x.word == ",") {
+                    comma = i;
+                    break;
+                }
+            }
+            array<value> about = v.parts.slice(0, comma);
+            ?element a = this.find((about.find(fn(value x) => x.word.starts_with("--")) ?? css.word("")).word);
+            about = about.filter(fn(value x) => !x.word.starts_with("--"));
+            ?float got = null;
+            if (a is element) {
+                got = v.word == "anchor" ? this.side(p, this.frame_of(a), about.first() ?? css.word("center")) : this.length(p, this.frame_of(a), (about.first() ?? css.word("")).word);
+            }
+            if (got is float) {
+                return css.px(got);
+            }
+            if (comma < v.parts.length) {
+                array<value> rest = v.parts.slice(comma + 1);
+                return rest.length == 1 ? this.known(p, rest.first() ?? v) : null;
+            }
+            return null;
+        }
+        if (v.parts.is_empty() || !css_math.asks_anchor(v)) {
+            return v;
+        }
+        value out = v;
+        array<value> parts = [];
+        foreach (v.parts as x) {
+            ?value one = this.known(p, x);
+            if (one is null) {
+                return null;
+            }
+            parts.push(one);
+        }
+        out.parts = parts;
+        return css_math.is_amount(out) ? css_math.simple(out, null) : out;
+    }
+
+    private fn length(property p, rect a, string what): float {
+        bool wide = [property.width, property.min_width, property.max_width, property.left, property.right, property.margin_left, property.margin_right].contains(p);
+        if (what ==) {
+            "width": return a.w;
+            "height": return a.h;
+            "block", "self-block": return this.w.vertical ? a.w : a.h;
+            "inline", "self-inline": return this.w.vertical ? a.h : a.w;
+            default: return wide ? a.w : a.h;
+        }
+    }
+
+    // How far a side of the anchor is from the side of the box that the property
+    // is about.
+    private fn side(property p, rect a, value what): ?float {
+        bool across = p == property.left || p == property.right;
+        if (!across && p != property.top && p != property.bottom) {
+            return null;
+        }
+        bool far = p == property.right || p == property.bottom;
+        float part = 0.0;
+        // The end of the axis is where its first or its last side is.
+        bool back = across ? (this.w.vertical ? this.w.first == boxes.RIGHT : this.w.backward) : (this.w.vertical && this.w.backward);
+        if (what.kind == css.kind.length) {
+            part = what.unit == css.unit.percent ? what.number / 100.0 : 0.0;
+            part = back ? 1.0 - part : part;
+        } else {
+            if (what.word ==) {
+                "left": {
+                    if (!across) {
+                        return null;
+                    }
+                }
+                "right": {
+                    if (!across) {
+                        return null;
+                    }
+                    part = 1.0;
+                }
+                "top": {
+                    if (across) {
+                        return null;
+                    }
+                }
+                "bottom": {
+                    if (across) {
+                        return null;
+                    }
+                    part = 1.0;
+                }
+                "start", "self-start": part = back ? 1.0 : 0.0;
+                "end", "self-end": part = back ? 0.0 : 1.0;
+                "inside": part = far ? 1.0 : 0.0;
+                "outside": part = far ? 0.0 : 1.0;
+                default: part = 0.5;
+            }
+        }
+        float at = across ? a.x + a.w * part - this.box.x : a.y + a.h * part - this.box.y;
+        return far ? (across ? this.box.w : this.box.h) - at : at;
+    }
+}
+
+// The part of the grid around an anchor that `position-area` names along one
+// axis: from which line to which, 0 to 3, and where the element goes in it.
+record span {
+    int from = 0;
+    int to = 3;
+    string how = "center";
+}
+
+fn span_of(string w, bool back): span {
+    int from = 0;
+    int to = 3;
+    if (w ==) {
+        "start": to = 1;
+        "center": {
+            from = 1;
+            to = 2;
+        }
+        "end": from = 2;
+        "span-start": to = 2;
+        "span-end": from = 1;
+        default: {}
+    }
+    if (back) {
+        int had = from;
+        from = 3 - to;
+        to = 3 - had;
+    }
+    return span(from: from, to: to, how: from == 0 && to == 3 ? "anchor-center" : (from == 1 && to == 2 ? "center" : (from == 0 ? "end" : "start")));
+}
+
+// The words of `position-area` for the axis across and the one down, as start,
+// center, end and span-….
+fn axes_of(value v, way w): array<span> {
+    array<string> all = css.pieces(v).map(fn(value p) => p.word);
+    if (all.length == 1) {
+        string one = all.first() ?? "";
+        bool both = ["start", "center", "end", "span-start", "span-end", "self-start", "self-end", "span-self-start", "span-self-end", "span-all"].contains(one);
+        all.push(both ? one : "span-all");
+    }
+    bool back_x = w.vertical ? w.first == boxes.RIGHT : w.backward;
+    bool back_y = w.vertical && w.backward;
+    ?span x = null;
+    ?span y = null;
+    array<string> loose = [];
+    foreach (all as word) {
+        string s = word.replace("self-", "");
+        string spans = s.starts_with("span-") ? "span-" : "";
+        string rest = spans == "" ? s : s.slice(5);
+        if (rest ==) {
+            "left": x = span_of(spans + "start", false);
+            "right": x = span_of(spans + "end", false);
+            "top": y = span_of(spans + "start", false);
+            "bottom": y = span_of(spans + "end", false);
+            "x-start": x = span_of(spans + "start", back_x);
+            "x-end": x = span_of(spans + "end", back_x);
+            "y-start": y = span_of(spans + "start", back_y);
+            "y-end": y = span_of(spans + "end", back_y);
+            "block-start", "block-end": {
+                string side = spans + rest.slice(6);
+                if (w.vertical) {
+                    x = span_of(side, back_x);
+                } else {
+                    y = span_of(side, back_y);
+                }
+            }
+            "inline-start", "inline-end": {
+                string side = spans + rest.slice(7);
+                if (w.vertical) {
+                    y = span_of(side, back_y);
+                } else {
+                    x = span_of(side, back_x);
+                }
+            }
+            default: loose.push(s);
+        }
+    }
+    if (loose.length == 2) {
+        // The block axis comes first.
+        string block = loose.first() ?? "center";
+        string line = loose.last() ?? "center";
+        return w.vertical ? [span_of(block, back_x), span_of(line, back_y)] : [span_of(line, back_x), span_of(block, back_y)];
+    }
+    string other = loose.first() ?? "span-all";
+    return [x ?? span_of(other, back_x), y ?? span_of(other, back_y)];
+}
+
+// The style of a try: what it sets of PLACING.
+fn placing_of(element k): map<int, value> {
+    map<int, value> out = [];
+    css.computed c = k.computed;
+    array<css.size> sizes = [c.width, c.height, c.min_width, c.min_height, c.max_width, c.max_height, c.margin_top, c.margin_right, c.margin_bottom, c.margin_left];
+    foreach (sizes as i => size) {
+        out[(PLACING.get(4 + i) ?? property.top).value] = css.length(size.value, size.unit);
+    }
+    out[property.align_self.value] = css.word(facts_of(k).align_self().how);
+    foreach (PLACING as p) {
+        ?value v = own(k, p);
+        if (v is value) {
+            out[p.value] = v;
+        }
+    }
+
+    return out;
+}
+
+const map<string, string> OTHER_SIDE = ["top" => "bottom", "bottom" => "top", "left" => "right", "right" => "left", "start" => "end", "end" => "start"];
+
+// The same word for the other side of an axis: `span-top` for `span-bottom`.
+fn turned_word(string w, bool down, bool across): string {
+    array<string> parts = w.split("-");
+    string last = parts.last() ?? "";
+    bool about_y = last == "top" || last == "bottom" || parts.contains("y");
+    bool about_x = last == "left" || last == "right" || parts.contains("x");
+    if (!OTHER_SIDE.has(last) || about_y && !down || about_x && !across) {
+        return w;
+    }
+    parts = parts.slice(0, parts.length - 1);
+    parts.push(OTHER_SIDE.get(last, last));
+    return parts.join("-");
+}
+
+fn turned_value(value v, bool down, bool across): value {
+    if (v.kind == css.kind.call && v.word == "anchor") {
+        value out = v;
+        out.parts = v.parts.map(fn(value p) => p.kind == css.kind.word ? css.word(turned_word(p.word, down, across)) : (p.kind == css.kind.length && p.unit == css.unit.percent ? css.length(100.0 - p.number, css.unit.percent) : p));
+        return out;
+    }
+    if (v.parts.is_empty() || !css_math.asks_anchor(v)) {
+        return v;
+    }
+    value out = v;
+    out.parts = v.parts.map(fn(value p) => turned_value(p, down, across));
+    return out;
+}
+
+const array<array<property>> DOWN = [[property.top, property.bottom], [property.margin_top, property.margin_bottom]];
+const array<array<property>> ACROSS = [[property.left, property.right], [property.margin_left, property.margin_right]];
+
+// Puts a style on the other side of its anchor.
+fn flipped(map<int, value> had, bool down, way w): map<int, value> {
+    map<int, value> out = had;
+    foreach (down ? DOWN : ACROSS as pair) {
+        int a = (pair.get(0) ?? property.top).value;
+        int b = (pair.get(1) ?? property.top).value;
+        ?value va = had.has(a) ? had.get(a, css.word("auto")) : null;
+        ?value vb = had.has(b) ? had.get(b, css.word("auto")) : null;
+        discard out.remove(a);
+        discard out.remove(b);
+        if (va is value) {
+            out[b] = turned_value(va, down, !down);
+        }
+        if (vb is value) {
+            out[a] = turned_value(vb, down, !down);
+        }
+    }
+    int area = property.position_area.value;
+    if (had.has(area)) {
+        array<value> words = css.pieces(had.get(area, css.word("none")));
+        // Words that name no axis: the first is the block axis.
+        bool first = down != w.vertical;
+        array<value> now = [];
+        foreach (words as i => one) {
+            bool named = ["top", "bottom", "left", "right", "block", "inline", "x", "y"].any(fn(string x) => one.word.split("-").contains(x));
+            string axis = one.word.contains("block") ? "block" : (one.word.contains("inline") ? "inline" : "");
+            bool mine = axis != "" ? (axis == "block") == first : (named || words.length == 1 || (i == 0) == first);
+            now.push(mine ? css.word(turned_word(one.word, down, !down)) : one);
+        }
+        out[area] = now.length == 1 ? now.first() ?? css.word("none") : css.list(now);
+    }
+    int self = (down != w.vertical ? property.align_self : property.justify_self).value;
+    if (had.has(self)) {
+        value v = had.get(self, css.word("auto"));
+        out[self] = css.word(turned_word(v.word, true, true));
+    }
+    return out;
+}
+
+// Swaps the two axes (`flip-start`).
+fn swapped(map<int, value> had): map<int, value> {
+    map<int, value> out = [];
+    fn(int): int other = fn(int p): int {
+        array<array<property>> pairs = [[property.top, property.left], [property.bottom, property.right], [property.width, property.height], [property.min_width, property.min_height], [property.max_width, property.max_height], [property.margin_top, property.margin_left], [property.margin_bottom, property.margin_right], [property.align_self, property.justify_self]];
+        foreach (pairs as q) {
+            int a = (q.get(0) ?? property.top).value;
+            int b = (q.get(1) ?? property.top).value;
+            if (p == a) {
+                return b;
+            }
+            if (p == b) {
+                return a;
+            }
+        }
+        return p;
+    };
+    map<string, string> words = ["top" => "left", "left" => "top", "bottom" => "right", "right" => "bottom", "block" => "inline", "inline" => "block", "x" => "y", "y" => "x"];
+    fn(value): value word = fn(value v): value => v.kind == css.kind.word ? css.word(v.word.split("-").map(fn(string s) => words.get(s, s)).join("-")) : v;
+    foreach (had as p => v) {
+        value now = v;
+        if (p == property.position_area.value) {
+            array<value> all = css.pieces(v).map(fn(value x) => word(x));
+            all.reverse();
+            now = all.length == 1 ? all.first() ?? v : css.list(all);
+        } elseif (v.kind == css.kind.call) {
+            now.parts = v.parts.map(fn(value x) => word(x));
+        }
+        out[other(p)] = now;
+    }
+    return out;
+}
+
+// The styles to try after the first one.
+fn tries(element k, map<int, value> base, way w): array<map<int, value>> {
+    ?value v = own(k, property.position_try_fallbacks);
+    array<map<int, value>> out = [];
+    if (v is null || v.word == "none" && v.kind == css.kind.word) {
+        return out;
+    }
+    foreach (css_math.arguments(css.call("", css.pieces(v))) as one) {
+        map<int, value> now = base;
+        array<value> area = [];
+        foreach (one as p) {
+            if (p.word.starts_with("--")) {
+                foreach (tree_of(k).tries.get(p.word, []) as d) {
+                    if (["unset", "initial", "revert", "revert-layer"].contains(d.value.word) && d.value.kind == css.kind.word) {
+                        discard now.remove(d.property.value);
+                    } else {
+                        now[d.property.value] = d.value;
+                    }
+                }
+            } elseif (p.word == "flip-block") {
+                now = flipped(now, !w.vertical, w);
+            } elseif (p.word == "flip-inline") {
+                now = flipped(now, w.vertical, w);
+            } elseif (p.word == "flip-start") {
+                now = swapped(now);
+            } elseif (p.kind == css.kind.word) {
+                area.push(p);
+            }
+        }
+        if (!area.is_empty()) {
+            now[property.position_area.value] = area.length == 1 ? area.first() ?? css.word("none") : css.list(area);
+        }
+        out.push(now);
+    }
+    return out;
+}
+
+// Puts an element in its place with `place`, which goes by its style and takes
+// the box that it stands in.
+public fn put(element e, element k, rect box, fn(rect, ?float, ?float): void place) {
+    way w = facts_of(e).way;
+    css.computed c = k.computed;
+    ?css.own_style o = k.css_box.own;
+    map<int, value> base = placing_of(k);
+    array<map<int, value>> all = [base];
+    all.push(...tries(k, base, w));
+    ?value order = own(k, property.position_try_order);
+    string first = order is value ? order.word : "normal";
+    rect at = box;
+    bool fits = false;
+    int best = 0;
+    if (first != "normal" && all.length > 1) {
+        // The one with the most room is tried first.
+        array<float> rooms = [];
+        foreach (all as one) {
+            rect r = room_of(e, k, one, box, w);
+            bool wide = first == "most-width" || first == (w.vertical ? "most-block-size" : "most-inline-size");
+            rooms.push(wide ? r.w : r.h);
+        }
+        array<int> order_of = [];
+        foreach (rooms as i => r) {
+            order_of.push(i);
+        }
+        order_of.sort(fn(int a, int b): int => (rooms.get(a) ?? 0.0) == (rooms.get(b) ?? 0.0) ? a - b : ((rooms.get(a) ?? 0.0) > (rooms.get(b) ?? 0.0) ? -1 : 1));
+        all = order_of.map(fn(int i) => all.get(i) ?? base);
+    }
+    for (int i = 0; i < all.length && !fits; i++) {
+        fits = try_one(e, k, all.get(i) ?? base, box, w, c, o, place);
+    }
+    if (!fits && all.length > 1) {
+        fits = try_one(e, k, all.first() ?? base, box, w, c, o, place);
+    }
+    k.css_box.unseen = is_unseen(e, k, w, box, fits);
+}
+
+// The room that a style leaves for the element.
+fn room_of(element e, element k, map<int, value> style, rect box, way w): rect {
+    finder f = new finder(e, k, w);
+    f.box = box;
+    f.main = main_of(k, style);
+    f.areas = has_area(style);
+    rect r = region_of(f, style, box, w);
+    array<float> d = [];
+    foreach (SIDES as i => p) {
+        ?value v = style.has(p.value) ? f.known(p, style.get(p.value, css.word("auto"))) : null;
+        d.push(v is value && css_math.is_amount(v) ? css_math.at(v, i % 2 == 0 ? r.h : r.w) : 0.0);
+    }
+    return rect(x: r.x + (d.get(3) ?? 0.0), y: r.y + (d.get(0) ?? 0.0), w: r.w - (d.get(3) ?? 0.0) - (d.get(1) ?? 0.0), h: r.h - (d.get(0) ?? 0.0) - (d.get(2) ?? 0.0));
+}
+
+fn has_area(map<int, value> style): bool {
+    return style.get(property.position_area.value, css.word("none")).word != "none" || style.get(property.position_area.value, css.word("none")).kind == css.kind.list;
+}
+
+fn main_of(element k, map<int, value> style): string {
+    return style.get(property.position_anchor.value, css.word("")).word;
+}
+
+// The box, or the part of it that `position-area` names.
+fn region_of(finder f, map<int, value> style, rect box, way w): rect {
+    ?value area = style.has(property.position_area.value) ? style.get(property.position_area.value, css.word("none")) : null;
+    ?element a = f.usual();
+    if (area is null || area.word == "none" && area.kind == css.kind.word || a is null) {
+        return box;
+    }
+    array<span> two = axes_of(area, w);
+    span sx = two.get(0) ?? span();
+    span sy = two.get(1) ?? span();
+    rect r = f.frame_of(a);
+    float x0 = box.x < r.x ? box.x : r.x;
+    float x3 = box.x + box.w > r.x + r.w ? box.x + box.w : r.x + r.w;
+    float y0 = box.y < r.y ? box.y : r.y;
+    float y3 = box.y + box.h > r.y + r.h ? box.y + box.h : r.y + r.h;
+    array<float> xs = [x0, r.x, r.x + r.w, x3];
+    array<float> ys = [y0, r.y, r.y + r.h, y3];
+    float l = xs.get(sx.from) ?? 0.0;
+    float t = ys.get(sy.from) ?? 0.0;
+    return rect(x: l, y: t, w: (xs.get(sx.to) ?? 0.0) - l, h: (ys.get(sy.to) ?? 0.0) - t);
+}
+
+fn says_middle(value v): bool {
+    return css.pieces(v).any(fn(value p) => p.word == "anchor-center");
+}
+
+// Places the element with one style; whether it fits there.
+fn try_one(element e, element k, map<int, value> style, rect box, way w, css.computed c, ?css.own_style o, fn(rect, ?float, ?float): void place): bool {
+    finder f = new finder(e, k, w);
+    f.box = box;
+    f.main = main_of(k, style);
+    f.areas = has_area(style);
+    ?element main = f.usual();
+    rect at = region_of(f, style, box, w);
+    bool in_area = at != box || style.has(property.position_area.value) && main is element && style.get(property.position_area.value, css.word("none")).word != "none";
+    if (in_area) {
+        f.box = at;
+    }
+    css.own_style now = new css.own_style();
+    if (o is css.own_style) {
+        now.given = o.given;
+    }
+    foreach (PLACING as p) {
+        discard now.given.remove(p.value);
+    }
+    css.computed d = c;
+    foreach (style as n => v) {
+        property p = property.top;
+        foreach (PLACING as q) {
+            p = q.value == n ? q : p;
+        }
+        value known = f.known(p, v) ?? css.word(n == property.max_width.value || n == property.max_height.value ? "none" : "auto");
+        if (known.kind != css.kind.length || known.unit != css.unit.none && known.unit != css.unit.auto) {
+            now.given[n] = known;
+        }
+        css.size s = known.kind == css.kind.length ? css.size(value: known.number, unit: known.unit == css.unit.number ? css.unit.px : known.unit) : css.size_of(known);
+        if (p ==) {
+            property.width: d.width = s;
+            property.height: d.height = s;
+            property.min_width: d.min_width = s;
+            property.min_height: d.min_height = s;
+            property.max_width: d.max_width = s;
+            property.max_height: d.max_height = s;
+            property.margin_top: d.margin_top = s;
+            property.margin_right: d.margin_right = s;
+            property.margin_bottom: d.margin_bottom = s;
+            property.margin_left: d.margin_left = s;
+            default: {}
+        }
+    }
+    int across = (w.vertical ? property.align_self : property.justify_self).value;
+    int down = (w.vertical ? property.justify_self : property.align_self).value;
+    if (in_area) {
+        array<span> two = axes_of(style.get(property.position_area.value, css.word("none")), w);
+        // One side that is said, and no way to stand: beside that one.
+        fn(property): bool open = fn(property p): bool => now.given.get(p.value, css.word("auto")).word == "auto";
+        array<string> beside = [];
+        foreach ([[property.left, property.right], [property.top, property.bottom]] as i => pair) {
+            bool a = open(pair.get(0) ?? property.left);
+            bool b = open(pair.get(1) ?? property.left);
+            bool back = i == 0 ? (w.vertical ? w.first == boxes.RIGHT : w.backward) : w.vertical && w.backward;
+            beside.push(a == b ? "" : (b != back ? "start" : "end"));
+        }
+        foreach (SIDES as p) {
+            if (now.given.get(p.value, css.word("auto")).word == "auto") {
+                now.given[p.value] = css.px(0.0);
+            }
+        }
+        foreach ([across, down] as i => p) {
+            string how = now.given.get(p, css.word("auto")).word;
+            if (how == "auto" || how == "normal") {
+                string to = (two.get(i) ?? span()).how;
+                bool back = i == 0 ? (w.vertical ? w.first == boxes.RIGHT : w.backward) : w.vertical && w.backward;
+                string side = beside.get(i) ?? "";
+                now.given[p] = css.word(side != "" ? side : back && to != "center" && to != "anchor-center" ? (to == "end" ? "start" : "end") : to);
+            }
+        }
+    }
+    if (main is element) {
+        // `auto` margins take no part in it.
+        array<property> without = [];
+        if (in_area || says_middle(now.given.get(across, css.word("")))) {
+            d.margin_left = d.margin_left.is_auto() ? css.size() : d.margin_left;
+            d.margin_right = d.margin_right.is_auto() ? css.size() : d.margin_right;
+            without.push(property.margin_left, property.margin_right);
+        }
+        if (in_area || says_middle(now.given.get(down, css.word("")))) {
+            d.margin_top = d.margin_top.is_auto() ? css.size() : d.margin_top;
+            d.margin_bottom = d.margin_bottom.is_auto() ? css.size() : d.margin_bottom;
+            without.push(property.margin_top, property.margin_bottom);
+        }
+        foreach (without as p) {
+            if (now.given.get(p.value, css.word("")).word == "auto") {
+                now.given[p.value] = css.px(0.0);
+            }
+        }
+    }
+    // Over the middle of the anchor.
+    bool mid_x = main is element && says_middle(now.given.get(across, css.word("")));
+    bool mid_y = main is element && says_middle(now.given.get(down, css.word("")));
+    foreach ([[across, property.left.value, property.right.value], [down, property.top.value, property.bottom.value]] as i => set) {
+        if (i == 0 ? mid_x : mid_y) {
+            int self = set.get(0) ?? 0;
+            array<value> says = css.pieces(now.given.get(self, css.word(""))).map(fn(value p) => p.word == "anchor-center" ? css.word("center") : p);
+            now.given[self] = says.length == 1 ? css.word("center") : css.list(says);
+            foreach (set.slice(1) as p) {
+                if (now.given.get(p, css.word("auto")).word == "auto") {
+                    now.given[p] = css.px(0.0);
+                }
+            }
+        }
+    }
+    k.computed = d;
+    k.css_box.own = now;
+    k.css_box.facts = null;
+    flow.forget(flow.laid_of(k));
+    if (main is element) {
+        rect r = f.frame_of(main);
+        place(at, mid_x ? r.x + r.w / 2.0 : null, mid_y ? r.y + r.h / 2.0 : null);
+    } else {
+        place(at, null, null);
+    }
+    // Its margins in the room that its style leaves.
+    array<float> gaps = [];
+    foreach (SIDES as i => p) {
+        value v = now.given.get(p.value, css.word("auto"));
+        gaps.push(css_math.is_amount(v) ? css_math.at(v, i % 2 == 0 ? at.h : at.w) : 0.0);
+    }
+    float slack = 0.5;
+    float l = k.frame.x - d.margin_left.px(at.w);
+    float t = k.frame.y - d.margin_top.px(at.w);
+    float r_end = k.frame.x + k.frame.w + d.margin_right.px(at.w);
+    float b_end = k.frame.y + k.frame.h + d.margin_bottom.px(at.w);
+    bool fits = l >= at.x + (gaps.get(3) ?? 0.0) - slack && t >= at.y + (gaps.get(0) ?? 0.0) - slack && r_end <= at.x + at.w - (gaps.get(1) ?? 0.0) + slack && b_end <= at.y + at.h - (gaps.get(2) ?? 0.0) + slack;
+    k.computed = c;
+    k.css_box.own = o;
+    k.css_box.facts = null;
+    return fits;
+}
+
+// What the box of an element is in.
+fn around(element e): ?element {
+    return facts_of(e).is_out() ? flow.laid_of(e).holder : e.parent;
+}
+
+// `position-visibility`: whether the element is hidden, as its anchor is not to
+// be seen or it has no room.
+fn is_unseen(element e, element k, way w, rect box, bool fits): bool {
+    ?value v = own(k, property.position_visibility);
+    array<string> says = v is value ? css.pieces(v).map(fn(value p) => p.word) : ["anchors-visible"];
+    if (says.contains("no-overflow") && !fits) {
+        return true;
+    }
+    finder f = new finder(e, k, w);
+    ?value named_one = own(k, property.position_anchor);
+    f.main = named_one is value ? named_one.word : "";
+    ?element a = f.usual();
+    if (a is null) {
+        return says.contains("anchors-valid");
+    }
+    if (!says.contains("anchors-visible")) {
+        return false;
+    }
+    // Scrolled out of what is around it, but not around the element too.
+    ?element at = around(a);
+    while (at is element && !is_in(k, at)) {
+        if (at.computed.overflow != css.overflow.visible) {
+            rect r = at.content;
+            if (a.frame.x >= r.x + r.w || a.frame.x + a.frame.w <= r.x || a.frame.y >= r.y + r.h || a.frame.y + a.frame.h <= r.y) {
+                return true;
+            }
+        }
+        at = around(at);
+    }
+    return false;
+}

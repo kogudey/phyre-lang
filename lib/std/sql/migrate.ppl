@@ -1,0 +1,321 @@
+// std.sql.migrate (section 19.40): brings a database to what the `.sql` files of a project say.
+// Each statement runs once; the table `ppl_migrations` has those that have run.
+@hosting_safe;
+
+import std.encoding;
+import std.hash;
+import std.sql;
+import std.sql.ddl.{column, table, value_kind};
+import std.sql.definitions;
+import std.sql.definitions.{piece_kind};
+import std.sql.schema;
+import std.sql.statements;
+import std.sql.statements.{piece};
+import std.sql.tokens.{dialect};
+
+// A file of the project: its name as in `migrations.files`, and its text.
+public type file = schema.sql_file;
+
+// A statement that ran, or that would.
+public record step {
+    string file;
+    int line;
+    string sql;
+}
+
+public record report {
+    array<step> ran = [];
+    // Where the database is not as the files say, one sentence for each.
+    array<string> differences = [];
+}
+
+// A file that has run was changed. Nothing ran.
+public error record changed {
+    string in_file;
+    int at_line;
+}
+
+// The database did not take a statement.
+public error record failed {
+    string in_file;
+    int at_line;
+    string sql;
+}
+
+// How long one waits for another that is at work.
+const string WAIT_SECONDS = "600";
+
+const string TABLE = "create table if not exists ppl_migrations (file varchar(255) not null, place int not null, hash varchar(64) not null, ran_at timestamp not null default current_timestamp, primary key (file, place))";
+
+// Runs what has not run yet.
+public fn run(sql.connection db, array<file> files): !report {
+    return try work(db, files, true);
+}
+
+// Writes down that the statements have run, without running them.
+public fn mark_done(sql.connection db, array<file> files): !report {
+    return try work(db, files, false);
+}
+
+// What `run` would do.
+public fn look(sql.connection db, array<file> files): !report {
+    dialect of = of_db(db);
+    map<string, array<string>> log = (try has_log(db, of)) ? try log_of(db) : [];
+    report out = report();
+    foreach (schema.in_order(files, of) as f) {
+        bool always = schema.runs_always(f, of);
+        array<piece> all = statements.split(f.text, of);
+        int from = always ? 0 : try first_new(f, all, files, log);
+        foreach (all.slice(from) as p) {
+            out.ran.push(step(file: f.name, line: p.line, sql: p.text));
+        }
+    }
+    out.differences = try differences(db, files);
+    return out;
+}
+
+fn of_db(sql.connection db): dialect {
+    return dialect.from(db.dialect()) ?? dialect.sqlite;
+}
+
+fn work(sql.connection db, array<file> files, bool for_real): !report {
+    if (db.depth() > 0) {
+        return error("`migrate` makes transactions of its own, and one is open already");
+    }
+    dialect of = of_db(db);
+    try wait_for(db, of);
+    !report r = locked(db, of, files, for_real);
+    !void free = let_go(db, of);
+    report out = try r;
+    try free;
+    out.differences = try differences(db, files);
+    return out;
+}
+
+fn locked(sql.connection db, dialect of, array<file> files, bool for_real): !report {
+    try db.exec(TABLE);
+    map<string, array<string>> log = try log_of(db);
+    array<file> all = schema.in_order(files, of);
+    // All of them are looked at before the first one runs.
+    foreach (all as f) {
+        if (!schema.runs_always(f, of)) {
+            discard try first_new(f, statements.split(f.text, of), files, log);
+        }
+    }
+    report out = report();
+    foreach (all as f) {
+        out.ran.push(...try one(db, of, f, files, for_real));
+    }
+    return out;
+}
+
+// Runs what is new in a file. But for MySQL, which keeps a change of a table at once, that is
+// one transaction.
+fn one(sql.connection db, dialect of, file f, array<file> files, bool for_real): !array<step> {
+    bool always = schema.runs_always(f, of);
+    if (always && !for_real) {
+        return [];
+    }
+    array<piece> all = statements.split(f.text, of);
+    bool whole = of != dialect.mysql;
+    if (whole) {
+        try db.exec(of == dialect.sqlite ? "begin immediate" : "begin");
+    }
+    !array<step> r = steps(db, f, all, always, files, for_real);
+    if (whole) {
+        if (r is error) {
+            discard db.exec("rollback");
+        } else {
+            try db.exec("commit");
+        }
+    }
+    return r;
+}
+
+fn steps(sql.connection db, file f, array<piece> all, bool always, array<file> files, bool for_real): !array<step> {
+    array<step> out = [];
+    // Read again: in SQLite another program may have been at work since.
+    int from = always ? 0 : try first_new(f, all, files, try log_of(db));
+    for (int i = from; i < all.length; i++) {
+        ?piece p = all.get(i);
+        if (p is null) {
+            break;
+        }
+        if (for_real) {
+            if (["begin", "commit", "rollback", "start", "end"].contains(p.verb)) {
+                return failed(in_file: f.name, at_line: p.line, sql: p.text, message: "{f.name}:{p.line}: a file is a transaction by itself and has no `{p.verb}`");
+            }
+            if (e = db.exec(p.text) is) {
+                error: return failed(in_file: f.name, at_line: p.line, sql: p.text, message: "{f.name}:{p.line}: {e.message}");
+                default: {}
+            }
+        }
+        if (!always) {
+            discard try db.run(sql.raw(sql.any_row, "insert into ppl_migrations (file, place, hash) values (?, ?, ?)", [f.name, i + 1, hash_of(p)]));
+        }
+        out.push(step(file: f.name, line: p.line, sql: p.text));
+    }
+    return out;
+}
+
+// ---- what has run ----
+
+// The hash of a statement as it is written; only the ends of lines are made the same, which
+// some editors and git change.
+fn hash_of(piece p): string {
+    return encoding.hex(hash.sha256(p.text.replace("\r\n", "\n").bytes()));
+}
+
+// The hashes of each file, in their order.
+fn log_of(sql.connection db): !map<string, array<string>> {
+    map<string, array<string>> out = [];
+    foreach (try db.fetch_all(sql.raw(sql.any_row, "select file, hash from ppl_migrations order by file, place")) as r) {
+        string name = r.text("file");
+        array<string> so_far = out.get(name, []);
+        so_far.push(r.text("hash"));
+        out[name] = so_far;
+    }
+    return out;
+}
+
+fn has_log(sql.connection db, dialect of): !bool {
+    string q = if (of ==) {
+        dialect.mysql: "select count(*) from information_schema.tables where table_schema = database() and table_name = 'ppl_migrations'";
+        dialect.postgres: "select count(*) from pg_tables where schemaname = current_schema() and tablename = 'ppl_migrations'";
+        default: "select count(*) from sqlite_master where type = 'table' and name = 'ppl_migrations'";
+    };
+    return (try db.get(sql.raw(int, q))) > 0;
+}
+
+// The first statement of a file that has not run. Those that have run have to be there as they
+// were; a file with fewer is that of an older program, and has nothing new.
+fn first_new(file f, array<piece> all, array<file> files, map<string, array<string>> log): int|changed {
+    array<string> ran = log.get(f.name, []);
+    foreach (ran as i => h) {
+        ?piece p = all.get(i);
+        if (p is null) {
+            return all.length;
+        }
+        if (hash_of(p) != h) {
+            string name = f.name;
+            int line = p.line;
+            return changed(in_file: name, at_line: line, message: "{name}:{line}: this statement has run in the database in another form. A file that has run is not changed any more; what is to be different goes into a new file");
+        }
+    }
+    if (ran.is_empty() && !all.is_empty()) {
+        foreach (log as name => hashes) {
+            if (files.any(fn(file x) => x.name == name) || hashes.length > all.length) {
+                continue;
+            }
+            bool same = true;
+            foreach (hashes as i => h) {
+                ?piece p = all.get(i);
+                same = same && p is piece && hash_of(p) == h;
+            }
+            if (same) {
+                string now = f.name;
+                return changed(in_file: now, at_line: 1, message: "{now}: this is `{name}`, which has run in the database, under another name. A file that has run keeps its name");
+            }
+        }
+    }
+    return ran.length;
+}
+
+// ---- one at a time ----
+
+// SQLite has no lock but its transactions, which is enough, since each looks at the log again.
+fn wait_for(sql.connection db, dialect of): !void {
+    if (of == dialect.sqlite) {
+        try db.exec("pragma busy_timeout = {WAIT_SECONDS}000");
+    } elseif (of == dialect.postgres) {
+        try db.exec("select pg_advisory_lock(hashtext('ppl_migrations'), hashtext(current_schema()))");
+    } elseif ((try db.get(sql.raw(int, "select coalesce(get_lock(concat('ppl_', sha1(database())), {WAIT_SECONDS}), 0)"))) != 1) {
+        return error("somebody else has been changing this database for {WAIT_SECONDS} seconds");
+    }
+}
+
+fn let_go(sql.connection db, dialect of): !void {
+    if (of == dialect.sqlite) {
+        try db.exec("pragma busy_timeout = 5000");
+    } elseif (of == dialect.postgres) {
+        try db.exec("select pg_advisory_unlock(hashtext('ppl_migrations'), hashtext(current_schema()))");
+    } else {
+        discard try db.get(sql.raw(int, "select coalesce(release_lock(concat('ppl_', sha1(database()))), 0)"));
+    }
+}
+
+// ---- what the database has ----
+
+// Where the database has something else than the files say.
+public fn differences(sql.connection db, array<file> files): !array<string> {
+    dialect of = of_db(db);
+    schema.schema want = schema.read(files, of);
+    string text = "";
+    foreach (try definitions.read(db) as p) {
+        if (p.kind != piece_kind.left_out) {
+            text += p.text + "\n;\n";
+        }
+    }
+    schema.schema have = schema.read([schema.sql_file(name: "", text: text)], of);
+    foreach ([want, have] as s) {
+        ?schema.problem p = s.problems.first();
+        if (p is schema.problem) {
+            return ["the tables cannot be compared: " + (p.file == "" ? "of the database" : p.file) + ": " + p.message];
+        }
+    }
+    array<string> out = [];
+    foreach (want.tables() as t) {
+        ?table there = have.table(t.__name);
+        if (there is null) {
+            out.push("there is no table `{t.__name}` in the database");
+            continue;
+        }
+        foreach (t.__columns() as c) {
+            ?column its = there.__column(c.name);
+            string name = t.__name + "." + c.name;
+            if (its is null) {
+                out.push("there is no column `{name}` in the database");
+                continue;
+            }
+            // MariaDB keeps `json` as a text with a check.
+            if (of == dialect.mysql && c.kind == value_kind.json && its.sql_type.lower().starts_with("longtext")) {
+                continue;
+            }
+            string is_now = described(its, c);
+            string said = described(c, its);
+            if (is_now != said) {
+                out.push("`{name}` is {is_now} in the database, and {said} in the files");
+            }
+        }
+        foreach (there.__columns() as c) {
+            if (t.__column(c.name) is null) {
+                out.push("`{t.__name}.{c.name}` is in the database, and not in the files");
+            }
+        }
+    }
+    foreach (have.tables() as t) {
+        if (want.table(t.__name) is null) {
+            out.push("the table `{t.__name}` is in the database, and not in the files");
+        }
+    }
+    foreach (want.views as v) {
+        if (!have.views.has(v)) {
+            out.push("there is no view `{v}` in the database");
+        }
+    }
+    return out;
+}
+
+// A column in words. What only one of the two says is left out, as the length that a database
+// writes down and a file does not.
+fn described(column c, column other): string {
+    string out = c.sql_type.lower();
+    if (c.kind == other.kind) {
+        ?int n = c.max_length;
+        ?int m = other.max_length;
+        bool same = (n is null || m is null || n == m) && (c.scale ?? other.scale ?? 0) == (other.scale ?? c.scale ?? 0) && c.values == other.values;
+        // The same type has many names.
+        out = same ? "the same type" : out;
+    }
+    return out + (c.nullable == other.nullable ? "" : c.nullable ? ", null" : ", not null") + (c.primary == other.primary ? "" : c.primary ? ", in the primary key" : ", not in the primary key");
+}

@@ -1,0 +1,136 @@
+// How often a method may be asked (section 19.12): `@http.rate` in std.http's
+// own server, and `http.limiter`. The program starts itself again as the
+// server.
+import std.http;
+import std.http.{rate};
+import std.http.client;
+import std.io;
+import std.process;
+import std.time;
+
+static readonly http.limiter tries = http.limiter(name: "login", count: 2, per: 1h);
+
+resource search implements http.controller {
+    const string route = "/search";
+
+    @http.rate(per_minute: 60_000, burst: 5)
+    fn get(): http.response {
+        return http.response.text("found");
+    }
+
+    // With a count of its own, that of the controller.
+    fn post(): http.response {
+        return http.response.text("posted");
+    }
+
+    destruct {}
+}
+
+@rate(per_hour: 3)
+resource whole implements http.controller {
+    const string route = '/whole/{id}';
+
+    fn get(int id): http.response {
+        return http.response.text("got");
+    }
+
+    fn put(int id): http.response {
+        return http.response.text("put");
+    }
+
+    destruct {}
+}
+
+@http.rate(per_minute: 1)
+abstract resource slow implements http.controller {
+    fn get(): http.response {
+        return http.response.text("slow");
+    }
+
+    destruct {}
+}
+
+resource slower extends slow {
+    const string route = "/slower";
+}
+
+resource login implements http.controller {
+    const string route = "/login";
+
+    fn post(string who): !http.response {
+        try tries.take(who);
+        if (who == "right") {
+            tries.clear(who);
+        }
+        return http.response.text("{who}: " + tries.left(who));
+    }
+
+    destruct {}
+}
+
+// The status of each answer, and the longest `Retry-After` in words.
+fn ask(string at, string path, http.method how = http.method.get, int times = 1, string body = ""): !string {
+    array<string> out = [];
+    string later = "";
+    for (int i = 0; i < times; i++) {
+        client.reply r = try client.fetch("http://" + at + path, how, body == "" ? [] : ["content-type" => "application/x-www-form-urlencoded"], body.bytes());
+        out.push(string(int(r.status)));
+        ?string s = r.header("retry-after");
+        if (s is string) {
+            int n = try int.parse(s);
+            later = n <= 1 ? ", again in a second" : (n <= 60 ? ", again in a minute" : ", again in an hour");
+        }
+    }
+    return out.join(" ") + later;
+}
+
+fn talk(process.child server): !void {
+    string at = "127.0.0.1:" + ((try server.stdout.read_line()) ?? "");
+    echo "no rate: ", try ask(at, "/search", http.method.post, 6), "\n";
+    echo "one controller, both methods: ", try ask(at, "/whole/1", times: 2), " ", try ask(at, "/whole/2", http.method.put, 2), "\n";
+    echo "from a base: ", try ask(at, "/slower", times: 2), " HEAD: ", try ask(at, "/slower", http.method.head), "\n";
+    string many = try ask(at, "/search", times: 30);
+    // 60,000 in a minute is one in each millisecond, so some pass.
+    echo "a burst passes: ", many.starts_with("200 200 200 200 200"), "\n";
+    time.sleep(20ms);
+    echo "and then again: ", try ask(at, "/search", times: 5), "\n";
+    echo "tries of one account: ", try ask(at, "/login", http.method.post, 3, "who=ada"), "; of another: ", try ask(at, "/login", http.method.post, 2, "who=bob"), "\n";
+    echo "the right one begins again: ", try ask(at, "/login", http.method.post, 5, "who=right"), "\n";
+}
+
+fn run(): !void {
+    array<string> args = process.args();
+    if ((args.get(1) ?? "") == "serve") {
+        http.server s = try http.listen("127.0.0.1:0", threads: 2);
+        echo s.port(), "\n";
+        try io.stdout.flush();
+        try s.serve();
+        return;
+    }
+    // In this program: waiting, and what is left.
+    http.limiter quick = http.limiter(name: "quick", count: 3, per: 600ms);
+    echo "left: ", quick.left("a");
+    for (int i = 0; i < 3; i++) {
+        try quick.take("a");
+        echo " ", quick.left("a");
+    }
+    !void r = quick.take("a");
+    echo "\n", r is http.refusal && r.status == 429 && r.retry_after > 100ms && r.retry_after <= 200ms, " ", quick.left("b"), "\n";
+    time.sleep(220ms);
+    echo "after a while: ", quick.take("a") is error, " ", quick.take("a") is error, "\n";
+    quick.clear("a");
+    echo "forgotten: ", quick.left("a"), "\n";
+
+    process.child server = try process.start([args.get(0) ?? "", "serve"]);
+    if (r2 = talk(server) is) {
+        error: echo "error: ", r2.message, "\n";
+        default: {}
+    }
+    try server.kill();
+    discard server.wait();
+}
+
+if (r = run() is) {
+    error: echo "error: ", r.message, "\n";
+    default: {}
+}

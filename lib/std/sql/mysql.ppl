@@ -1,0 +1,1612 @@
+@hosting_safe;
+
+// std.sql.mysql (section 19.9): MySQL and MariaDB servers, through their
+// own protocol over std.net. No client library of MySQL is used.
+//
+// With `tls`, the connection is encrypted and the server's certificate is
+// checked (std.tls); a program that imports this module therefore links
+// OpenSSL, as one that imports std.tls does.
+//
+// A `database` is a `sql.connection`. `exec` sends its SQL as text and
+// may hold several statements. `query` prepares its statement on the
+// server and sends the values apart from the SQL; the connection keeps
+// the statements it has prepared, up to 64, and prepares a text again
+// only after the one used longest ago is dropped to make room.
+//
+// Texts are UTF-8 (`utf8mb4`). A column of numbers is read as `int` or
+// `float`, a `decimal` as a `string` so that it stays exact, dates and
+// times as the text MySQL writes for them (`2026-12-24 10:15:00`), a
+// `bit` column as an `int`, and binary columns as `bytes`.
+
+import std.hash;
+import std.net;
+import std.sql;
+import std.sql.link;
+import std.time;
+import std.tls;
+
+// Where the server is, and who asks. With `socket`, the Unix socket at
+// that path is used, and `host` and `port` are not.
+public record options {
+    string user;
+    string password = "";
+    string database = "";
+    string host = "127.0.0.1";
+    net.port port = 3306;
+    string socket = "";
+    // How long connecting and each answer of the server may take.
+    duration timeout = 30s;
+    // Whether the connection is encrypted with TLS. The server's
+    // certificate must be for `host` and from an authority the system
+    // trusts, or from one in the file `tls_ca` (PEM).
+    bool tls = false;
+    string tls_ca = "";
+}
+
+// What the client says that it can do (the capability flags).
+const int CLIENT_LONG_PASSWORD = 1;
+// The rows a statement matched count as changed, as with SQLite, and not
+// only those whose values became other ones.
+const int CLIENT_FOUND_ROWS = 2;
+const int CLIENT_LONG_FLAG = 4;
+const int CLIENT_CONNECT_WITH_DB = 8;
+const int CLIENT_PROTOCOL_41 = 512;
+const int CLIENT_SSL = 2048;
+const int CLIENT_TRANSACTIONS = 8192;
+const int CLIENT_SECURE_CONNECTION = 32768;
+const int CLIENT_MULTI_STATEMENTS = 65536;
+const int CLIENT_MULTI_RESULTS = 131072;
+const int CLIENT_PLUGIN_AUTH = 524288;
+const int CLIENT_PLUGIN_AUTH_LENENC = 2097152;
+
+// The server's state after a statement (the status flags).
+const int MORE_RESULTS = 8;
+const int IN_TRANSACTION = 1;
+const int NO_BACKSLASH_ESCAPES = 512;
+
+// utf8mb4_general_ci, which every server since MySQL 5.5 knows.
+const int UTF8MB4 = 45;
+// The collation number of a column whose bytes are no text.
+const int BINARY = 63;
+
+const int COM_QUIT = 1;
+const int COM_INIT_DB = 2;
+const int COM_PING = 14;
+const int COM_RESET_CONNECTION = 31;
+const int COM_QUERY = 3;
+const int COM_STMT_PREPARE = 22;
+const int COM_STMT_EXECUTE = 23;
+const int COM_STMT_CLOSE = 25;
+
+// The types of columns and of values.
+const int T_DECIMAL = 0;
+const int T_TINY = 1;
+const int T_SHORT = 2;
+const int T_LONG = 3;
+const int T_FLOAT = 4;
+const int T_DOUBLE = 5;
+const int T_NULL = 6;
+const int T_TIMESTAMP = 7;
+const int T_LONGLONG = 8;
+const int T_INT24 = 9;
+const int T_DATE = 10;
+const int T_TIME = 11;
+const int T_DATETIME = 12;
+const int T_YEAR = 13;
+const int T_VARCHAR = 15;
+const int T_BIT = 16;
+const int T_NEWDECIMAL = 246;
+const int T_TINY_BLOB = 249;
+const int T_BLOB = 252;
+const int T_VAR_STRING = 253;
+const int T_STRING = 254;
+const int T_GEOMETRY = 255;
+
+const int UNSIGNED = 32;
+
+// The driver's own error codes, where the server gave none: those of the
+// MySQL client library for the same trouble.
+const int CR_UNKNOWN = 2000;
+const int CR_CONNECTION = 2002;
+const int CR_SERVER_LOST = 2013;
+const int CR_MALFORMED = 2027;
+const int CR_SSL = 2026;
+const int CR_AUTH_PLUGIN = 2059;
+// The server's: a statement that cannot be prepared.
+const int ER_UNSUPPORTED_PS = 1295;
+// Another transaction waits for this one and this for it: the server has undone
+// all of this one.
+const int ER_DEADLOCK = 1213;
+
+// How many prepared statements a connection keeps.
+const int CACHE_SIZE = 64;
+
+// The most bytes of one packet; a longer message goes in several.
+const int PACKET_MAX = 16777215;
+
+// ------------------------------------------------------------ bytes
+
+fn u8(int n): bytes {
+    return bytes.of([byte(n & 255)]);
+}
+
+fn u16(int n): bytes {
+    return bytes.of([byte(n & 255), byte((n >> 8) & 255)]);
+}
+
+fn u24(int n): bytes {
+    return bytes.of([byte(n & 255), byte((n >> 8) & 255), byte((n >> 16) & 255)]);
+}
+
+fn u32(int n): bytes {
+    return bytes.of([byte(n & 255), byte((n >> 8) & 255), byte((n >> 16) & 255), byte((n >> 24) & 255)]);
+}
+
+// An `int` as eight bytes, lowest first; a negative one as its two's
+// complement, which `>>` gives since it keeps the sign.
+fn i64(int n): bytes {
+    array<byte> out = [];
+    for (int i = 0; i < 8; i++) {
+        out.push(byte((n >> (i * 8)) & 255));
+    }
+    return bytes.of(out);
+}
+
+// A length as the protocol writes it: one byte below 251, or a mark and
+// two, three or eight bytes.
+fn lenenc(int n): bytes {
+    if (n < 251) {
+        return u8(n);
+    }
+    if (n < 65536) {
+        return u8(252) + u16(n);
+    }
+    if (n < 16777216) {
+        return u8(253) + u24(n);
+    }
+    return u8(254) + i64(n);
+}
+
+fn zeros(int n): bytes {
+    array<byte> out = [];
+    for (int i = 0; i < n; i++) {
+        out.push(byte(0));
+    }
+    return bytes.of(out);
+}
+
+fn xor(bytes a, bytes b): bytes {
+    array<byte> out = [];
+    for (int i = 0; i < a.length; i++) {
+        out.push(byte(int(a.get(i) ?? 0) ^ int(b.get(i) ?? 0)));
+    }
+    return bytes.of(out);
+}
+
+// Reads the parts of a packet. A read past the end gives zeros and sets
+// `short`, which the caller tests once after reading all it wants.
+class reader {
+    public int at = 0;
+    public bool short = false;
+
+    construct(public readonly bytes data) {}
+
+    fn left(): int {
+        return this.data.length - this.at;
+    }
+
+    fn peek(): int {
+        return int(this.data.get(this.at) ?? 0);
+    }
+
+    fn u8(): int {
+        if (this.at >= this.data.length) {
+            this.short = true;
+            return 0;
+        }
+        this.at += 1;
+        return int(this.data.get(this.at - 1) ?? 0);
+    }
+
+    fn uint(int size): int {
+        int n = 0;
+        for (int i = 0; i < size; i++) {
+            n |= this.u8() << (i * 8);
+        }
+        return n;
+    }
+
+    // Eight bytes as a signed number.
+    fn i64(): int {
+        int low = this.uint(7);
+        int top = this.u8();
+        return low | ((top >= 128 ? top - 256 : top) << 56);
+    }
+
+    // A length; -1 for the mark of a null (0xFB).
+    fn lenenc(): int {
+        int first = this.u8();
+        if (first < 251) {
+            return first;
+        }
+        if (first == 251) {
+            return -1;
+        }
+        if (first == 252) {
+            return this.uint(2);
+        }
+        if (first == 253) {
+            return this.uint(3);
+        }
+        int n = this.i64();
+        if (n < 0) {
+            this.short = true;
+            return 0;
+        }
+        return n;
+    }
+
+    fn take(int size): bytes {
+        if (size < 0 || size > this.left()) {
+            this.short = true;
+            this.at = this.data.length;
+            return b"";
+        }
+        this.at += size;
+        return this.data.slice(this.at - size, this.at);
+    }
+
+    // The bytes with a length before them; empty for a null.
+    fn bytes_lenenc(): bytes {
+        int n = this.lenenc();
+        return n <= 0 ? b"" : this.take(n);
+    }
+
+    // The bytes up to a zero byte, which is read too.
+    fn until_nul(): bytes {
+        ?int end = this.data.find(bytes.of([byte(0)]), this.at);
+        if (end is null) {
+            return this.take(this.left());
+        }
+        bytes got = this.data.slice(this.at, end);
+        this.at = end + 1;
+        return got;
+    }
+
+    fn rest(): bytes {
+        return this.take(this.left());
+    }
+}
+
+// Bytes as text, with what is not UTF-8 left as `?`: for names and for
+// the server's messages.
+fn loose(bytes b): string {
+    if (s = string.from_utf8(b) is) {
+        string: return s;
+        default: return "?";
+    }
+}
+
+// ------------------------------------------------------------ values
+
+// 2 to the power `e`, exactly.
+fn pow2(int e): float {
+    float base = e < 0 ? 0.5 : 2.0;
+    int n = e < 0 ? -e : e;
+    float out = 1.0;
+    while (n > 0) {
+        if ((n & 1) == 1) {
+            out *= base;
+        }
+        base *= base;
+        n >>= 1;
+    }
+    return out;
+}
+
+// The number that the bits of an IEEE 754 float or double stand for: PPL
+// has no other way from bits to a float. An infinity or a NaN, which
+// MySQL does not store, gives 0.
+fn float_of(int sign, int exponent, int fraction, int exponent_bits, int fraction_bits): float {
+    int most = (1 << exponent_bits) - 1;
+    int bias = most >> 1;
+    if (exponent == most) {
+        return 0.0;
+    }
+    float v = 0.0;
+    if (exponent == 0) {
+        // Too small for a hidden one before the fraction. In two steps,
+        // since 2 to the power -1074 itself is the smallest of them.
+        v = float(fraction) * pow2(1 - bias - fraction_bits + 64) * pow2(-64);
+    } else {
+        v = float(fraction | (1 << fraction_bits)) * pow2(exponent - bias - fraction_bits);
+    }
+    return sign == 1 ? -v : v;
+}
+
+// The eight bytes of a finite number as an IEEE 754 double, lowest first:
+// the other way, by halving or doubling it, which changes no digit of it,
+// until what is left is a whole number of 53 bits.
+fn double_bytes(float x): bytes {
+    int sign = x < 0.0 || (x == 0.0 && 1.0 / x < 0.0) ? 1 : 0;
+    float m = sign == 1 ? -x : x;
+    int exponent = 0;
+    int fraction = 0;
+    if (m != 0.0) {
+        // `e` is the power of 2 that `m` was divided by.
+        int e = 0;
+        foreach ([512, 256, 128, 64, 32, 16, 8, 4, 2, 1] as step) {
+            float by = pow2(step);
+            while (m >= 9007199254740992.0 * by / 2.0) {
+                m /= by;
+                e += step;
+            }
+            // Not below the smallest exponent, where the numbers have
+            // fewer bits and no hidden one.
+            while (m * by < 9007199254740992.0 && e - step >= -1074) {
+                m *= by;
+                e -= step;
+            }
+        }
+        int whole = int(m);
+        if (whole >= 4503599627370496) {
+            exponent = e + 1075;
+            fraction = whole - 4503599627370496;
+        } else {
+            fraction = whole;
+        }
+    }
+    return bytes.of([
+        byte(fraction & 255),
+        byte((fraction >> 8) & 255),
+        byte((fraction >> 16) & 255),
+        byte((fraction >> 24) & 255),
+        byte((fraction >> 32) & 255),
+        byte((fraction >> 40) & 255),
+        byte(((exponent & 15) << 4) | (fraction >> 48)),
+        byte((sign << 7) | (exponent >> 4)),
+    ]);
+}
+
+fn double_of(reader r): float {
+    int low = r.uint(6);
+    int high = r.uint(2);
+    return float_of(high >> 15, (high >> 4) & 2047, low | ((high & 15) << 48), 11, 52);
+}
+
+fn single_of(reader r): float {
+    int n = r.uint(4);
+    float v = float_of(n >> 31, (n >> 23) & 255, n & 8388607, 8, 23);
+    // A float column holds about seven digits: the nearest number with
+    // that many, as the server itself writes it, and not all the digits of
+    // the double with the same bits.
+    if (v == 0.0) {
+        return v;
+    }
+    float size = v < 0.0 ? -v : v;
+    int digits = 0;
+    while (size >= 10.0 && digits > -40) {
+        size /= 10.0;
+        digits -= 1;
+    }
+    while (size < 1.0 && digits < 46) {
+        size *= 10.0;
+        digits += 1;
+    }
+    return v.round(digits + 5);
+}
+
+fn two(int n): string {
+    return string(n).pad_start(2, "0");
+}
+
+// The part of a second, with as many digits as the column has, as the
+// server writes it in text.
+fn micros(int n, int digits): string {
+    return digits <= 0 ? "" : "." + string(n).pad_start(6, "0").slice(0, digits);
+}
+
+// A number below 2 to the power 64 from its two halves, in decimal.
+fn unsigned_text(int high, int low): string {
+    int d = 1000000000;
+    int top = high / d;
+    int cur = (high % d) * 4294967296 + low;
+    int q = top * 4294967296 + cur / d;
+    int rem = cur % d;
+    // The quotient is below 2 to the power 35; it may have nine digits more.
+    int q_high = q / d;
+    if (q_high > 0) {
+        return string(q_high) + string(q % d).pad_start(9, "0") + string(rem).pad_start(9, "0");
+    }
+    return q > 0 ? string(q) + string(rem).pad_start(9, "0") : string(rem);
+}
+
+// A date from its parts; null for one that no calendar has, such as the
+// `0000-00-00` that MySQL keeps for a date it could not read.
+fn date_value(int year, int month, int day): sql.value {
+    if (d = time.make_date(year, month, day) is) {
+        time.date: return d;
+        default: return null;
+    }
+}
+
+fn datetime_of(int year, int month, int day, int hour, int minute, int second, int micro): ?time.datetime {
+    if (t = time.make_datetime(year, month, day, hour, minute, second) is) {
+        time.datetime: {
+            // What a server says of the parts of a second is not taken on trust.
+            auto ns = time.nanos_of_second.checked(micro * 1000);
+            if (ns is time.nanos_of_second) {
+                return t with { nanosecond: ns };
+            }
+            return null;
+        }
+        default: return null;
+    }
+}
+
+// A `datetime` column's value, or a `timestamp` column's, which is a
+// moment: the connection's time zone is UTC (see `connect`).
+fn stamp_value(bool moment, int year, int month, int day, int hour, int minute, int second, int micro): sql.value {
+    ?time.datetime t = datetime_of(year, month, day, hour, minute, second, micro);
+    if (t is null) {
+        return null;
+    }
+    if (moment) {
+        return t.to_instant(time.utc());
+    }
+    return t;
+}
+
+// A `time` column's value: a time of day when it is one. MySQL's `time`
+// also holds a length of time, from -838 to 838 hours; outside a day it
+// is given as the text the server writes.
+fn clock_value(bool negative, int hours, int minute, int second, int micro, int digits): sql.value {
+    if (!negative && hours < 24) {
+        if (t = time.make_clock(hours, minute, second) is) {
+            time.clock_time: {
+                auto ns = time.nanos_of_second.checked(micro * 1000);
+                if (ns is time.nanos_of_second) {
+                    return t with { nanosecond: ns };
+                }
+            }
+            default: {}
+        }
+    }
+    return (negative ? "-" : "") + two(hours) + ":" + two(minute) + ":" + two(second) + micros(micro, digits);
+}
+
+// The digits of a `decimal` column: a `decimal`, or the text when it has
+// more than the 38 digits one holds (MySQL's has up to 65).
+fn decimal_value(string digits): sql.value {
+    if (d = decimal.parse(digits) is) {
+        decimal: return d;
+        default: return digits;
+    }
+}
+
+// The number at the start of `s` from `at`, `size` digits long, or -1.
+fn digits_at(string s, int at, int size): int {
+    if (n = int.parse(s.slice(at, at + size)) is) {
+        int: return n;
+        default: return -1;
+    }
+}
+
+// The millionths of a second written after the `.` at `at`, if any.
+fn micros_at(string s, int at): int {
+    if (s.slice(at, at + 1) != ".") {
+        return 0;
+    }
+    int n = digits_at((s.slice(at + 1) + "000000").slice(0, 6), 0, 6);
+    return n < 0 ? 0 : n;
+}
+
+// A date or time that came as text, as the server writes it.
+fn text_time(column c, string s): sql.value {
+    int k = c.kind;
+    if (k == T_TIME) {
+        bool negative = s.starts_with("-");
+        string t = negative ? s.slice(1) : s;
+        int colon = t.find(":") ?? -1;
+        if (colon < 0) {
+            return s;
+        }
+        int hours = digits_at(t, 0, colon);
+        int minute = digits_at(t, colon + 1, 2);
+        int second = digits_at(t, colon + 4, 2);
+        if (hours < 0 || minute < 0 || second < 0) {
+            return s;
+        }
+        return clock_value(negative, hours, minute, second, micros_at(t, colon + 6), c.decimals);
+    }
+    int year = digits_at(s, 0, 4);
+    int month = digits_at(s, 5, 2);
+    int day = digits_at(s, 8, 2);
+    if (year < 0 || month < 0 || day < 0) {
+        return null;
+    }
+    if (k == T_DATE) {
+        return date_value(year, month, day);
+    }
+    int hour = digits_at(s, 11, 2);
+    int minute = digits_at(s, 14, 2);
+    int second = digits_at(s, 17, 2);
+    if (hour < 0 || minute < 0 || second < 0) {
+        return null;
+    }
+    return stamp_value(k == T_TIMESTAMP, year, month, day, hour, minute, second, micros_at(s, 19));
+}
+
+// One column of a result.
+record column {
+    string name;
+    int kind;
+    int flags;
+    // The number of its collation; `BINARY` for bytes that are no text.
+    int charset;
+    // How many digits a time has after its seconds.
+    int decimals;
+}
+
+fn column_of(bytes packet): column {
+    reader r = new reader(packet);
+    discard r.bytes_lenenc();
+    discard r.bytes_lenenc();
+    discard r.bytes_lenenc();
+    discard r.bytes_lenenc();
+    string name = loose(r.bytes_lenenc());
+    discard r.bytes_lenenc();
+    discard r.lenenc();
+    int charset = r.uint(2);
+    discard r.uint(4);
+    int kind = r.u8();
+    int flags = r.uint(2);
+    int decimals = r.u8();
+    return column(name: name, kind: kind, flags: flags, charset: charset, decimals: decimals > 6 ? 6 : decimals);
+}
+
+// Bytes of a column as text or, for a binary column, as they are.
+fn text_or_bytes(column c, bytes raw): sql.value|error {
+    // Only what a column of bytes holds is bytes: `binary`, `varbinary`,
+    // the blobs and geometry. Numbers, dates and JSON are marked binary
+    // too, and are text.
+    int k = c.kind;
+    if (c.charset == BINARY && (k == T_VARCHAR || k == T_GEOMETRY || k >= T_TINY_BLOB && k <= T_STRING)) {
+        return raw;
+    }
+    if (s = string.from_utf8(raw) is) {
+        string: return s;
+        default: return error("the text in column `" + c.name + "` is not valid UTF-8; select it with `cast(... as binary)` to read it as bytes");
+    }
+}
+
+fn bit_value(bytes raw): int {
+    int n = 0;
+    for (int i = 0; i < raw.length && i < 8; i++) {
+        n = (n << 8) | int(raw.get(i) ?? 0);
+    }
+    return n;
+}
+
+// A value of a row that came as text (the answer to `exec`'s kind of
+// query).
+fn text_value(column c, bytes raw): sql.value|error {
+    int k = c.kind;
+    if (k == T_TINY || k == T_SHORT || k == T_LONG || k == T_LONGLONG || k == T_INT24 || k == T_YEAR) {
+        string s = loose(raw);
+        if (n = int.parse(s) is) {
+            int: return n;
+            // An unsigned number above what an `int` holds.
+            default: return decimal_value(s);
+        }
+    }
+    if (k == T_NEWDECIMAL || k == T_DECIMAL) {
+        return decimal_value(loose(raw));
+    }
+    if (k == T_DATE || k == T_TIME || k == T_DATETIME || k == T_TIMESTAMP) {
+        return text_time(c, loose(raw));
+    }
+    if (k == T_FLOAT || k == T_DOUBLE) {
+        if (f = float.parse(loose(raw)) is) {
+            float: return f;
+            default: return 0.0;
+        }
+    }
+    if (k == T_BIT) {
+        return bit_value(raw);
+    }
+    return text_or_bytes(c, raw);
+}
+
+// A value of a row of a prepared statement, which comes in the protocol's
+// binary form.
+fn binary_value(column c, reader r): sql.value|error {
+    int k = c.kind;
+    bool unsigned = (c.flags & UNSIGNED) != 0;
+    if (k == T_TINY) {
+        int n = r.u8();
+        return unsigned || n < 128 ? n : n - 256;
+    }
+    if (k == T_SHORT || k == T_YEAR) {
+        int n = r.uint(2);
+        return unsigned || n < 32768 ? n : n - 65536;
+    }
+    if (k == T_LONG || k == T_INT24) {
+        int n = r.uint(4);
+        return unsigned || n < 2147483648 ? n : n - 4294967296;
+    }
+    if (k == T_LONGLONG) {
+        int low = r.uint(4);
+        int high = r.uint(4);
+        if (unsigned && high >= 2147483648) {
+            // Above what an `int` holds.
+            return decimal_value(unsigned_text(high, low));
+        }
+        return low | ((high >= 2147483648 ? high - 4294967296 : high) << 32);
+    }
+    if (k == T_FLOAT) {
+        return single_of(r);
+    }
+    if (k == T_DOUBLE) {
+        return double_of(r);
+    }
+    if (k == T_DATE || k == T_DATETIME || k == T_TIMESTAMP) {
+        int size = r.u8();
+        reader d = new reader(r.take(size));
+        // Parts that the server left out are zero.
+        int year = d.uint(2);
+        int month = d.u8();
+        int day = d.u8();
+        if (k == T_DATE) {
+            return date_value(year, month, day);
+        }
+        int hour = d.u8();
+        int minute = d.u8();
+        int second = d.u8();
+        return stamp_value(k == T_TIMESTAMP, year, month, day, hour, minute, second, d.uint(4));
+    }
+    if (k == T_TIME) {
+        int size = r.u8();
+        reader d = new reader(r.take(size));
+        bool negative = d.u8() == 1;
+        int days = d.uint(4);
+        int hours = days * 24 + d.u8();
+        int minute = d.u8();
+        int second = d.u8();
+        return clock_value(negative, hours, minute, second, d.uint(4), c.decimals);
+    }
+    bytes raw = r.bytes_lenenc();
+    if (k == T_NEWDECIMAL || k == T_DECIMAL) {
+        return decimal_value(loose(raw));
+    }
+    if (k == T_BIT) {
+        return bit_value(raw);
+    }
+    return text_or_bytes(c, raw);
+}
+
+// A date and time as a prepared statement sends it.
+fn stamp_bytes(time.datetime t): bytes {
+    return u8(11) + u16(t.year) + u8(t.month) + u8(t.day) + u8(t.hour) + u8(t.minute) + u8(t.second) + u32(t.nanosecond / 1000);
+}
+
+// ------------------------------------------------------------ passwords
+
+// What `mysql_native_password` sends for a password: nothing that gives
+// the password away to one who listens.
+fn native_answer(string password, bytes salt): bytes {
+    if (password == "") {
+        return b"";
+    }
+    bytes once = hash.sha1(password.bytes());
+    return xor(once, hash.sha1(salt + hash.sha1(once)));
+}
+
+// The same for `caching_sha2_password`, the first one of MySQL 8.
+fn sha2_answer(string password, bytes salt): bytes {
+    if (password == "") {
+        return b"";
+    }
+    bytes once = hash.sha256(password.bytes());
+    return xor(once, hash.sha256(hash.sha256(once) + salt));
+}
+
+// ------------------------------------------------------------ the link
+
+// One message of the server, which may be in several packets, and the
+// number that the next packet takes.
+record message {
+    bytes body;
+    int next;
+}
+
+fn read_message(?net.connection plain, ?tls.connection secure): !message {
+    array<bytes> parts = [];
+    while (true) {
+        reader r = new reader(try link.link_read(plain, secure, 4));
+        int size = r.uint(3);
+        int next = (r.u8() + 1) & 255;
+        bytes body = size == 0 ? b"" : try link.link_read(plain, secure, size);
+        parts.push(body);
+        if (size < PACKET_MAX) {
+            return message(body: parts.length == 1 ? body : parts.join(b""), next: next);
+        }
+    }
+}
+
+// What the server says first.
+record greeting {
+    string version;
+    bytes salt;
+    int can;
+    int status;
+    string plugin;
+}
+
+fn greeting_of(bytes hello): !greeting {
+    reader r = new reader(hello);
+    int protocol = r.u8();
+    string version = loose(r.until_nul());
+    if (version.starts_with("5.5.5-")) {
+        // MariaDB puts this before its own version, for old clients.
+        version = version.slice(6);
+    }
+    discard r.uint(4);
+    bytes salt = r.take(8);
+    discard r.u8();
+    int can = r.uint(2);
+    discard r.u8();
+    int status = r.uint(2);
+    can |= r.uint(2) << 16;
+    int salt_size = r.u8();
+    discard r.take(10);
+    if (protocol != 10 || r.short || (can & CLIENT_PROTOCOL_41) == 0 || (can & CLIENT_SECURE_CONNECTION) == 0) {
+        return sql.sql_error(sql: "", code: CR_UNKNOWN, message: "the MySQL server speaks a protocol that this driver does not know");
+    }
+    salt += r.take((salt_size - 8).max(13));
+    // The second part ends with a zero that is no part of the salt.
+    salt = salt.slice(0, 20);
+    string plugin = (can & CLIENT_PLUGIN_AUTH) != 0 ? loose(r.until_nul()) : "mysql_native_password";
+    return greeting(version: version, salt: salt, can: can, status: status, plugin: plugin);
+}
+
+// What the client says that it can do.
+fn client_flags(options o): int {
+    int flags = CLIENT_LONG_PASSWORD | CLIENT_FOUND_ROWS | CLIENT_LONG_FLAG | CLIENT_PROTOCOL_41 | CLIENT_TRANSACTIONS | CLIENT_SECURE_CONNECTION | CLIENT_MULTI_STATEMENTS | CLIENT_MULTI_RESULTS | CLIENT_PLUGIN_AUTH | CLIENT_PLUGIN_AUTH_LENENC;
+    if (o.database != "") {
+        flags |= CLIENT_CONNECT_WITH_DB;
+    }
+    if (o.tls) {
+        flags |= CLIENT_SSL;
+    }
+    return flags;
+}
+
+// The start of the client's answer, which is all of it when it asks for
+// TLS.
+fn answer_head(options o): bytes {
+    return u32(client_flags(o)) + u32(PACKET_MAX) + u8(UTF8MB4) + zeros(23);
+}
+
+// ------------------------------------------------------------ statements
+
+// A prepared statement and when it was last used.
+class cached {
+    construct(
+        public readonly string text,
+        public readonly int id,
+        public readonly int params,
+        public int used,
+    ) {}
+}
+
+// The answer to a statement while its rows come in.
+class reading {
+    public answer out = new answer();
+    public array<column> columns = [];
+    public bool done = false;
+    // The rows are not wanted any more, and only read past.
+    public bool skip = false;
+    public ?sql.sql_error bad = null;
+    construct(public readonly string statement, public readonly bool binary) {}
+}
+
+// How the rows of a statement get to the connection that it runs on.
+class user {
+    construct(public readonly database db) {}
+}
+
+// The rows of a statement, read a few at a time. A server sends all of them,
+// so those that are not wanted are read past when it closes.
+resource rows implements sql.row_source {
+    private user of;
+    private reading r;
+    private bool first = true;
+
+    construct(user of, reading r) {
+        this.of = of;
+        this.r = r;
+    }
+
+    fn next(int most): !?sql.raw_rows {
+        if (this.r.done && (!this.first || this.r.out.names.is_empty())) {
+            return null;
+        }
+        this.first = false;
+        return try this.of.db.next_rows(this.r, most);
+    }
+
+    destruct {
+        this.of.db.read_past(this.r);
+    }
+}
+
+// What one statement gave: its columns and rows, or what it changed.
+class answer {
+    public array<string> names = [];
+    public array<sql.value> values = [];
+    public int changed = 0;
+    public ?int last = null;
+    // Whether the server has the answer of a next statement.
+    public bool more = false;
+    construct() {}
+}
+
+// An open connection to a MySQL or MariaDB server, closed when it goes
+// out of scope.
+public resource database implements sql.connection {
+    private ?net.connection plain = null;
+    private ?tls.connection secure = null;
+    private int sequence = 0;
+    private int status = 0;
+    private string version = "";
+    // Whether a password may be sent as it is: the server alone reads
+    // what goes over a Unix socket or through TLS.
+    private bool private_link = false;
+    // After an answer that could not be read to its end, the connection
+    // is of no use: what comes next would be taken for another answer.
+    private bool lost = false;
+    private array<cached> cache = [];
+    // Commands that the server does not answer, for before the next one: two
+    // small packets one after the other would wait for each other over TCP,
+    // some 40 ms each time.
+    private bytes ahead = b"";
+    private int clock = 0;
+    // For `reuse`: what the connection was opened with, under which it is
+    // given back, or "".
+    private string pool_key = "";
+    private string home = "";
+
+    construct(move ?net.connection plain, move ?tls.connection secure, bool private_link, int sequence) {
+        this.plain = move plain;
+        this.secure = move secure;
+        this.private_link = private_link;
+        this.sequence = sequence;
+    }
+
+    public fn dialect(): string {
+        return "mysql";
+    }
+
+    // The server's own name for its version, such as "8.0.46" or
+    // "10.11.14-MariaDB".
+    public fn server_version(): string {
+        return this.version;
+    }
+
+    // ---- packets ----
+
+    fn trouble(string statement, int code, string message, string state = ""): sql.sql_error {
+        return sql.sql_error(sql: statement, code: code, state: state, message: message);
+    }
+
+    // What a read or a write that failed gives: `time.cancelled` when the
+    // thread's deadline (`time.within`) ended it. The connection is of no
+    // use after either: the server may still send the answer.
+    fn broken(string why): error {
+        this.lost = true;
+        if (time.deadline_passed()) {
+            return time.cancelled_error("the MySQL server had not answered at the deadline");
+        }
+        return this.trouble("", CR_SERVER_LOST, "the connection to the MySQL server was lost: " + why);
+    }
+
+    // Sends one message, in as many packets as it needs.
+    fn send(bytes payload): !void {
+        int at = 0;
+        while (true) {
+            int size = (payload.length - at).min(PACKET_MAX);
+            bytes head = this.ahead + u24(size) + u8(this.sequence);
+            this.ahead = b"";
+            this.sequence = (this.sequence + 1) & 255;
+            if (e = link.link_write(this.plain, this.secure, head + payload.slice(at, at + size)) is) {
+                error: return this.broken(e.message);
+                default: {}
+            }
+            at += size;
+            // A packet of the full size says that another one follows.
+            if (size < PACKET_MAX) {
+                return;
+            }
+        }
+    }
+
+    // Reads one message.
+    fn receive(): !bytes {
+        message|error m = read_message(this.plain, this.secure);
+        if (m is error) {
+            return this.broken(m.message);
+        }
+        this.sequence = m.next;
+        return m.body;
+    }
+
+    fn command(int code, bytes body): !void {
+        if (this.lost) {
+            return this.trouble("", CR_SERVER_LOST, "the connection to the MySQL server was lost earlier");
+        }
+        this.sequence = 0;
+        try this.send(u8(code) + body);
+    }
+
+    // The error that a packet of the server holds.
+    fn refused(string statement, bytes packet): sql.sql_error {
+        reader r = new reader(packet);
+        discard r.u8();
+        int code = r.uint(2);
+        string state = "";
+        if (r.peek() == 35) {
+            // `#` and the five characters of the SQL state.
+            state = loose(r.take(6).slice(1));
+        }
+        if (code == ER_DEADLOCK) {
+            this.status &= ~IN_TRANSACTION;
+        }
+        return this.trouble(statement, code, loose(r.rest()), state);
+    }
+
+    fn malformed(string statement): sql.sql_error {
+        this.lost = true;
+        return this.trouble(statement, CR_MALFORMED, "the MySQL server sent a packet that this driver cannot read");
+    }
+
+    // Whether a packet ends the columns or the rows of a result.
+    fn is_end(bytes packet): bool {
+        return packet.length < 9 && int(packet.get(0) ?? 0) == 254;
+    }
+
+    // What an OK packet says.
+    fn done(bytes packet, answer into) {
+        reader r = new reader(packet);
+        discard r.u8();
+        into.changed = r.lenenc();
+        int last = r.lenenc();
+        into.last = last > 0 ? last : null;
+        this.status = r.uint(2);
+        into.more = (this.status & MORE_RESULTS) != 0;
+    }
+
+    // The start of the answer to a statement: an OK, an error, or columns,
+    // whose rows follow. `binary` says in which form the rows come.
+    fn start_answer(string statement, bool binary): !reading {
+        reading g = new reading(statement, binary);
+        answer out = g.out;
+        bytes first = try this.receive();
+        int mark = int(first.get(0) ?? 255);
+        if (mark == 255) {
+            return this.refused(statement, first);
+        }
+        if (mark == 0) {
+            this.done(first, out);
+            g.done = true;
+            return g;
+        }
+        if (mark == 251) {
+            // The server asks for a file of this computer (`load data
+            // local infile`), which this driver never sends: an empty
+            // packet says so, and the server's answer is its error.
+            try this.send(b"");
+            bytes said = try this.receive();
+            if (int(said.get(0) ?? 255) == 255) {
+                return this.refused(statement, said);
+            }
+            return this.trouble(statement, CR_UNKNOWN, "`load data local infile` is not supported: the server may not read this computer's files");
+        }
+        reader head = new reader(first);
+        int count = head.lenenc();
+        if (head.short || count <= 0) {
+            return this.malformed(statement);
+        }
+        for (int i = 0; i < count; i++) {
+            column c = column_of(try this.receive());
+            g.columns.push(c);
+            out.names.push(c.name);
+        }
+        bytes end = try this.receive();
+        if (!this.is_end(end)) {
+            return this.malformed(statement);
+        }
+        return g;
+    }
+
+    // Reads the next rows into `g.out`, up to `most`, or all of them when it
+    // is negative.
+    fn read_rows(reading g, int most): !void {
+        string statement = g.statement;
+        answer out = g.out;
+        int nulls = (g.columns.length + 9) / 8;
+        int had = 0;
+        while (true) {
+            bytes row = try this.receive();
+            int kind = int(row.get(0) ?? 255);
+            if (kind == 255) {
+                g.done = true;
+                return this.refused(statement, row);
+            }
+            if (this.is_end(row)) {
+                reader r = new reader(row);
+                discard r.u8();
+                discard r.uint(2);
+                this.status = r.uint(2);
+                out.more = (this.status & MORE_RESULTS) != 0;
+                g.done = true;
+                break;
+            }
+            if (g.skip || g.bad is sql.sql_error) {
+                // The rows are read to their end all the same, so the
+                // connection can go on.
+                continue;
+            }
+            reader r = new reader(row);
+            bytes map = b"";
+            if (g.binary) {
+                discard r.u8();
+                map = r.take(nulls);
+            }
+            foreach (g.columns as i => c) {
+                sql.value|error v = null;
+                if (g.binary) {
+                    int bit = i + 2;
+                    if ((int(map.get(bit / 8) ?? 0) & (1 << (bit % 8))) == 0) {
+                        v = binary_value(c, r);
+                    }
+                } elseif (r.peek() == 251) {
+                    discard r.u8();
+                } else {
+                    v = text_value(c, r.bytes_lenenc());
+                }
+                if (v is error) {
+                    g.bad = this.trouble(statement, CR_MALFORMED, v.message);
+                    break;
+                }
+                out.values.push(v);
+            }
+            if (r.short && g.bad is null) {
+                return this.malformed(statement);
+            }
+            had += 1;
+            if (had == most) {
+                return;
+            }
+        }
+        ?sql.sql_error bad = g.bad;
+        if (bad is sql.sql_error) {
+            g.bad = null;
+            return bad;
+        }
+    }
+
+    // Reads the whole answer to a statement.
+    fn read_answer(string statement, bool binary): !answer {
+        reading g = try this.start_answer(statement, binary);
+        if (!g.done) {
+            try this.read_rows(g, -1);
+        }
+        return g.out;
+    }
+
+    // The next rows of a statement whose rows are read a few at a time.
+    fn next_rows(reading g, int most): !sql.raw_rows {
+        g.out.values = [];
+        if (!g.done) {
+            !void r = this.read_rows(g, most);
+            if (g.done) {
+                try this.skip_more(g.statement, g.out.more);
+            }
+            try r;
+        }
+        return new sql.raw_rows(g.out.names, g.out.values, g.out.changed, g.out.last);
+    }
+
+    fn read_past(reading g) {
+        if (g.done || this.lost) {
+            return;
+        }
+        g.skip = true;
+        if (e = this.read_rows(g, -1) is) {
+            error: return;
+            default: discard this.skip_more(g.statement, g.out.more);
+        }
+    }
+
+    // ---- connecting ----
+
+    // The answer to the server's greeting: who asks, and the proof of the
+    // password.
+    fn sign_in(options o, greeting g): !void {
+        this.version = g.version;
+        this.status = g.status;
+        string plugin = g.plugin;
+        bytes salt = g.salt;
+        if (o.user.contains("\u{0}") || o.database.contains("\u{0}")) {
+            return this.trouble("", CR_UNKNOWN, "the user or the database holds a NUL character");
+        }
+        bytes proof = plugin == "caching_sha2_password" ? sha2_answer(o.password, salt) : native_answer(o.password, salt);
+        if (plugin != "caching_sha2_password") {
+            // Another way than these two is asked for again by the server,
+            // which then names what it wants.
+            plugin = "mysql_native_password";
+        }
+        array<bytes> answer = [answer_head(o), o.user.bytes(), u8(0), lenenc(proof.length), proof];
+        if (o.database != "") {
+            answer.push(o.database.bytes());
+            answer.push(u8(0));
+        }
+        answer.push(plugin.bytes());
+        answer.push(u8(0));
+        try this.send(answer.join(b""));
+        try this.prove(o, plugin, salt);
+    }
+
+    // The server's verdict on the password, after as many more questions
+    // as it has.
+    fn prove(options o, string plugin, bytes salt): !void {
+        for (int round = 0; round < 8; round++) {
+            bytes said = try this.receive();
+            int mark = int(said.get(0) ?? 255);
+            if (mark == 0) {
+                answer a = new answer();
+                this.done(said, a);
+                return;
+            }
+            if (mark == 255) {
+                return this.refused("", said);
+            }
+            if (mark == 254) {
+                // Another way to prove the password, with a salt of its own.
+                reader r = new reader(said);
+                discard r.u8();
+                plugin = loose(r.until_nul());
+                salt = r.rest();
+                if (salt.length > 20) {
+                    salt = salt.slice(0, 20);
+                }
+                if (plugin == "mysql_native_password") {
+                    try this.send(native_answer(o.password, salt));
+                } elseif (plugin == "caching_sha2_password") {
+                    try this.send(sha2_answer(o.password, salt));
+                } elseif (plugin == "mysql_clear_password" && this.private_link) {
+                    try this.send(o.password.bytes() + u8(0));
+                } else {
+                    return this.trouble("", CR_AUTH_PLUGIN, "the MySQL server asks user `" + o.user + "` to sign in with `" + plugin + "`, which this driver does not know");
+                }
+                continue;
+            }
+            if (mark == 1 && plugin == "caching_sha2_password") {
+                int step = int(said.get(1) ?? 0);
+                if (step == 3) {
+                    // The server knew the password's hash: its OK follows.
+                    continue;
+                }
+                if (step == 4) {
+                    // It wants the password itself, which goes only over a
+                    // link that nobody else reads.
+                    if (!this.private_link) {
+                        return this.trouble("", CR_AUTH_PLUGIN, "the MySQL server wants the password itself from user `" + o.user + "` (caching_sha2_password), as it does at a first sign-in and for a wrong password; this driver sends it only through TLS (`tls: true`) or over a Unix socket");
+                    }
+                    try this.send(o.password.bytes() + u8(0));
+                    continue;
+                }
+            }
+            return this.malformed("");
+        }
+        return this.malformed("");
+    }
+
+    // ---- statements ----
+
+    // Runs SQL without parameters; it may hold several statements.
+    public fn exec(string statement): !void {
+        try this.command(COM_QUERY, statement.bytes());
+        ?sql.sql_error first = null;
+        while (true) {
+            answer|error a = this.read_answer(statement, false);
+            if (a is error) {
+                // An error ends the statements; nothing follows it.
+                if (a is sql.sql_error) {
+                    return a;
+                }
+                return this.trouble(statement, CR_UNKNOWN, a.message);
+            }
+            if (!a.more) {
+                return;
+            }
+        }
+    }
+
+    // The prepared statement for `statement`, from the cache when it was
+    // prepared before.
+    fn prepare(string statement): !cached {
+        this.clock += 1;
+        foreach (this.cache as c) {
+            if (c.text == statement) {
+                c.used = this.clock;
+                return c;
+            }
+        }
+        try this.command(COM_STMT_PREPARE, statement.bytes());
+        bytes first = try this.receive();
+        if (int(first.get(0) ?? 255) != 0) {
+            return this.refused(statement, first);
+        }
+        reader r = new reader(first);
+        discard r.u8();
+        int id = r.uint(4);
+        int columns = r.uint(2);
+        int params = r.uint(2);
+        if (r.short) {
+            return this.malformed(statement);
+        }
+        // What the values and the columns are: read again with each run.
+        foreach ([params, columns] as count) {
+            for (int i = 0; i < count; i++) {
+                discard try this.receive();
+            }
+            if (count > 0 && !this.is_end(try this.receive())) {
+                return this.malformed(statement);
+            }
+        }
+        cached made = new cached(statement, id, params, this.clock);
+        if (this.cache.length < CACHE_SIZE) {
+            this.cache.push(made);
+            return made;
+        }
+        // Drop the statement used longest ago to make room.
+        int least = this.clock;
+        foreach (this.cache as c) {
+            if (c.used < least) {
+                least = c.used;
+            }
+        }
+        foreach (this.cache as i => c) {
+            if (c.used == least) {
+                this.ahead += u24(5) + u8(0) + u8(COM_STMT_CLOSE) + u32(c.id);
+                discard this.cache[i] = made;
+                break;
+            }
+        }
+        return made;
+    }
+
+    // A statement goes to the server with its values written in it, and nothing
+    // is prepared there, unless a block says so with `prep`.
+    public fn writes_values(): bool {
+        return true;
+    }
+
+    public fn depth(): int {
+        return this.status & IN_TRANSACTION;
+    }
+
+    // Sends one statement; its answer comes next, in the binary form or not.
+    fn ask(string statement, array<sql.value> params): !bool {
+        cached|error prepared = this.prepare(statement);
+        if (prepared is error) {
+            if (prepared is sql.sql_error && prepared.code == ER_UNSUPPORTED_PS && params.is_empty()) {
+                // A statement that the server does not prepare, such as
+                // `use` or `lock tables`: sent as text, like `exec`'s.
+                try this.command(COM_QUERY, statement.bytes());
+                return false;
+            }
+            return prepared;
+        }
+        if (prepared.params != params.length) {
+            return this.trouble(statement, CR_UNKNOWN, "the SQL wants {prepared.params} values for its `?` parameters, but {params.length} were given");
+        }
+        array<bytes> body = [u32(prepared.id), u8(0), u32(1)];
+        if (!params.is_empty()) {
+            array<byte> nulls = [];
+            for (int i = 0; i < (params.length + 7) / 8; i++) {
+                nulls.push(byte(0));
+            }
+            array<bytes> kinds = [];
+            array<bytes> values = [];
+            foreach (params as i => p) {
+                if (p is int) {
+                    kinds.push(u16(T_LONGLONG));
+                    values.push(i64(p));
+                } elseif (p is float) {
+                    if (p.is_finite()) {
+                        kinds.push(u16(T_DOUBLE));
+                        values.push(double_bytes(p));
+                    } else {
+                        // MySQL stores neither an infinity nor a NaN.
+                        kinds.push(u16(T_NULL));
+                        discard nulls[i / 8] = byte(int(nulls.get(i / 8) ?? 0) | (1 << (i % 8)));
+                    }
+                } elseif (p is string) {
+                    kinds.push(u16(T_VAR_STRING));
+                    values.push(lenenc(p.bytes().length) + p.bytes());
+                } elseif (p is bytes) {
+                    kinds.push(u16(T_BLOB));
+                    values.push(lenenc(p.length) + p);
+                } elseif (p is bool) {
+                    kinds.push(u16(T_TINY));
+                    values.push(u8(p ? 1 : 0));
+                } elseif (p is decimal) {
+                    // Its digits, which the server reads exactly.
+                    bytes digits = string(p).bytes();
+                    kinds.push(u16(T_NEWDECIMAL));
+                    values.push(lenenc(digits.length) + digits);
+                } elseif (p is time.date) {
+                    kinds.push(u16(T_DATE));
+                    values.push(u8(4) + u16(p.year) + u8(p.month) + u8(p.day));
+                } elseif (p is time.clock_time) {
+                    kinds.push(u16(T_TIME));
+                    values.push(u8(12) + u8(0) + u32(0) + u8(p.hour) + u8(p.minute) + u8(p.second) + u32(p.nanosecond / 1000));
+                } elseif (p is time.datetime) {
+                    kinds.push(u16(T_DATETIME));
+                    values.push(stamp_bytes(p));
+                } elseif (p is time.instant) {
+                    // In UTC, the connection's time zone.
+                    kinds.push(u16(T_DATETIME));
+                    values.push(stamp_bytes(p.in_zone(time.utc())));
+                } else {
+                    kinds.push(u16(T_NULL));
+                    discard nulls[i / 8] = byte(int(nulls.get(i / 8) ?? 0) | (1 << (i % 8)));
+                }
+            }
+            body.push(bytes.of(nulls));
+            body.push(u8(1));
+            body.push(kinds.join(b""));
+            body.push(values.join(b""));
+        }
+        try this.command(COM_STMT_EXECUTE, body.join(b""));
+        return true;
+    }
+
+    fn send_command(sql.command c): !bool {
+        if (!c.as_text) {
+            return try this.ask(c.sql, c.values);
+        }
+        try this.command(COM_QUERY, c.sql.bytes());
+        return false;
+    }
+
+    // Runs one statement and reads all its rows, as one list of values, one
+    // row after another. A procedure's call ends with one more answer, and may
+    // give several: the first is kept.
+    public fn read(sql.command c): !sql.raw_rows {
+        answer a = try this.read_answer(c.sql, try this.send_command(c));
+        try this.skip_more(c.sql, a.more);
+        return new sql.raw_rows(a.names, a.values, a.changed, a.last);
+    }
+
+    // The same for every answer with rows.
+    public fn read_all(sql.command c): !array<sql.raw_rows> {
+        bool binary = try this.send_command(c);
+        array<sql.raw_rows> out = [];
+        while (true) {
+            answer a = try this.read_answer(c.sql, binary);
+            if (!a.names.is_empty()) {
+                out.push(new sql.raw_rows(a.names, a.values, a.changed, a.last));
+            }
+            if (!a.more) {
+                return out;
+            }
+        }
+    }
+
+    public fn open(sql.command c): !sql.row_source {
+        reading g = try this.start_answer(c.sql, try this.send_command(c));
+        if (g.done) {
+            try this.skip_more(c.sql, g.out.more);
+        }
+        return new rows(new user(this), g);
+    }
+
+    fn skip_more(string statement, bool more): !void {
+        while (more) {
+            reading g = try this.start_answer(statement, true);
+            if (!g.done) {
+                g.skip = true;
+                try this.read_rows(g, -1);
+            }
+            more = g.out.more;
+        }
+    }
+
+    // A value as a MySQL literal: text in single quotes, bytes as `X'…'`,
+    // `bool` as 1 or 0.
+    public fn quote(sql.value v): string {
+        if (v is string) {
+            string doubled = v.replace("'", "''");
+            if ((this.status & NO_BACKSLASH_ESCAPES) != 0) {
+                // The server's `sql_mode` takes `\` for itself.
+                return v.contains("\u{0}") ? "cast(X'" + sql.hex(v.bytes()) + "' as char)" : "'" + doubled + "'";
+            }
+            return "'" + doubled.replace("\\", "\\\\").replace("\u{0}", "\\0").replace("\n", "\\n").replace("\r", "\\r").replace("\u{1a}", "\\Z") + "'";
+        }
+        if (v is bytes) {
+            return "X'" + sql.hex(v) + "'";
+        }
+        if (v is bool) {
+            return v ? "1" : "0";
+        }
+        if (v is null) {
+            return "NULL";
+        }
+        if (v is float && !v.is_finite()) {
+            // MySQL stores neither an infinity nor a NaN.
+            return "NULL";
+        }
+        if (v is decimal) {
+            return string(v);
+        }
+        ?string as_text = sql.written(v);
+        if (as_text is string) {
+            return "'" + as_text + "'";
+        }
+        return sql.text(v);
+    }
+
+    // From here on the connection goes back to the pool when it closes.
+    fn pooled(string key, string home) {
+        this.pool_key = key;
+        this.home = home;
+    }
+
+    // As it was when it was opened: no transaction, no settings of its own, no
+    // statements, the first database.
+    fn like_new(): !void {
+        try this.command(COM_RESET_CONNECTION, b"");
+        discard try this.read_answer("", false);
+        this.cache = [];
+        this.ahead = b"";
+        if (this.home != "") {
+            try this.command(COM_INIT_DB, this.home.bytes());
+            discard try this.read_answer("", false);
+        }
+        try this.exec(UTC);
+    }
+
+    fn ping(): !void {
+        try this.command(COM_PING, b"");
+        discard try this.read_answer("", false);
+    }
+
+    // Gives the connection to the pool; false when it stays here.
+    fn give_back(): bool {
+        if (this.pool_key == "" || this.lost || this.like_new() is error) {
+            return false;
+        }
+        array<int> parts = link.link_parts(this.plain, this.secure);
+        array<string> all = [string(this.status), string(time.monotonic().to_nanos())];
+        foreach (parts as n) {
+            all.push(string(n));
+        }
+        if (link.keep(this.pool_key, all.join(" ") + " " + this.version)) {
+            return true;
+        }
+        // No room: it closes as any other.
+        link.link_take(this.plain, this.secure, parts);
+        return false;
+    }
+
+    // What the server had said to the connection that this one goes on as.
+    fn goes_on(int status, string version) {
+        this.status = status;
+        this.version = version;
+    }
+
+    destruct {
+        if (!this.give_back() && !this.lost) {
+            this.sequence = 0;
+            discard this.send(u8(COM_QUIT));
+        }
+    }
+}
+
+// Connects as `connect` does, but goes on with a connection that an earlier
+// `reuse` with the same options gave back, when there is one; closing gives it
+// back (up to 16 for each options, for any thread), so a server that opens the
+// database for each request signs in only once a connection. One that is given
+// back is as it was at first: without a transaction, with its first database
+// and no settings that a statement made.
+public fn reuse(options o): !database {
+    string key = [o.user, o.password, o.database, o.host, string(o.port), o.socket, string(o.timeout.to_nanos()), string(o.tls), o.tls_ca].map(fn(string x) => x.replace("|", "||")).join(" | ");
+    while (true) {
+        array<string> kept = link.kept(key).split(" ");
+        array<int> n = [];
+        foreach (kept as i => x) {
+            // A connection in TLS has five parts and another one, and the
+            // version of the server comes last.
+            if (i < (o.tls && o.socket == "" ? 7 : 3)) {
+                n.push(int.parse(x) is int ? try int.parse(x) : 0);
+            }
+        }
+        if (n.length < 3) {
+            break;
+        }
+        database db = kept_connection(o, n.slice(2));
+        db.goes_on(n[0], kept.slice(n.length).join(" "));
+        // The server may have ended one that waited for long.
+        if (time.monotonic().to_nanos() - n[1] > 1000000000 && db.ping() is error) {
+            continue;
+        }
+        db.pooled(key, o.database);
+        return db;
+    }
+    database db = try connect(o);
+    db.pooled(key, o.database);
+    return db;
+}
+
+fn kept_connection(options o, array<int> parts): database {
+    if (parts.length > 1) {
+        return new database(null, tls.taken(parts, o.host, o.timeout), true, 0);
+    }
+    return new database(new net.connection(parts.get(0) ?? 0), null, o.socket != "", 0);
+}
+
+// A `timestamp` column holds a moment, which the server writes in the
+// connection's time zone: UTC here, so it is read and sent as a
+// `time.instant` without a guess.
+const string UTC = "set time_zone = '+00:00'";
+
+// Connects to a server and signs in.
+public fn connect(options o): !database {
+    string where = o.socket != "" ? o.socket : o.host + ":" + string(o.port);
+    net.connection|error tcp = o.socket != "" ? net.connect_unix(o.socket, o.timeout) : net.connect_tcp(o.host, o.port, o.timeout);
+    if (tcp is error) {
+        return sql.sql_error(sql: "", code: CR_CONNECTION, message: "cannot connect to the MySQL server at " + where + ": " + tcp.message);
+    }
+    tcp.set_timeout(o.timeout);
+    message|error hello = read_message(tcp, null);
+    if (hello is error) {
+        return sql.sql_error(sql: "", code: CR_SERVER_LOST, message: "the MySQL server at " + where + " did not greet: " + hello.message);
+    }
+    if (int(hello.body.get(0) ?? 0) == 255) {
+        // The server refuses this computer or has too many connections.
+        reader r = new reader(hello.body);
+        discard r.u8();
+        int code = r.uint(2);
+        return sql.sql_error(sql: "", code: code, message: loose(r.rest()));
+    }
+    greeting g = try greeting_of(hello.body);
+    if (!o.tls || o.socket != "") {
+        // What goes over a Unix socket stays on this computer.
+        database db = new database(move tcp, null, o.socket != "", hello.next);
+        try db.sign_in(o with { tls: false }, g);
+        try db.exec(UTC);
+        return db;
+    }
+    if ((g.can & CLIENT_SSL) == 0) {
+        return sql.sql_error(sql: "", code: CR_SSL, message: "the MySQL server at " + where + " does not speak TLS");
+    }
+    // The start of the answer in the clear says that TLS follows; the
+    // whole answer comes after it, encrypted.
+    bytes ask = answer_head(o);
+    if (e = tcp.write_bytes(u24(ask.length) + u8(hello.next) + ask) is) {
+        error: return sql.sql_error(sql: "", code: CR_SERVER_LOST, message: "the connection to the MySQL server was lost: " + e.message);
+        default: {}
+    }
+    tls.connection|error secure = tls.upgrade(move tcp, o.host, o.timeout, o.tls_ca);
+    if (secure is error) {
+        return sql.sql_error(sql: "", code: CR_SSL, message: secure.message);
+    }
+    database db = new database(null, move secure, true, (hello.next + 1) & 255);
+    try db.sign_in(o, g);
+    try db.exec(UTC);
+    return db;
+}

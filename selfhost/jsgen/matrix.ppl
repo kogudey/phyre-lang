@@ -1,0 +1,118 @@
+// Matrices (section 5.17) in JavaScript: the record of `std.matrix`, whose elements,
+// operators and methods are worked out here. See `sema/matrix.ppl`.
+import sema.hir.{hx, plc, X_BUILTIN};
+import sema.matrix;
+import sema.matrix.{ROWS, COLS, CELLS};
+import jsgen.expr.{operands, operands_in, in_order, simple};
+import jsgen.gen.{gen, conv, copy_of, field_js, rec_js, zero_of};
+import jsgen.place.{steps, own_place, place_temps, place_ty};
+import jsgen.prim.{binop};
+
+fn is_at(gen g, int x): bool {
+    hx e = g.h(x);
+    return e.k == X_BUILTIN && e.s == "mat_at";
+}
+
+// Field `i` of the matrix `c` of type `t`.
+fn part(gen g, string c, int t, int i): string {
+    return "{c}." + field_js(g, g.t.get(g.t.based(t)).a, i);
+}
+
+fn sizes(gen g, string c, int t): string {
+    return part(g, c, t, ROWS) + ", " + part(g, c, t, COLS);
+}
+
+fn made(gen g, int t, string rows, string cols, string cells): string {
+    return "new " + rec_js(g, g.t.get(g.t.based(t)).a) + "({rows}, {cols}, {cells})";
+}
+
+// `m[i, j]`, where `x.a` is the field `cells` of `m`.
+fn read(gen g, hx x, string at): string {
+    int m = g.h(x.a).a;
+    int t = g.h(m).ty;
+    array<int> ij = g.h(x.b).xs;
+    array<string> v = operands(g, [m, ij.get(0) ?? -1, ij.get(1) ?? -1]);
+    string c0 = v.get(0) ?? "";
+    string c = simple(c0) ? c0 : g.keep(c0);
+    return part(g, c, t, CELLS) + "[$mat_at(" + (v.get(1) ?? "") + ", " + (v.get(2) ?? "") + ", " + sizes(g, c, t) + ", {at})]";
+}
+
+// The matrix at place `p`, whose numbers are its own then.
+fn own(gen g, int p, steps st): string {
+    int t = place_ty(g, p);
+    string m = own_place(g, p, st);
+    string cells = part(g, m, t, CELLS);
+    g.emit("if ({cells}.$) {cells} = " + copy_of(g, cells, g.t.array_t(matrix.held(g.b.c, t))) + ";");
+    return m;
+}
+
+// `m[i, j]` for a write; `x` is its place, and `i` and `j` are next.
+fn spot(gen g, plc x, steps st): string {
+    int p = g.b.pl(x.a).a;
+    int t = place_ty(g, p);
+    string m = own(g, p, st);
+    string i = st.next();
+    string j = st.next();
+    string at = g.keep("$mat_at({i}, {j}, " + sizes(g, m, t) + ", {st.at})");
+    return part(g, m, t, CELLS) + "[{at}]";
+}
+
+// `set_row` and `set_column`; `e.a` is the place of the field `cells`.
+fn set(gen g, hx e): string {
+    int p = g.b.pl(e.a).a;
+    int t = place_ty(g, p);
+    steps st = new steps(g.at(e), 0);
+    place_temps(g, p, st);
+    array<string> v = [];
+    foreach (operands_in(g, e.xs, in_order(2), [true, true]) as c) {
+        v.push(simple(c) ? c : g.keep(c));
+    }
+    string m = own(g, p, st);
+    g.emit("$mat_set(" + part(g, m, t, CELLS) + ", " + sizes(g, m, t) + ", " + v.join(", ") + ", " + (e.s == "mat_set_row") + ", " + g.at(e) + ");");
+    return "undefined";
+}
+
+fn builtin(gen g, hx e, string at): string {
+    array<string> v = operands(g, e.xs);
+    string v0 = v.get(0) ?? "";
+    string v1 = v.get(1) ?? "";
+    if (e.s == "mat_zero") {
+        string r = simple(v0) ? v0 : g.keep(v0);
+        string c = simple(v1) ? v1 : g.keep(v1);
+        return made(g, e.ty, r, c, "$mat_zero({r}, {c}, " + zero_of(g, matrix.held(g.b.c, e.ty)) + ", {at})");
+    }
+    string m = simple(v0) ? v0 : g.keep(v0);
+    if (e.s == "mat_of") {
+        return made(g, e.ty, "{m}.length", "({m}.length ? {m}[0].length : 0)", "$mat_of({m}, {at})");
+    }
+    int t = g.h(e.xs.first() ?? -1).ty;
+    string cells = part(g, m, t, CELLS);
+    string size = sizes(g, m, t);
+    if (e.s == "mat_turn") {
+        return made(g, e.ty, part(g, m, t, COLS), part(g, m, t, ROWS), "$mat_turn({cells}, {size})");
+    } elseif (e.s == "mat_row" || e.s == "mat_column") {
+        return "$mat_line({cells}, {size}, {v1}, " + (e.s == "mat_row") + ", {at})";
+    }
+    // `a.dot(b)`: each number adds up its products from the first to the last.
+    string b = simple(v1) ? v1 : g.keep(v1);
+    int bt = g.h(e.xs.last() ?? -1).ty;
+    int r = matrix.held(g.b.c, e.ty);
+    string out = g.tmp();
+    string i = g.tmp();
+    string j = g.tmp();
+    string l = g.tmp();
+    string sum = g.tmp();
+    string n = part(g, m, t, ROWS);
+    string k = part(g, m, t, COLS);
+    string w = part(g, b, bt, COLS);
+    string x = conv(g, "{cells}[{i} * {k} + {l}]", matrix.held(g.b.c, t), r);
+    string y = conv(g, part(g, b, bt, CELLS) + "[{l} * {w} + {j}]", matrix.held(g.b.c, bt), r);
+    g.emit("if (" + part(g, b, bt, ROWS) + " !== {k}) $mat_dot_fail({size}, " + sizes(g, b, bt) + ", {at});");
+    g.emit("{out} = [];");
+    g.emit("for ({i} = 0; {i} < {n}; {i}++) for ({j} = 0; {j} < {w}; {j}++) \{");
+    g.emit("  {sum} = " + zero_of(g, r) + ";");
+    g.emit("  for ({l} = 0; {l} < {k}; {l}++) {sum} = " + binop(g, "+", r, sum, binop(g, "*", r, x, y, at), at) + ";");
+    g.emit("  {out}.push({sum});");
+    g.emit("}");
+    return made(g, e.ty, n, w, out);
+}

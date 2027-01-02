@@ -1,0 +1,87 @@
+// Who can sign in: customers and admins.
+import shop_data.store;
+import std.password;
+import std.random;
+import std.sql;
+import std.time;
+import std.types.{email, human_name};
+
+public record account {
+    int id;
+    string email;
+    string name;
+    bool is_admin;
+}
+
+// Somebody has signed up with this address already.
+public error record email_taken {}
+
+// A password is kept as what Argon2 makes of it, so nobody can read it here.
+public fn sign_up(sql.connection db, email address, human_name name, string secret, bool is_admin = false): !int {
+    if (try db.get(<:sql select count(*) from account where lower(email) = lower(:address) :>) > 0) {
+        return email_taken(message: "there is an account with this e-mail address already");
+    }
+    string kept = password.hash(secret);
+    sql.done d = try db.run(<:sql
+        insert into account (email, name, password, is_admin) values (:address, :name, :kept, :is_admin)
+    :>);
+    return store.id_of(d);
+}
+
+// What is compared when nobody has the address, so that the answer takes as long: made of
+// a random text that was thrown away.
+const string NOBODY = "$argon2id$v=19$m=19456,t=2,p=1$WeXnj+zdh1Y5ogoBz26+Hg$x0+LhQ5RAOIiPmhzpgfx8cGh/DoOtJGBEjVt4TaMKtk";
+
+// Null when the address or the password is wrong; which of them it was stays untold.
+public fn sign_in(sql.connection db, string address, string secret): !?account {
+    string low = address.trim().lower();
+    auto found = try db.fetch_one(<:sql
+        select id, email, name, password, is_admin from account where lower(email) = :low
+    :>);
+    bool right = password.verify(secret, found?.password ?? NOBODY);
+    if (found is null || !right) {
+        return null;
+    }
+    return account(id: found.id, email: found.email, name: found.name, is_admin: found.is_admin);
+}
+
+public fn by_id(sql.connection db, int id): !?account {
+    auto found = try db.fetch_one(<:sql select id, email, name, is_admin from account where id = :id :>);
+    return found is null ? null : account(id: found.id, email: found.email, name: found.name, is_admin: found.is_admin);
+}
+
+// Makes an admin when there is none, and gives the password, which is shown once.
+public fn first_admin(sql.connection db, email address): !?string {
+    if (try db.get(<:sql select count(*) from account where is_admin :>) > 0) {
+        return null;
+    }
+    string secret = random.token(12);
+    discard try sign_up(db, address, human_name("Admin"), secret, is_admin: true);
+    return secret;
+}
+
+public record customer {
+    int id;
+    string name;
+    string email;
+    time.datetime joined;
+    int purchases;
+    // In cents, without what was cancelled.
+    int spent;
+}
+
+// The customers, those who spent most first.
+public fn customers(sql.connection db, string search = ""): !array<customer> {
+    string text = search.trim();
+    auto all = try db.fetch_all(<:sql
+        select a.id, a.name, a.email, a.joined,
+            count(p.id) as purchases, coalesce(sum(p.total), 0) as spent
+        from account a
+        left join purchase p on p.account_id = a.id and p.status <> 'cancelled'
+        where not a.is_admin
+        %if (text != "") { and (a.name like '%' || :text || '%' or a.email like '%' || :text || '%') }
+        group by a.id, a.name, a.email, a.joined
+        order by spent desc, a.name
+    :>);
+    return all.map(fn(accounts_customers_block c) => customer(id: c.id, name: c.name, email: c.email, joined: c.joined, purchases: c.purchases, spent: c.spent));
+}

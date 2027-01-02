@@ -1,0 +1,1334 @@
+// std.ui.between: the values between two values of a property, as the
+// specifications say for each: what a transition shows on its way.
+//
+// Both are values after the cascade, as `css.value_in` gives them, and what comes
+// out can be set as a declaration. Values with nothing between them give null.
+
+import std.math;
+import std.ui.css;
+import std.ui.css.{kind, property, unit, value};
+import std.ui.css_color;
+import std.ui.css_math;
+import std.ui.css_read;
+import std.ui.css_table;
+import std.ui.paths;
+
+// Whether nothing is ever between two values of it, however they are written.
+const set<string> NEVER = set(
+    "transition-property",
+    "transition-duration",
+    "transition-timing-function",
+    "transition-delay",
+    "transition-behavior",
+    "direction",
+    "writing-mode",
+    "text-orientation",
+    "unicode-bidi",
+    "contain",
+    "container-name",
+    "container-type",
+    "will-change",
+    "position-area",
+    "grid-template-areas",
+    "counter-reset",
+    "counter-set",
+    "counter-increment",
+    "content",
+    "quotes",
+    "font-family",
+    "font-feature-settings",
+    "font-variant-alternates",
+    "background-image",
+    "mask-image",
+    "border-image-source",
+    "list-style-image",
+    "cursor",
+    "animation-name",
+    "overflow-clip-margin",
+);
+
+// Properties whose numbers are whole.
+const set<string> WHOLE = set("z-index", "order", "column-count", "orphans", "widows", "line-clamp", "-webkit-line-clamp", "grid-row-start", "grid-row-end", "grid-column-start", "grid-column-end", "hyphenate-limit-chars");
+
+// Lists that go on from their start when the other is longer.
+const set<string> REPEATED = set("background-position-x", "background-position-y", "background-size", "mask-position", "mask-size");
+
+// Whether a transition never changes it, however it is asked for.
+public fn is_fixed(property p): bool {
+    string name = css.name_of(p);
+    return name.starts_with("transition-") || name.starts_with("animation-") || name == "direction" || name == "writing-mode" || name == "text-orientation" || name == "will-change" || name == "contain" || name.starts_with("container-") || name == "unicode-bidi";
+}
+
+// What is shown between two values that have nothing between them, where a style
+// asks for that: the first until half of the way, but what is not shown at one end
+// is shown until there.
+public fn turning(property p, value a, value b, float t): value {
+    if (p == property.display || p == property.visibility || p == property.content_visibility) {
+        string none = p == property.visibility ? "" : (p == property.display ? "none" : "hidden");
+        value shown = p == property.visibility ? css.word("visible") : (a.word == none ? b : a);
+        if (a == shown || b == shown) {
+            return t <= 0.0 ? a : (t >= 1.0 ? b : shown);
+        }
+    }
+    return t < 0.5 ? a : b;
+}
+
+// `by_word` is whether `interpolate-size` lets a size go to and from a word such as `auto`.
+public fn of(property p, value a, value b, float t, bool by_word = false): ?value {
+    string name = css.name_of(p);
+    if (a == b && t != css_math.SUM) {
+        return a;
+    }
+    if (NEVER.has(name)) {
+        return null;
+    }
+    if (name ==) {
+        "transform": return transforms(a, b, t);
+        "translate": return moved(a, b, t);
+        "scale": return scaled(a, b, t);
+        "rotate": return turned(a, b, t);
+        "filter", "backdrop-filter": return filters(a, b, t);
+        "box-shadow", "text-shadow": return shadows(a, b, t, name == "box-shadow");
+        "clip-path", "shape-outside", "offset-path": return shapes(a, b, t, name);
+        "clip": return parts(a, b, t);
+        "transform-origin", "perspective-origin", "object-position", "offset-position", "offset-anchor": return places(css.pieces(a), css.pieces(b), t);
+        "aspect-ratio": return ratios(a, b, t);
+        "font-variation-settings": return axes(a, b, t);
+        "font-weight": {
+            ?value v = one(a, b, t);
+            return v is value ? css.number((v.number.clamp(1.0, 1000.0) + 0.5).floor()) : null;
+        }
+        "font-stretch": return wide(a) is float && wide(b) is float ? css.percent(not_below(css_math.mix(wide(a) ?? 0.0, wide(b) ?? 0.0, t), 0.0)) : null;
+        "font-style": return leans(a, b, t);
+        "letter-spacing", "word-spacing", "vertical-align": return one(plain_zero(a), plain_zero(b), t);
+        "text-indent": {
+            // With its words in one order.
+            fn(value): value sorted = fn(value v) => css.whole(css_table.chain(css.pieces(v).filter(fn(value p) => p.kind != kind.word), ["hanging", "each-line"].filter(fn(string w) => css.pieces(v).contains(css.word(w))).map(fn(string w) => css.word(w))));
+            return parts(sorted(a), sorted(b), t);
+        }
+        "border-image-slice", "border-image-width", "border-image-outset": return sides(a, b, t);
+        "grid-template-rows", "grid-template-columns": {
+            // What fills up by itself has nothing between.
+            ?array<value> all = fills(a) || fills(b) ? null : tracks(css.pieces(a), css.pieces(b), t);
+            return all is array<value> ? css.whole(all) : null;
+        }
+        "opacity", "shape-image-threshold": {
+            ?value v = one(part(a), part(b), t);
+            return v is value ? css.number(v.number.clamp(0.0, 1.0)) : null;
+        }
+        "border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius", "border-spacing": {
+            array<value> x = css.pieces(a);
+            array<value> y = css.pieces(b);
+            if (x.length != y.length) {
+                x = x.length == 1 ? css_table.chain(x, x) : x;
+                y = y.length == 1 ? css_table.chain(y, y) : y;
+            }
+            ?value v = parts(css.list(x), css.list(y), t);
+            return v is value ? css.whole(css.pieces(v).map(fn(value q) => css_math.at_least(q, 0.0, unit.px))) : null;
+        }
+        "offset-rotate": {
+            fn(value): array<value> read = fn(value v): array<value> {
+                array<value> ps = css.pieces(v);
+                array<value> words = ps.filter(fn(value p) => p.kind == kind.word);
+                value turn = ps.find(fn(value p) => p.kind != kind.word) ?? css.length(0.0, unit.deg);
+                bool back = words.contains(css.word("reverse"));
+                return css_table.chain(words.is_empty() ? [] : [css.word("auto")], [back ? css.length(turn.number + 180.0, unit.deg) : turn]);
+            };
+            ?array<value> all = each(read(a), read(b), t);
+            return all is array<value> ? css.whole(all) : null;
+        }
+        default: {}
+    }
+    if (REPEATED.has(name)) {
+        return repeated(a, b, t, name);
+    }
+    string syntax = css_table.syntax_of(name);
+    if (syntax.contains("<size>") && (css_math.is_size_call(a) || css_math.is_size_call(b) || by_word && css_math.is_amount(a) != css_math.is_amount(b))) {
+        return css_math.between_sizes(a, b, t);
+    }
+    if (WHOLE.has(name)) {
+        float least = syntax.contains("[1,∞]") ? 1.0 : (syntax.contains("[0,∞]") ? 0.0 : -1.0e15);
+        ?value v = parts(a, b, t);
+        return v is value ? css.whole(css.pieces(v).map(fn(value q) => q.kind == kind.length && q.unit == unit.number ? css.number(not_below((q.number + 0.5).floor(), least)) : q)) : null;
+    }
+    ?value v = parts(a, b, t);
+    if (v is value && (syntax.contains("[0,∞]") || syntax.contains("<size>") || syntax.contains("<line-width>"))) {
+        return css.whole(css.pieces(v).map(fn(value q) => css_math.is_amount(q) ? css_math.at_least(q, 0.0, css_math.type_of(q) == "number" ? unit.number : unit.px) : q));
+    }
+    return v;
+}
+
+// What `animation-composition` makes of the value of a keyframe over the one that is
+// there without it: the sum of both, and with `joins` a list of both one after
+// another where it is one. Where there is no sum it is the value alone.
+public fn over(property p, value under, value v, bool joins, bool by_word = false): value {
+    string name = css.name_of(p);
+    if (NEVER.has(name) || is_fixed(p) || v.word == "auto" && v.kind == kind.word) {
+        return v;
+    }
+    fn(value): bool none = fn(value q) => q.kind == kind.word && q.word == "none" || q.kind == kind.shadow && q.color == 0 && q.others.is_empty();
+    if (["transform", "filter", "backdrop-filter", "box-shadow", "text-shadow"].contains(name)) {
+        if (none(under) || none(v)) {
+            return none(v) ? under : v;
+        }
+        array<value> x = css.pieces(under);
+        array<value> y = css.pieces(v);
+        if (!joins) {
+            ?value sum = name == "transform" ? piled(x, y) : (name.ends_with("shadow") ? shadows(under, v, css_math.SUM, name == "box-shadow") : heaped(x, y));
+            if (sum is value) {
+                return sum;
+            }
+        }
+        return css.whole(css_table.chain(name.ends_with("shadow") ? css_table.chain(x, [css.mark(",")]) : x, y));
+    }
+    if (name == "scale") {
+        array<value> x = whole_scale(under);
+        array<value> out = [];
+        foreach (whole_scale(v) as i => q) {
+            float a = css_math.at(x.get(i) ?? css.number(1.0), 1.0);
+            float b = css_math.at(q, 1.0);
+            out.push(css.number(joins ? a * b : a + b - 1.0));
+        }
+        return css.list(out);
+    }
+    if ((none(under) || none(v)) && name != "translate" && name != "rotate") {
+        return v;
+    }
+    return of(p, under, v, css_math.SUM, by_word) ?? v;
+}
+
+fn whole_scale(value v): array<value> {
+    array<value> ps = v.word == "none" ? [] : css.pieces(v).map(fn(value p) => part(p));
+    value x = ps.get(0) ?? css.number(1.0);
+    return [x, ps.get(1) ?? x, ps.get(2) ?? css.number(1.0)];
+}
+
+// The sums of functions of `transform`, one by one, where they are of a kind.
+fn piled(array<value> x, array<value> y): ?value {
+    array<value> out = [];
+    int n = x.length > y.length ? x.length : y.length;
+    for (int i = 0; i < n; i++) {
+        ?value p = x.get(i);
+        ?value q = y.get(i);
+        if (p is null || q is null) {
+            out.push(p ?? q ?? css.word("none"));
+            continue;
+        }
+        string name = family(p.word, q.word);
+        if (name == "" || name == "matrix") {
+            return null;
+        }
+        if (name.starts_with("scale")) {
+            array<value> a = three(p, 1.0);
+            array<value> sums = [];
+            foreach (three(q, 1.0) as k => v) {
+                sums.push(css.number(css_math.at(part(v), 1.0) + css_math.at(part(a.get(k) ?? css.number(1.0)), 1.0) - 1.0));
+            }
+            out.push(css.call("scale3d", commas(sums)));
+            continue;
+        }
+        ?value made = step(p, q, css_math.SUM);
+        if (made is null) {
+            return null;
+        }
+        out.push(made);
+    }
+    return css.whole(out);
+}
+
+// The same for `filter`.
+fn heaped(array<value> x, array<value> y): ?value {
+    array<value> out = [];
+    int n = x.length > y.length ? x.length : y.length;
+    for (int i = 0; i < n; i++) {
+        ?value p = x.get(i);
+        ?value q = y.get(i);
+        if (p is null || q is null) {
+            out.push(p ?? q ?? css.word("none"));
+            continue;
+        }
+        if (p.word != q.word || p.kind != kind.call) {
+            return null;
+        }
+        if (p.word == "drop-shadow") {
+            out.push(css.call(p.word, shadow(p.parts, q.parts, css_math.SUM, 3)));
+            continue;
+        }
+        if (["brightness", "contrast", "opacity", "saturate"].contains(p.word)) {
+            fn(value): float amount = fn(value f) => css_math.at(part(f.parts.first() ?? css.number(1.0)), 1.0);
+            float sum = amount(p) + amount(q) - 1.0;
+            out.push(css.call(p.word, [css.number(p.word == "opacity" && sum > 1.0 ? 1.0 : sum)]));
+            continue;
+        }
+        value usual = p.word == "blur" ? css.px(0.0) : (p.word == "hue-rotate" ? css.length(0.0, unit.deg) : css.number(1.0));
+        value sum = one(part(p.parts.first() ?? usual), part(q.parts.first() ?? usual), css_math.SUM) ?? usual;
+        out.push(css.call(p.word, [p.word != "blur" && p.word != "hue-rotate" && sum.number > 1.0 ? css.number(1.0) : sum]));
+    }
+    return css.whole(out);
+}
+
+fn not_below(float v, float least): float {
+    return v < least ? least : v;
+}
+
+// ---- values one after another ----
+
+// Two values of the same shape, part by part.
+fn parts(value a, value b, float t): ?value {
+    if (a.kind == kind.list || b.kind == kind.list) {
+        ?array<value> all = each(css.pieces(a), css.pieces(b), t);
+        return all is array<value> ? css.whole(all) : null;
+    }
+    return one(a, b, t);
+}
+
+fn each(array<value> a, array<value> b, float t): ?array<value> {
+    if (a.length != b.length) {
+        return null;
+    }
+    array<value> out = [];
+    foreach (a as i => x) {
+        ?value v = one(x, b.get(i) ?? x, t);
+        if (v is null) {
+            return null;
+        }
+        out.push(v);
+    }
+    return out;
+}
+
+fn one(value a, value b, float t): ?value {
+    if (a.kind == kind.color && b.kind == kind.color) {
+        return color(a, b, t);
+    }
+    if (css_math.is_amount(a) && css_math.is_amount(b)) {
+        return css_math.asks_anchor(a) || css_math.asks_anchor(b) ? null : css_math.between(a, b, t);
+    }
+    if (a == b && t != css_math.SUM) {
+        return a;
+    }
+    if (a.kind == kind.call && b.kind == kind.call && a.word == b.word) {
+        ?array<value> all = each(a.parts, b.parts, t);
+        return all is array<value> ? css.call(a.word, all) : null;
+    }
+    if (a.kind == kind.names && b.kind == kind.names) {
+        return t < 0.5 ? a : b;
+    }
+    return a == b ? a : null;
+}
+
+// Colors that were written in the ways of old are mixed as numbers of red, green
+// and blue, others as they look.
+public fn color(value a, value b, float t): value {
+    if (t == css_math.SUM) {
+        css_color.ink x = css_color.exact_ink(a);
+        css_color.ink y = css_color.exact_ink(b);
+        // Each part times how much covers, one after another.
+        float all = (x.alpha + y.alpha).clamp(0.0, 1.0);
+        fn(float, float): float part = fn(float p, float q) => all == 0.0 ? 0.0 : (p * x.alpha + q * y.alpha) / all;
+        return css.argb(css_color.to_int(css_color.ink(space: x.space, a: part(x.a, y.a), b: part(x.b, y.b), c: part(x.c, y.c), alpha: all)));
+    }
+    bool newer = css_color.is_newer(a) || css_color.is_newer(b);
+    css_color.ink c = css_color.between(css_color.exact_ink(a), css_color.exact_ink(b), t, css_color.way(space: newer ? "oklab" : "srgb"));
+    if (c.alpha > 1.0) {
+        // What is over all of it makes the color stronger.
+        c.a *= c.alpha;
+        c.b *= c.alpha;
+        c.c *= c.alpha;
+    }
+    c.alpha = c.alpha.clamp(0.0, 1.0);
+    value out = css.argb(css_color.to_int(c));
+    if (newer) {
+        out.parts = [css.call(c.space, [css.number(c.a), css.number(c.b), css.number(c.c), css.number(c.alpha), css.number(float(c.missing))])];
+    }
+    return out;
+}
+
+fn sides(value a, value b, float t): ?value {
+    fn(value): bool filled = fn(value v) => css.pieces(v).contains(css.word("fill"));
+    if (filled(a) != filled(b)) {
+        return null;
+    }
+    fn(value): array<value> four = fn(value v) => paths.four(css.pieces(v).filter(fn(value p) => p != css.word("fill")));
+    ?array<value> all = each(four(a), four(b), t);
+    if (all is null) {
+        return null;
+    }
+    array<value> out = all.map(fn(value q) => css_math.at_least(q, 0.0, css_math.type_of(q) == "number" ? unit.number : unit.px));
+    if (filled(a)) {
+        out.push(css.word("fill"));
+    }
+    return css.list(out);
+}
+
+fn repeated(value a, value b, float t, string name): ?value {
+    array<array<value>> x = css_math.arguments(css.call("", css.pieces(a)));
+    array<array<value>> y = css_math.arguments(css.call("", css.pieces(b)));
+    if (x.is_empty() || y.is_empty()) {
+        return null;
+    }
+    int n = x.length;
+    while (n % y.length != 0) {
+        n += x.length;
+    }
+    array<value> out = [];
+    for (int i = 0; i < n; i++) {
+        array<value> p = x.get(i % x.length) ?? [];
+        array<value> q = y.get(i % y.length) ?? [];
+        ?value v = null;
+        if (name == "background-position-x" || name == "background-position-y") {
+            v = one(along(p), along(q), t);
+        } elseif (name == "mask-position") {
+            v = places(p, q, t);
+        } else {
+            // `auto` is what a second size is that is not there.
+            fn(array<value>): array<value> two = fn(array<value> s) => s.length == 1 && !["cover", "contain"].contains((s.first() ?? css.word("")).word) ? css_table.chain(s, [css.word("auto")]) : s;
+            ?array<value> both = each(two(p), two(q), t);
+            v = both is array<value> ? css.list(both.map(fn(value s) => css_math.is_amount(s) ? css_math.at_least(s, 0.0, unit.px) : s)) : null;
+        }
+        if (v is null) {
+            return null;
+        }
+        if (i > 0) {
+            out.push(css.mark(","));
+        }
+        out.push(...css.pieces(v));
+    }
+    return css.whole(out);
+}
+
+// ---- places ----
+
+// A place on one line, as `right 10px`, from its start.
+public fn along(array<value> ps): value {
+    value first = ps.first() ?? css.percent(0.0);
+    if (first.kind != kind.word) {
+        return first;
+    }
+    value far = ps.get(1) ?? css.percent(0.0);
+    if (first.word == "right" || first.word == "bottom") {
+        return css_math.simple(css.call("+", [css.percent(100.0), css.call("*", [css.number(-1.0), far])]), null);
+    }
+    return first.word == "center" ? css.percent(50.0) : far;
+}
+
+fn places(array<value> a, array<value> b, float t): ?value {
+    fn(array<value>): bool is_place = fn(array<value> v) => !v.any(fn(value p) => p.kind == kind.word && !["left", "right", "top", "bottom", "center"].contains(p.word));
+    if (!is_place(a) || !is_place(b)) {
+        return null;
+    }
+    array<value> x = place(a);
+    array<value> y = place(b);
+    if (x.length != y.length) {
+        x = x.length == 2 ? css_table.chain(x, [css.px(0.0)]) : x;
+        y = y.length == 2 ? css_table.chain(y, [css.px(0.0)]) : y;
+    }
+    ?array<value> both = each(x, y, t);
+    return both is array<value> ? css.list(both) : null;
+}
+
+// A place as how far across, how far down, and how far to the front when that is said.
+public fn place(array<value> ps): array<value> {
+    if (ps.length == 3 && (ps.get(2) ?? css.word("")).kind != kind.word && (ps.get(1) ?? css.word("")).word != "left" && !["left", "right", "top", "bottom"].contains((ps.get(1) ?? css.word("")).word) || ps.length == 3 && ps.slice(0, 2).all(fn(value p) => p.kind == kind.word)) {
+        return css_table.chain(css_read.place_of(ps.slice(0, 2)).map(fn(array<value> p) => along(p)), [ps.get(2) ?? css.px(0.0)]);
+    }
+    return css_read.place_of(ps).map(fn(array<value> p) => along(p));
+}
+
+// ---- numbers of one kind or another ----
+
+// A percentage of 1 as a number.
+fn part(value v): value {
+    return v.kind == kind.length && v.unit == unit.percent ? css.number(v.number / 100.0) : v;
+}
+
+fn plain_zero(value v): value {
+    return v.word == "normal" || v.word == "baseline" ? css.px(0.0) : v;
+}
+
+fn ratios(value a, value b, float t): ?value {
+    array<value> x = css.pieces(a).filter(fn(value p) => p.kind != kind.mark);
+    array<value> y = css.pieces(b).filter(fn(value p) => p.kind != kind.mark);
+    bool either = x.contains(css.word("auto"));
+    if (either != y.contains(css.word("auto"))) {
+        return null;
+    }
+    fn(array<value>): float of = fn(array<value> ps): float {
+        array<float> n = ps.filter(fn(value p) => css_math.is_amount(p)).map(fn(value p) => css_math.at(p, 0.0));
+        float down = n.get(1) ?? 1.0;
+        return down > 0.0 ? (n.get(0) ?? 0.0) / down : 0.0;
+    };
+    float p = of(x);
+    float q = of(y);
+    if (p <= 0.0 || q <= 0.0) {
+        return null;
+    }
+    value n = css.number(math.exp(css_math.mix(math.log(p), math.log(q), t)));
+    return css.list(css_table.chain(either ? [css.word("auto")] : [], [n, css.mark("/"), css.number(1.0)]));
+}
+
+fn axes(value a, value b, float t): ?value {
+    fn(value): map<string, float> read = fn(value v): map<string, float> {
+        map<string, float> out = [];
+        foreach (css_math.arguments(css.call("", css.pieces(v))) as one) {
+            if (one.length == 2) {
+                out[(one.get(0) ?? css.word("")).word] = css_math.at(one.get(1) ?? css.number(0.0), 0.0);
+            }
+        }
+        return out;
+    };
+    map<string, float> x = read(a);
+    map<string, float> y = read(b);
+    if (x.is_empty() || x.length != y.length || !x.keys().all(fn(string k) => y.has(k))) {
+        return null;
+    }
+    array<value> out = [];
+    foreach (x as k => n) {
+        if (!out.is_empty()) {
+            out.push(css.mark(","));
+        }
+        out.push(css.text(k), css.number(css_math.mix(n, y.get(k, 0.0), t)));
+    }
+    return css.whole(out);
+}
+
+const map<string, float> WIDTHS = [
+    "ultra-condensed" => 50.0,
+    "extra-condensed" => 62.5,
+    "condensed" => 75.0,
+    "semi-condensed" => 87.5,
+    "normal" => 100.0,
+    "semi-expanded" => 112.5,
+    "expanded" => 125.0,
+    "extra-expanded" => 150.0,
+    "ultra-expanded" => 200.0,
+];
+
+fn wide(value v): ?float {
+    if (v.kind == kind.word) {
+        return WIDTHS.has(v.word) ? WIDTHS.get(v.word, 100.0) : null;
+    }
+    return css_math.at(v, 1.0) * (v.kind == kind.length && v.unit == unit.percent ? 100.0 : 1.0);
+}
+
+fn leans(value a, value b, float t): ?value {
+    fn(value): ?float turn = fn(value v): ?float {
+        array<value> ps = css.pieces(v);
+        string w = (ps.first() ?? css.word("")).word;
+        return w == "normal" ? 0.0 : (w == "oblique" ? css_math.at(ps.get(1) ?? css.length(14.0, unit.deg), 0.0) : null);
+    };
+    ?float x = turn(a);
+    ?float y = turn(b);
+    if (x is null || y is null) {
+        return null;
+    }
+    float now = css_math.mix(x, y, t).clamp(-90.0, 90.0);
+    return now == 0.0 ? css.word("normal") : css.list([css.word("oblique"), css.length(now, unit.deg)]);
+}
+
+// Tracks one by one: those with nothing between them turn from one to the other at
+// half of the way. Null when there are not as many, also in a `repeat()`.
+fn tracks(array<value> a, array<value> b, float t): ?array<value> {
+    fn(array<value>): array<value> sizes = fn(array<value> ps) => ps.filter(fn(value m) => m.kind != kind.names);
+    array<value> x = sizes(a);
+    array<value> y = sizes(b);
+    if (x.length != y.length) {
+        return null;
+    }
+    array<value> made = [];
+    foreach (x as i => m) {
+        value q = y.get(i) ?? m;
+        bool one_repeats = m.kind == kind.call && m.word == "repeat";
+        if (one_repeats || q.kind == kind.call && q.word == "repeat") {
+            if (m.word != q.word || m.parts.first() is value && q.parts.first() is value && m.parts.slice(0, 1) != q.parts.slice(0, 1)) {
+                return null;
+            }
+            ?array<value> inner = tracks(m.parts.slice(2), q.parts.slice(2), t);
+            if (inner is null) {
+                return null;
+            }
+            made.push(css.call("repeat", css_table.chain(m.parts.slice(0, 2), inner)));
+        } elseif (m.kind == kind.call && m.word == "minmax" && q.kind == kind.call && q.word == "minmax") {
+            made.push(css.call("minmax", tracks(m.parts, q.parts, t) ?? m.parts));
+        } else {
+            value v = one(m, q, t) ?? (t < 0.5 ? m : q);
+            made.push(css_math.is_amount(v) ? css_math.at_least(v, 0.0, unit.px) : v);
+        }
+    }
+    // The names of the lines are those of the nearer one.
+    int at = 0;
+    array<value> out = [];
+    foreach (t < 0.5 ? a : b as m) {
+        out.push(m.kind == kind.names ? m : made.get(at) ?? m);
+        at += m.kind == kind.names ? 0 : 1;
+    }
+    return out;
+}
+
+fn fills(value v): bool {
+    return css.pieces(v).any(fn(value p) => p.word == "none" || p.word == "subgrid" || p.kind == kind.call && p.word == "repeat" && p.parts.any(fn(value q) => q.word == "auto-fill" || q.word == "auto-fit"));
+}
+
+// ---- shadows and filters ----
+
+const value NOTHING = value(kind: kind.color, color: 0);
+
+fn shadows(value a, value b, float t, bool boxed): ?value {
+    fn(value): array<array<value>> read = fn(value v): array<array<value>> {
+        if (v.kind == kind.shadow && v.color == 0 && v.others.is_empty() || v.kind == kind.word && v.word == "none") {
+            return [];
+        }
+        return css_math.arguments(css.call("", css.pieces(v)));
+    };
+    array<array<value>> x = read(a);
+    array<array<value>> y = read(b);
+    int n = x.length > y.length ? x.length : y.length;
+    array<value> out = [];
+    for (int i = 0; i < n; i++) {
+        array<value> p = x.get(i) ?? [];
+        array<value> q = y.get(i) ?? [];
+        bool inner = (p.is_empty() ? q : p).contains(css.word("inset"));
+        if (inner != (q.is_empty() ? p : q).contains(css.word("inset"))) {
+            return null;
+        }
+        array<value> made = shadow(p, q, t, boxed ? 4 : 3);
+        if (i > 0) {
+            out.push(css.mark(","));
+        }
+        out.push(...made);
+        if (inner) {
+            out.push(css.word("inset"));
+        }
+    }
+    return css.whole(out);
+}
+
+// One shadow: its color, and its lengths, of which the third is not below 0.
+fn shadow(array<value> a, array<value> b, float t, int count): array<value> {
+    fn(array<value>): value ink = fn(array<value> ps) => ps.find(fn(value p) => p.kind == kind.color) ?? NOTHING;
+    fn(array<value>): array<float> far = fn(array<value> ps) => ps.filter(fn(value p) => css_math.is_amount(p)).map(fn(value p) => css_math.at(p, 0.0));
+    array<float> x = far(a);
+    array<float> y = far(b);
+    array<value> out = [color(ink(a), ink(b), t)];
+    for (int i = 0; i < count; i++) {
+        float v = css_math.mix(x.get(i) ?? 0.0, y.get(i) ?? 0.0, t);
+        out.push(css.px(i == 2 && v < 0.0 ? 0.0 : v));
+    }
+    return out;
+}
+
+fn filters(value a, value b, float t): ?value {
+    fn(value): array<value> read = fn(value v) => css.pieces(v).filter(fn(value p) => p.kind != kind.word);
+    array<value> x = read(a);
+    array<value> y = read(b);
+    if (x.any(fn(value p) => p.kind != kind.call) || y.any(fn(value p) => p.kind != kind.call)) {
+        return null;
+    }
+    int n = x.length > y.length ? x.length : y.length;
+    array<value> out = [];
+    for (int i = 0; i < n; i++) {
+        ?value p = x.get(i);
+        ?value q = y.get(i);
+        string name = p is value ? p.word : (q is value ? q.word : "");
+        if (p is value && q is value && p.word != q.word) {
+            return null;
+        }
+        if (name == "drop-shadow") {
+            out.push(css.call(name, shadow(p is value ? p.parts : [], q is value ? q.parts : [], t, 3)));
+            continue;
+        }
+        // Without a number it is all of it, or for these nothing.
+        value usual = name == "blur" ? css.px(0.0) : (name == "hue-rotate" ? css.length(0.0, unit.deg) : css.number(1.0));
+        value none = name == "blur" || name == "hue-rotate" ? usual : css.number(["brightness", "contrast", "opacity", "saturate"].contains(name) ? 1.0 : 0.0);
+        fn(?value): value amount = fn(?value f) => f is value ? part(f.parts.first() ?? usual) : none;
+        value v = one(amount(p), amount(q), t) ?? usual;
+        if (name != "hue-rotate" && v.number < 0.0) {
+            v = css.length(0.0, v.unit);
+        }
+        if (["grayscale", "invert", "opacity", "sepia"].contains(name) && v.number > 1.0) {
+            v = css.number(1.0);
+        }
+        out.push(css.call(name, [v]));
+    }
+    return out.is_empty() ? css.word("none") : css.whole(out);
+}
+
+// ---- shapes ----
+
+fn shapes(value a, value b, float t, string name): ?value {
+    string usual = name == "shape-outside" ? "margin-box" : "border-box";
+    fn(value): string box = fn(value v) => (css.pieces(v).find(fn(value p) => p.kind == kind.word) ?? css.word(usual)).word;
+    ?value x = css.pieces(a).find(fn(value p) => p.kind == kind.call);
+    ?value y = css.pieces(b).find(fn(value p) => p.kind == kind.call);
+    if (x is null || y is null || box(a) != box(b) || box(a) == "none") {
+        return null;
+    }
+    ?value made = shape(x, y, t);
+    if (made is null) {
+        return null;
+    }
+    return box(a) == usual ? made : css.list([made, css.word(box(a))]);
+}
+
+fn after(array<value> ps, string w): array<value> {
+    ?int i = ps.index_of(css.word(w));
+    return i is int ? ps.slice(i + 1) : [];
+}
+
+fn until(array<value> ps, string w): array<value> {
+    ?int i = ps.index_of(css.word(w));
+    return i is int ? ps.slice(0, i) : ps;
+}
+
+fn shape(value a, value b, float t): ?value {
+    bool boxes = ["inset", "rect", "xywh"].contains(a.word) && ["inset", "rect", "xywh"].contains(b.word);
+    if (boxes) {
+        ?array<value> far = each(insets(a), insets(b), t);
+        ?array<value> round = each(corners(after(a.parts, "round")), corners(after(b.parts, "round")), t);
+        if (far is null || round is null) {
+            return null;
+        }
+        array<value> all = far;
+        if (round.any(fn(value v) => v.kind == kind.call || v.number > 0.0)) {
+            array<value> r = round.map(fn(value v) => css_math.at_least(v, 0.0, unit.px));
+            all.push(css.word("round"), ...r.slice(0, 4), css.mark("/"), ...r.slice(4));
+        }
+        return css.call("inset", all);
+    }
+    if ((a.word == "path" || a.word == "shape") && (b.word == "path" || b.word == "shape")) {
+        return drawings(a, b, t);
+    }
+    if (a.word != b.word) {
+        return null;
+    }
+    if (a.word ==) {
+        "circle", "ellipse": {
+            array<value> x = until(a.parts, "at");
+            array<value> y = until(b.parts, "at");
+            int n = a.word == "circle" ? 1 : 2;
+            fn(array<value>): array<value> sized = fn(array<value> ps) => ps.is_empty() ? (n == 1 ? [css.word("closest-side")] : [css.word("closest-side"), css.word("closest-side")]) : ps;
+            ?array<value> r = each(sized(x), sized(y), t);
+            if (r is null || r.any(fn(value v) => v.kind == kind.word)) {
+                return null;
+            }
+            array<value> all = r.map(fn(value v) => css_math.is_amount(v) ? css_math.at_least(v, 0.0, unit.px) : v);
+            array<value> p = after(a.parts, "at");
+            array<value> q = after(b.parts, "at");
+            if (p.is_empty() && q.is_empty()) {
+                return css.call(a.word, all);
+            }
+            ?value at = places(p.is_empty() ? [css.word("center")] : p, q.is_empty() ? [css.word("center")] : q, t);
+            if (at is null) {
+                return null;
+            }
+            return css.call(a.word, css_table.chain(all, [css.word("at")], css.pieces(at)));
+        }
+        "polygon": {
+            fn(value): array<value> points = fn(value v): array<value> {
+                value first = v.parts.first() ?? css.word("");
+                return first.kind == kind.word ? v.parts.slice(2) : v.parts;
+            };
+            fn(value): bool even = fn(value v) => (v.parts.first() ?? css.word("")).word == "evenodd";
+            ?array<value> all = even(a) == even(b) ? each(points(a), points(b), t) : null;
+            if (all is null) {
+                return null;
+            }
+            return css.call("polygon", even(a) ? css_table.chain([css.word("evenodd"), css.mark(",")], all) : all);
+        }
+        default: return one(a, b, t);
+    }
+}
+
+// The four sides of a box in another, from its edges.
+fn insets(value v): array<value> {
+    array<value> ps = until(v.parts, "round");
+    value all = css.percent(100.0);
+    fn(value): value rest = fn(value x) => css_math.simple(css.call("+", [all, css.call("*", [css.number(-1.0), x])]), null);
+    if (v.word == "xywh") {
+        value x = ps.get(0) ?? css.px(0.0);
+        value y = ps.get(1) ?? css.px(0.0);
+        fn(value, value): value plus = fn(value p, value q) => css_math.simple(css.call("+", [p, q]), null);
+        return [y, rest(plus(x, ps.get(2) ?? css.px(0.0))), rest(plus(y, ps.get(3) ?? css.px(0.0))), x];
+    }
+    array<value> f = paths.four(ps);
+    if (v.word == "inset") {
+        return f;
+    }
+    fn(int): value at = fn(int i): value {
+        value p = f.get(i) ?? css.px(0.0);
+        bool free = p.word == "auto" || p.kind == kind.length && p.unit == unit.auto;
+        return i == 1 || i == 2 ? (free ? css.percent(0.0) : rest(p)) : (free ? css.percent(0.0) : p);
+    } using (f, rest);
+    return [at(0), at(1), at(2), at(3)];
+}
+
+// The radiuses across, then those down.
+fn corners(array<value> ps): array<value> {
+    if (ps.is_empty()) {
+        return corners([css.px(0.0)]);
+    }
+    int cut = ps.index_of(css.mark("/")) ?? ps.length;
+    array<value> across = paths.four(ps.slice(0, cut));
+    return css_table.chain(across, cut < ps.length ? paths.four(ps.slice(cut + 1)) : across);
+}
+
+// The parts of `shape()`, or of a path in the same words, each with all that it may
+// leave out.
+fn drawing(value v, bool among): array<array<value>> {
+    if (v.word == "path") {
+        return path_words((v.parts.find(fn(value p) => p.kind == kind.text) ?? css.text("")).word, among);
+    }
+    array<array<value>> out = [];
+    foreach (css_math.arguments(v) as i => ps) {
+        array<value> a = ps;
+        if (i == 0) {
+            int from = a.index_of(css.word("from")) ?? 0;
+            out.push(css_table.chain([css.word("from")], place(a.slice(from + 1))));
+            continue;
+        }
+        string word = (a.get(0) ?? css.word("")).word;
+        if (word == "close" || word == "hline" || word == "vline" || a.length < 3) {
+            out.push(a);
+            continue;
+        }
+        bool near = (a.get(1) ?? css.word("to")).word == "by";
+        array<value> rest = a.slice(2);
+        int cut = -1;
+        foreach (rest as k => p) {
+            if (cut < 0 && p.kind == kind.word && ["with", "of", "cw", "ccw", "large", "small", "rotate"].contains(p.word)) {
+                cut = k;
+            }
+        }
+        array<value> to = cut < 0 ? rest : rest.slice(0, cut);
+        array<value> more = cut < 0 ? [] : rest.slice(cut);
+        array<value> made = css_table.chain(a.slice(0, 2), near ? to : place(to));
+        if (word == "arc") {
+            int of = more.index_of(css.word("of")) ?? -1;
+            value rx = more.get(of + 1) ?? css.px(0.0);
+            value ry = more.get(of + 2) ?? rx;
+            int turn = more.index_of(css.word("rotate")) ?? -1;
+            made.push(css.word("of"), rx, css_math.is_amount(ry) ? ry : rx, css.word(more.contains(css.word("cw")) ? "cw" : "ccw"), css.word(more.contains(css.word("large")) ? "large" : "small"), css.word("rotate"), turn < 0 ? css.length(0.0, unit.deg) : more.get(turn + 1) ?? css.length(0.0, unit.deg));
+        } elseif (word == "curve" || word == "smooth") {
+            array<value> point = [];
+            foreach (css_table.chain(more, [css.mark("/")]) as p) {
+                if (p.kind != kind.mark) {
+                    point.push(p);
+                    continue;
+                }
+                if (!point.contains(css.word("from")) && point.filter(fn(value q) => css_math.is_amount(q)).length == 2) {
+                    // From where it is, when that is not said.
+                    point.push(css.word("from"), css.word(near ? "start" : "origin"));
+                }
+                if (!made.is_empty() && (made.last() ?? css.word("")).kind == kind.word && point.length > 0 && (point.get(0) ?? css.word("with")) != css.word("with")) {
+                    made.push(css.mark("/"));
+                }
+                made.push(...point);
+                point = [];
+            }
+        }
+        out.push(made);
+    }
+    return out;
+}
+
+// With `among` what was written from where it is stays so, as `shape()` has both.
+fn path_words(string d, bool among): array<array<value>> {
+    array<array<value>> out = [];
+    foreach (paths.letters_of(d) as i => s) {
+        bool near = among && s.near && i > 0;
+        fn(int, bool): value at = fn(int k, bool down) => css.px((s.n.get(k) ?? 0.0) - (near ? (down ? s.from.y : s.from.x) : 0.0));
+        fn(string, int): array<value> to = fn(string w, int k) => [css.word(w), css.word(near ? "by" : "to"), at(k, false), at(k + 1, true)];
+        fn(int): array<value> through = fn(int k) => [at(k, false), at(k + 1, true), css.word("from"), css.word(near ? "start" : "origin")];
+        if (s.letter ==) {
+            "M": out.push(i == 0 ? [css.word("from"), at(0, false), at(1, true)] : to("move", 0));
+            "L": out.push(to("line", 0));
+            "H": out.push([css.word("hline"), css.word(near ? "by" : "to"), at(0, false)]);
+            "V": out.push([css.word("vline"), css.word(near ? "by" : "to"), at(0, true)]);
+            "C": out.push(css_table.chain(to("curve", 4), [css.word("with")], through(0), [css.mark("/")], through(2)));
+            "S": out.push(css_table.chain(to("smooth", 2), [css.word("with")], through(0)));
+            "Q": out.push(css_table.chain(to("curve", 2), [css.word("with")], through(0)));
+            "T": out.push(to("smooth", 0));
+            "A": out.push(css_table.chain(to("arc", 5), [css.word("of"), css.px(s.n.get(0) ?? 0.0), css.px(s.n.get(1) ?? 0.0), css.word((s.n.get(4) ?? 0.0) != 0.0 ? "cw" : "ccw"), css.word((s.n.get(3) ?? 0.0) != 0.0 ? "large" : "small"), css.word("rotate"), css.length(s.n.get(2) ?? 0.0, unit.deg)]));
+            default: out.push([css.word("close")]);
+        }
+    }
+    return out;
+}
+
+fn drawings(value a, value b, float t): ?value {
+    fn(value): bool even = fn(value v) => v.parts.any(fn(value p) => p.word == "evenodd");
+    array<array<value>> x = drawing(a, b.word != a.word);
+    array<array<value>> y = drawing(b, b.word != a.word);
+    if (even(a) != even(b) || x.length != y.length || x.is_empty()) {
+        return null;
+    }
+    array<value> out = even(a) ? [css.word("evenodd")] : [];
+    foreach (x as i => p) {
+        array<value> q = y.get(i) ?? [];
+        if (p.length != q.length) {
+            return null;
+        }
+        if (i > 0) {
+            out.push(css.mark(","));
+        }
+        foreach (p as k => one_of) {
+            value other = q.get(k) ?? one_of;
+            // Of two arcs one that is large, or goes with the clock, wins on the way.
+            bool turns = ["cw", "ccw", "large", "small"].contains(one_of.word) && ["cw", "ccw", "large", "small"].contains(other.word);
+            ?value v = turns ? (t <= 0.0 ? one_of : (t >= 1.0 || one_of == other ? other : css.word(["cw", "ccw"].contains(one_of.word) ? "cw" : "large"))) : one(one_of, other, t);
+            if (v is null) {
+                return null;
+            }
+            out.push(v);
+        }
+    }
+    return css.call("shape", out);
+}
+
+// ---- transforms ----
+
+fn moved(value a, value b, float t): ?value {
+    fn(value): array<value> three = fn(value v): array<value> {
+        array<value> ps = v.word == "none" ? [] : css.pieces(v);
+        return [ps.get(0) ?? css.px(0.0), ps.get(1) ?? css.px(0.0), ps.get(2) ?? css.px(0.0)];
+    };
+    ?array<value> all = each(three(a), three(b), t);
+    if (all is null) {
+        return null;
+    }
+    return css.list((all.get(2) ?? css.px(0.0)) == css.px(0.0) ? all.slice(0, 2) : all);
+}
+
+fn scaled(value a, value b, float t): ?value {
+    fn(value): array<value> three = fn(value v): array<value> {
+        array<value> ps = v.word == "none" ? [] : css.pieces(v).map(fn(value p) => part(p));
+        value x = ps.get(0) ?? css.number(1.0);
+        return [x, ps.get(1) ?? x, ps.get(2) ?? css.number(1.0)];
+    };
+    ?array<value> all = each(three(a), three(b), t);
+    if (all is null) {
+        return null;
+    }
+    return css.list((all.get(2) ?? css.number(1.0)) == css.number(1.0) ? all.slice(0, 2) : all);
+}
+
+fn turned(value a, value b, float t): ?value {
+    fn(value): array<float> read = fn(value v): array<float> {
+        array<float> axis = [];
+        float deg = 0.0;
+        foreach (css.pieces(v) as p) {
+            if (p.kind == kind.word) {
+                axis = p.word == "x" ? [1.0, 0.0, 0.0] : (p.word == "y" ? [0.0, 1.0, 0.0] : [0.0, 0.0, 1.0]);
+            } elseif (p.kind == kind.length && p.unit == unit.number) {
+                axis.push(p.number);
+            } else {
+                deg = css_math.at(p, 0.0);
+            }
+        }
+        return v.word == "none" ? [] : css_table.chain(axis.length < 3 ? [0.0, 0.0, 1.0] : axis, [deg]);
+    };
+    array<float> r = around(read(a), read(b), t);
+    value deg = css.length(r.get(3) ?? 0.0, unit.deg);
+    if ((r.get(0) ?? 0.0) == 0.0 && (r.get(1) ?? 0.0) == 0.0) {
+        return (r.get(2) ?? 1.0) < 0.0 ? css.length(-deg.number, unit.deg) : deg;
+    }
+    return css.list([css.number(r.get(0) ?? 0.0), css.number(r.get(1) ?? 0.0), css.number(r.get(2) ?? 1.0), deg]);
+}
+
+// Between two turns around axes, each x, y, z and degrees, or nothing for none.
+fn around(array<float> a, array<float> b, float t): array<float> {
+    fn(array<float>): array<float> unit_axis = fn(array<float> v): array<float> {
+        float x = v.get(0) ?? 0.0;
+        float y = v.get(1) ?? 0.0;
+        float z = v.get(2) ?? 1.0;
+        float l = math.sqrt(x * x + y * y + z * z);
+        return l == 0.0 ? [0.0, 0.0, 1.0, 0.0] : [x / l, y / l, z / l, v.get(3) ?? 0.0];
+    };
+    array<float> x = unit_axis(a);
+    array<float> y = unit_axis(b);
+    float p = x.get(3) ?? 0.0;
+    float q = y.get(3) ?? 0.0;
+    // One that does not turn has the axis of the other.
+    x = p == 0.0 ? y : x;
+    y = q == 0.0 ? x : y;
+    bool same = true;
+    for (int i = 0; i < 3; i++) {
+        same = same && ((x.get(i) ?? 0.0) - (y.get(i) ?? 0.0)).abs() < 1.0e-6;
+    }
+    if (same) {
+        return [x.get(0) ?? 0.0, x.get(1) ?? 0.0, x.get(2) ?? 1.0, css_math.mix(p, q, t)];
+    }
+    fn(array<float>, float): array<float> quat = fn(array<float> v, float deg): array<float> {
+        float half = deg * math.pi / 360.0;
+        float s = math.sin(half);
+        return [(v.get(0) ?? 0.0) * s, (v.get(1) ?? 0.0) * s, (v.get(2) ?? 0.0) * s, math.cos(half)];
+    };
+    array<float> m = t == css_math.SUM ? both(quat(x, p), quat(y, q)) : toward(quat(x, p), quat(y, q), t);
+    float w = (m.get(3) ?? 1.0).clamp(-1.0, 1.0);
+    float s = math.sqrt(1.0 - w * w);
+    if (s < 1.0e-9) {
+        return [0.0, 0.0, 1.0, 0.0];
+    }
+    return [(m.get(0) ?? 0.0) / s, (m.get(1) ?? 0.0) / s, (m.get(2) ?? 0.0) / s, math.acos(w) * 360.0 / math.pi];
+}
+
+// Between two quaternions, the shorter way.
+// One turn and then another.
+fn both(array<float> a, array<float> b): array<float> {
+    fn(array<float>, int): float n = fn(array<float> v, int i) => v.get(i) ?? 0.0;
+    return [
+        n(a, 3) * n(b, 0) + n(a, 0) * n(b, 3) + n(a, 1) * n(b, 2) - n(a, 2) * n(b, 1),
+        n(a, 3) * n(b, 1) - n(a, 0) * n(b, 2) + n(a, 1) * n(b, 3) + n(a, 2) * n(b, 0),
+        n(a, 3) * n(b, 2) + n(a, 0) * n(b, 1) - n(a, 1) * n(b, 0) + n(a, 2) * n(b, 3),
+        n(a, 3) * n(b, 3) - n(a, 0) * n(b, 0) - n(a, 1) * n(b, 1) - n(a, 2) * n(b, 2),
+    ];
+}
+
+fn toward(array<float> a, array<float> b, float t): array<float> {
+    float dot = 0.0;
+    for (int i = 0; i < 4; i++) {
+        dot += (a.get(i) ?? 0.0) * (b.get(i) ?? 0.0);
+    }
+    float sign = 1.0;
+    if (dot < 0.0) {
+        sign = -1.0;
+        dot = -dot;
+    }
+    dot = dot.clamp(-1.0, 1.0);
+    if (dot > 1.0 - 1.0e-12) {
+        return a;
+    }
+    float angle = math.acos(dot);
+    float w = math.sin(t * angle) / math.sin(angle);
+    float v = math.cos(t * angle) - dot * w;
+    array<float> out = [];
+    for (int i = 0; i < 4; i++) {
+        out.push((a.get(i) ?? 0.0) * v + (b.get(i) ?? 0.0) * w * sign);
+    }
+    return out;
+}
+
+const map<string, string> FAMILIES = [
+    "translate" => "translate",
+    "translatex" => "translate",
+    "translatey" => "translate",
+    "translatez" => "translate3d",
+    "translate3d" => "translate3d",
+    "scale" => "scale",
+    "scalex" => "scale",
+    "scaley" => "scale",
+    "scalez" => "scale3d",
+    "scale3d" => "scale3d",
+    "rotate" => "rotate",
+    "rotatez" => "rotate",
+    "rotatex" => "rotatex",
+    "rotatey" => "rotatey",
+    "rotate3d" => "rotate3d",
+    "skew" => "skew",
+    "skewx" => "skewx",
+    "skewy" => "skewy",
+    "perspective" => "perspective",
+    "matrix" => "matrix",
+    "matrix3d" => "matrix",
+];
+
+// The two of one family, or of families that one has in common.
+fn family(string a, string b): string {
+    string x = FAMILIES.get(a, "");
+    string y = FAMILIES.get(b, "");
+    if (x == y) {
+        return x;
+    }
+    if (x.starts_with("translate") && y.starts_with("translate")) {
+        return "translate3d";
+    }
+    if (x.starts_with("scale") && y.starts_with("scale")) {
+        return "scale3d";
+    }
+    return x.starts_with("rotate") && y.starts_with("rotate") ? "rotate3d" : "";
+}
+
+fn listed(value v): array<value> {
+    return css_math.arguments(v).map(fn(array<value> p) => p.first() ?? css.px(0.0));
+}
+
+fn transforms(value a, value b, float t): ?value {
+    array<value> x = css.pieces(a).filter(fn(value p) => p.kind == kind.call);
+    array<value> y = css.pieces(b).filter(fn(value p) => p.kind == kind.call);
+    array<value> out = [];
+    int n = x.length > y.length ? x.length : y.length;
+    for (int i = 0; i < n; i++) {
+        ?value p = x.get(i);
+        ?value q = y.get(i);
+        value one = p is value ? p : nothing_like(q ?? css.word(""));
+        value two = q is value ? q : nothing_like(one);
+        ?value made = step(one, two, t);
+        if (made is null) {
+            // What is left as one matrix, once the size of the element is known.
+            out.push(css.call("between", [css.list(x.slice(i)), css.list(y.slice(i)), css.number(t)]));
+            break;
+        }
+        out.push(made);
+    }
+    return out.is_empty() ? css.word("none") : css.whole(out);
+}
+
+fn three(value v, float usual): array<value> {
+    array<value> a = listed(v);
+    value none = usual == 0.0 ? css.px(0.0) : css.number(usual);
+    fn(int): value at = fn(int i) => a.get(i) ?? none;
+    if (v.word ==) {
+        "translate": return [at(0), at(1), none];
+        "scale": return [at(0), a.get(1) ?? at(0), none];
+        "translatex", "scalex": return [at(0), none, none];
+        "translatey", "scaley": return [none, at(0), none];
+        "translatez", "scalez": return [none, none, at(0)];
+        default: return [at(0), at(1), at(2)];
+    }
+}
+
+fn nothing_like(value v): value {
+    string name = FAMILIES.get(v.word, "");
+    value deg = css.length(0.0, unit.deg);
+    if (name ==) {
+        "translate", "translate3d": return css.call("translate", [css.px(0.0)]);
+        "scale", "scale3d": return css.call("scale", [css.number(1.0)]);
+        "rotate", "rotatex", "rotatey", "skewx", "skewy", "skew": return css.call(name, [deg]);
+        "rotate3d": {
+            array<value> a = v.parts;
+            return css.call("rotate3d", css_table.chain(a.slice(0, a.length - 1), [deg]));
+        }
+        "perspective": return css.call("perspective", [css.word("none")]);
+        default: return css.call("matrix", commas([1.0, 0.0, 0.0, 1.0, 0.0, 0.0].map(fn(float n) => css.number(n))));
+    }
+}
+
+fn commas(array<value> all): array<value> {
+    array<value> out = [];
+    foreach (all as i => v) {
+        if (i > 0) {
+            out.push(css.mark(","));
+        }
+        out.push(v);
+    }
+    return out;
+}
+
+fn step(value a, value b, float t): ?value {
+    string name = family(a.word, b.word);
+    if (name ==) {
+        "translate", "translate3d": {
+            ?array<value> all = each(three(a, 0.0), three(b, 0.0), t);
+            return all is array<value> ? css.call(name, commas(name == "translate" ? all.slice(0, 2) : all)) : null;
+        }
+        "scale", "scale3d": {
+            ?array<value> all = each(three(a, 1.0).map(fn(value v) => part(v)), three(b, 1.0).map(fn(value v) => part(v)), t);
+            return all is array<value> ? css.call(name, commas(name == "scale" ? all.slice(0, 2) : all)) : null;
+        }
+        "rotate", "rotatex", "rotatey", "skewx", "skewy": {
+            ?value v = one(listed(a).first() ?? css.px(0.0), listed(b).first() ?? css.px(0.0), t);
+            return v is value ? css.call(name, [v]) : null;
+        }
+        "skew": {
+            fn(value): array<value> two = fn(value v): array<value> {
+                array<value> ps = listed(v);
+                return [ps.get(0) ?? css.length(0.0, unit.deg), ps.get(1) ?? css.length(0.0, unit.deg)];
+            };
+            ?array<value> all = each(two(a), two(b), t);
+            return all is array<value> ? css.call(name, commas(all)) : null;
+        }
+        "rotate3d": {
+            fn(value): array<float> read = fn(value v): array<float> {
+                array<float> n = listed(v).map(fn(value p) => css_math.at(p, 0.0));
+                string f = FAMILIES.get(v.word, "");
+                return f == "rotate3d" ? n : css_table.chain(f == "rotatex" ? [1.0, 0.0, 0.0] : (f == "rotatey" ? [0.0, 1.0, 0.0] : [0.0, 0.0, 1.0]), n);
+            };
+            array<float> r = around(read(a), read(b), t);
+            return css.call(name, commas([css.number(r.get(0) ?? 0.0), css.number(r.get(1) ?? 0.0), css.number(r.get(2) ?? 1.0), css.length(r.get(3) ?? 0.0, unit.deg)]));
+        }
+        "perspective": {
+            // How much smaller what is far looks changes evenly.
+            fn(value): float near = fn(value v): float {
+                value p = v.parts.first() ?? css.word("none");
+                float d = css_math.at(p, 0.0);
+                return p.kind == kind.word || p.unit == unit.none ? 0.0 : 1.0 / (d < 1.0 ? 1.0 : d);
+            };
+            float now = css_math.mix(near(a), near(b), t);
+            return css.call(name, [now <= 0.0 ? css.word("none") : css.px(1.0 / now)]);
+        }
+        "matrix": return css.call("between", [css.list([a]), css.list([b]), css.number(t)]);
+        default: return null;
+    }
+}
+
+// ---- matrices ----
+
+// The matrix between two others; null when one of them cannot be taken apart, as
+// one that makes all flat.
+public fn matrices(array<float> a, array<float> b, float t): ?array<float> {
+    ?taken x = take_apart(a);
+    ?taken y = take_apart(b);
+    if (x is null || y is null) {
+        return null;
+    }
+    fn(array<float>, array<float>): array<float> mix = fn(array<float> p, array<float> q): array<float> {
+        array<float> out = [];
+        foreach (p as i => v) {
+            out.push(v * (1.0 - t) + (q.get(i) ?? 0.0) * t);
+        }
+        return out;
+    } using (t);
+    return put_together(taken(away: mix(x.away, y.away), scale: mix(x.scale, y.scale), skew: mix(x.skew, y.skew), far: mix(x.far, y.far), turn: toward(x.turn, y.turn, t)));
+}
+
+record taken {
+    array<float> away;
+    array<float> scale;
+    array<float> skew;
+    array<float> far;
+    array<float> turn;
+}
+
+fn take_apart(array<float> given): ?taken {
+    float last = given.get(15) ?? 0.0;
+    if (last == 0.0) {
+        return null;
+    }
+    array<float> m = given.map(fn(float v) => v / last);
+    array<float> flat = m;
+    discard flat[3] = 0.0;
+    discard flat[7] = 0.0;
+    discard flat[11] = 0.0;
+    discard flat[15] = 1.0;
+    ?array<float> back = turned_back(flat);
+    if (back is null) {
+        return null;
+    }
+    fn(array<float>, int): float at = fn(array<float> v, int i) => v.get(i) ?? 0.0;
+    array<float> far = [0.0, 0.0, 0.0, 1.0];
+    if (at(m, 3) != 0.0 || at(m, 7) != 0.0 || at(m, 11) != 0.0) {
+        array<float> right = [at(m, 3), at(m, 7), at(m, 11), at(m, 15)];
+        far = [];
+        for (int i = 0; i < 4; i++) {
+            float v = 0.0;
+            for (int k = 0; k < 4; k++) {
+                v += at(right, k) * at(back, i * 4 + k);
+            }
+            far.push(v);
+        }
+    }
+    array<array<float>> rows = [m.slice(0, 3), m.slice(4, 7), m.slice(8, 11)];
+    fn(array<float>, array<float>): float dot = fn(array<float> p, array<float> q) => at(p, 0) * at(q, 0) + at(p, 1) * at(q, 1) + at(p, 2) * at(q, 2);
+    fn(array<float>, array<float>, float): array<float> less = fn(array<float> p, array<float> q, float s) => [at(p, 0) - s * at(q, 0), at(p, 1) - s * at(q, 1), at(p, 2) - s * at(q, 2)];
+    fn(array<float>, float): array<float> over = fn(array<float> p, float s) => p.map(fn(float v) => v / s);
+    array<float> x = rows.get(0) ?? [];
+    array<float> y = rows.get(1) ?? [];
+    array<float> z = rows.get(2) ?? [];
+    float sx = math.sqrt(dot(x, x));
+    x = over(x, sx);
+    float xy = dot(x, y);
+    y = less(y, x, xy);
+    float sy = math.sqrt(dot(y, y));
+    y = over(y, sy);
+    xy = xy / sy;
+    float xz = dot(x, z);
+    z = less(z, x, xz);
+    float yz = dot(y, z);
+    z = less(z, y, yz);
+    float sz = math.sqrt(dot(z, z));
+    z = over(z, sz);
+    xz = xz / sz;
+    yz = yz / sz;
+    array<float> cross = [at(y, 1) * at(z, 2) - at(y, 2) * at(z, 1), at(y, 2) * at(z, 0) - at(y, 0) * at(z, 2), at(y, 0) * at(z, 1) - at(y, 1) * at(z, 0)];
+    if (dot(x, cross) < 0.0) {
+        sx = -sx;
+        sy = -sy;
+        sz = -sz;
+        x = over(x, -1.0);
+        y = over(y, -1.0);
+        z = over(z, -1.0);
+    }
+    fn(float): float root = fn(float v) => 0.5 * math.sqrt(v < 0.0 ? 0.0 : v);
+    float qx = root(1.0 + at(x, 0) - at(y, 1) - at(z, 2));
+    float qy = root(1.0 - at(x, 0) + at(y, 1) - at(z, 2));
+    float qz = root(1.0 - at(x, 0) - at(y, 1) + at(z, 2));
+    float qw = root(1.0 + at(x, 0) + at(y, 1) + at(z, 2));
+    // Columns here: `x` holds what the first number across becomes.
+    qx = at(y, 2) > at(z, 1) ? qx : -qx;
+    qy = at(z, 0) > at(x, 2) ? qy : -qy;
+    qz = at(x, 1) > at(y, 0) ? qz : -qz;
+    return taken(away: m.slice(12, 15), scale: [sx, sy, sz], skew: [xy, xz, yz], far: far, turn: [qx, qy, qz, qw]);
+}
+
+fn put_together(taken p): array<float> {
+    fn(array<float>, int): float at = fn(array<float> v, int i) => v.get(i) ?? 0.0;
+    array<float> m = paths.UNIT;
+    for (int i = 0; i < 4; i++) {
+        discard m[i * 4 + 3] = at(p.far, i);
+    }
+    m = paths.times(m, paths.translation(at(p.away, 0), at(p.away, 1), at(p.away, 2)));
+    float x = at(p.turn, 0);
+    float y = at(p.turn, 1);
+    float z = at(p.turn, 2);
+    float w = at(p.turn, 3);
+    m = paths.times(m, [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + z * w), 2.0 * (x * z - y * w), 0.0, 2.0 * (x * y - z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + x * w), 0.0, 2.0 * (x * z + y * w), 2.0 * (y * z - x * w), 1.0 - 2.0 * (x * x + y * y), 0.0, 0.0, 0.0, 0.0, 1.0]);
+    if (at(p.skew, 2) != 0.0) {
+        m = paths.times(m, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, at(p.skew, 2), 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+    }
+    if (at(p.skew, 1) != 0.0) {
+        m = paths.times(m, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, at(p.skew, 1), 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+    }
+    if (at(p.skew, 0) != 0.0) {
+        m = paths.times(m, [1.0, 0.0, 0.0, 0.0, at(p.skew, 0), 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+    }
+    return paths.times(m, paths.scaling(at(p.scale, 0), at(p.scale, 1), at(p.scale, 2)));
+}
+
+// The matrix that takes back what another does.
+fn turned_back(array<float> m): ?array<float> {
+    // The usual way of rows: `m` beside one that changes nothing.
+    array<array<float>> rows = [];
+    for (int r = 0; r < 4; r++) {
+        array<float> row = [];
+        for (int c = 0; c < 4; c++) {
+            row.push(m.get(c * 4 + r) ?? 0.0);
+        }
+        for (int c = 0; c < 4; c++) {
+            row.push(c == r ? 1.0 : 0.0);
+        }
+        rows.push(row);
+    }
+    for (int c = 0; c < 4; c++) {
+        int best = c;
+        for (int r = c + 1; r < 4; r++) {
+            best = ((rows.get(r) ?? []).get(c) ?? 0.0).abs() > ((rows.get(best) ?? []).get(c) ?? 0.0).abs() ? r : best;
+        }
+        array<float> top = rows.get(best) ?? [];
+        float by = top.get(c) ?? 0.0;
+        if (by.abs() < 1.0e-12) {
+            return null;
+        }
+        discard rows[best] = rows.get(c) ?? [];
+        top = top.map(fn(float v) => v / by);
+        discard rows[c] = top;
+        for (int r = 0; r < 4; r++) {
+            if (r == c) {
+                continue;
+            }
+            array<float> row = rows.get(r) ?? [];
+            float k = row.get(c) ?? 0.0;
+            array<float> now = [];
+            foreach (row as i => v) {
+                now.push(v - k * (top.get(i) ?? 0.0));
+            }
+            discard rows[r] = now;
+        }
+    }
+    array<float> out = [];
+    for (int c = 0; c < 4; c++) {
+        for (int r = 0; r < 4; r++) {
+            out.push((rows.get(r) ?? []).get(c + 4) ?? 0.0);
+        }
+    }
+    return out;
+}

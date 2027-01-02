@@ -1,0 +1,448 @@
+// std.collation (section 19.17): the alphabetical order of a language.
+//
+//   names.sort(fn(string a, string b) => collation.turkish.compare(a, b));
+//
+// The order is Unicode's (CLDR's root order, as ICU gives it) with the
+// letters of the language in their places. Two texts are compared letter
+// by letter; when all letters are the same the accents decide, and then
+// the case, small letters first. Marks and spaces count and come before
+// digits, which come before letters. Latin, Greek and Cyrillic are in the
+// table; the letters of other scripts come after them, by code point.
+@hosting_safe;
+
+import std.collation.table.{FROM, LOW, MARKS, OWN, TO, WEIGHTS};
+
+// What a letter that a language puts in a place of its own counts as:
+// accents 240 and up are for the variants of such a letter.
+const int VARIANT = 240;
+// Set in the weight of a letter that may start a pair, such as Czech `ch`.
+const int PAIR = 1 << 60;
+const int NO_PAIR = PAIR - 1;
+
+// A part of a text, in characters.
+public record span {
+    int start;
+    int length;
+}
+
+// How a language sorts its letters: `collation.turkish`, `collation.general` and others.
+public class collation {
+    // Its weights: WEIGHTS with the letters of the language moved.
+    array<int> weights;
+    // The weight of two characters that count as one letter.
+    map<int, int> pairs = [];
+
+    // A collation of the program's own. `rules` says which letters differ
+    // from the root order, for small letters, their capitals follow:
+    //
+    //   "c<ç"        ç is a letter of its own after every c
+    //   "z<å<ä=æ<ö"  several, and æ counts as ä with an accent
+    //   "h<ch"       two characters may be one letter
+    //   "h<ı i"      ı comes before i; `i` alone: its capital is the
+    //                language's, for `dotless`
+    //
+    // `dotless`: the capital of `i` is `İ` and the small letter of `I` is
+    // `ı`, as in Turkish. `upper_first`: capitals before small letters.
+    construct(
+        public readonly string name,
+        string rules = "",
+        public readonly bool dotless = false,
+        public readonly bool upper_first = false,
+    ) {
+        this.weights = WEIGHTS;
+        for (int i = 0; i + 2 < OWN.length; i += 3) {
+            this.add_pair(OWN.get(i) ?? 0, OWN.get(i + 1) ?? 0, WEIGHTS.get(place(OWN.get(i + 2) ?? 0)) ?? 0);
+        }
+        foreach (rules.split(" ") as chain) {
+            if (chain != "") {
+                this.add_rule(chain);
+            }
+        }
+    }
+
+    // The root order, for text of no language in particular.
+    public static readonly collation general = new collation("general");
+    public static readonly collation azerbaijani = new collation("azerbaijani", "c<ç e<ə g<ğ h<x<ı i k<q o<ö s<ş u<ü z<w", dotless: true);
+    public static readonly collation danish = new collation("danish", "z<æ=ä<ø=ö<å=aa", upper_first: true);
+    public static readonly collation french = new collation("french");
+    public static readonly collation german = new collation("german");
+    public static readonly collation norwegian = new collation("norwegian", "z<æ=ä<ø=ö<å=aa");
+    public static readonly collation polish = new collation("polish", "a<ą c<ć e<ę l<ł n<ń o<ó s<ś z<ź<ż");
+    public static readonly collation spanish = new collation("spanish", "n<ñ");
+    public static readonly collation swedish = new collation("swedish", "z<å<ä=æ<ö=ø");
+    public static readonly collation turkish = new collation("turkish", "c<ç g<ğ h<ı i o<ö s<ş u<ü", dotless: true);
+
+    // The built-in collation called `name`, or null.
+    public static fn find(string name): ?collation {
+        if (name ==) {
+            "general": return collation.general;
+            "azerbaijani": return collation.azerbaijani;
+            "danish": return collation.danish;
+            "french": return collation.french;
+            "german": return collation.german;
+            "norwegian": return collation.norwegian;
+            "polish": return collation.polish;
+            "spanish": return collation.spanish;
+            "swedish": return collation.swedish;
+            "turkish": return collation.turkish;
+            default: return null;
+        }
+    }
+
+    // Which text comes first: below 0 for `a`, above 0 for `b`, 0 when
+    // they are the same but for how accents are written.
+    public fn compare(string a, string b): int {
+        return a == b ? 0 : this.key(a) <=> this.key(b);
+    }
+
+    // A text whose order by `<=>` is the order of this collation. Making
+    // the keys once and sorting by them is much faster than `compare` for
+    // a long list. It is for comparing only, within one version of PPL.
+    public fn key(string s): string {
+        weighing w = this.weigh(s, true);
+        string first = text_of(w.letters);
+        if (w.accents.is_empty() && w.cases.is_empty()) {
+            return first;
+        }
+        return first + "\u{1}" + text_of(w.accents) + "\u{1}" + text_of(w.cases);
+    }
+
+    // `list` in order.
+    public fn sorted(array<string> list): array<string> {
+        array<string> keys = list.map(fn(string s) => this.key(s));
+        array<int> order = [];
+        for (int i = 0; i < list.length; i++) {
+            order.push(i);
+        }
+        order.sort(fn(int x, int y): int {
+            int d = (keys.get(x) ?? "") <=> (keys.get(y) ?? "");
+            return d != 0 ? d : x <=> y;
+        } using (keys));
+        return order.map(fn(int i) => list.get(i) ?? "");
+    }
+
+    // Whether the texts are the same but for the case of their letters.
+    public fn equals(string a, string b): bool {
+        if (a == b) {
+            return true;
+        }
+        weighing x = this.weigh(a, true);
+        weighing y = this.weigh(b, true);
+        return x.letters == y.letters && x.accents == y.accents;
+    }
+
+    // Whether `part` is in `text`, for a search: case and accents do not
+    // count, but a letter of the language is one of its own, so in Turkish
+    // `s` does not find `ş`.
+    public fn contains(string text, string part): bool {
+        return text_of(this.weigh(text, false).letters).contains(text_of(this.weigh(part, false).letters));
+    }
+
+    // What `contains` compares: `part` is in `text` when `letters(part)` is
+    // in `letters(text)`. A long list that is searched again and again
+    // keeps these.
+    public fn letters(string s): string {
+        return text_of(this.weigh(s, false).letters);
+    }
+
+    // Where `contains` first finds `part` in `text`, or null: to show it
+    // there, in bold.
+    public fn find_in(string text, string part): ?span {
+        string wanted = this.letters(part);
+        ?int at = wanted == "" ? null : this.letters(text).find(wanted);
+        if (at is null) {
+            return null;
+        }
+        int end = at + wanted.length;
+        int n = text.length;
+        int from = 0;
+        int to = n;
+        // How many letters each beginning of the text has says which
+        // characters they are.
+        for (int i = 1; i <= n; i++) {
+            int letters = this.weigh(text.slice(0, i), false).letters.length;
+            if (letters <= at) {
+                from = i;
+            }
+            if (letters > end) {
+                to = i - 1;
+                break;
+            }
+        }
+        return span(start: from, length: to - from);
+    }
+
+    // Whether `text` starts with `part`, in the way of `contains`.
+    public fn starts_with(string text, string part): bool {
+        return text_of(this.weigh(text, false).letters).starts_with(text_of(this.weigh(part, false).letters));
+    }
+
+    // Whether `text` ends with `part`, in the way of `contains`.
+    public fn ends_with(string text, string part): bool {
+        return this.letters(text).ends_with(this.letters(part));
+    }
+
+    // Whether `text` is like `pattern`, where `%` is any text, `_` is one
+    // character, and `\` before one of these makes it plain. Letters count
+    // as the same in the way of `contains`.
+    public fn like(string text, string pattern): bool {
+        array<string> s = this.each_letter(text);
+        // The letters of the pattern; those of `%` and `_` are these signs
+        // after a sign that no letter has.
+        array<string> p = [];
+        bool plain = false;
+        foreach (pattern.chars() as ch) {
+            if (!plain && ch == "\\") {
+                plain = true;
+                continue;
+            }
+            string w = !plain && (ch == "%" || ch == "_") ? "\u{1}" + ch : this.letters(ch);
+            if (w != "") {
+                p.push(w);
+            }
+            plain = false;
+        }
+        int i = 0;
+        int k = 0;
+        // Where to go on when what follows the last `%` does not fit.
+        int back_i = 0;
+        int back_k = -1;
+        while (i < s.length) {
+            string want = p.get(k) ?? "";
+            if (want == "\u{1}%") {
+                k++;
+                back_k = k;
+                back_i = i;
+            } elseif (want != "" && (want == "\u{1}_" || want == (s.get(i) ?? ""))) {
+                i++;
+                k++;
+            } elseif (back_k >= 0) {
+                back_i++;
+                i = back_i;
+                k = back_k;
+            } else {
+                return false;
+            }
+        }
+        while ((p.get(k) ?? "") == "\u{1}%") {
+            k++;
+        }
+        return k >= p.length;
+    }
+
+    // The letters of each character that has some.
+    fn each_letter(string s): array<string> {
+        return s.chars().map(fn(string ch) => this.letters(ch)).filter(fn(string w) => w != "");
+    }
+
+    // Small letters, as the language writes them.
+    public fn lower(string s): string {
+        return this.dotless ? s.replace("I\u{307}", "i").replace("İ", "i").replace("I", "ı").lower() : s.lower();
+    }
+
+    // Capitals, as the language writes them.
+    public fn upper(string s): string {
+        return this.dotless ? s.replace("i", "İ").upper() : s.upper();
+    }
+
+    // The weights of `s`: its letters and, with `all`, its accents and
+    // cases, without the plain ones at the end.
+    fn weigh(string s, bool all): weighing {
+        weighing out = weighing();
+        bytes b = s.bytes();
+        int plain_accents = 0;
+        int plain_cases = 0;
+        int n = b.length;
+        int i = 0;
+        while (i < n) {
+            int cp = int(b.get(i) ?? 0);
+            i++;
+            if (cp >= 0x80) {
+                int more = cp >= 0xF0 ? 3 : (cp >= 0xE0 ? 2 : 1);
+                cp = cp & (0x3F >> more);
+                for (int k = 0; k < more; k++) {
+                    cp = cp << 6 | int(b.get(i) ?? 0) & 0x3F;
+                    i++;
+                }
+            }
+            int at = place(cp);
+            int e = this.weights.get(at) ?? 0;
+            if (at < 0) {
+                // Not in the table: after everything that is.
+                out.letters.push(0xE000 + (cp >> 12));
+                out.letters.push(0xE800 + (cp & 0xFFF));
+                plain_accents++;
+                plain_cases++;
+                continue;
+            }
+            if (e >= PAIR) {
+                e = e & NO_PAIR;
+                int next = code_at(b, i);
+                int two = this.pairs.get(cp << 21 | next, 0);
+                if (two != 0) {
+                    e = two;
+                    i += next < 0x80 ? 1 : (next < 0x800 ? 2 : (next < 0x10000 ? 3 : 4));
+                }
+            }
+            if (e == 0) {
+                // Nothing that shows, as a control character.
+                continue;
+            }
+            int letter = e & 0xFFFF;
+            int second = e >> 44 & 0xFFFF;
+            if (letter != 0) {
+                out.letters.push(letter);
+                plain_accents++;
+            }
+            int accents = e >> 20 & 0xFFFFFF;
+            if (all) {
+                while (accents != 0) {
+                    while (plain_accents > 0) {
+                        out.accents.push(2);
+                        plain_accents--;
+                    }
+                    out.accents.push((accents & 0xFF) + 1);
+                    accents = accents >> 8;
+                }
+                int kind = e >> 16 & 0xF;
+                if (this.upper_first && kind < 3) {
+                    kind = 3 - kind;
+                }
+                if (letter == 0) {
+                    // A mark on the letter before has no case of its own.
+                } elseif (kind != 1) {
+                    while (plain_cases > 0) {
+                        out.cases.push(2);
+                        plain_cases--;
+                    }
+                    out.cases.push(kind + 1);
+                } else {
+                    plain_cases++;
+                }
+            }
+            if (second != 0) {
+                out.letters.push(second);
+                plain_accents++;
+                plain_cases++;
+            }
+        }
+        return out;
+    }
+
+    fn weight_of(string ch): int {
+        int cp = code_at(ch.bytes(), 0);
+        return this.weights.get(place(cp)) ?? 0;
+    }
+
+    // One chain of the rules, such as "z<å<ä=æ".
+    fn add_rule(string chain) {
+        int letter = 0;
+        foreach (chain.split("<") as step => group) {
+            foreach (group.split("=") as k => item) {
+                if (step == 0) {
+                    letter = this.weight_of(item) & 0xFFFF;
+                    if (letter == 0) {
+                        panic("std.collation: `{item}` in the rules is not a letter of the table");
+                    }
+                    if (chain == item) {
+                        this.put(this.upper(item), letter | 2 << 16);
+                    }
+                    continue;
+                }
+                int variant = k == 0 ? 0 : (VARIANT + k) << 20;
+                this.put(item, letter + step | 1 << 16 | variant);
+                this.put(this.upper(item), letter + step | 2 << 16 | variant);
+                if (item.length == 2) {
+                    // `Ch`: only the first one is a capital.
+                    this.put(this.upper(item.slice(0, 1)) + item.slice(1), letter + step | 2 << 16 | variant);
+                }
+            }
+        }
+    }
+
+    // Gives a character, or a pair, its weight, however it is written.
+    fn put(string item, int weight) {
+        array<string> chars = item.chars();
+        if (chars.length == 2) {
+            this.put_pair(chars.get(0) ?? "", code_at(item.bytes(), (chars.get(0) ?? "").bytes().length), weight);
+            return;
+        }
+        int cp = code_at(item.bytes(), 0);
+        int old = this.weight_of(item);
+        int at = place(cp);
+        if (chars.length != 1 || at < 0) {
+            panic("std.collation: `{item}` in the rules is not one or two letters of the table");
+        }
+        discard this.weights[at] = weight | old & PAIR;
+        // The same letter written as a plain one and a combining mark.
+        int accent = WEIGHTS.get(at) ?? 0;
+        int mark = MARKS.get(accent >> 20 & 0xFF) ?? 0;
+        if (mark != 0 && accent >> 28 == 0) {
+            for (int plain = 0x41; plain <= 0x7A; plain++) {
+                if ((WEIGHTS.get(plain) ?? 0) & 0xFFFFF == accent & 0xFFFFF) {
+                    this.put_pair(string(ascii(plain)), mark, weight);
+                }
+            }
+        }
+    }
+
+    fn put_pair(string first, int second, int weight) {
+        this.add_pair(code_at(first.bytes(), 0), second, weight);
+    }
+
+    fn add_pair(int cp, int second, int weight) {
+        this.pairs[cp << 21 | second] = weight;
+        int at = place(cp);
+        discard this.weights[at] = (this.weights.get(at) ?? 0) | PAIR;
+    }
+}
+
+// Where the weight of a code point is, or -1 when the table has none.
+fn place(int cp): int {
+    return cp < LOW ? cp : (cp >= FROM && cp < TO ? LOW + cp - FROM : -1);
+}
+
+record weighing {
+    array<int> letters = [];
+    array<int> accents = [];
+    array<int> cases = [];
+}
+
+fn ascii(int c): string {
+    return "ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz".slice(c - 0x41, c - 0x40);
+}
+
+// The code point that starts at byte `i`; 0 past the end.
+fn code_at(bytes b, int i): int {
+    int cp = int(b.get(i) ?? 0);
+    if (cp < 0x80) {
+        return cp;
+    }
+    int more = cp >= 0xF0 ? 3 : (cp >= 0xE0 ? 2 : 1);
+    cp = cp & (0x3F >> more);
+    for (int k = 1; k <= more; k++) {
+        cp = cp << 6 | int(b.get(i + k) ?? 0) & 0x3F;
+    }
+    return cp;
+}
+
+// The string of these code points, none of which is above 0xFFFF.
+fn text_of(array<int> codes): string {
+    array<byte> out = [];
+    foreach (codes as c) {
+        if (c < 0x80) {
+            out.push(byte(c));
+        } elseif (c < 0x800) {
+            out.push(byte(0xC0 | c >> 6));
+            out.push(byte(0x80 | c & 0x3F));
+        } else {
+            out.push(byte(0xE0 | c >> 12));
+            out.push(byte(0x80 | c >> 6 & 0x3F));
+            out.push(byte(0x80 | c & 0x3F));
+        }
+    }
+    if (s = string.from_utf8(bytes.of(out)) is) {
+        string: return s;
+        default: return "";
+    }
+}

@@ -1,0 +1,3986 @@
+// std.ui.css: styles for std.ui: CSS that is compiled.
+//
+// A style is never text at run time. A `<:css … :>` block is checked and
+// turned into a `sheet` value when the program is built (plugins/css.ppl),
+// and a mistake in it is a compile error at its line. `parse` does the same
+// at run time, for styles that a program loads, and returns an error with
+// the line and column.
+//
+// One type holds both kinds of style:
+//
+//   app.style = <:css button { color: #222; } .warn { color: red; } :>;
+//   name.style = <:css width: 12em; margin-left: auto; :>;
+//
+// Declarations outside any rule apply to the element that holds the sheet;
+// rules apply to the elements they select (an element's own sheet selects
+// only among the element and what is inside it).
+//
+// The language is that of the CSS specifications. std.ui.css_table has the
+// properties and what
+// each takes, std.ui.css_read reads a sheet, std.ui.css_math works out lengths
+// and std.ui.css_color colors. In `<:css` blocks, `$name` takes a `css.value`
+// from a PPL variable.
+//
+// Three things are not as in a browser unless a sheet asks for it with
+// `--defaults: web`: an element is a block (and not inline) when nothing says
+// what it is, `width` and `height` include the padding and the border, and the
+// margins of two blocks do not become one.
+
+import std.fs;
+import std.ui.css_color;
+import std.ui.css_color.{around};
+import std.ui.css_fonts;
+import std.ui.css_grammar;
+import std.ui.css_math;
+import std.ui.css_math.{measure};
+import std.ui.css_read;
+import std.ui.css_sums;
+import std.ui.css_table;
+
+// ---- values -------------------------------------------------------------
+
+public enum unit: int {
+    px = 0;
+    em = 1;
+    rem = 2;
+    percent = 3;
+    number = 4;
+    auto = 5;
+    none = 6;
+    // Those of the font of the element, and of the root.
+    ex = 7;
+    ch = 8;
+    cap = 9;
+    ic = 10;
+    lh = 11;
+    rex = 12;
+    rch = 13;
+    rcap = 14;
+    ric = 15;
+    rlh = 16;
+    // Of the window: a hundredth of it.
+    vw = 17;
+    vh = 18;
+    vi = 19;
+    vb = 20;
+    vmin = 21;
+    vmax = 22;
+    // Of the nearest container.
+    cqw = 23;
+    cqh = 24;
+    cqi = 25;
+    cqb = 26;
+    cqmin = 27;
+    cqmax = 28;
+    deg = 29;
+    s = 30;
+    // Of a screen: pixels for each CSS pixel.
+    dppx = 31;
+    // Of the room that is left in a grid.
+    fr = 32;
+    // Worked out, but still with a percentage in it: `value` is its place
+    // among those, see `size`.
+    sum = 33;
+    min_content = 34;
+    max_content = 35;
+    fit_content = 36;
+    // `stretch(…)`: `value` is the place of its amount in std.ui.css_sums.
+    stretch_part = 38;
+    stretch = 37;
+    // `calc-size(…)` of what one of these words would be: `value` is the place of its
+    // amount in std.ui.css_sums.
+    mixed_auto = 39;
+    mixed_min = 40;
+    mixed_max = 41;
+    mixed_fit = 42;
+    mixed_stretch = 43;
+    mixed_content = 44;
+    // The same of nothing: a percentage in it is 0 where it is not known what it is of.
+    mixed_any = 45;
+    // The same of a percentage, which is `auto` there.
+    mixed_part = 46;
+}
+
+public enum kind: int {
+    length = 0;
+    color = 1;
+    word = 2;
+    gradient = 3;
+    shadow = 4;
+    variable = 5;
+    // `$name` in a block: the PPL variable `name` holds the value.
+    ppl = 6;
+    // Several values one after another, in `parts`, with the marks between
+    // them.
+    list = 7;
+    // A function by its name in `word`, with what is in its brackets.
+    call = 8;
+    // `,`, `/` and other signs between values.
+    mark = 9;
+    // A text in quotes, and the address in `url()`.
+    text = 10;
+    url = 11;
+    // `[first main]`: the names of a line of a grid.
+    names = 12;
+}
+
+// One value of a declaration. A length or number has `number` and `unit`;
+// a color has `color` (0xAARRGGBB); a gradient `color` at the top and
+// `color2` at the bottom; a word (a keyword or a font family) and a
+// variable's name are in `word`; a shadow has `x`, `y`, `blur`, `spread`
+// in pixels and `color`. What is made of several values has them in `parts`:
+// a variable what it is when it is not there.
+//
+// A gradient of more than two colors has them all in `stops`, and a
+// shadow that is one of several has the others in `others`.
+public record value {
+    kind kind;
+    float number = 0.0;
+    unit unit = unit.px;
+    int color = 0;
+    int color2 = 0;
+    string word = "";
+    float x = 0.0;
+    float y = 0.0;
+    float blur = 0.0;
+    float spread = 0.0;
+    bool inset = false;
+    array<stop> stops = [];
+    array<shade> others = [];
+    array<value> parts = [];
+}
+// A color of a gradient, at a part of its height from 0 to 1.
+public record stop {
+    float at;
+    int color;
+}
+
+// One shadow; with `word`, its color is that custom property's.
+public record shade {
+    float x = 0.0;
+    float y = 0.0;
+    float blur = 0.0;
+    float spread = 0.0;
+    int color = 0;
+    bool inset = false;
+    string word = "";
+}
+
+// ---- limits ----
+
+// The longest length, in pixels: what other browsers have too, so that sums of some
+// thousand of them are still exact.
+public const float LONGEST = 33554428.0;
+
+// The largest letters, in pixels.
+public const float LARGEST_FONT = 10000.0;
+
+// How much `zoom` makes something larger, at most.
+const float MOST_ZOOM = 1000000.0;
+
+// A length within that; 0 for what is no number.
+public fn in_reach(float v): float {
+    return v >= -LONGEST ? (v <= LONGEST ? v : LONGEST) : (v < 0.0 ? -LONGEST : 0.0);
+}
+
+// The whole part of any number, within 32 bits; 0 for what is no number.
+public fn as_int(float v): int {
+    return v > -2147483648.0 ? (v < 2147483647.0 ? int(v) : 2147483647) : (v < 0.0 ? -2147483648 : 0);
+}
+
+public fn px(float n): value {
+    return value(kind: kind.length, number: in_reach(n), unit: unit.px);
+}
+
+public fn em(float n): value {
+    return value(kind: kind.length, number: n, unit: unit.em);
+}
+
+public fn rem(float n): value {
+    return value(kind: kind.length, number: n, unit: unit.rem);
+}
+
+public fn percent(float n): value {
+    return value(kind: kind.length, number: n, unit: unit.percent);
+}
+
+public fn number(float n): value {
+    return value(kind: kind.length, number: n, unit: unit.number);
+}
+
+public fn automatic(): value {
+    return value(kind: kind.length, unit: unit.auto);
+}
+
+public fn none(): value {
+    return value(kind: kind.length, unit: unit.none);
+}
+
+// A color from 0xAARRGGBB.
+public fn argb(int c): value {
+    return value(kind: kind.color, color: c);
+}
+
+// A color from red, green and blue (0 to 255) and alpha (0 to 1).
+public fn rgb(int r, int g, int b, float a = 1.0): value {
+    return argb(pack(r, g, b, a));
+}
+
+public fn gradient(int top, int bottom, array<stop> stops = []): value {
+    return value(kind: kind.gradient, color: top, color2: bottom, stops: stops);
+}
+
+public fn word(string w): value {
+    return value(kind: kind.word, word: w);
+}
+
+// A shadow; with `color_var`, its color is that custom property's.
+public fn shadow(float x, float y, float blur, float spread, int color, string color_var = "", bool inset = false, array<shade> others = []): value {
+    return value(kind: kind.shadow, x: x, y: y, blur: blur, spread: spread, color: color, word: color_var, inset: inset, others: others);
+}
+
+// A custom property; `otherwise` is what stands for it when it is not there.
+public fn variable(string name, ?array<value> otherwise = null): value {
+    if (otherwise is null) {
+        return value(kind: kind.variable, word: name);
+    }
+    return value(kind: kind.variable, word: name, number: 1.0, parts: otherwise);
+}
+
+public fn length(float n, unit u): value {
+    return value(kind: kind.length, number: u == unit.px ? in_reach(n) : n, unit: u);
+}
+
+// Several values one after another.
+public fn list(array<value> parts): value {
+    return value(kind: kind.list, parts: parts);
+}
+
+public fn call(string name, array<value> parts): value {
+    return value(kind: kind.call, word: name, parts: parts);
+}
+
+public fn mark(string sign): value {
+    return value(kind: kind.mark, word: sign);
+}
+
+public fn text(string s): value {
+    return value(kind: kind.text, word: s);
+}
+
+public fn url(string address): value {
+    return value(kind: kind.url, word: address);
+}
+
+public fn names(array<string> all): value {
+    return value(kind: kind.names, parts: all.map(fn(string n) => word(n)));
+}
+
+// The pieces of a value: those of a list, or the value alone. What was read as
+// one value, as a shadow, is taken apart again.
+public fn pieces(value v): array<value> {
+    if (v.kind == kind.list) {
+        return v.parts;
+    }
+    if (v.kind == kind.gradient) {
+        array<value> parts = [];
+        array<stop> stops = v.stops.is_empty() ? [stop(at: 0.0, color: v.color), stop(at: 1.0, color: v.color2)] : v.stops;
+        foreach (stops as i => s) {
+            if (i > 0) {
+                parts.push(mark(","));
+            }
+            parts.push(argb(s.color), percent(s.at * 100.0));
+        }
+        return [call("linear-gradient", parts)];
+    }
+    if (v.kind == kind.shadow) {
+        array<value> out = shadow_pieces(v.x, v.y, v.blur, v.spread, v.color, v.word, v.inset);
+        foreach (v.others as s) {
+            out.push(mark(","), ...shadow_pieces(s.x, s.y, s.blur, s.spread, s.color, s.word, s.inset));
+        }
+        return out;
+    }
+    return [v];
+}
+
+fn shadow_pieces(float x, float y, float blur, float spread, int color, string name, bool inset): array<value> {
+    array<value> out = [px(x), px(y), px(blur), px(spread), name == "" ? argb(color) : variable(name)];
+    if (inset) {
+        out.push(word("inset"));
+    }
+    return out;
+}
+
+// One value from pieces.
+public fn whole(array<value> pieces): value {
+    return pieces.length == 1 ? pieces.first() ?? word("") : list(pieces);
+}
+
+fn pack(int r, int g, int b, float a): int {
+    int alpha = int(clamp(a, 0.0, 1.0) * 255.0 + 0.5);
+    return (alpha << 24) | ((clamp_int(r) & 255) << 16) | ((clamp_int(g) & 255) << 8) | (clamp_int(b) & 255);
+}
+
+fn clamp(float v, float lo, float hi): float {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+fn clamp_int(int v): int {
+    return v < 0 ? 0 : (v > 255 ? 255 : v);
+}
+
+// ---- properties ---------------------------------------------------------
+
+// Every property that a declaration sets. Shorthands such as `margin` and
+// `border` become these when they are read. `background` is the color, or a
+// gradient from the top to the bottom, and `gap` that of both directions.
+public enum property: int {
+    margin_top = 0;
+    margin_right = 1;
+    margin_bottom = 2;
+    margin_left = 3;
+    padding_top = 4;
+    padding_right = 5;
+    padding_bottom = 6;
+    padding_left = 7;
+    border_top_width = 8;
+    border_right_width = 9;
+    border_bottom_width = 10;
+    border_left_width = 11;
+    border_top_color = 12;
+    border_right_color = 13;
+    border_bottom_color = 14;
+    border_left_color = 15;
+    border_top_left_radius = 16;
+    border_top_right_radius = 17;
+    border_bottom_right_radius = 18;
+    border_bottom_left_radius = 19;
+    width = 20;
+    height = 21;
+    min_width = 22;
+    min_height = 23;
+    max_width = 24;
+    max_height = 25;
+    background = 26;
+    color = 27;
+    opacity = 28;
+    box_shadow = 29;
+    font_family = 30;
+    font_size = 31;
+    font_weight = 32;
+    text_align = 33;
+    line_height = 34;
+    display = 35;
+    flex_direction = 36;
+    gap = 37;
+    justify_content = 38;
+    align_items = 39;
+    align_self = 40;
+    flex_grow = 41;
+    flex_shrink = 42;
+    flex_basis = 43;
+    overflow = 44;
+    cursor = 45;
+    white_space = 46;
+        // A custom property, `--name`; the name is in the declaration.
+    custom = 47;
+    // A property, in the declaration's name, whose value has `var()` among
+    // other things: it is known only once that is.
+    pending = 48;
+    row_gap = 49;
+    column_gap = 50;
+    overflow_x = 51;
+    overflow_y = 52;
+    box_sizing = 53;
+    position = 54;
+    top = 55;
+    right = 56;
+    bottom = 57;
+    left = 58;
+    z_index = 59;
+    float = 60;
+    clear = 61;
+    order = 62;
+    flex_wrap = 63;
+    align_content = 64;
+    justify_items = 65;
+    justify_self = 66;
+    aspect_ratio = 67;
+    grid_template_rows = 68;
+    grid_template_columns = 69;
+    grid_template_areas = 70;
+    grid_auto_rows = 71;
+    grid_auto_columns = 72;
+    grid_auto_flow = 73;
+    grid_row_start = 74;
+    grid_row_end = 75;
+    grid_column_start = 76;
+    grid_column_end = 77;
+    column_count = 78;
+    column_width = 79;
+    column_fill = 80;
+    column_span = 81;
+    column_rule_width = 82;
+    column_rule_style = 83;
+    column_rule_color = 84;
+    table_layout = 85;
+    border_collapse = 86;
+    border_spacing = 87;
+    caption_side = 88;
+    empty_cells = 89;
+    vertical_align = 90;
+    border_top_style = 91;
+    border_right_style = 92;
+    border_bottom_style = 93;
+    border_left_style = 94;
+    border_image_source = 95;
+    border_image_slice = 96;
+    border_image_width = 97;
+    border_image_outset = 98;
+    border_image_repeat = 99;
+    outline_width = 100;
+    outline_style = 101;
+    outline_color = 102;
+    outline_offset = 103;
+    background_image = 104;
+    background_position_x = 105;
+    background_position_y = 106;
+    background_size = 107;
+    background_repeat = 108;
+    background_attachment = 109;
+    background_origin = 110;
+    background_clip = 111;
+    background_blend_mode = 112;
+    mask_image = 113;
+    mask_position = 114;
+    mask_size = 115;
+    mask_repeat = 116;
+    mask_origin = 117;
+    mask_clip = 118;
+    mask_composite = 119;
+    mask_mode = 120;
+    clip_path = 121;
+    clip = 122;
+    filter = 123;
+    backdrop_filter = 124;
+    mix_blend_mode = 125;
+    isolation = 126;
+    transform = 127;
+    transform_origin = 128;
+    transform_box = 129;
+    transform_style = 130;
+    translate = 131;
+    rotate = 132;
+    scale = 133;
+    perspective = 134;
+    perspective_origin = 135;
+    backface_visibility = 136;
+    offset_path = 137;
+    offset_distance = 138;
+    offset_rotate = 139;
+    offset_anchor = 140;
+    offset_position = 141;
+    visibility = 142;
+    content_visibility = 143;
+    contain = 144;
+    contain_intrinsic_width = 145;
+    contain_intrinsic_height = 146;
+    will_change = 147;
+    zoom = 148;
+    object_fit = 149;
+    object_position = 150;
+    image_rendering = 151;
+    image_orientation = 152;
+    content = 153;
+    counter_reset = 154;
+    counter_increment = 155;
+    counter_set = 156;
+    quotes = 157;
+    list_style_type = 158;
+    list_style_position = 159;
+    list_style_image = 160;
+    container_name = 161;
+    container_type = 162;
+    shape_outside = 163;
+    shape_margin = 164;
+    shape_image_threshold = 165;
+    resize = 166;
+    appearance = 167;
+    pointer_events = 168;
+    user_select = 169;
+    touch_action = 170;
+    caret_color = 171;
+    accent_color = 172;
+    color_scheme = 173;
+    scroll_behavior = 174;
+    scroll_snap_type = 175;
+    scroll_snap_align = 176;
+    scroll_snap_stop = 177;
+    scroll_margin_top = 178;
+    scroll_margin_right = 179;
+    scroll_margin_bottom = 180;
+    scroll_margin_left = 181;
+    scroll_padding_top = 182;
+    scroll_padding_right = 183;
+    scroll_padding_bottom = 184;
+    scroll_padding_left = 185;
+    overscroll_behavior_x = 186;
+    overscroll_behavior_y = 187;
+    overflow_anchor = 188;
+    scrollbar_color = 189;
+    scrollbar_width = 190;
+    scrollbar_gutter = 191;
+    overflow_clip_margin = 192;
+    field_sizing = 193;
+    anchor_name = 194;
+    anchor_scope = 195;
+    position_anchor = 196;
+    position_area = 197;
+    position_try_fallbacks = 198;
+    position_try_order = 199;
+    position_visibility = 200;
+    break_before = 201;
+    break_after = 202;
+    break_inside = 203;
+    orphans = 204;
+    widows = 205;
+    box_decoration_break = 206;
+    print_color_adjust = 207;
+    forced_color_adjust = 208;
+    direction = 209;
+    unicode_bidi = 210;
+    writing_mode = 211;
+    text_orientation = 212;
+    text_combine_upright = 213;
+    text_align_last = 214;
+    text_justify = 215;
+    text_indent = 216;
+    text_transform = 217;
+    letter_spacing = 218;
+    word_spacing = 219;
+    tab_size = 220;
+    white_space_collapse = 221;
+    text_wrap_mode = 222;
+    text_wrap_style = 223;
+    word_break = 224;
+    overflow_wrap = 225;
+    line_break = 226;
+    hyphens = 227;
+    hyphenate_character = 228;
+    hyphenate_limit_chars = 229;
+    hanging_punctuation = 230;
+    text_overflow = 231;
+    line_clamp = 232;
+    text_decoration_line = 233;
+    text_decoration_style = 234;
+    text_decoration_color = 235;
+    text_decoration_thickness = 236;
+    text_underline_offset = 237;
+    text_underline_position = 238;
+    text_decoration_skip_ink = 239;
+    text_emphasis_style = 240;
+    text_emphasis_color = 241;
+    text_emphasis_position = 242;
+    text_shadow = 243;
+    webkit_text_stroke_width = 244;
+    webkit_text_stroke_color = 245;
+    webkit_text_fill_color = 246;
+    paint_order = 247;
+    text_box_trim = 248;
+    text_box_edge = 249;
+    text_autospace = 250;
+    text_rendering = 251;
+    ruby_align = 252;
+    ruby_position = 253;
+    initial_letter = 254;
+    font_style = 255;
+    font_stretch = 256;
+    font_variant_caps = 257;
+    font_variant_ligatures = 258;
+    font_variant_numeric = 259;
+    font_variant_east_asian = 260;
+    font_variant_alternates = 261;
+    font_variant_position = 262;
+    font_kerning = 263;
+    font_feature_settings = 264;
+    font_variation_settings = 265;
+    font_optical_sizing = 266;
+    font_palette = 267;
+    font_size_adjust = 268;
+    font_synthesis_weight = 269;
+    font_synthesis_style = 270;
+    font_synthesis_small_caps = 271;
+    transition_property = 272;
+    transition_duration = 273;
+    transition_timing_function = 274;
+    transition_delay = 275;
+    transition_behavior = 276;
+    animation_name = 277;
+    animation_duration = 278;
+    animation_timing_function = 279;
+    animation_delay = 280;
+    animation_iteration_count = 281;
+    animation_direction = 282;
+    animation_fill_mode = 283;
+    animation_play_state = 284;
+    animation_composition = 285;
+    inline_size = 286;
+    block_size = 287;
+    min_inline_size = 288;
+    min_block_size = 289;
+    max_inline_size = 290;
+    max_block_size = 291;
+    margin_block_start = 292;
+    margin_block_end = 293;
+    margin_inline_start = 294;
+    margin_inline_end = 295;
+    padding_block_start = 296;
+    padding_block_end = 297;
+    padding_inline_start = 298;
+    padding_inline_end = 299;
+    inset_block_start = 300;
+    inset_block_end = 301;
+    inset_inline_start = 302;
+    inset_inline_end = 303;
+    border_block_start_width = 304;
+    border_block_end_width = 305;
+    border_inline_start_width = 306;
+    border_inline_end_width = 307;
+    border_block_start_style = 308;
+    border_block_end_style = 309;
+    border_inline_start_style = 310;
+    border_inline_end_style = 311;
+    border_block_start_color = 312;
+    border_block_end_color = 313;
+    border_inline_start_color = 314;
+    border_inline_end_color = 315;
+    border_start_start_radius = 316;
+    border_start_end_radius = 317;
+    border_end_start_radius = 318;
+    border_end_end_radius = 319;
+    overflow_block = 320;
+    overflow_inline = 321;
+    overscroll_behavior_block = 322;
+    overscroll_behavior_inline = 323;
+    contain_intrinsic_block_size = 324;
+    contain_intrinsic_inline_size = 325;
+    scroll_margin_block_start = 326;
+    scroll_margin_block_end = 327;
+    scroll_margin_inline_start = 328;
+    scroll_margin_inline_end = 329;
+    scroll_padding_block_start = 330;
+    scroll_padding_block_end = 331;
+    scroll_padding_inline_start = 332;
+    scroll_padding_inline_end = 333;
+    webkit_line_clamp = 334;
+    webkit_box_orient = 335;
+    interpolate_size = 336;
+}
+
+const array<string> NAMES = [
+    "margin-top",
+    "margin-right",
+    "margin-bottom",
+    "margin-left",
+    "padding-top",
+    "padding-right",
+    "padding-bottom",
+    "padding-left",
+    "border-top-width",
+    "border-right-width",
+    "border-bottom-width",
+    "border-left-width",
+    "border-top-color",
+    "border-right-color",
+    "border-bottom-color",
+    "border-left-color",
+    "border-top-left-radius",
+    "border-top-right-radius",
+    "border-bottom-right-radius",
+    "border-bottom-left-radius",
+    "width",
+    "height",
+    "min-width",
+    "min-height",
+    "max-width",
+    "max-height",
+    "background",
+    "color",
+    "opacity",
+    "box-shadow",
+    "font-family",
+    "font-size",
+    "font-weight",
+    "text-align",
+    "line-height",
+    "display",
+    "flex-direction",
+    "gap",
+    "justify-content",
+    "align-items",
+    "align-self",
+    "flex-grow",
+    "flex-shrink",
+    "flex-basis",
+    "overflow",
+    "cursor",
+    "white-space",
+    "--",
+    "",
+    "row-gap",
+    "column-gap",
+    "overflow-x",
+    "overflow-y",
+    "box-sizing",
+    "position",
+    "top",
+    "right",
+    "bottom",
+    "left",
+    "z-index",
+    "float",
+    "clear",
+    "order",
+    "flex-wrap",
+    "align-content",
+    "justify-items",
+    "justify-self",
+    "aspect-ratio",
+    "grid-template-rows",
+    "grid-template-columns",
+    "grid-template-areas",
+    "grid-auto-rows",
+    "grid-auto-columns",
+    "grid-auto-flow",
+    "grid-row-start",
+    "grid-row-end",
+    "grid-column-start",
+    "grid-column-end",
+    "column-count",
+    "column-width",
+    "column-fill",
+    "column-span",
+    "column-rule-width",
+    "column-rule-style",
+    "column-rule-color",
+    "table-layout",
+    "border-collapse",
+    "border-spacing",
+    "caption-side",
+    "empty-cells",
+    "vertical-align",
+    "border-top-style",
+    "border-right-style",
+    "border-bottom-style",
+    "border-left-style",
+    "border-image-source",
+    "border-image-slice",
+    "border-image-width",
+    "border-image-outset",
+    "border-image-repeat",
+    "outline-width",
+    "outline-style",
+    "outline-color",
+    "outline-offset",
+    "background-image",
+    "background-position-x",
+    "background-position-y",
+    "background-size",
+    "background-repeat",
+    "background-attachment",
+    "background-origin",
+    "background-clip",
+    "background-blend-mode",
+    "mask-image",
+    "mask-position",
+    "mask-size",
+    "mask-repeat",
+    "mask-origin",
+    "mask-clip",
+    "mask-composite",
+    "mask-mode",
+    "clip-path",
+    "clip",
+    "filter",
+    "backdrop-filter",
+    "mix-blend-mode",
+    "isolation",
+    "transform",
+    "transform-origin",
+    "transform-box",
+    "transform-style",
+    "translate",
+    "rotate",
+    "scale",
+    "perspective",
+    "perspective-origin",
+    "backface-visibility",
+    "offset-path",
+    "offset-distance",
+    "offset-rotate",
+    "offset-anchor",
+    "offset-position",
+    "visibility",
+    "content-visibility",
+    "contain",
+    "contain-intrinsic-width",
+    "contain-intrinsic-height",
+    "will-change",
+    "zoom",
+    "object-fit",
+    "object-position",
+    "image-rendering",
+    "image-orientation",
+    "content",
+    "counter-reset",
+    "counter-increment",
+    "counter-set",
+    "quotes",
+    "list-style-type",
+    "list-style-position",
+    "list-style-image",
+    "container-name",
+    "container-type",
+    "shape-outside",
+    "shape-margin",
+    "shape-image-threshold",
+    "resize",
+    "appearance",
+    "pointer-events",
+    "user-select",
+    "touch-action",
+    "caret-color",
+    "accent-color",
+    "color-scheme",
+    "scroll-behavior",
+    "scroll-snap-type",
+    "scroll-snap-align",
+    "scroll-snap-stop",
+    "scroll-margin-top",
+    "scroll-margin-right",
+    "scroll-margin-bottom",
+    "scroll-margin-left",
+    "scroll-padding-top",
+    "scroll-padding-right",
+    "scroll-padding-bottom",
+    "scroll-padding-left",
+    "overscroll-behavior-x",
+    "overscroll-behavior-y",
+    "overflow-anchor",
+    "scrollbar-color",
+    "scrollbar-width",
+    "scrollbar-gutter",
+    "overflow-clip-margin",
+    "field-sizing",
+    "anchor-name",
+    "anchor-scope",
+    "position-anchor",
+    "position-area",
+    "position-try-fallbacks",
+    "position-try-order",
+    "position-visibility",
+    "break-before",
+    "break-after",
+    "break-inside",
+    "orphans",
+    "widows",
+    "box-decoration-break",
+    "print-color-adjust",
+    "forced-color-adjust",
+    "direction",
+    "unicode-bidi",
+    "writing-mode",
+    "text-orientation",
+    "text-combine-upright",
+    "text-align-last",
+    "text-justify",
+    "text-indent",
+    "text-transform",
+    "letter-spacing",
+    "word-spacing",
+    "tab-size",
+    "white-space-collapse",
+    "text-wrap-mode",
+    "text-wrap-style",
+    "word-break",
+    "overflow-wrap",
+    "line-break",
+    "hyphens",
+    "hyphenate-character",
+    "hyphenate-limit-chars",
+    "hanging-punctuation",
+    "text-overflow",
+    "line-clamp",
+    "text-decoration-line",
+    "text-decoration-style",
+    "text-decoration-color",
+    "text-decoration-thickness",
+    "text-underline-offset",
+    "text-underline-position",
+    "text-decoration-skip-ink",
+    "text-emphasis-style",
+    "text-emphasis-color",
+    "text-emphasis-position",
+    "text-shadow",
+    "-webkit-text-stroke-width",
+    "-webkit-text-stroke-color",
+    "-webkit-text-fill-color",
+    "paint-order",
+    "text-box-trim",
+    "text-box-edge",
+    "text-autospace",
+    "text-rendering",
+    "ruby-align",
+    "ruby-position",
+    "initial-letter",
+    "font-style",
+    "font-stretch",
+    "font-variant-caps",
+    "font-variant-ligatures",
+    "font-variant-numeric",
+    "font-variant-east-asian",
+    "font-variant-alternates",
+    "font-variant-position",
+    "font-kerning",
+    "font-feature-settings",
+    "font-variation-settings",
+    "font-optical-sizing",
+    "font-palette",
+    "font-size-adjust",
+    "font-synthesis-weight",
+    "font-synthesis-style",
+    "font-synthesis-small-caps",
+    "transition-property",
+    "transition-duration",
+    "transition-timing-function",
+    "transition-delay",
+    "transition-behavior",
+    "animation-name",
+    "animation-duration",
+    "animation-timing-function",
+    "animation-delay",
+    "animation-iteration-count",
+    "animation-direction",
+    "animation-fill-mode",
+    "animation-play-state",
+    "animation-composition",
+    "inline-size",
+    "block-size",
+    "min-inline-size",
+    "min-block-size",
+    "max-inline-size",
+    "max-block-size",
+    "margin-block-start",
+    "margin-block-end",
+    "margin-inline-start",
+    "margin-inline-end",
+    "padding-block-start",
+    "padding-block-end",
+    "padding-inline-start",
+    "padding-inline-end",
+    "inset-block-start",
+    "inset-block-end",
+    "inset-inline-start",
+    "inset-inline-end",
+    "border-block-start-width",
+    "border-block-end-width",
+    "border-inline-start-width",
+    "border-inline-end-width",
+    "border-block-start-style",
+    "border-block-end-style",
+    "border-inline-start-style",
+    "border-inline-end-style",
+    "border-block-start-color",
+    "border-block-end-color",
+    "border-inline-start-color",
+    "border-inline-end-color",
+    "border-start-start-radius",
+    "border-start-end-radius",
+    "border-end-start-radius",
+    "border-end-end-radius",
+    "overflow-block",
+    "overflow-inline",
+    "overscroll-behavior-block",
+    "overscroll-behavior-inline",
+    "contain-intrinsic-block-size",
+    "contain-intrinsic-inline-size",
+    "scroll-margin-block-start",
+    "scroll-margin-block-end",
+    "scroll-margin-inline-start",
+    "scroll-margin-inline-end",
+    "scroll-padding-block-start",
+    "scroll-padding-block-end",
+    "scroll-padding-inline-start",
+    "scroll-padding-inline-end",
+    "-webkit-line-clamp",
+    "-webkit-box-orient",
+    "interpolate-size",
+];
+
+// The property's name in CSS, as `margin-top`.
+public fn name_of(property p): string {
+    string n = NAMES.get(p.value) ?? "";
+    return n == "background" ? "background-color" : n;
+}
+
+static readonly map<string, int> BY_NAME = by_name();
+
+fn by_name(): map<string, int> {
+    map<string, int> out = [];
+    foreach (NAMES as i => n) {
+        if (n != "" && n != "--") {
+            out[n] = i;
+        }
+    }
+    out["background-color"] = property.background.value;
+    return out;
+}
+
+// The property of a name that is not a shorthand.
+public fn property_of(string name): ?property {
+    return BY_NAME.has(name) ? property.from(BY_NAME.get(name, 0)) : null;
+}
+
+// What std.ui does not do yet.
+const set<string> LATER = set(
+);
+
+// The parts of an element that a selector can name after `::`, and the rules
+// without elements that std.ui has a use for.
+public const array<string> PARTS_READY = ["before", "after", "marker", "first-letter", "first-line", "placeholder", "selection", "backdrop"];
+public const array<string> AT_READY = ["property", "counter-style", "font-face", "position-try", "font-palette-values", "keyframes"];
+
+// Whether std.ui knows the property, a shorthand too.
+public fn is_property(string name): bool {
+    return css_table.has(name) && !LATER.has(name);
+}
+
+public fn is_later(string name): bool {
+    return LATER.has(name);
+}
+
+// ---- for editors: what can be written
+
+// The name of every property that `parse` takes, in order.
+public fn property_names(): array<string> {
+    return css_table.names().filter(fn(string n) => !LATER.has(n)).sorted();
+}
+
+// The words that a property takes, beside lengths, numbers and colors.
+public fn words_of(string name): array<string> {
+    return css_grammar.words(css_table.syntax_of(name)).filter(fn(string w) => !w.ends_with("(") && css_grammar.accepts(name, [word(w)]));
+}
+
+// The functions that a property takes, as `calc`.
+public fn functions_of(string name): array<string> {
+    string s = css_table.syntax_of(name);
+    array<string> out = [];
+    foreach (css_grammar.words(s) as w) {
+        if (w.ends_with("(")) {
+            out.push(w.slice(0, w.length - 1));
+        }
+    }
+    if (["length", "length-percentage", "number", "percentage", "angle", "integer"].any(fn(string k) => css_grammar.takes(s, k))) {
+        out.push(...css_math.function_names());
+    }
+    if (["calc-size", "calc-size-auto", "calc-size-content"].any(fn(string k) => css_grammar.takes(s, k))) {
+        out.push("calc-size");
+    }
+    if (takes_color(name)) {
+        out.push(...css_color.function_names());
+    }
+    return out;
+}
+
+// Whether a property takes a color.
+public fn takes_color(string name): bool {
+    return css_grammar.takes(css_table.syntax_of(name), "color");
+}
+
+public fn color_names(): array<string> {
+    array<string> out = css_color.names();
+    out.push("transparent");
+    return out.sorted();
+}
+
+// What the value is before a rule sets it, as it is written.
+public fn first_value(string name): string {
+    return css_table.initial_of(name);
+}
+
+public fn is_inherited(string name): bool {
+    return css_table.is_inherited(name);
+}
+
+// What goes after a `:` in a selector.
+public fn state_names(): array<string> {
+    return css_read.STATE_WORDS;
+}
+
+public fn state_functions(): array<string> {
+    return css_read.STATE_CALLS;
+}
+
+public record declaration {
+    property property;
+    value value;
+    // The name of a custom property, without `--`; for another one the
+    // shorthand that set it, when that matters.
+    string name = "";
+    bool important = false;
+}
+
+// ---- selectors ----------------------------------------------------------
+
+public enum state: int {
+    hover = 0;
+    active = 1;
+    focus = 2;
+    disabled = 3;
+    enabled = 4;
+    checked = 5;
+    first_child = 6;
+    last_child = 7;
+}
+
+const array<string> STATES = ["hover", "active", "focus", "disabled", "enabled", "checked", "first-child", "last-child"];
+
+public fn state_of(string name): ?state {
+    ?int i = STATES.index_of(name);
+    return i is int ? state.from(i) : null;
+}
+
+// Something else that an element has to meet: `what` is the name of a
+// pseudo-class, as `not` or `nth-child`, or `[` for an attribute.
+public record check {
+    string what;
+    // The attribute, and how its value is compared: "", "=", "~=", "|=", "^=",
+    // "$=" or "*=", with "i" after it when letters count in any case.
+    string name = "";
+    string how = "";
+    string text = "";
+    // `an + b`
+    int a = 0;
+    int b = 0;
+    array<selector> of = [];
+}
+
+// One step of a selector, as `button.big:hover`: a tag ("" for any), an
+// id ("" for any), classes and states, all of which must match.
+public record compound {
+    string tag = "";
+    string id = "";
+    array<string> classes = [];
+    array<state> states = [];
+    array<check> tests = [];
+}
+
+// How much a selector counts: its ids, then its classes and states, then its tags
+// (CSS's a, b, c), ten bits for each, so that one id is always more than any number of
+// classes. Of each no more than 1023 are counted, whatever a page writes: a weight
+// never overflows, and has no more than 30 bits.
+@rule.range(0, 1073741823)
+public type selector_weight = int32;
+
+public const selector_weight ONE_ID = 1048576;
+public const selector_weight ONE_CLASS = 1024;
+public const selector_weight ONE_TAG = 1;
+
+const int MOST_OF_ONE = 1023;
+
+fn weight_of(int ids, int classes, int tags): selector_weight {
+    return selector_weight(int32(ids.clamp(0, MOST_OF_ONE) << 20 | classes.clamp(0, MOST_OF_ONE) << 10 | tags.clamp(0, MOST_OF_ONE)));
+}
+
+// Two weights together, each part by itself.
+public fn heavier(selector_weight a, selector_weight b): selector_weight {
+    int x = a;
+    int y = b;
+    return weight_of((x >> 20) + (y >> 20), (x >> 10 & 1023) + (y >> 10 & 1023), (x & 1023) + (y & 1023));
+}
+
+// `a` without `b`, which is a part of it.
+public fn lighter(selector_weight a, selector_weight b): selector_weight {
+    int x = a;
+    int y = b;
+    return weight_of((x >> 20) - (y >> 20), (x >> 10 & 1023) - (y >> 10 & 1023), (x & 1023) - (y & 1023));
+}
+
+// A selector, as `.form > button:hover`: its steps from left to right, and
+// for each step after the first whether it must be a child of the one
+// before (`>`) rather than anywhere inside it.
+public record selector {
+    array<compound> parts;
+    array<bool> child = [];
+    selector_weight specificity = 0;
+    // The signs between the steps, "" for a space, when one is `+` or `~`.
+    array<string> links = [];
+    // The sign before the first step, in `:has(> a)`.
+    string lead = "";
+    // The part of the element that it is for, as "before" in `p::before`.
+    string part = "";
+}
+
+// Where `@scope` lets rules apply: inside an element that `from` matches, but
+// not inside one in it that `to` matches.
+public record scope {
+    array<selector> from = [];
+    array<selector> to = [];
+}
+
+public record rule {
+    array<selector> selectors;
+    array<declaration> declarations;
+    // The questions of `@media` and `@container` around it, which all have to
+    // be true.
+    array<value> when = [];
+    // The names of the layers it is in, as "base.buttons".
+    string layer = "";
+    array<scope> scopes = [];
+    // `@starting-style`: what an element starts from when it is first shown.
+    bool starts = false;
+}
+
+// A rule that is for no element, as `@font-face`: its name, what stands after
+// that, and its declarations by their names.
+public record at_rule {
+    string name;
+    value about = value(kind: kind.list);
+    array<declaration> declarations = [];
+    // Of `@keyframes`, in their order; with the questions of `@media` around it, and
+    // the layer that it is in.
+    array<key_frame> frames = [];
+    array<value> when = [];
+    string layer = "";
+}
+
+// What `@keyframes` says for one moment, from 0 to 1.
+public record key_frame {
+    float at;
+    array<declaration> declarations = [];
+}
+
+// A compiled style sheet. `own` holds the declarations outside any rule,
+// for the element that holds the sheet.
+public record sheet {
+    array<declaration> own = [];
+    array<rule> rules = [];
+    // The layers in the order of their first use.
+    array<string> layers = [];
+    array<at_rule> others = [];
+
+    public fn is_empty(): bool {
+        return this.own.is_empty() && this.rules.is_empty() && this.others.is_empty() && this.layers.is_empty();
+    }
+}
+
+// Both sheets, the rules of `b` after those of `a`, so `b` wins ties.
+public fn join(sheet a, sheet b): sheet {
+    sheet out = a;
+    out.own.push(...b.own);
+    out.rules.push(...b.rules);
+    out.others.push(...b.others);
+    map<string, bool> known = [];
+    foreach (a.layers as l) {
+        known[l] = true;
+    }
+    foreach (b.layers as l) {
+        if (!known.has(l)) {
+            known[l] = true;
+            out.layers.push(l);
+        }
+    }
+    return out;
+}
+
+// ---- reading CSS ------------------------------------------------------------
+
+// What is wrong with a style, and where: `text_line` and `text_column`
+// count from 1 in the text given to `parse`, and `length` characters are
+// wrong. (`line` and `column` of an error record are where in the PPL
+// program it was made.)
+public error record bad_css {
+    int text_line;
+    int text_column;
+    int length = 1;
+}
+
+// Reads a style sheet. `$name` is refused here, since there is no PPL
+// variable to take at run time.
+public fn parse(string text): !sheet {
+    return css_read.sheet_of(text, false, null);
+}
+
+// A style sheet that was read as a browser does it, and what is wrong with what
+// was left out of it.
+public record loose_sheet {
+    sheet sheet;
+    array<string> dropped = [];
+}
+
+// Reads a style sheet that is not from this program, as one of a page: rules
+// and declarations that std.ui does not know are left out.
+public fn parse_loose(string text): loose_sheet {
+    return css_read.loose_sheet_of(text, null);
+}
+
+// Reads a style sheet in a `<:css` block, where `$name` is a PPL variable.
+public fn parse_block(string text): !sheet {
+    return css_read.sheet_of(text, true, null);
+}
+
+// Reads the style sheet in a file, with those that it takes in with `@import`,
+// whose places are beside the file.
+public fn load(string path): !sheet {
+    string text = try fs.read_text(path);
+    int cut = path.find_last("/") ?? -1;
+    return css_read.sheet_of(text, false, cut < 0 ? "." : path.slice(0, cut));
+}
+
+// Reads a selector list, as `.form > button, #name`, for `query`.
+public fn parse_selectors(string text): !array<selector> {
+    return css_read.selectors_of(text);
+}
+
+// Reads one value, as `calc(100% - 2em)` or `1fr auto`, for a program that
+// sets a property itself. It is not compared with what a property takes.
+public fn parse_value(string text): !value {
+    return css_read.value_of(text);
+}
+
+// #rgb, #rgba, #rrggbb or #rrggbbaa as 0xAARRGGBB; null when it is not.
+public fn hex_color(string h): ?int {
+    array<int> d = h.chars().map(fn(string x) => hex_digit(x));
+    if (d.any(fn(int x) => x < 0)) {
+        return null;
+    }
+    if (d.length == 3 || d.length == 4) {
+        int a = d.length == 4 ? (d.get(3) ?? 15) * 17 : 255;
+        return (a << 24) | ((d.get(0) ?? 0) * 17 << 16) | ((d.get(1) ?? 0) * 17 << 8) | ((d.get(2) ?? 0) * 17);
+    }
+    if (d.length == 6 || d.length == 8) {
+        int v = 0;
+        for (int i = 0; i < 6; i++) {
+            v = v * 16 + (d.get(i) ?? 0);
+        }
+        int a = d.length == 8 ? (d.get(6) ?? 15) * 16 + (d.get(7) ?? 15) : 255;
+        return (a << 24) | v;
+    }
+    return null;
+}
+
+public fn named_color(string name): ?int {
+    return css_color.named(name);
+}
+
+fn hex_digit(string x): int {
+    ?int i = "0123456789abcdef".find(x.lower());
+    return x.length == 1 && i is int ? i : -1;
+}
+
+// ---- writing a sheet as PPL ---------------------------------------------
+
+// PPL source of an expression that makes `s` again, for plugins/css.ppl.
+// `$name` values become the variable `name`.
+public fn code(sheet s): string {
+    string own = s.own.map(fn(declaration d) => decl_code(d)).join(", ");
+    string rules = s.rules.map(fn(rule r) => rule_code(r)).join(",\n    ");
+    string layers = s.layers.is_empty() ? "" : ", layers: " + strings_code(s.layers);
+    string others = s.others.is_empty() ? "" : ", others: [" + s.others.map(fn(at_rule r) => at_code(r)).join(", ") + "]";
+    return "std.ui.css.sheet(own: [" + own + "], rules: [" + rules + "]" + layers + others + ")";
+}
+
+fn strings_code(array<string> all): string {
+    return "[" + all.map(fn(string x) => quote(x)).join(", ") + "]";
+}
+
+fn at_code(at_rule r): string {
+    string decls = r.declarations.map(fn(declaration d) => decl_code(d)).join(", ");
+    string more = "";
+    if (r.name == "keyframes") {
+        more += ", frames: [" + r.frames.map(fn(key_frame f) => "std.ui.css.key_frame(at: " + num(f.at) + ", declarations: [" + f.declarations.map(fn(declaration d) => decl_code(d)).join(", ") + "])").join(", ") + "]";
+        more += r.when.is_empty() ? "" : ", when: [" + r.when.map(fn(value v) => value_code(v)).join(", ") + "]";
+        more += r.layer == "" ? "" : ", layer: " + quote(r.layer);
+    }
+    return "std.ui.css.at_rule(name: " + quote(r.name) + ", about: " + value_code(r.about) + ", declarations: [" + decls + "]" + more + ")";
+}
+
+fn rule_code(rule r): string {
+    string decls = r.declarations.map(fn(declaration d) => decl_code(d)).join(", ");
+    string more = "";
+    if (!r.when.is_empty()) {
+        more += ", when: [" + r.when.map(fn(value v) => value_code(v)).join(", ") + "]";
+    }
+    if (r.layer != "") {
+        more += ", layer: " + quote(r.layer);
+    }
+    if (!r.scopes.is_empty()) {
+        more += ", scopes: [" + r.scopes.map(fn(scope s) => "std.ui.css.scope(from: " + selectors_code(s.from) + ", to: " + selectors_code(s.to) + ")").join(", ") + "]";
+    }
+    if (r.starts) {
+        more += ", starts: true";
+    }
+    return "std.ui.css.rule(selectors: " + selectors_code(r.selectors) + ", declarations: [" + decls + "]" + more + ")";
+}
+
+fn selectors_code(array<selector> all): string {
+    return "[" + all.map(fn(selector s) => selector_code(s)).join(", ") + "]";
+}
+
+fn selector_code(selector s): string {
+    string parts = s.parts.map(fn(compound c) => compound_code(c)).join(", ");
+    string child = s.child.map(fn(bool b) => b ? "true" : "false").join(", ");
+    string links = s.links.is_empty() ? "" : ", links: " + strings_code(s.links);
+    string lead = s.lead == "" ? "" : ", lead: " + quote(s.lead);
+    string part = s.part == "" ? "" : ", part: " + quote(s.part);
+    return "std.ui.css.selector(parts: [" + parts + "], child: [" + child + "], specificity: " + s.specificity + links + lead + part + ")";
+}
+
+fn compound_code(compound c): string {
+    string classes = c.classes.map(fn(string x) => quote(x)).join(", ");
+    string states = c.states.map(fn(state x) => "std.ui.css.state." + x_name(x)).join(", ");
+    string tests = c.tests.is_empty() ? "" : ", tests: [" + c.tests.map(fn(check t) => test_code(t)).join(", ") + "]";
+    return "std.ui.css.compound(tag: " + quote(c.tag) + ", id: " + quote(c.id) + ", classes: [" + classes + "], states: [" + states + "]" + tests + ")";
+}
+
+fn test_code(check t): string {
+    string out = "std.ui.css.check(what: " + quote(t.what);
+    foreach (["name" => t.name, "how" => t.how, "text" => t.text] as field => given) {
+        if (given != "") {
+            out += ", " + field + ": " + quote(given);
+        }
+    }
+    if (t.a != 0 || t.b != 0) {
+        out += ", a: " + t.a + ", b: " + t.b;
+    }
+    return out + (t.of.is_empty() ? "" : ", of: " + selectors_code(t.of)) + ")";
+}
+
+fn x_name(state x): string {
+    return (STATES.get(x.value) ?? "hover").replace("-", "_");
+}
+
+// The name of a property as a case of `property`.
+fn case_of(property p): string {
+    if (p == property.custom) {
+        return "custom";
+    }
+    if (p == property.pending) {
+        return "pending";
+    }
+    string n = NAMES.get(p.value) ?? "";
+    return (n.starts_with("-") ? n.slice(1) : n).replace("-", "_");
+}
+
+fn decl_code(declaration d): string {
+    string name = d.name == "" ? "" : ", name: " + quote(d.name);
+    string important = d.important ? ", important: true" : "";
+    return "std.ui.css.declaration(property: std.ui.css.property." + case_of(d.property) + ", value: " + value_code(d.value) + name + important + ")";
+}
+
+fn values_code(array<value> all): string {
+    return "[" + all.map(fn(value v) => value_code(v)).join(", ") + "]";
+}
+
+fn value_code(value v): string {
+    if (v.kind == kind.ppl) {
+        return v.word;
+    }
+    if (v.kind == kind.color) {
+        return "std.ui.css.argb(" + hex(v.color) + ")";
+    }
+    if (v.kind == kind.gradient) {
+        string stops = v.stops.map(fn(stop s) => "std.ui.css.stop(at: " + num(s.at) + ", color: " + hex(s.color) + ")").join(", ");
+        return "std.ui.css.gradient(" + hex(v.color) + ", " + hex(v.color2) + (stops == "" ? "" : ", [" + stops + "]") + ")";
+    }
+    if (v.kind == kind.word) {
+        return "std.ui.css.word(" + quote(v.word) + ")";
+    }
+    if (v.kind == kind.variable) {
+        return "std.ui.css.variable(" + quote(v.word) + (v.number == 0.0 ? "" : ", " + values_code(v.parts)) + ")";
+    }
+    if (v.kind == kind.list) {
+        return "std.ui.css.list(" + values_code(v.parts) + ")";
+    }
+    if (v.kind == kind.call) {
+        return "std.ui.css.call(" + quote(v.word) + ", " + values_code(v.parts) + ")";
+    }
+    if (v.kind == kind.mark) {
+        return "std.ui.css.mark(" + quote(v.word) + ")";
+    }
+    if (v.kind == kind.text) {
+        return "std.ui.css.text(" + quote(v.word) + ")";
+    }
+    if (v.kind == kind.url) {
+        return "std.ui.css.url(" + quote(v.word) + ")";
+    }
+    if (v.kind == kind.names) {
+        return "std.ui.css.names(" + strings_code(v.parts.map(fn(value p) => p.word)) + ")";
+    }
+    if (v.kind == kind.shadow) {
+        string made = "std.ui.css.shadow(" + num(v.x) + ", " + num(v.y) + ", " + num(v.blur) + ", " + num(v.spread) + ", " + hex(v.color);
+        if (!v.inset && v.others.is_empty()) {
+            return v.word == "" ? made + ")" : made + ", " + quote(v.word) + ")";
+        }
+        string others = v.others.map(fn(shade s) => "std.ui.css.shade(x: " + num(s.x) + ", y: " + num(s.y) + ", blur: " + num(s.blur) + ", spread: " + num(s.spread) + ", color: " + hex(s.color) + ", inset: " + (s.inset ? "true" : "false") + ", word: " + quote(s.word) + ")").join(", ");
+        return made + ", " + quote(v.word) + ", " + (v.inset ? "true" : "false") + ", [" + others + "])";
+    }
+    if (v.unit == unit.auto) {
+        return "std.ui.css.automatic()";
+    }
+    if (v.unit == unit.none) {
+        return "std.ui.css.none()";
+    }
+    array<string> fns = ["px", "em", "rem", "percent", "number"];
+    ?string made = fns.get(v.unit.value);
+    if (made is string) {
+        return "std.ui.css." + made + "(" + num(v.number) + ")";
+    }
+    string u = css_math.name_of(v.unit);
+    return "std.ui.css.length(" + num(v.number) + ", std.ui.css.unit." + u + ")";
+}
+
+// ---- writing a value as CSS ----
+
+// A value as CSS writes it.
+public fn written(value v): string {
+    if (v.kind ==) {
+        kind.length: {
+            if (v.unit == unit.auto) {
+                return "auto";
+            }
+            if (v.unit == unit.none) {
+                return "none";
+            }
+            return shown(v.number) + (v.unit == unit.number ? "" : css_math.name_of(v.unit));
+        }
+        kind.color: return color_text(v.color);
+        kind.word, kind.mark, kind.ppl: return v.word;
+        kind.variable: return "var(--" + v.word + (v.number == 0.0 ? "" : ", " + all_written(v.parts)) + ")";
+        kind.gradient, kind.shadow, kind.list: return all_written(pieces(v));
+        kind.text: return quoted(v.word);
+        kind.url: return "url(" + quoted(v.word) + ")";
+        kind.names: return "[" + v.parts.map(fn(value p) => p.word).join(" ") + "]";
+        kind.call: {
+            if (v == css_math.SIZE) {
+                return "size";
+            }
+            if (v.word == "+" || v.word == "*" || v.word == "/") {
+                return "calc" + sum_text(v);
+            }
+            if (css_math.is_amount(v) && !v.parts.any(fn(value p) => p.kind == kind.mark)) {
+                return v.word + "(" + v.parts.map(fn(value p) => written(p)).join(", ") + ")";
+            }
+            return v.word + "(" + all_written(v.parts) + ")";
+        }
+    }
+}
+
+fn sum_text(value v): string {
+    if (v.kind == kind.call && (v.word == "+" || v.word == "*" || v.word == "/")) {
+        return "(" + v.parts.map(fn(value p) => sum_text(p)).join(" " + v.word + " ") + ")";
+    }
+    return written(v);
+}
+
+fn all_written(array<value> all): string {
+    string out = "";
+    foreach (all as i => p) {
+        bool comma = p.kind == kind.mark && p.word == ",";
+        out += (i == 0 || comma ? "" : " ") + written(p);
+    }
+    return out;
+}
+
+fn quoted(string s): string {
+    return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\a ") + "\"";
+}
+
+fn color_text(int c): string {
+    string alpha = shown(float((c >> 24) & 255) / 255.0);
+    return "rgb(" + ((c >> 16) & 255) + " " + ((c >> 8) & 255) + " " + (c & 255) + (alpha == "1" ? "" : " / " + alpha) + ")";
+}
+
+// A number as CSS writes it: 10, not 10.0.
+public fn shown(float f): string {
+    string s = "" + f;
+    return s.ends_with(".0") ? s.slice(0, s.length - 2) : s;
+}
+
+fn num(float f): string {
+    string s = "" + f;
+    return s.contains(".") || s.contains("e") || s.contains("n") ? s : s + ".0";
+}
+
+fn hex(int c): string {
+    string digits = "0123456789ABCDEF";
+    string out = "";
+    for (int i = 7; i >= 0; i--) {
+        int k = (c >> (i * 4)) & 15;
+        out += digits.slice(k, k + 1);
+    }
+    return "0x" + out;
+}
+
+fn quote(string s): string {
+    return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\{", "\\\{").replace("\n", "\\n").replace("\t", "\\t") + "\"";
+}
+
+// ---- computed styles ----------------------------------------------------
+
+public enum display {
+    block;
+    flex;
+    inline_block;
+    none;
+    inline;
+    flow_root;
+    list_item;
+    inline_flex;
+    grid;
+    inline_grid;
+    contents;
+    table;
+    inline_table;
+    row_group;
+    header_group;
+    footer_group;
+    table_row;
+    table_cell;
+    column_group;
+    table_column;
+    caption;
+    ruby;
+    ruby_base;
+    ruby_text;
+}
+
+public enum direction {
+    row;
+    column;
+}
+
+public enum justify {
+    start;
+    center;
+    end;
+    space_between;
+    space_around;
+    space_evenly;
+}
+
+public enum align {
+    auto;
+    stretch;
+    start;
+    center;
+    end;
+}
+
+public enum text_align {
+    left;
+    center;
+    right;
+}
+
+public enum overflow {
+    visible;
+    hidden;
+    scroll;
+}
+
+public enum white_space {
+    normal;
+    nowrap;
+    pre;
+}
+
+// The amounts that need to know what a percentage is of, as
+// `min(50%, 20em)`, are kept by std.ui.css_sums: `size` has their number.
+fn place_of_sum(value v): int {
+    string text = written(v);
+    bool plain = !text.replace("calc(", "(").chars().any(fn(string c) => c.is_letter() && c != "p" && c != "x" && c != "e");
+    float more = css_math.at(v, 0.0);
+    return css_sums.put(text, plain, css_math.at(v, 1.0) - more, more);
+}
+
+// What `calc-size()` gives when the word that it starts from would be `own`.
+public fn mixed_px(size s, float own, float of): float {
+    float known = css_sums.at(int(s.value), of < 0.0 ? 0.0 : of, -1.0e300, own);
+    if (known <= -1.0e299) {
+        if (v = parse_value(css_sums.get(int(s.value))) is) {
+            value: known = css_math.sized((css_math.based(v) ?? []).get(1) ?? v, own, of < 0.0 ? 0.0 : of);
+            default: known = 0.0;
+        }
+    }
+    return known < 0.0 ? 0.0 : known;
+}
+
+const map<string, unit> MIXED = ["auto" => unit.mixed_auto, "min-content" => unit.mixed_min, "max-content" => unit.mixed_max, "fit-content" => unit.mixed_fit, "stretch" => unit.mixed_stretch, "content" => unit.mixed_content];
+
+// The size that `calc-size()` says.
+fn mixed_size(value v): size {
+    array<value> all = css_math.based(v) ?? [word("auto"), css_math.SIZE];
+    value from = all.get(0) ?? word("any");
+    value by = all.get(1) ?? px(0.0);
+    float more = css_math.at(by, 0.0);
+    float part = css_math.at(by, 1.0) - more;
+    float share = css_math.sized(by, 1.0, 0.0) - more;
+    int at = css_sums.put(written(call("calc-size", [from, mark(","), by])), css_math.is_plain(by), part, more, share);
+    return size(value: float(at), unit: from.kind == kind.length ? unit.mixed_part : MIXED.get(from.word, unit.mixed_any));
+}
+
+// What stands in `fit-content(…)`; below 0 for `fit-content` alone, or when what
+// a percentage is of is not known.
+public fn fit_most(size s, float of): float {
+    return s.value > -10.0 ? s.value : (of < 0.0 ? -1.0 : sum_at(int(-10.0 - s.value), of));
+}
+
+// The size that `stretch(…)` leaves within `around`, which goes off it.
+public fn stretched(size s, float around, float part): size {
+    int at = int(s.value);
+    float more = css_sums.at(at, 0.0, 0.0);
+    float of = css_sums.at(at, 1.0, 0.0) - more - part;
+    more -= around;
+    if (of == 0.0) {
+        return size(value: more < 0.0 ? 0.0 : more);
+    }
+    return size(value: float(css_sums.put("calc(" + of * 100.0 + "% + " + more + "px)", true, of, more)), unit: unit.sum);
+}
+
+fn sum_at(int i, float of): float {
+    float known = css_sums.at(i, of, -1.0e300);
+    if (known > -1.0e299) {
+        return known;
+    }
+    if (v = parse_value(css_sums.get(i)) is) {
+        value: return css_math.at(v, of);
+        default: return 0.0;
+    }
+}
+
+// A length after the cascade: pixels, a percentage of the containing box,
+// `auto` or `none`, a word such as `min-content`, or a sum with a percentage
+// in it.
+public record size {
+    float value = 0.0;
+    unit unit = unit.px;
+
+    public fn is_auto(): bool {
+        return this.unit == unit.auto || this.unit == unit.mixed_auto;
+    }
+
+    // Whether it is worked out from what a word such as `auto` gives; see `mixed_px`.
+    public fn is_mixed(): bool {
+        return this.unit.value >= unit.mixed_auto.value && this.unit.value <= unit.mixed_content.value;
+    }
+
+    // The word that it is worked out from, or the size itself.
+    public fn base(): size {
+        if (this.unit ==) {
+            unit.mixed_auto: return size(unit: unit.auto);
+            unit.mixed_min: return size(unit: unit.min_content);
+            unit.mixed_max: return size(unit: unit.max_content);
+            unit.mixed_fit: return size(value: -1.0, unit: unit.fit_content);
+            unit.mixed_stretch: return size(unit: unit.stretch);
+            unit.mixed_content: return size(unit: unit.auto);
+            default: return this;
+        }
+    }
+
+    // Whether it says how long, and not only `auto`, `none` or `min-content`.
+    public fn is_length(): bool {
+        return this.unit == unit.px || this.unit == unit.percent || this.unit == unit.sum || this.unit == unit.mixed_any || this.unit == unit.mixed_part;
+    }
+
+    // Whether it depends on what a percentage is of.
+    public fn has_percent(): bool {
+        return this.unit == unit.percent || this.unit == unit.sum || this.unit == unit.mixed_part;
+    }
+
+    // In pixels, given what a percentage is of; `auto` and `none` give
+    // `fallback`.
+    public fn px(float of, float fallback = 0.0): float {
+        return this.unit == unit.px ? this.value : this.worked(of, fallback);
+    }
+
+    fn worked(float of, float fallback): float {
+        if (this.unit == unit.percent) {
+            return of < 0.0 ? fallback : in_reach(this.value * of / 100.0);
+        }
+        if (this.unit == unit.sum) {
+            return of < 0.0 ? fallback : in_reach(sum_at(int(this.value), of));
+        }
+        if (this.unit == unit.mixed_any || this.unit == unit.mixed_part && of >= 0.0) {
+            return mixed_px(this, 0.0, of);
+        }
+        return fallback;
+    }
+}
+
+// Whether a word such as `min-content` says a size, which std.ui.layout does not know.
+public fn asks_words(computed c): bool {
+    return is_worded(c.width) || is_worded(c.height) || is_worded(c.min_width) || is_worded(c.min_height) || is_worded(c.max_width) || is_worded(c.max_height) || is_worded(c.basis);
+}
+
+fn is_worded(size s): bool {
+    int u = s.unit.value;
+    return u >= unit.min_content.value && u <= unit.stretch_part.value || u > unit.mixed_auto.value && u <= unit.mixed_content.value;
+}
+
+// The style of one element after the cascade: every property with its
+// value, lengths in pixels where they can be.
+public record computed {
+    display display = display.block;
+    direction direction = direction.row;
+    justify justify = justify.start;
+    align align_items = align.stretch;
+    align align_self = align.auto;
+    float grow = 0.0;
+    float shrink = 1.0;
+    size basis = size(unit: unit.auto);
+    float gap = 0.0;
+    // Whether the style says how large it is, also when that is nothing.
+    bool gap_said = false;
+
+    size margin_top = size();
+    size margin_right = size();
+    size margin_bottom = size();
+    size margin_left = size();
+    size padding_top = size();
+    size padding_right = size();
+    size padding_bottom = size();
+    size padding_left = size();
+    float border_top = 0.0;
+    float border_right = 0.0;
+    float border_bottom = 0.0;
+    float border_left = 0.0;
+    // -1 means the text color, as CSS's currentcolor.
+    int border_top_color = -1;
+    int border_right_color = -1;
+    int border_bottom_color = -1;
+    int border_left_color = -1;
+    float radius_tl = 0.0;
+    float radius_tr = 0.0;
+    float radius_br = 0.0;
+    float radius_bl = 0.0;
+
+    size width = size(unit: unit.auto);
+    size height = size(unit: unit.auto);
+    // `auto` is nothing, but that an item of a flex box does not get smaller
+    // than its content.
+    size min_width = size(unit: unit.auto);
+    size min_height = size(unit: unit.auto);
+    size max_width = size(unit: unit.none);
+    size max_height = size(unit: unit.none);
+
+    int background = 0;
+    int background2 = 0;
+    // All the colors of a gradient of more than two.
+    array<stop> background_stops = [];
+    int color = 0xFF000000;
+    float opacity = 1.0;
+    value shadow = value(kind: kind.shadow);
+
+    string font_family = "sans-serif";
+    float font_size = 16.0;
+    int font_weight = 400;
+    // Whether letters lean, with `font-style`.
+    bool italic = false;
+    // What it asks of a font beside that, as `text.look_of` makes it.
+    string font_look = "";
+    // How much larger `zoom` makes it, with that of the elements around it.
+    float zoom = 1.0;
+    text_align text_align = text_align.left;
+    // 0 for `normal`; a factor of the font size below 0 (as -1.5); else
+    // pixels.
+    float line_height = 0.0;
+    white_space white_space = white_space.normal;
+    overflow overflow = overflow.visible;
+    string cursor = "auto";
+    map<string, value> vars = [];
+}
+
+// What `get` of a map of values gives for a key that is not there, where that is
+// asked first: a constant, so that none is made at each call.
+const value NO_VALUE = value(kind: kind.word);
+
+// What a style says beside `computed`, by the number of the property; most
+// elements have none of it. The lengths are in pixels.
+public class own_style {
+    public map<int, value> given = [];
+
+    // No value is made to give back for a property that is not there: this is asked
+    // a million times for a page. Not `this.given[p.value]` with its two arms: most
+    // properties are not there, and each miss would make an error to say so.
+    fn value_of(property p): ?value {
+        return this.given.has(p.value) ? this.given.get(p.value, NO_VALUE) : null;
+    }
+
+    // Whether the property is this word.
+    fn is(property p, string w): bool {
+        if (!this.given.has(p.value)) {
+            return false;
+        }
+        value v = this.given.get(p.value, NO_VALUE);
+        return v.kind == kind.word && v.word == w;
+    }
+}
+
+// The same for what an element has from its parent. An element that changes
+// none of it shares that of its parent.
+public class passed_style {
+    public map<int, value> given = [];
+    // `--defaults: web`: what no rule sets is as in a browser.
+    public bool web = false;
+
+    // No value is made to give back for a property that is not there: this is asked
+    // a million times for a page. Not `this.given[p.value]` with its two arms: most
+    // properties are not there, and each miss would make an error to say so.
+    fn value_of(property p): ?value {
+        return this.given.has(p.value) ? this.given.get(p.value, NO_VALUE) : null;
+    }
+
+    fn is(property p, string w): bool {
+        if (!this.given.has(p.value)) {
+            return false;
+        }
+        value v = this.given.get(p.value, NO_VALUE);
+        return v.kind == kind.word && v.word == w;
+    }
+}
+
+// A property that `@property` describes.
+public record registered {
+    string syntax = "*";
+    bool inherits = true;
+    ?value initial = null;
+}
+
+// What an `@property` rule says.
+public fn registered_of(at_rule r): registered {
+    registered out = registered();
+    foreach (r.declarations as d) {
+        if (d.name == "syntax") {
+            out.syntax = d.value.word;
+        } elseif (d.name == "inherits") {
+            out.inherits = d.value.word == "true";
+        } else {
+            out.initial = css_read.one(pieces(d.value));
+        }
+    }
+    return out;
+}
+
+// ---- one value of a whole style ----
+
+fn sized(size s): value {
+    if (s.unit ==) {
+        unit.sum: return summed(int(s.value));
+        unit.min_content: return word("min-content");
+        unit.max_content: return word("max-content");
+        unit.fit_content: return s.value == -1.0 ? word("fit-content") : call("fit-content", [s.value > -10.0 ? px(s.value) : summed(int(-10.0 - s.value))]);
+        unit.stretch: return word("stretch");
+        unit.mixed_auto, unit.mixed_min, unit.mixed_max, unit.mixed_fit, unit.mixed_stretch, unit.mixed_content, unit.mixed_any, unit.mixed_part: {
+            if (v = parse_value(css_sums.get(int(s.value))) is) {
+                value: return v;
+                default: return word("auto");
+            }
+        }
+        unit.stretch_part: return call("stretch", [summed(int(s.value))]);
+        default: return length(s.value, s.unit);
+    }
+}
+
+fn summed(int at): value {
+    if (v = parse_value(css_sums.get(at)) is) {
+        value: return v.kind == kind.call && css_math.is_function(v.word) ? css_math.simple(css_math.settled(calc_of(v), new measure()), null) : v;
+        default: return px(0.0);
+    }
+}
+
+// `calc(…)` as the sum that is in it.
+fn calc_of(value v): value {
+    if (r = css_math.read(v) is) {
+        value: return r;
+        default: return v;
+    }
+}
+
+// The value of a property in the style of an element, as a declaration that sets
+// the same: a length in pixels where it can be, and `currentcolor` as a color.
+public fn value_in(property p, computed c, map<int, value> own, map<int, value> passed): value {
+    foreach ([own, passed] as given) {
+        if (given.has(p.value)) {
+            return inked(p, given.get(p.value, word("")), c);
+        }
+    }
+    if (p ==) {
+        property.margin_top: return sized(c.margin_top);
+        property.margin_right: return sized(c.margin_right);
+        property.margin_bottom: return sized(c.margin_bottom);
+        property.margin_left: return sized(c.margin_left);
+        property.padding_top: return sized(c.padding_top);
+        property.padding_right: return sized(c.padding_right);
+        property.padding_bottom: return sized(c.padding_bottom);
+        property.padding_left: return sized(c.padding_left);
+        property.border_top_width: return px(c.border_top);
+        property.border_right_width: return px(c.border_right);
+        property.border_bottom_width: return px(c.border_bottom);
+        property.border_left_width: return px(c.border_left);
+        property.border_top_color: return argb(c.border_top_color == -1 ? c.color : c.border_top_color);
+        property.border_right_color: return argb(c.border_right_color == -1 ? c.color : c.border_right_color);
+        property.border_bottom_color: return argb(c.border_bottom_color == -1 ? c.color : c.border_bottom_color);
+        property.border_left_color: return argb(c.border_left_color == -1 ? c.color : c.border_left_color);
+        property.border_top_left_radius: return px(c.radius_tl);
+        property.border_top_right_radius: return px(c.radius_tr);
+        property.border_bottom_right_radius: return px(c.radius_br);
+        property.border_bottom_left_radius: return px(c.radius_bl);
+        property.width: return sized(c.width);
+        property.height: return sized(c.height);
+        property.min_width: return sized(c.min_width);
+        property.min_height: return sized(c.min_height);
+        property.max_width: return sized(c.max_width);
+        property.max_height: return sized(c.max_height);
+        property.background: return c.background == c.background2 && c.background_stops.is_empty() ? argb(c.background) : gradient(c.background, c.background2, c.background_stops);
+        property.color: return argb(c.color);
+        property.opacity: return number(c.opacity);
+        property.box_shadow: return c.shadow;
+        property.font_family: return word(c.font_family);
+        property.font_size: return px(c.font_size);
+        property.font_weight: return number(float(c.font_weight));
+        property.line_height: return c.line_height == 0.0 ? word("normal") : (c.line_height == NO_LINE ? px(0.0) : (c.line_height < 0.0 ? number(-c.line_height) : px(c.line_height)));
+        property.flex_grow: return number(c.grow);
+        property.flex_shrink: return number(c.shrink);
+        property.flex_basis: return sized(c.basis);
+        property.row_gap, property.column_gap, property.gap: return c.gap_said ? px(c.gap) : word("normal");
+        property.display: return word(display_word(c.display));
+        property.cursor: return word(c.cursor);
+        default: return inked(p, css_read.first_of(name_of(p)), c);
+    }
+}
+
+// A value with the colors of this element in it, and the widths that are words.
+fn inked(property p, value v, computed c): value {
+    if (v.kind == kind.word) {
+        string w = v.word.lower();
+        if (w == "currentcolor" || w == "auto" && p == property.outline_color) {
+            return argb(c.color);
+        }
+        if (w == "transparent") {
+            return argb(0);
+        }
+        if ((w == "thin" || w == "medium" || w == "thick") && name_of(p).ends_with("-width")) {
+            return px(line_width(w, true));
+        }
+        return v;
+    }
+    if (v.parts.is_empty() || v.kind == kind.color || v.kind == kind.names) {
+        return v;
+    }
+    value out = v;
+    out.parts = v.parts.map(fn(value q) => inked(p, q, c));
+    if (v.kind == kind.call && v.word == "drop-shadow" && !out.parts.any(fn(value q) => q.kind == kind.color)) {
+        out.parts.push(argb(c.color));
+    }
+    return out;
+}
+
+// Where a declaration comes from, which decides between two of them.
+record placed {
+    declaration d;
+    // 0 for the theme, 1 for a program's sheets, 2 for the element's own.
+    int origin = 1;
+    int layer = 0;
+    int rule = 0;
+}
+
+// What a set of declarations gives beside `computed`: the same for every element whose
+// variables hold colors.
+class beside_style {
+    public readonly ?map<int, value> own;
+    public readonly ?map<int, value> passed;
+    // Whether the short way gives the same `computed`.
+    public readonly bool fits;
+
+    construct(?own_style own, ?passed_style passed, bool fits) {
+        this.own = own?.given;
+        this.passed = passed?.given;
+        this.fits = fits;
+    }
+}
+
+// The declarations that apply to an element, in their order: later ones win.
+public class decl_set {
+    array<placed> all = [];
+    // Whether each is of the simple kind that `computed` holds.
+    public bool plain = true;
+    // The same, but some are borders whose color is a variable.
+    public bool lined = true;
+    // What the long way gave beside `computed` for a set with such borders.
+    ?beside_style beside = null;
+
+    fn add(declaration d, int origin = 1, int layer = 0, int rule = 0) {
+        this.all.push(placed(d: d, origin: origin, layer: layer, rule: rule));
+        bool simple = is_plain(d);
+        this.plain = this.plain && simple;
+        // A gap goes by the font, and has a place of its own beside `computed`.
+        this.lined = this.lined && (simple && !(d.property == property.gap && !(d.value.kind == kind.length && d.value.unit == unit.px)) || is_plain_line(d));
+        this.beside = null;
+    }
+
+    fn is_empty(): bool {
+        return this.all.is_empty();
+    }
+
+    fn list(): array<declaration> {
+        return this.all.map(fn(placed p) => p.d);
+    }
+}
+
+// The words that `computed` knows, beside those of the cascade.
+const set<string> PLAIN_WORDS = set("block", "flex", "inline-block", "none", "left", "center", "right", "row", "column", "flex-start", "flex-end", "space-between", "space-around", "space-evenly", "stretch", "auto", "visible", "hidden", "scroll", "normal", "nowrap", "pre");
+
+// The four sides of a border: the property of its width, and that of its color.
+const array<property> LINE_WIDTHS = [property.border_top_width, property.border_right_width, property.border_bottom_width, property.border_left_width];
+const array<property> LINE_COLORS = [property.border_top_color, property.border_right_color, property.border_bottom_color, property.border_left_color];
+
+// Which sides the shorthands of a border set.
+const map<string, array<int>> LINE_SIDES = ["border" => [0, 1, 2, 3], "border-top" => [0], "border-right" => [1], "border-bottom" => [2], "border-left" => [3]];
+
+// Whether it is a border such as `1px solid var(--edge)`, which `quick` can set when
+// the variable holds a color.
+fn is_plain_line(declaration d): bool {
+    if (d.property != property.pending || d.important || d.value.parts.length != 3 || !LINE_SIDES.has(d.name)) {
+        return false;
+    }
+    int widths = 0;
+    int styles = 0;
+    int colors = 0;
+    foreach (d.value.parts as p) {
+        widths += p.kind == kind.length && p.unit == unit.px && p.number >= 0.0 ? 1 : 0;
+        styles += p.kind == kind.word && p.word == "solid" ? 1 : 0;
+        colors += p.kind == kind.variable && p.number == 0.0 ? 1 : 0;
+    }
+    return widths == 1 && styles == 1 && colors == 1;
+}
+
+fn is_plain(declaration d): bool {
+    if (d.property == property.scroll_behavior && !d.important) {
+        return d.value.kind == kind.word && (d.value.word == "smooth" || d.value.word == "auto");
+    }
+    if (d.important || d.property.value > property.custom.value) {
+        return false;
+    }
+    value v = d.value;
+    if (v.kind == kind.length) {
+        return v.unit.value <= unit.none.value;
+    }
+    if (d.property == property.custom) {
+        return v.kind != kind.list && v.kind != kind.call && v.kind != kind.variable && (v.kind != kind.word || !css_grammar.WIDE.contains(v.word) && !(d.name == "defaults" && v.word == "web"));
+    }
+    if (v.kind == kind.word) {
+        return d.property == property.font_family || d.property == property.cursor && !css_grammar.WIDE.contains(v.word) || PLAIN_WORDS.has(v.word);
+    }
+    return v.kind == kind.color || v.kind == kind.gradient || v.kind == kind.shadow || v.kind == kind.variable && v.number == 0.0;
+}
+
+// The pictures of `cursor`, each on a line with the place of the mouse in it and
+// its address, and then the word.
+fn cursor_lines(value v): string {
+    array<string> out = [];
+    foreach (css_math.arguments(v) as a) {
+        value first = a.first() ?? v;
+        if (first.kind == kind.word) {
+            out.push(first.word);
+            continue;
+        }
+        int x = as_int((a.get(1) ?? px(0.0)).number.round());
+        int y = as_int((a.get(2) ?? px(0.0)).number.round());
+        out.push("{x} {y} " + first.word.replace("\n", ""));
+    }
+    return out.join("\n");
+}
+
+// The style of an element whose rules give `decls`, in the order they
+// apply (later wins), inside a parent with style `parent`. `root_size` is
+// the root's font size, for rem.
+public fn compute(array<declaration> decls, computed parent, float root_size): computed {
+    styler s = new styler();
+    s.root_size = root_size;
+    decl_set all = new decl_set();
+    foreach (decls as d) {
+        all.add(d);
+    }
+    s.run(all, new decl_set(), parent, null, null);
+    return s.c;
+}
+
+// What `color-scheme` says: 1 for dark, 2 for light, 0 for that of the window.
+fn scheme_of(?value v): int {
+    if (v is null) {
+        return 0;
+    }
+    bool dark = pieces(v).any(fn(value w) => w.word == "dark");
+    bool light = pieces(v).any(fn(value w) => w.word == "light");
+    return dark == light ? 0 : (dark ? 1 : 2);
+}
+
+// A value with its lengths `by` times as long, but for those that go by the
+// font, which is as much larger itself.
+public fn zoomed(value v, float by): value {
+    value out = v;
+    if (v.kind == kind.length && (v.unit == unit.px || v.unit == unit.rem || v.unit.value >= unit.vw.value && v.unit.value <= unit.cqmax.value)) {
+        out.number = v.unit == unit.px ? in_reach(v.number * by) : v.number * by;
+    } elseif (v.kind == kind.call && (v.word == "matrix" || v.word == "matrix3d")) {
+        // The numbers that say how far it moves are lengths.
+        int n = 0;
+        int first = v.word == "matrix" ? 4 : 12;
+        int most = v.word == "matrix" ? 6 : 15;
+        foreach (v.parts as i => p) {
+            if (p.kind != kind.length) {
+                continue;
+            }
+            if (n >= first && n < most) {
+                discard out.parts[i] = number(p.number * by);
+            }
+            n++;
+        }
+    } elseif (!v.parts.is_empty()) {
+        out.parts = v.parts.map(fn(value p) => zoomed(p, by));
+    }
+    return out;
+}
+
+// The size of letters, within what there are.
+fn font_within(float v): float {
+    return v < LARGEST_FONT ? (v > 0.0 ? v : 0.0) : LARGEST_FONT;
+}
+
+// Works out the styles of elements, one after another: `run` leaves that of
+// the last one in `c`, `own` and `passed`.
+public class styler {
+    // What some element takes from its parent though it is not passed on.
+    public set<int> taken = set();
+    public computed c = computed();
+    public ?own_style own = null;
+    public ?passed_style passed = null;
+
+    // The font size of the root, for `rem`.
+    public float root_size = 16.0;
+    // The window.
+    public float width = 0.0;
+    public float height = 0.0;
+    public float scale = 1.0;
+    public bool dark = false;
+    // The nearest container, below 0 for none.
+    public float box_width = -1.0;
+    public float box_height = -1.0;
+    // Which child the element is, of how many, and its number.
+    public int place = 1;
+    public int count = 1;
+    public int element = 0;
+    // Its attributes and its id, for `attr()`.
+    public map<string, string> attributes = [];
+    public string id = "";
+    public array<string> classes = [];
+    // How large the letters of a style are; the units of a font are a part of
+    // its size without.
+    public ?fn(computed): css_math.letters letters = null;
+    public map<string, registered> properties = [];
+
+    computed parent = computed();
+    ?own_style parent_own = null;
+    ?passed_style parent_passed = null;
+    bool web = false;
+    // What was asked for that has no font size of its own yet.
+    measure units = new measure();
+    // What `color-scheme` says: 1 for dark, 2 for light, 0 for that of the window.
+    int scheme = 0;
+
+    // `over` wins over all others, as what a transition shows does.
+    fn run(decl_set set, decl_set inline, computed parent, ?own_style parent_own, ?passed_style parent_passed, ?decl_set over = null) {
+        this.parent = parent;
+        this.parent_own = parent_own;
+        this.parent_passed = parent_passed;
+        this.own = null;
+        this.passed = parent_passed;
+        if (over is null && set.plain && inline.plain && parent_passed is null && parent.zoom == 1.0 && this.properties.is_empty()) {
+            this.start();
+            if (this.quick(set.all, inline.all)) {
+                this.finish();
+                return;
+            }
+        }
+        bool lined = over is null && !set.plain && set.lined && inline.is_empty() && parent_passed is null && parent.zoom == 1.0 && this.properties.is_empty();
+        ?computed short = null;
+        if (lined) {
+            this.start();
+            if (this.quick(set.all, [], true)) {
+                this.finish();
+                ?beside_style known = set.beside;
+                if (known is beside_style && known.fits) {
+                    this.put_beside(known);
+                    return;
+                }
+                short = known is null ? this.c : null;
+            }
+        }
+        this.start();
+        css_sums.moving(over is decl_set);
+        this.full(set, inline, over);
+        css_sums.moving(false);
+        this.finish();
+        if (short is computed) {
+            // From now on the short way does for this set.
+            set.beside = new beside_style(this.own, this.passed, short == this.c && !this.web);
+        }
+    }
+
+    // Gives an element what the long way gave another one with the same declarations.
+    fn put_beside(beside_style from) {
+        ?map<int, value> own = from.own;
+        if (own is map<int, value>) {
+            this.mine().given = own;
+        }
+        ?map<int, value> passed = from.passed;
+        if (passed is map<int, value>) {
+            passed_style made = this.own_passed();
+            made.given = passed;
+            this.c.font_look = css_fonts.look_of(made);
+        }
+    }
+
+    // What is inherited, as in CSS.
+    fn start() {
+        this.c = computed();
+        this.c.color = this.parent.color;
+        this.c.font_family = this.parent.font_family;
+        this.c.font_size = this.parent.font_size;
+        this.c.font_weight = this.parent.font_weight;
+        this.c.italic = this.parent.italic;
+        this.c.font_look = this.parent.font_look;
+        this.c.zoom = this.parent.zoom;
+        ?passed_style above = this.parent_passed;
+        this.scheme = above is passed_style ? scheme_of(above.value_of(property.color_scheme)) : 0;
+        this.c.text_align = this.parent.text_align;
+        this.c.line_height = this.parent.line_height;
+        this.c.white_space = this.parent.white_space;
+        this.c.cursor = this.parent.cursor;
+        this.c.vars = this.parent.vars;
+    }
+
+    fn finish() {
+        if (this.c.border_top_color == -1) {
+            this.c.border_top_color = this.c.color;
+        }
+        if (this.c.border_right_color == -1) {
+            this.c.border_right_color = this.c.color;
+        }
+        if (this.c.border_bottom_color == -1) {
+            this.c.border_bottom_color = this.c.color;
+        }
+        if (this.c.border_left_color == -1) {
+            this.c.border_left_color = this.c.color;
+        }
+    }
+
+    // ---- the simple values, one after another ----
+
+    // False when a variable holds something that is not simple; with `colored`, also
+    // when one holds no color.
+    fn quick(array<placed> all, array<placed> more, bool colored = false): bool {
+        // Custom properties first, then the font size, which `em` needs.
+        bool sized = false;
+        foreach ([all, more] as decls) {
+            foreach (decls as p) {
+                if (p.d.property == property.custom) {
+                    this.c.vars[p.d.name] = p.d.value;
+                } elseif (p.d.property == property.font_size) {
+                    sized = true;
+                }
+            }
+        }
+        if (sized) {
+            foreach ([all, more] as decls) {
+                foreach (decls as p) {
+                    if (p.d.property == property.font_size) {
+                        value v = resolve(p.d.value, this.c.vars);
+                        if (v.kind == kind.length) {
+                            this.c.font_size = font_within(this.font_size_of(v));
+                        } elseif (v.kind != kind.variable) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        foreach ([all, more] as decls) {
+            foreach (decls as p) {
+                property q = p.d.property;
+                if (q == property.pending) {
+                    if (!this.line(p.d)) {
+                        return false;
+                    }
+                    continue;
+                }
+                if (colored && q != property.custom && p.d.value.kind == kind.variable && resolve(p.d.value, this.c.vars).kind != kind.color) {
+                    return false;
+                }
+                if (q != property.custom && q != property.font_size && !this.set(q, p.d.value.kind == kind.variable ? resolve(p.d.value, this.c.vars) : p.d.value)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // Sets a border that `is_plain_line` knows; false when its variable is no color.
+    fn line(declaration d): bool {
+        value width = px(0.0);
+        value color = width;
+        foreach (d.value.parts as p) {
+            if (p.kind == kind.length) {
+                width = p;
+            } elseif (p.kind == kind.variable) {
+                color = resolve(p, this.c.vars);
+            }
+        }
+        if (color.kind != kind.color) {
+            return false;
+        }
+        foreach (LINE_SIDES.get(d.name, []) as i) {
+            discard this.set(LINE_WIDTHS.get(i) ?? property.border_top_width, width);
+            discard this.set(LINE_COLORS.get(i) ?? property.border_top_color, color);
+        }
+        return true;
+    }
+
+    fn font_size_of(value v): float {
+        float base = this.parent.font_size;
+        if (v.unit == unit.em || v.unit == unit.number) {
+            return v.number * base;
+        }
+        if (v.unit == unit.percent) {
+            return v.number * base / 100.0;
+        }
+        if (v.unit == unit.rem) {
+            return v.number * this.root_size;
+        }
+        return v.number;
+    }
+
+    fn length(value v): size {
+        if (v.kind == kind.length) {
+            if (v.unit == unit.em) {
+                return size(value: in_reach(v.number * this.c.font_size));
+            }
+            if (v.unit == unit.rem) {
+                return size(value: in_reach(v.number * this.root_size));
+            }
+        }
+        return size_of(v);
+    }
+
+    // Sets one property of `computed`; false for a value that it cannot hold.
+    fn set(property p, value v): bool {
+        if (v.kind == kind.variable || v.kind == kind.ppl) {
+            return true;
+        }
+        if (p == property.cursor && v.kind == kind.list) {
+            this.c.cursor = cursor_lines(v);
+            return true;
+        }
+        if (p == property.scroll_behavior) {
+            // It changes nothing of how the element is laid out or painted.
+            this.mine().given[p.value] = v;
+            return true;
+        }
+        if (v.kind == kind.list || v.kind == kind.call) {
+            return false;
+        }
+        bool is_len = v.kind == kind.length;
+        int pi = p.value;
+        if (pi <= 11 || pi >= 16 && pi <= 25) {
+            if (!is_len) {
+                return v.kind != kind.word;
+            }
+            size s = this.length(v);
+            if (pi <= 7) {
+                if (s.unit == unit.none) {
+                    return true;
+                }
+                if (pi == 0) {
+                    this.c.margin_top = s;
+                } elseif (pi == 1) {
+                    this.c.margin_right = s;
+                } elseif (pi == 2) {
+                    this.c.margin_bottom = s;
+                } elseif (pi == 3) {
+                    this.c.margin_left = s;
+                } elseif (pi == 4) {
+                    this.c.padding_top = s;
+                } elseif (pi == 5) {
+                    this.c.padding_right = s;
+                } elseif (pi == 6) {
+                    this.c.padding_bottom = s;
+                } else {
+                    this.c.padding_left = s;
+                }
+            } elseif (pi <= 11) {
+                float w = s.px(0.0);
+                if (pi == 8) {
+                    this.c.border_top = w;
+                } elseif (pi == 9) {
+                    this.c.border_right = w;
+                } elseif (pi == 10) {
+                    this.c.border_bottom = w;
+                } else {
+                    this.c.border_left = w;
+                }
+            } elseif (pi <= 19) {
+                float r = s.px(0.0);
+                if (pi == 16) {
+                    this.c.radius_tl = r;
+                } elseif (pi == 17) {
+                    this.c.radius_tr = r;
+                } elseif (pi == 18) {
+                    this.c.radius_br = r;
+                } else {
+                    this.c.radius_bl = r;
+                }
+            } elseif (pi == 20) {
+                this.c.width = s;
+            } elseif (pi == 21) {
+                this.c.height = s;
+            } elseif (pi == 22) {
+                this.c.min_width = s;
+            } elseif (pi == 23) {
+                this.c.min_height = s;
+            } elseif (pi == 24) {
+                this.c.max_width = s;
+            } else {
+                this.c.max_height = s;
+            }
+            return true;
+        }
+        if (pi <= 15) {
+            if (v.kind != kind.color) {
+                return v.kind != kind.word;
+            }
+            if (pi == 12) {
+                this.c.border_top_color = v.color;
+            } elseif (pi == 13) {
+                this.c.border_right_color = v.color;
+            } elseif (pi == 14) {
+                this.c.border_bottom_color = v.color;
+            } else {
+                this.c.border_left_color = v.color;
+            }
+            return true;
+        }
+        if (p == property.background) {
+            if (v.kind == kind.color) {
+                this.c.background = v.color;
+                this.c.background2 = v.color;
+                this.c.background_stops = [];
+            } elseif (v.kind == kind.gradient) {
+                this.c.background = v.color;
+                this.c.background2 = v.color2;
+                this.c.background_stops = v.stops;
+            } else {
+                return v.kind != kind.word;
+            }
+        } elseif (p == property.color) {
+            if (v.kind != kind.color) {
+                return v.kind != kind.word;
+            }
+            this.c.color = v.color;
+        } elseif (p == property.opacity) {
+            if (is_len) {
+                this.c.opacity = (v.unit == unit.percent ? v.number / 100.0 : v.number).clamp(0.0, 1.0);
+            }
+        } elseif (p == property.box_shadow) {
+            if (v.kind == kind.shadow) {
+                this.c.shadow = v;
+                this.c.shadow.color = shadow_color(v.color, v.word, this.c.vars);
+                this.c.shadow.word = "";
+                this.c.shadow.others = [];
+                foreach (v.others as other) {
+                    shade one = other;
+                    one.color = shadow_color(other.color, other.word, this.c.vars);
+                    one.word = "";
+                    this.c.shadow.others.push(one);
+                }
+            }
+        } elseif (p == property.font_family) {
+            if (v.kind == kind.word) {
+                this.c.font_family = v.word;
+            }
+        } elseif (p == property.font_weight) {
+            if (is_len) {
+                this.c.font_weight = as_int(v.number);
+            }
+        } elseif (p == property.line_height) {
+            if (v.kind == kind.word) {
+                this.c.line_height = 0.0;
+            } elseif (is_len && v.unit == unit.number) {
+                // 0 stands for `normal`.
+                this.c.line_height = v.number == 0.0 ? NO_LINE : -v.number;
+            } elseif (is_len && v.unit == unit.percent) {
+                this.c.line_height = v.number == 0.0 ? NO_LINE : -v.number / 100.0;
+            } elseif (is_len) {
+                float high = this.length(v).value;
+                this.c.line_height = high == 0.0 ? NO_LINE : high;
+            }
+        } elseif (p == property.gap) {
+            this.c.gap_said = is_len;
+            this.c.gap = is_len ? this.length(v).px(0.0) : 0.0;
+        } elseif (p == property.flex_grow) {
+            if (is_len) {
+                this.c.grow = v.number < 0.0 ? 0.0 : v.number;
+            }
+        } elseif (p == property.flex_shrink) {
+            if (is_len) {
+                this.c.shrink = v.number < 0.0 ? 0.0 : v.number;
+            }
+        } elseif (p == property.flex_basis) {
+            if (is_len) {
+                this.c.basis = this.length(v);
+            }
+        } elseif (v.kind == kind.word) {
+            string w = v.word;
+            if (p == property.cursor) {
+                this.c.cursor = w;
+                return true;
+            }
+            if (!PLAIN_WORDS.has(w) || (w == "left" || w == "right") && p == property.justify_content) {
+                return false;
+            }
+            if (p == property.display) {
+                this.c.display = w == "flex" ? display.flex : (w == "none" ? display.none : (w == "inline-block" ? display.inline_block : display.block));
+            } elseif (p == property.flex_direction) {
+                this.c.direction = w == "column" ? direction.column : direction.row;
+            } elseif (p == property.justify_content) {
+                this.c.justify = w == "center" ? justify.center : (w == "flex-end" ? justify.end : (w == "space-between" ? justify.space_between : (w == "space-around" ? justify.space_around : (w == "space-evenly" ? justify.space_evenly : justify.start))));
+            } elseif (p == property.align_items) {
+                this.c.align_items = align_of(w);
+            } elseif (p == property.align_self) {
+                this.c.align_self = align_of(w);
+            } elseif (p == property.text_align) {
+                this.c.text_align = w == "center" ? text_align.center : (w == "right" ? text_align.right : text_align.left);
+            } elseif (p == property.overflow) {
+                this.c.overflow = w == "visible" ? overflow.visible : (w == "hidden" ? overflow.hidden : overflow.scroll);
+            } elseif (p == property.white_space) {
+                this.c.white_space = w == "nowrap" ? white_space.nowrap : (w == "pre" ? white_space.pre : white_space.normal);
+            }
+        }
+        return true;
+    }
+
+    // ---- everything else ----
+
+    fn full(decl_set set, decl_set inline, ?decl_set over) {
+        array<placed> all = [];
+        foreach ([set, inline] as s) {
+            all.push(...s.all.filter(fn(placed p) => !p.d.important));
+        }
+        // Of important ones the first layer wins, and the theme over all.
+        array<placed> firm = [];
+        foreach ([set, inline] as s) {
+            firm.push(...s.all.filter(fn(placed p) => p.d.important));
+        }
+        if (!firm.is_empty()) {
+            firm.sort(fn(placed a, placed b) => (a.origin == 0) != (b.origin == 0) ? (a.origin == 0 ? 1 : -1) : ((a.origin == 2) != (b.origin == 2) ? (a.origin == 2 ? 1 : -1) : b.layer <=> a.layer));
+            all.push(...firm);
+        }
+        if (over is decl_set) {
+            all.push(...over.all);
+        }
+        this.custom(all.filter(fn(placed p) => p.d.property == property.custom));
+        value defaults = this.c.vars.get("defaults", word(""));
+        ?passed_style above = this.parent_passed;
+        this.web = defaults.kind == kind.word && defaults.word == "web";
+        bool was_web = above is passed_style && above.web;
+        if (this.web != was_web) {
+            this.own_passed().web = this.web;
+            if (this.web) {
+                this.own_passed().given[property.text_align.value] = word("start");
+            }
+        }
+        array<placed> each = [];
+        foreach (all as p) {
+            if (p.d.property != property.custom) {
+                each.push(...this.spelled(p));
+            }
+        }
+        map<int, value> winners = old_boxes(this.winners(each));
+        if (this.web) {
+            this.c.display = display.inline;
+        }
+        this.wide_set = no_sides();
+        for (int i = 0; i < 4; i++) {
+            if (winners.has(property.border_top_width.value + i)) {
+                this.wide_set.add(i);
+            }
+        }
+        this.apply_all(winners);
+        this.agree();
+    }
+
+    // The style that the children get, made for this element.
+    fn own_passed(): passed_style {
+        ?passed_style now = this.passed;
+        ?passed_style above = this.parent_passed;
+        if (now is passed_style && !(above is passed_style && now == above)) {
+            return now;
+        }
+        passed_style made = new passed_style();
+        if (above is passed_style) {
+            made.given = above.given;
+            made.web = above.web;
+        }
+        this.passed = made;
+        return made;
+    }
+
+    // Custom properties: the last one of each name, with the variables in it.
+    fn custom(array<placed> all) {
+        map<string, value> mine = [];
+        foreach (this.properties as name => about) {
+            if (!about.inherits) {
+                discard this.c.vars.remove(name);
+            }
+            ?value first = about.initial;
+            if (first is value && !this.c.vars.has(name)) {
+                this.c.vars[name] = first;
+            }
+        }
+        // From the last to the first, because `revert` goes back.
+        map<string, placed> skipped = [];
+        for (int i = all.length - 1; i >= 0; i--) {
+            ?placed p = all.get(i);
+            if (p is null || mine.has(p.d.name)) {
+                continue;
+            }
+            if (skipped.has(p.d.name) && same_level(skipped.get(p.d.name, p), p)) {
+                continue;
+            }
+            if (p.d.value.kind == kind.word && p.d.value.word.starts_with("revert")) {
+                skipped[p.d.name] = p;
+                continue;
+            }
+            mine[p.d.name] = p.d.value;
+        }
+        if (mine.is_empty()) {
+            return;
+        }
+        map<string, value> had = this.c.vars;
+        foreach (mine as name => v) {
+            registered about = this.properties.get(name, registered());
+            if (v.kind == kind.word && css_grammar.WIDE.contains(v.word.lower())) {
+                string w = v.word.lower();
+                if (w == "initial" || w == "unset" && !about.inherits) {
+                    ?value first = about.initial;
+                    if (first is value) {
+                        this.c.vars[name] = first;
+                    } else {
+                        discard this.c.vars.remove(name);
+                    }
+                }
+                discard mine.remove(name);
+                continue;
+            }
+            this.c.vars[name] = v;
+        }
+        foreach (mine as name => v) {
+            if (!has_variable(v)) {
+                this.keep(name, v, had);
+                continue;
+            }
+            ?array<value> made = this.whole_of(pieces(v), [name]);
+            if (made is array<value>) {
+                this.keep(name, whole(made), had);
+            } else {
+                // Without a value that can be known it is as if it was not set.
+                discard this.c.vars.remove(name);
+                ?value first = this.properties.get(name, registered()).initial;
+                if (first is value) {
+                    this.c.vars[name] = first;
+                }
+            }
+        }
+    }
+
+    // Keeps a custom property; one that `@property` describes only when it is
+    // what that says, and with its lengths in pixels.
+    fn keep(string name, value v, map<string, value> had) {
+        if (!this.properties.has(name)) {
+            this.c.vars[name] = css_read.one(pieces(v));
+            return;
+        }
+        registered about = this.properties.get(name, registered());
+        if (about.syntax != "*" && !css_grammar.holds(about.syntax, pieces(v))) {
+            ?value first = about.inherits && had.has(name) ? had.get(name, v) : about.initial;
+            if (first is value) {
+                this.c.vars[name] = first;
+            } else {
+                discard this.c.vars.remove(name);
+            }
+            return;
+        }
+        if (about.syntax != "*") {
+            this.measure_font();
+            v = this.color_in(css_math.settled(v, this.units));
+        }
+        this.c.vars[name] = v;
+    }
+
+    // Those that need each other.
+    array<string> around = [];
+    // How many pieces came for the values so far, and for this one. Variables that
+    // have others twice in them would give more than any memory holds.
+    int came = 0;
+    int came_now = 0;
+    // How many values are around the one that is filled now.
+    int deep = 0;
+
+    // Pieces with their variables in place; null when one has no value, or a value that
+    // is too long or too deep.
+    fn whole_of(array<value> ps, array<string> busy): ?array<value> {
+        this.came_now = 0;
+        ?array<value> out = this.filled(ps, busy);
+        this.came += this.came_now;
+        return out is null || out.any(fn(value p) => is_deep(p, DEEPEST_VALUE)) ? null : out;
+    }
+
+    private fn filled(array<value> ps, array<string> busy): ?array<value> {
+        this.deep++;
+        ?array<value> out = this.deep > DEEPEST_VALUE ? null : this.filled_in(ps, busy);
+        this.deep--;
+        return out;
+    }
+
+    private fn filled_in(array<value> ps, array<string> busy): ?array<value> {
+        array<value> out = [];
+        foreach (ps as p) {
+            this.came_now++;
+            if (this.came_now > MOST_PIECES || this.came + this.came_now > MOST_PIECES * 10) {
+                return null;
+            }
+            if (p.kind == kind.call && p.word == "attr") {
+                ?array<value> got = this.attribute(p, busy);
+                if (got is null) {
+                    return null;
+                }
+                out.push(...got);
+            } elseif (p.kind == kind.variable) {
+                ?array<value> got = null;
+                if (busy.contains(p.word)) {
+                    // Variables that need each other have no value, whatever they
+                    // say to take instead.
+                    this.around.push(...busy.slice(busy.index_of(p.word) ?? 0));
+                    return null;
+                }
+                if (this.c.vars.has(p.word)) {
+                    got = this.filled(pieces(this.c.vars.get(p.word, p)), css_table.chain(busy, [p.word]));
+                }
+                if (got is null && this.around.contains(p.word) && this.around.contains(busy.last() ?? "")) {
+                    return null;
+                }
+                if (got is null && p.number != 0.0) {
+                    got = this.filled(p.parts, busy);
+                }
+                if (got is null) {
+                    return null;
+                }
+                out.push(...got);
+            } elseif (!p.parts.is_empty() && has_variable(p)) {
+                ?array<value> inner = this.filled(p.parts, busy);
+                if (inner is null) {
+                    return null;
+                }
+                value q = p;
+                q.parts = inner;
+                if (q.kind == kind.call && css_math.is_function(q.word)) {
+                    if (sum = css_math.read(q) is) {
+                        string: return null;
+                        value: q = sum;
+                    }
+                }
+                out.push(q);
+            } elseif (p.kind == kind.shadow && has_variable(p)) {
+                ?array<value> inner = this.filled(pieces(p), busy);
+                if (inner is null) {
+                    return null;
+                }
+                out.push(...inner);
+            } else {
+                out.push(p);
+            }
+        }
+        return out;
+    }
+
+    // `attr(name type, otherwise)`: what an attribute says, as a text when no type
+    // is asked for; null when that is no value.
+    private fn attribute(value call, array<string> busy): ?array<value> {
+        int comma = call.parts.length;
+        foreach (call.parts as i => x) {
+            if (x.kind == kind.mark && x.word == ",") {
+                comma = i;
+                break;
+            }
+        }
+        string name = (call.parts.first() ?? call).word;
+        ?value kind_of = comma > 1 ? call.parts.get(1) : null;
+        string as_what = kind_of is value ? kind_of.word : "";
+        bool plain = as_what == "" || as_what == "raw-string" || as_what == "string";
+        string own = name == "id" ? this.id : (name == "class" ? this.classes.join(" ") : "");
+        name = this.attributes.has(name) ? name : name.lower();
+        bool there = this.attributes.has(name) || own != "";
+        string says = own != "" ? own : this.attributes.get(name, "");
+        if (there && plain) {
+            return [text(says)];
+        }
+        if (there && kind_of is value && kind_of.kind == kind.call && kind_of.word == "type") {
+            // `type(<length>)` takes what is one.
+            string syntax = (kind_of.parts.first() ?? kind_of).word;
+            loose_sheet s = parse_loose("a\{--v:" + says.replace("\{", "").replace("}", "").replace(";", "") + "}");
+            ?rule r = s.sheet.rules.first();
+            ?declaration d = r is rule ? r.declarations.first() : null;
+            if (d is declaration && !has_variable(d.value) && (syntax == "*" || says.trim() != "" && css_grammar.holds(syntax, pieces(d.value)))) {
+                return pieces(d.value);
+            }
+        } elseif (there) {
+            loose_sheet s = parse_loose("a\{--v:" + says.replace("\{", "").replace("}", "").replace(";", "") + (kind_of is value && kind_of.kind != kind.call && as_what != "number" ? (kind_of.kind == kind.mark ? as_what : (as_what == "type" ? "" : as_what)) : "") + "}");
+            ?rule r = s.sheet.rules.first();
+            ?declaration d = r is rule ? r.declarations.first() : null;
+            if (d is declaration && says.trim() != "" && !has_variable(d.value)) {
+                return this.filled(pieces(d.value), busy);
+            }
+        }
+        if (comma < call.parts.length) {
+            return this.filled(call.parts.slice(comma + 1), busy);
+        }
+        return plain ? [text("")] : null;
+    }
+
+    // A declaration as the longhands that it stands for, without variables.
+    fn spelled(placed p): array<placed> {
+        declaration d = p.d;
+        if (d.property != property.pending && !has_variable(d.value)) {
+            // The usual case: it stands for itself, and for what it sets beside that.
+            array<placed> same = [p];
+            foreach (css_read.beside(d, this.web) as more) {
+                same.push(p with { d: more });
+            }
+            return same;
+        }
+        array<declaration> out = [d];
+        if (d.property == property.pending || has_variable(d.value)) {
+            string name = d.name != "" && d.property == property.pending || css_table.sets_of(d.name).length > 0 ? d.name : (d.property == property.background && d.name == "" ? "background" : name_of(d.property));
+            ?array<value> made = this.whole_of(pieces(d.value), []);
+            ?array<declaration> known = null;
+            if (made is array<value>) {
+                known = css_read.longhands(name, made);
+            }
+            if (known is null) {
+                if (d.property != property.pending && !this.web) {
+                    return [];
+                }
+                known = css_read.longhands(name, [word("unset")]);
+            }
+            out = known ?? [];
+            if (d.property != property.pending && css_table.sets_of(name).length > 0 && name != "background") {
+                out = out.filter(fn(declaration one) => one.property == d.property);
+            }
+        }
+        array<placed> all = [];
+        foreach (out as one) {
+            all.push(p with { d: one });
+            // What a shorthand sets beside what it says.
+            foreach (css_read.beside(one, this.web) as more) {
+                all.push(p with { d: more });
+            }
+        }
+        return all;
+    }
+
+    // The properties that some declarations set, once `run` knows the variables and
+    // which way the text goes. With `firm` only those that are `!important`.
+    fn touched(array<decl_set> sets, bool firm = false): set<int> {
+        set<int> out = set();
+        foreach (sets as d) {
+            foreach (d.all as p) {
+                if (p.d.property == property.custom || firm && !p.d.important) {
+                    continue;
+                }
+                foreach (this.spelled(p) as one) {
+                    out.add(this.side_of(one.d.property).value);
+                }
+            }
+        }
+        return out;
+    }
+
+    // The value of each property: the last one, but where that is `revert`, one
+    // before it. Those that go by the direction of the text are on their side.
+    fn winners(array<placed> all): map<int, value> {
+        map<int, value> out = [];
+        map<int, placed> skipped = [];
+        // Which way the text goes is known first.
+        foreach ([true, false] as first) {
+            if (!first) {
+                this.set_way(out);
+            }
+            for (int i = all.length - 1; i >= 0; i--) {
+                ?placed p = all.get(i);
+                if (p is null) {
+                    continue;
+                }
+                bool way = p.d.property == property.direction || p.d.property == property.writing_mode || p.d.property == property.text_orientation;
+                if (way != first) {
+                    continue;
+                }
+                int k = first ? p.d.property.value : this.side_of(p.d.property).value;
+                if (out.has(k) || skipped.has(k) && same_level(skipped.get(k, p), p)) {
+                    continue;
+                }
+                if (p.d.value.kind == kind.word && p.d.value.word.starts_with("revert")) {
+                    skipped[k] = p;
+                    continue;
+                }
+                out[k] = p.d.value;
+            }
+        }
+        foreach (skipped as k => p) {
+            if (!out.has(k)) {
+                out[k] = word("unset");
+            }
+        }
+        return out;
+    }
+
+    bool vertical = false;
+    bool backward = false;
+    // The lines go from the right to the left, or from the left with
+    // `vertical-lr`.
+    bool lines_left = false;
+    // Whether the letters stand upright, one below the other: these always
+    // go down, whatever `direction` says.
+    bool upright = false;
+
+    fn set_way(map<int, value> out) {
+        ?passed_style above = this.parent_passed;
+        value mode = out.get(property.writing_mode.value, above is passed_style ? above.given.get(property.writing_mode.value, word("horizontal-tb")) : word("horizontal-tb"));
+        value way = out.get(property.direction.value, above is passed_style ? above.given.get(property.direction.value, word("ltr")) : word("ltr"));
+        if (above is passed_style) {
+            mode = mode.word == "inherit" || mode.word == "unset" ? above.given.get(property.writing_mode.value, word("horizontal-tb")) : mode;
+            way = way.word == "inherit" || way.word == "unset" ? above.given.get(property.direction.value, word("ltr")) : way;
+        }
+        this.vertical = mode.word.starts_with("vertical") || mode.word.starts_with("sideways");
+        this.lines_left = mode.word == "vertical-rl" || mode.word == "sideways-rl";
+        this.upright = false;
+        if (mode.word.starts_with("vertical")) {
+            value stands = out.get(property.text_orientation.value, word("inherit"));
+            if (above is passed_style && (stands.word == "inherit" || stands.word == "unset")) {
+                stands = above.given.get(property.text_orientation.value, word("mixed"));
+            }
+            this.upright = stands.word == "upright";
+        }
+        this.backward = (way.word == "rtl" && !this.upright) != (mode.word == "sideways-lr");
+    }
+
+    // The side of the window that a property such as `margin-inline-start` is
+    // for here.
+    fn side_of(property p): property {
+        string n = NAMES.get(p.value) ?? "";
+        if (p.value < property.inline_size.value) {
+            return p;
+        }
+        string sides = "";
+        foreach (["block-start", "block-end", "inline-start", "inline-end"] as s) {
+            if (n.contains(s)) {
+                sides = s;
+            }
+        }
+        if (sides != "") {
+            bool block = sides.starts_with("block");
+            bool start = sides.ends_with("start");
+            string to = "";
+            if (block) {
+                to = !this.vertical ? (start ? "top" : "bottom") : (start == this.lines_left ? "right" : "left");
+            } else {
+                bool first = start != this.backward;
+                to = this.vertical ? (first ? "top" : "bottom") : (first ? "left" : "right");
+            }
+            string made = n.starts_with("inset") ? to : n.replace(sides, to);
+            return property_of(made) ?? p;
+        }
+        if (n.starts_with("border-") && n.ends_with("-radius")) {
+            // border-start-end-radius: where the block starts and the line ends.
+            string b = n.starts_with("border-start") ? "block-start" : "block-end";
+            string i = n.contains("start-radius") ? "inline-start" : "inline-end";
+            string one = name_of(this.side_of(property_of("margin-" + b) ?? p)).slice(7);
+            string two = name_of(this.side_of(property_of("margin-" + i) ?? p)).slice(7);
+            string high = one == "top" || two == "top" ? "top" : "bottom";
+            string wide = one == "left" || two == "left" ? "left" : "right";
+            return property_of("border-" + high + "-" + wide + "-radius") ?? p;
+        }
+        string made = n;
+        if (n.ends_with("inline-size")) {
+            made = n.replace("inline-size", this.vertical ? "height" : "width");
+        } elseif (n.ends_with("block-size")) {
+            made = n.replace("block-size", this.vertical ? "width" : "height");
+        } elseif (n.ends_with("-inline")) {
+            made = n.replace("-inline", this.vertical ? "-y" : "-x");
+        } elseif (n.ends_with("-block")) {
+            made = n.replace("-block", this.vertical ? "-x" : "-y");
+        }
+        return property_of(made) ?? p;
+    }
+
+    // The sides of the border that have a width given.
+    set<int> wide_set = set();
+
+    // Fills in what the units stand for, once the font size is known.
+    fn measure_font() {
+        this.units.em = this.c.font_size;
+        this.units.rem = this.root_size;
+        this.units.vw = this.width;
+        this.units.vh = this.height;
+        this.units.cqw = this.box_width < 0.0 ? this.width : this.box_width;
+        this.units.cqh = this.box_height < 0.0 ? this.height : this.box_height;
+        this.units.scale = this.scale;
+        this.units.vertical = this.vertical;
+        this.units.place = this.place;
+        this.units.count = this.count;
+        this.units.element = this.element;
+        this.units.lh = line_px(this.c, this.c.font_size * 1.36);
+        this.units.rlh = this.root_size * 1.36;
+        ?fn(computed): css_math.letters ask = this.letters;
+        if (!(ask is null)) {
+            css_math.letters f = ask(this.c);
+            if (this.upright) {
+                f.ch = f.tall;
+            }
+            this.units.font = f;
+            this.units.lh = line_px(this.c, f.line);
+        }
+    }
+
+    fn colors(): around {
+        around a = new around();
+        a.current = this.c.color;
+        a.dark = this.scheme == 0 ? this.dark : this.scheme == 1;
+        a.vars = this.c.vars;
+        return a;
+    }
+
+    // A value with the colors in it worked out, but for `currentcolor`.
+    // With `here` that is the color of this element.
+    fn color_in(value v, bool here = false): value {
+        if (v.kind == kind.call && css_color.trouble(v) == "" && (here || !mentions(v, "currentcolor"))) {
+            return css_color.exact(v, this.colors()) ?? v;
+        }
+        if (here && v.kind == kind.word && v.word.lower() == "currentcolor") {
+            return argb(this.c.color);
+        }
+        if (v.parts.is_empty() || v.kind == kind.color) {
+            return v;
+        }
+        value out = v;
+        out.parts = v.parts.map(fn(value p) => this.color_in(p, here));
+        return out;
+    }
+
+    fn apply_all(map<int, value> all) {
+        // `zoom` and the font come first: other lengths depend on them.
+        array<int> first = [property.zoom.value, property.color_scheme.value, property.font_family.value, property.font_weight.value, property.font_size.value, property.line_height.value, property.color.value];
+        // What the units stand for in the font size is that of the parent.
+        computed mine = this.c;
+        this.c.font_size = this.parent.font_size;
+        this.measure_font();
+        this.c = mine;
+        foreach (first as k) {
+            if (k == property.font_family.value && this.c.zoom != this.parent.zoom) {
+                // What comes from the parent gets larger too.
+                float by = this.c.zoom / this.parent.zoom;
+                this.c.font_size *= by;
+                this.c.line_height *= this.c.line_height > 0.0 ? by : 1.0;
+                this.measure_font();
+            }
+            if (all.has(k)) {
+                this.apply(property.from(k) ?? property.color, all.get(k, word("")));
+                if (k == property.font_size.value || k == property.line_height.value) {
+                    this.measure_font();
+                }
+            }
+        }
+        if (!all.has(property.font_size.value)) {
+            this.c.font_size *= this.fixed_part();
+            this.measure_font();
+        }
+        foreach (all as k => v) {
+            if (!first.contains(k)) {
+                this.units.property = k;
+                this.apply(property.from(k) ?? property.color, v);
+            }
+        }
+    }
+
+    // Sets one property to a value without variables.
+    fn apply(property p, value v) {
+        string name = name_of(p);
+        bool passes_on = css_table.is_inherited(name);
+        if (v.kind == kind.word && css_grammar.WIDE.contains(v.word)) {
+            string w = v.word;
+            if (w == "inherit" || w == "unset" && passes_on || w.starts_with("revert") && passes_on) {
+                if (!passes_on) {
+                    this.taken.add(p.value);
+                }
+                this.from_parent(p);
+                return;
+            }
+            this.reset(p);
+            return;
+        }
+        if (p == property.zoom) {
+            value made = css_math.settled(v, this.units);
+            float z = css_math.at(made, 1.0);
+            this.c.zoom = (this.c.zoom * (z > 0.0 ? z : 1.0)).clamp(1.0 / MOST_ZOOM, MOST_ZOOM);
+            this.mine().given[p.value] = number(z > 0.0 ? z : 1.0);
+            return;
+        }
+        if (p.value > property.pending.value) {
+            value made = this.color_in(css_math.settled(this.c.zoom == 1.0 ? v : zoomed(v, this.c.zoom), this.units), p == property.background_image || p == property.mask_image || p == property.border_image_source);
+            if (passes_on) {
+                this.own_passed().given[p.value] = made;
+                if (p == property.font_style) {
+                    this.c.italic = made.word != "normal";
+                } elseif (p == property.color_scheme) {
+                    this.scheme = scheme_of(made);
+                } elseif (p == property.accent_color && made.kind == kind.color) {
+                    // The widgets paint with the colors of the theme.
+                    foreach (["accent", "mark", "progress"] as var) {
+                        this.c.vars[var] = made;
+                    }
+                }
+            } else {
+                this.mine().given[p.value] = made;
+            }
+            return;
+        }
+        this.apply_old(p, v);
+    }
+
+    fn mine(): own_style {
+        ?own_style o = this.own;
+        if (o is own_style) {
+            return o;
+        }
+        own_style made = new own_style();
+        this.own = made;
+        return made;
+    }
+
+    // A property of `computed`, with any value that CSS has for it.
+    fn apply_old(property p, value given) {
+        if (p == property.font_size) {
+            float z = this.parent.zoom;
+            this.c.font_size = font_within(this.font_size_any(css_math.settled(z == 1.0 ? given : zoomed(given, z), this.units)) * this.c.zoom / z);
+            return;
+        }
+        value v = css_math.settled(this.c.zoom == 1.0 ? given : zoomed(given, this.c.zoom), this.units);
+        if (p == property.font_weight && v.kind == kind.word) {
+            int was = this.parent.font_weight;
+            this.c.font_weight = v.word == "bolder" ? (was < 350 ? 400 : (was < 550 ? 700 : 900)) : (was < 550 ? 100 : (was < 750 ? 400 : 700));
+            return;
+        }
+        if (p == property.line_height) {
+            if (given.kind == kind.length && given.unit == unit.lh || given.kind == kind.call) {
+                // `lh` in it is that of the element around.
+                float own = this.units.lh;
+                ?fn(computed): css_math.letters ask = this.letters;
+                this.units.lh = line_px(this.parent, ask is null ? this.parent.font_size * 1.36 : ask(this.parent).line);
+                v = css_math.settled(given, this.units);
+                this.units.lh = own;
+            }
+            if (v.kind == kind.length && v.unit == unit.percent) {
+                this.c.line_height = v.number == 0.0 ? NO_LINE : in_reach(v.number * this.c.font_size / 100.0);
+                return;
+            }
+            if (v.kind == kind.call) {
+                v = px(css_math.at(v, this.c.font_size));
+            }
+        }
+        if (p == property.opacity && v.kind == kind.call) {
+            v = number(css_math.at(v, 1.0));
+        }
+        int pi = p.value;
+        if (pi >= 12 && pi <= 15 || p == property.color || p == property.background) {
+            if (v.kind == kind.word || v.kind == kind.call) {
+                around at = this.colors();
+                if (p != property.color && this.web && mentions(v, "currentcolor")) {
+                    // One that takes it over goes by its own color.
+                    this.mine().given[p.value] = v;
+                }
+                if (p == property.color) {
+                    at.current = this.parent.color;
+                } elseif (v.kind == kind.word && v.word.lower() == "currentcolor") {
+                    discard this.set(p, argb(p == property.background ? this.c.color : -1));
+                    return;
+                }
+                ?int color = css_color.color_of(v, at);
+                if (color is int) {
+                    discard this.set(p, argb(color));
+                }
+                return;
+            }
+        }
+        if (p == property.box_shadow && (v.kind == kind.list || v.kind == kind.word)) {
+            this.c.shadow = this.shadows(v);
+            return;
+        }
+        if (p == property.text_align && v.kind == kind.word) {
+            ?passed_style above = this.parent_passed;
+            if (v.word == "match-parent") {
+                // `start` of the parent is a side.
+                bool back = above is passed_style ? above.is(property.direction, "rtl") : this.backward;
+                value had = above is passed_style ? above.given.get(p.value, word("left")) : word("start");
+                v = had.word == "start" || had.word == "end" ? word((had.word == "start") != back ? "left" : "right") : had;
+            }
+            if (!this.web && (v.word == "start" || v.word == "end")) {
+                v = word((v.word == "start") != this.backward ? "left" : "right");
+            }
+            ?passed_style now = this.passed;
+            if (PLAIN_WORDS.has(v.word) && now is passed_style && now.given.has(p.value)) {
+                discard this.own_passed().given.remove(p.value);
+            }
+        }
+        if (p == property.gap && v.kind == kind.call) {
+            this.c.gap = css_math.at(v, 0.0);
+            this.c.gap_said = true;
+            return;
+        }
+        if (pi <= 11 || pi >= 16 && pi <= 25 || p == property.flex_basis) {
+            if (v.kind == kind.call && css_math.asks_anchor(v)) {
+                // Known when the anchor has its place.
+                this.mine().given[p.value] = v;
+                return;
+            }
+            size s = this.length(v);
+            if (pi >= 8 && pi <= 11 || pi >= 16 && pi <= 19) {
+                if (v.kind == kind.word) {
+                    s = size(value: line_width(v.word, this.web));
+                }
+                if (v.kind == kind.list || s.has_percent()) {
+                    // A corner of two radiuses, or a part of the box.
+                    this.mine().given[p.value] = v;
+                    s = this.length(v.kind == kind.list ? v.parts.first() ?? px(0.0) : v);
+                }
+                discard this.set(p, px(s.px(0.0)));
+                return;
+            }
+            this.set_size(p, s);
+            return;
+        }
+        if (!this.set(p, v)) {
+            this.more_words(p, v);
+        }
+    }
+
+    fn set_size(property p, size s) {
+        int pi = p.value;
+        if (pi == 0) {
+            this.c.margin_top = s;
+        } elseif (pi == 1) {
+            this.c.margin_right = s;
+        } elseif (pi == 2) {
+            this.c.margin_bottom = s;
+        } elseif (pi == 3) {
+            this.c.margin_left = s;
+        } elseif (pi == 4) {
+            this.c.padding_top = s;
+        } elseif (pi == 5) {
+            this.c.padding_right = s;
+        } elseif (pi == 6) {
+            this.c.padding_bottom = s;
+        } elseif (pi == 7) {
+            this.c.padding_left = s;
+        } elseif (pi == 20) {
+            this.c.width = s;
+        } elseif (pi == 21) {
+            this.c.height = s;
+        } elseif (pi == 22) {
+            this.c.min_width = s;
+        } elseif (pi == 23) {
+            this.c.min_height = s;
+        } elseif (pi == 24) {
+            this.c.max_width = s;
+        } elseif (pi == 25) {
+            this.c.max_height = s;
+        } else {
+            this.c.basis = s;
+        }
+    }
+
+    // On a page `monospace` alone is smaller than other fonts: by how much this one
+    // is against the font around it.
+    fn fixed_part(): float {
+        if (!this.web) {
+            return 1.0;
+        }
+        bool now = this.c.font_family.lower() == "monospace";
+        return now == (this.parent.font_family.lower() == "monospace") ? 1.0 : (now ? 13.0 / 16.0 : 16.0 / 13.0);
+    }
+
+    fn font_size_any(value v): float {
+        float was = this.parent.font_size * this.fixed_part();
+        if (v.kind == kind.word) {
+            if (v.word == "larger") {
+                return was * 1.2;
+            }
+            if (v.word == "smaller") {
+                return was / 1.2;
+            }
+            map<string, float> named = ["xx-small" => 9.0, "x-small" => 10.0, "small" => 13.0, "medium" => 16.0, "large" => 18.0, "x-large" => 24.0, "xx-large" => 32.0, "xxx-large" => 48.0];
+            return named.get(v.word, was) * (this.web && this.c.font_family.lower() == "monospace" ? 13.0 / 16.0 : 1.0);
+        }
+        float size = css_math.at(v, was);
+        return size < 0.0 ? 0.0 : size;
+    }
+
+    // `box-shadow` as its pieces.
+    fn shadows(value v): value {
+        return shadow_with(v, this.colors(), this.web ? this.c.color : 0x55000000);
+    }
+
+    // Words that are not simple: `computed` gets what is nearest, and the
+    // word itself goes beside it.
+    fn more_words(property p, value v) {
+        string w = v.kind == kind.list ? (v.parts.last() ?? word("")).word : v.word;
+        if (p == property.display) {
+            this.c.display = display_of(v);
+            return;
+        }
+        if (p == property.text_align) {
+            this.c.text_align = (w == "end") != this.backward ? text_align.right : text_align.left;
+            this.own_passed().given[p.value] = v;
+            return;
+        }
+        if (p == property.flex_direction) {
+            this.c.direction = w.starts_with("column") ? direction.column : direction.row;
+        } elseif (p == property.justify_content) {
+            this.c.justify = w == "center" ? justify.center : (w == "end" || w == "right" ? justify.end : justify.start);
+        } elseif (p == property.align_items) {
+            this.c.align_items = align_of(w);
+        } elseif (p == property.align_self) {
+            this.c.align_self = align_of(w);
+        } elseif (p == property.overflow) {
+            this.c.overflow = overflow.hidden;
+        } elseif (p == property.white_space) {
+            this.c.white_space = w.starts_with("pre") || w == "break-spaces" ? white_space.pre : white_space.normal;
+            return;
+        }
+        this.mine().given[p.value] = v;
+    }
+
+    // What `computed` has of a property that is given in parts, and what is so
+    // only when two of them are looked at together.
+    fn agree() {
+        ?own_style mine = this.own;
+        ?passed_style of = this.passed;
+        // A border without a style is none.
+        for (int i = 0; i < 4; i++) {
+            ?value style = mine is own_style ? mine.value_of(property.from(property.border_top_style.value + i) ?? property.border_top_style) : null;
+            string w = style is value ? style.word : (this.web ? "none" : "solid");
+            float wide = i == 0 ? this.c.border_top : (i == 1 ? this.c.border_right : (i == 2 ? this.c.border_bottom : this.c.border_left));
+            if (w == "none" || w == "hidden") {
+                wide = 0.0;
+            } elseif (this.web && !this.wide_set.has(i)) {
+                wide = 3.0;
+            }
+            if (i == 0) {
+                this.c.border_top = wide;
+            } elseif (i == 1) {
+                this.c.border_right = wide;
+            } elseif (i == 2) {
+                this.c.border_bottom = wide;
+            } else {
+                this.c.border_left = wide;
+            }
+        }
+        if (mine is own_style) {
+            value x = mine.given.get(property.overflow_x.value, word(overflow_word(this.c.overflow)));
+            value y = mine.given.get(property.overflow_y.value, word(overflow_word(this.c.overflow)));
+            if (mine.given.has(property.overflow_x.value) || mine.given.has(property.overflow_y.value)) {
+                bool cuts = x.word != "visible" && x.word != "clip" || y.word != "visible" && y.word != "clip";
+                string a = cuts ? (x.word == "visible" ? "auto" : (x.word == "clip" ? "hidden" : x.word)) : x.word;
+                string b = cuts ? (y.word == "visible" ? "auto" : (y.word == "clip" ? "hidden" : y.word)) : y.word;
+                mine.given[property.overflow_x.value] = word(a);
+                mine.given[property.overflow_y.value] = word(b);
+                this.c.overflow = [a, b].any(fn(string w) => w == "auto" || w == "scroll") ? overflow.scroll : (a == "visible" && b == "visible" ? overflow.visible : overflow.hidden);
+            }
+            property along = this.c.direction == direction.column ? property.row_gap : property.column_gap;
+            if (mine.given.has(along.value)) {
+                size g = this.length(mine.given.get(along.value, px(0.0)));
+                this.c.gap = g.px(0.0);
+            }
+        }
+        if (of is passed_style) {
+            ?passed_style above = this.parent_passed;
+            if (!(above is passed_style && of == above)) {
+                this.c.font_look = css_fonts.look_of(of);
+            }
+        }
+        if (of is passed_style && (of.given.has(property.white_space_collapse.value) || of.given.has(property.text_wrap_mode.value))) {
+            string keep = of.given.get(property.white_space_collapse.value, word("collapse")).word;
+            string wrap = of.given.get(property.text_wrap_mode.value, word("wrap")).word;
+            this.c.white_space = keep == "preserve" || keep == "break-spaces" ? white_space.pre : (wrap == "nowrap" ? white_space.nowrap : white_space.normal);
+        }
+    }
+
+    // `inherit`
+    fn from_parent(property p) {
+        // With a `zoom` of its own it is that much larger than there.
+        float by = this.parent.zoom > 0.0 ? this.c.zoom / this.parent.zoom : 1.0;
+        if (p.value > property.pending.value) {
+            if (p == property.font_style) {
+                this.c.italic = this.parent.italic;
+            }
+            if (css_table.is_inherited(name_of(p))) {
+                ?passed_style above = this.parent_passed;
+                if (above is passed_style && above.given.has(p.value)) {
+                    value had = above.given.get(p.value, word(""));
+                    this.own_passed().given[p.value] = by == 1.0 ? had : zoomed(had, by);
+                }
+                return;
+            }
+            ?own_style of = this.parent_own;
+            if (of is own_style && of.given.has(p.value)) {
+                value had = of.given.get(p.value, word(""));
+                this.mine().given[p.value] = by == 1.0 ? had : zoomed(had, by);
+            } elseif (p == property.overflow_x || p == property.overflow_y) {
+                this.mine().given[p.value] = word(overflow_word(this.parent.overflow));
+            } elseif (p == property.row_gap || p == property.column_gap) {
+                this.mine().given[p.value] = px(this.parent.gap * by);
+            }
+            return;
+        }
+        ?own_style of = this.parent_own;
+        if (of is own_style && of.given.has(p.value)) {
+            value had = of.given.get(p.value, word(""));
+            this.mine().given[p.value] = by == 1.0 ? had : zoomed(had, by);
+            if ((p == property.background || p.value >= 12 && p.value <= 15) && mentions(had, "currentcolor")) {
+                this.apply_old(p, had);
+                return;
+            }
+        }
+        this.take(p, this.parent);
+        if (by != 1.0) {
+            this.resized(p, by);
+        }
+    }
+
+    private fn resized(property p, float by) {
+        if (p ==) {
+            property.margin_top: this.c.margin_top = longer(this.c.margin_top, by);
+            property.margin_right: this.c.margin_right = longer(this.c.margin_right, by);
+            property.margin_bottom: this.c.margin_bottom = longer(this.c.margin_bottom, by);
+            property.margin_left: this.c.margin_left = longer(this.c.margin_left, by);
+            property.padding_top: this.c.padding_top = longer(this.c.padding_top, by);
+            property.padding_right: this.c.padding_right = longer(this.c.padding_right, by);
+            property.padding_bottom: this.c.padding_bottom = longer(this.c.padding_bottom, by);
+            property.padding_left: this.c.padding_left = longer(this.c.padding_left, by);
+            property.width: this.c.width = longer(this.c.width, by);
+            property.height: this.c.height = longer(this.c.height, by);
+            property.min_width: this.c.min_width = longer(this.c.min_width, by);
+            property.min_height: this.c.min_height = longer(this.c.min_height, by);
+            property.max_width: this.c.max_width = longer(this.c.max_width, by);
+            property.max_height: this.c.max_height = longer(this.c.max_height, by);
+            property.flex_basis: this.c.basis = longer(this.c.basis, by);
+            property.border_top_width: this.c.border_top = this.c.border_top * by;
+            property.border_right_width: this.c.border_right = this.c.border_right * by;
+            property.border_bottom_width: this.c.border_bottom = this.c.border_bottom * by;
+            property.border_left_width: this.c.border_left = this.c.border_left * by;
+            property.border_top_left_radius: this.c.radius_tl = this.c.radius_tl * by;
+            property.border_top_right_radius: this.c.radius_tr = this.c.radius_tr * by;
+            property.border_bottom_right_radius: this.c.radius_br = this.c.radius_br * by;
+            property.border_bottom_left_radius: this.c.radius_bl = this.c.radius_bl * by;
+            property.gap: this.c.gap = this.c.gap * by;
+            default: {}
+        }
+    }
+
+    // `initial`
+    fn reset(property p) {
+        if (p.value > property.pending.value) {
+            if (p == property.font_style) {
+                this.c.italic = false;
+            }
+            if (css_table.is_inherited(name_of(p))) {
+                discard this.own_passed().given.remove(p.value);
+            }
+            return;
+        }
+        this.take(p, computed());
+        if (this.web && p.value >= property.border_top_width.value && p.value <= property.border_left_width.value) {
+            discard this.set(p, px(3.0));
+        } elseif (p == property.text_align && this.web) {
+            this.own_passed().given[p.value] = word("start");
+        } elseif (p == property.display && this.web) {
+            this.c.display = display.inline;
+        }
+    }
+
+    // The value of a property from another style.
+    fn take(property p, computed from) {
+        if (p ==) {
+            property.margin_top: this.c.margin_top = from.margin_top;
+            property.margin_right: this.c.margin_right = from.margin_right;
+            property.margin_bottom: this.c.margin_bottom = from.margin_bottom;
+            property.margin_left: this.c.margin_left = from.margin_left;
+            property.padding_top: this.c.padding_top = from.padding_top;
+            property.padding_right: this.c.padding_right = from.padding_right;
+            property.padding_bottom: this.c.padding_bottom = from.padding_bottom;
+            property.padding_left: this.c.padding_left = from.padding_left;
+            property.border_top_width: this.c.border_top = from.border_top;
+            property.border_right_width: this.c.border_right = from.border_right;
+            property.border_bottom_width: this.c.border_bottom = from.border_bottom;
+            property.border_left_width: this.c.border_left = from.border_left;
+            property.border_top_color: this.c.border_top_color = from.border_top_color;
+            property.border_right_color: this.c.border_right_color = from.border_right_color;
+            property.border_bottom_color: this.c.border_bottom_color = from.border_bottom_color;
+            property.border_left_color: this.c.border_left_color = from.border_left_color;
+            property.border_top_left_radius: this.c.radius_tl = from.radius_tl;
+            property.border_top_right_radius: this.c.radius_tr = from.radius_tr;
+            property.border_bottom_right_radius: this.c.radius_br = from.radius_br;
+            property.border_bottom_left_radius: this.c.radius_bl = from.radius_bl;
+            property.width: this.c.width = from.width;
+            property.height: this.c.height = from.height;
+            property.min_width: this.c.min_width = from.min_width;
+            property.min_height: this.c.min_height = from.min_height;
+            property.max_width: this.c.max_width = from.max_width;
+            property.max_height: this.c.max_height = from.max_height;
+            property.background: {
+                this.c.background = from.background;
+                this.c.background2 = from.background2;
+                this.c.background_stops = from.background_stops;
+            }
+            property.color: this.c.color = from.color;
+            property.opacity: this.c.opacity = from.opacity;
+            property.box_shadow: this.c.shadow = from.shadow;
+            property.font_family: this.c.font_family = from.font_family;
+            property.font_size: this.c.font_size = from.font_size;
+            property.font_weight: this.c.font_weight = from.font_weight;
+            property.text_align: this.c.text_align = from.text_align;
+            property.line_height: this.c.line_height = from.line_height;
+            property.display: this.c.display = from.display;
+            property.flex_direction: this.c.direction = from.direction;
+            property.gap: this.c.gap = from.gap;
+            property.justify_content: this.c.justify = from.justify;
+            property.align_items: this.c.align_items = from.align_items;
+            property.align_self: this.c.align_self = from.align_self;
+            property.flex_grow: this.c.grow = from.grow;
+            property.flex_shrink: this.c.shrink = from.shrink;
+            property.flex_basis: this.c.basis = from.basis;
+            property.overflow: this.c.overflow = from.overflow;
+            property.cursor: this.c.cursor = from.cursor;
+            property.white_space: this.c.white_space = from.white_space;
+            default: {}
+        }
+    }
+}
+
+fn longer(size s, float by): size {
+    return s.unit == unit.px ? size(value: in_reach(s.value * by)) : s;
+}
+
+// An amount that is worked out, or a word such as `auto`, as a size.
+public fn size_of(value v): size {
+    if (v.kind == kind.length) {
+        return size(value: v.unit == unit.number || v.unit == unit.px ? in_reach(v.number) : v.number, unit: v.unit == unit.number ? unit.px : v.unit);
+    }
+    if (v.kind == kind.call) {
+        if (css_math.is_amount(v)) {
+            return size(value: float(place_of_sum(v)), unit: unit.sum);
+        }
+        if (v.word == "fit-content") {
+            size most = size_of(v.parts.first() ?? px(0.0));
+            // One with a percentage by its place, below 0.
+            return size(value: most.unit == unit.px ? most.value : -10.0 - float(place_of_sum(v.parts.first() ?? px(0.0))), unit: unit.fit_content);
+        }
+        if (v.word == "calc-size") {
+            return mixed_size(v);
+        }
+        if (v.word == "stretch") {
+            return size(value: float(place_of_sum(v.parts.first() ?? px(0.0))), unit: unit.stretch_part);
+        }
+    }
+    if (v.kind == kind.word) {
+        if (v.word ==) {
+            "auto": return size(unit: unit.auto);
+            "min-content": return size(unit: unit.min_content);
+            "max-content": return size(unit: unit.max_content);
+            "fit-content": return size(value: -1.0, unit: unit.fit_content);
+            "stretch": return size(unit: unit.stretch);
+            default: {}
+        }
+    }
+    return size(unit: unit.none);
+}
+
+// `box-shadow` as its pieces; one without a color has `usual`.
+fn shadow_with(value v, around at, int usual): value {
+    value out = value(kind: kind.shadow);
+    bool first = true;
+    foreach (css_math.arguments(v) as one) {
+        array<float> lens = [];
+        int color = usual;
+        bool inset = false;
+        foreach (one as p) {
+            if (css_math.is_amount(p)) {
+                lens.push(css_math.at(p, 0.0));
+            } elseif (p.kind == kind.word && p.word.lower() == "inset") {
+                inset = true;
+            } elseif (p.kind != kind.word || p.word.lower() != "none") {
+                color = css_color.color_of(p, at) ?? color;
+            }
+        }
+        if (lens.length < 2) {
+            continue;
+        }
+        shade s = shade(x: lens.get(0) ?? 0.0, y: lens.get(1) ?? 0.0, blur: lens.get(2) ?? 0.0, spread: lens.get(3) ?? 0.0, color: color, inset: inset);
+        if (first) {
+            out = shadow(s.x, s.y, s.blur, s.spread, s.color, "", s.inset);
+            first = false;
+        } else {
+            out.others.push(s);
+        }
+    }
+    return out;
+}
+
+// The same for one whose colors are known.
+public fn shadow_of(value v): value {
+    return v.kind == kind.shadow ? v : shadow_with(v, new around(), 0);
+}
+
+// Whether two declarations are of one level, for `revert`, `revert-layer` and
+// `revert-rule`: `by` is the one that goes back.
+fn same_level(placed by, placed other): bool {
+    if (by.d.value.word == "revert") {
+        return other.origin == by.origin || by.origin == 2 && other.origin == 1;
+    }
+    if (by.d.value.word == "revert-layer") {
+        return other.origin == by.origin && other.layer == by.layer;
+    }
+    return other.origin == by.origin && other.rule == by.rule && other.layer == by.layer;
+}
+
+fn no_sides(): set<int> {
+    return set();
+}
+
+fn overflow_word(overflow o): string {
+    return o == overflow.visible ? "visible" : (o == overflow.hidden ? "hidden" : "auto");
+}
+
+fn line_width(string w, bool web): float {
+    return w == "thin" ? 1.0 : (w == "medium" ? 3.0 : (w == "thick" ? 5.0 : 0.0));
+}
+
+// `display: -webkit-box` is how browsers cut text after some lines, together
+// with `-webkit-box-orient: vertical` and `-webkit-line-clamp`; without the
+// last one it is a flex box.
+fn old_boxes(map<int, value> winners): map<int, value> {
+    string d = winners.get(property.display.value, word("")).word;
+    if (d != "-webkit-box" && d != "-webkit-inline-box") {
+        return winners;
+    }
+    // It has no lines that wrap.
+    winners[property.flex_wrap.value] = word("nowrap");
+    string way = winners.get(property.webkit_box_orient.value, word("")).word;
+    if (way != "vertical" && way != "block-axis") {
+        return winners;
+    }
+    value most = winners.get(property.webkit_line_clamp.value, winners.get(property.line_clamp.value, word("none")));
+    if (most.kind == kind.length) {
+        winners[property.display.value] = d == "-webkit-box" ? word("flow-root") : list([word("inline"), word("flow-root")]);
+        winners[property.line_clamp.value] = most;
+    } else {
+        winners[property.flex_direction.value] = word("column");
+    }
+    return winners;
+}
+
+fn display_word(display d): string {
+    if (d ==) {
+        display.block: return "block";
+        display.flex: return "flex";
+        display.inline_block: return "inline-block";
+        display.none: return "none";
+        display.inline: return "inline";
+        display.flow_root: return "flow-root";
+        display.list_item: return "list-item";
+        display.inline_flex: return "inline-flex";
+        display.grid: return "grid";
+        display.inline_grid: return "inline-grid";
+        display.contents: return "contents";
+        display.table: return "table";
+        display.inline_table: return "inline-table";
+        display.row_group: return "table-row-group";
+        display.header_group: return "table-header-group";
+        display.footer_group: return "table-footer-group";
+        display.table_row: return "table-row";
+        display.table_cell: return "table-cell";
+        display.column_group: return "table-column-group";
+        display.table_column: return "table-column";
+        display.caption: return "table-caption";
+        display.ruby: return "ruby";
+        display.ruby_base: return "ruby-base";
+        display.ruby_text: return "ruby-text";
+    }
+}
+
+fn display_of(value v): display {
+    string w = v.kind == kind.list ? v.parts.map(fn(value p) => p.word).join(" ") : v.word;
+    if (w ==) {
+        "inline", "inline flow": return display.inline;
+        "flow-root", "block flow-root": return display.flow_root;
+        "inline flow-root": return display.inline_block;
+        "inline-flex", "inline flex", "flex inline", "-webkit-inline-flex", "-webkit-inline-box": return display.inline_flex;
+        "block flex", "flex block", "-webkit-flex", "-webkit-box": return display.flex;
+        "grid", "block grid", "grid block": return display.grid;
+        "inline-grid", "inline grid", "grid inline": return display.inline_grid;
+        "contents": return display.contents;
+        "table", "block table", "table block": return display.table;
+        "inline-table", "inline table", "table inline": return display.inline_table;
+        "table-row-group": return display.row_group;
+        "table-header-group": return display.header_group;
+        "table-footer-group": return display.footer_group;
+        "table-row": return display.table_row;
+        "table-cell": return display.table_cell;
+        "table-column-group": return display.column_group;
+        "table-column": return display.table_column;
+        "table-caption": return display.caption;
+        "ruby", "inline ruby", "ruby inline": return display.ruby;
+        "ruby-base", "ruby-base-container": return display.ruby_base;
+        "ruby-text", "ruby-text-container": return display.ruby_text;
+        default: return w.contains("list-item") ? display.list_item : display.block;
+    }
+}
+
+// Whether a value has `var()` in it.
+// How long and how deep a value is that has variables in it.
+const int MOST_PIECES = 10000;
+const int DEEPEST_VALUE = 200;
+
+// Whether there is a value in more than `most` others.
+fn is_deep(value v, int most): bool {
+    return most < 0 || v.parts.any(fn(value p) => is_deep(p, most - 1));
+}
+
+public fn has_variable(value v): bool {
+    return v.kind == kind.variable || v.kind == kind.call && v.word == "attr" || v.kind == kind.shadow && (v.word != "" || v.others.any(fn(shade s) => s.word != "")) || v.parts.any(fn(value p) => has_variable(p));
+}
+
+fn mentions(value v, string w): bool {
+    return v.kind == kind.word && v.word.lower() == w || v.parts.any(fn(value p) => mentions(p, w));
+}
+
+// The grey `grey` (0 to 255) of a look made for panels of #d8d8d8, in the
+// color that the custom property `name` has here: lighter and darker parts
+// of a control follow the color of its surface.
+public fn tone(computed c, string name, int grey): int {
+    value v = c.vars.get(name, argb(PANEL));
+    return toned(v.kind == kind.color ? v.color : PANEL, grey);
+}
+
+// The color of panels that the greys of the default look are made for.
+public const int PANEL = 0xFFD8D8D8;
+
+public fn is_dark(int color): bool {
+    return ((color >> 16) & 255) * 3 + ((color >> 8) & 255) * 6 + (color & 255) < 1280;
+}
+
+// The same for a surface with the color `base`.
+public fn toned(int base, int grey): int {
+    int black = base & 0xFF000000;
+    if (is_dark(base) && grey > 216) {
+        // As far from the surface as in the light look, and not up to white.
+        return mixed(base, black | 0xFFFFFF, float(grey - 216) / 390.0);
+    }
+    return grey <= 216 ? mixed(black, base, float(grey) / 216.0) : mixed(base, black | 0xFFFFFF, float(grey - 216) / 39.0);
+}
+
+// The same for a small sign that stands on the surface, as an arrow or a
+// cross: on a dark one it is light.
+public fn sign(computed c, string name, int grey): int {
+    int base = tone(c, name, 216);
+    return is_dark(base) ? mixed(base, base | 0xFFFFFF, float(216 - grey) / 216.0) : tone(c, name, grey);
+}
+
+// A color between two: `a` at 0 and `b` at 1.
+public fn mixed(int a, int b, float at): int {
+    int out = 0;
+    foreach ([24, 16, 8, 0] as s) {
+        float x = float((a >> s) & 255);
+        float y = float((b >> s) & 255);
+        out = out | (int(x + (y - x) * at + 0.5) << s);
+    }
+    return out;
+}
+
+// A value with its variables taken from `vars`; one that is not there
+// stays a variable, which no property takes, so its declaration is
+// ignored.
+fn resolve(value v, map<string, value> vars): value {
+    value out = v;
+    int depth = 0;
+    while (out.kind == kind.variable && depth < 8) {
+        if (!vars.has(out.word)) {
+            return out;
+        }
+        out = vars.get(out.word, out);
+        depth++;
+    }
+    return out;
+}
+
+fn shadow_color(int color, string name, map<string, value> vars): int {
+    if (name == "") {
+        return color;
+    }
+    value v = resolve(variable(name), vars);
+    return v.kind == kind.color ? v.color : 0;
+}
+
+fn align_of(string w): align {
+    if (w == "auto") {
+        return align.auto;
+    }
+    if (w == "center") {
+        return align.center;
+    }
+    if (w == "flex-start" || w == "start") {
+        return align.start;
+    }
+    if (w == "flex-end" || w == "end") {
+        return align.end;
+    }
+    return align.stretch;
+}
+
+// A line height of 0, which differs from the one of the font.
+const float NO_LINE = -1.0e-9;
+
+// The line height in pixels.
+public fn line_px(computed c, float normal): float {
+    if (c.line_height < 0.0) {
+        return in_reach(-c.line_height * c.font_size);
+    }
+    return c.line_height > 0.0 ? c.line_height : normal;
+}
