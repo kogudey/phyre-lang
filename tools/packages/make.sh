@@ -53,5 +53,10 @@ for job in $jobs; do
     wait "$job" || failed=1
 done
 [ -z "$failed" ] || exit 1
+# The `~` that .deb and .rpm have before "alpha" is not for file names: some places for
+# downloads change it, and the checksums would name other files.
+for f in "$out"/*~*; do
+    [ ! -e "$f" ] || mv "$f" "$(echo "$f" | tr '~' '-')"
+done
 (cd "$out" && sha256sum ./*.tar.gz ./*.deb ./*.rpm ./*.zip ./*.exe 2>/dev/null | sed 's# \./# #' > SHA256SUMS)
 cat "$out/SHA256SUMS"
